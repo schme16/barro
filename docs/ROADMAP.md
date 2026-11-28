@@ -56,8 +56,10 @@ stack, its look and its lessons (`docs/LESSONS.md`).
 - `src/maskops.rs`: whole-mask operations (invert, blur, sharpen, grow, shrink, by cavity or peaks,
   box and lasso) as jobs that work a pass at a time on a copy, so a dense mesh never holds a frame
 - `src/geodesic.rs`: reach along the surface (a fast march bounded by the brush radius over the vertex adjacency
-  and triangles); `brush.rs` takes it for Grab (once, as the stroke begins) and for every other brush per dab
-  when **Topological** is on, per symmetry copy
+  and triangles, kept in a block for each page the ball touches, so walks share nothing and a big ball is walked
+  a page to a thread); `brush.rs` takes it for Grab (once, as the stroke begins) and for every other brush per dab
+  when **Topological** is on, per symmetry copy, all of a frame's dabs walked side by side as the frame begins
+  (`Stroke::walks_ahead`)
 - `src/automask.rs`: the auto-masks (backface, cavity, peaks, topological) a stroke works out per dab without touching the
   painted mask; `maskops::cavity_value` is the one curvature measure it shares with by-cavity and by-peaks
 - `src/symmetry.rs`: the symmetry settings and the copies of a dab they give (mirror planes, radial, world or local)
@@ -234,12 +236,19 @@ finger never pulls the next one and the upper lip can be worked without the lowe
 the surface gets to it within the radius, and the falloff uses the longer of the two distances. Grab walks
 the surface once as the stroke begins (each symmetry copy from where it lands); the other brushes, Mask
 included, walk it for every dab. On open clay it's the same brush, since there's nothing to go round.
-It costs a walk, about a quarter of a millisecond for every thousand vertices under the brush, so it's skipped
+It costs a walk, about a quarter of a microsecond for every vertex under the brush, so it's skipped
 where the surface in the ball faces within about 75 degrees of the dab's own (a single sheet seen from above,
-with no wall or underside for a second sheet to hide behind). Level 9 bench, Draw: brush ms 1.79 median and 2.40 p95 off, 2.00 and 3.25
-on; Grab's press goes from 1.4 ms to about 15 (once per stroke, none of it in the drag). The fast zigzags, with
-16 dabs a frame on a rough surface, are the worst case: 5.6 and 12 ms off, 23 and 70 on. Reusing one walk for the
-dabs of a frame is the next step if that matters.
+with no wall or underside for a second sheet to hide behind). Each walk keeps its distances in a block for
+each page the ball touches and shares nothing, so the walks of a frame's dabs (each symmetry copy's too) are
+made side by side as the frame begins, from where the dabs land on the clay as it then is (the dabs after the
+first see it a touch moved, which only shows in the last few per cent of a dab's edge), and a ball of a dozen
+pages or more is walked by the pool a page to a thread, in bands of distance, so a big Grab has its press
+at a third of what one thread takes. The time counts in the dabs' cost the per-frame budget measures, so a
+slow walk spaces a fast stroke wider (down to the budget's floor of 12 dabs). Level 9 bench on a shared machine
+(brush ms, median / p95): a walk of 55 thousand vertices 14.5 ms on one thread, 4.0 to 4.5 by pages; Grab's press
+about 15 ms with the first walk, 6 to 8.7 now (4.7 against 0.5 with it off in `grab_timing`); Draw fast zigzags, 16 dabs a frame
+on a rough surface, 25.8 / 87 before, 12.4 / 25 now, 6.0 / 13.6 with it off (the frame alone, in `frame_timing`: 18.7 ms
+before, 4.4 now, 2.5 off).
 Backface, cavity and peaks apply to the sculpting brushes, not to Mask or Grab. Cavity and peaks read the curvature the way the
 Masking menu's by-cavity and by-peaks do, averaged over two rings of neighbours and measured once per
 vertex per stroke, so a stroke that builds a ridge doesn't find more ridge to build on.

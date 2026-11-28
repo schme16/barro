@@ -6,9 +6,10 @@
 //! gathered in `Dirty`, so normals, bounds and the GPU upload cover only that.
 
 use glam::{Affine3A, Mat3A, Vec3};
+use rayon::prelude::*;
 
 use crate::automask::{Auto, Curve};
-use crate::geodesic::{Reach, Scratch};
+use crate::geodesic::Reach;
 use crate::mesh::{DAB_PAR, SculptMesh, par_collect};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -331,8 +332,6 @@ pub struct Stroke {
     copies: Vec<Affine3A>,
     /// History: the points to paint back, one for each vertex.
     pin: Option<std::sync::Arc<Vec<Vec3>>>,
-    /// What Topological's walk keeps between dabs (empty until a walk needs it).
-    scratch: std::sync::Mutex<Scratch>,
     /// Dynamic topology for this stroke: what it was asked for, and its working lists.
     topo: Option<(crate::topo::Settings, Box<crate::topo::Topo>)>,
 }
@@ -576,7 +575,7 @@ impl Stroke {
     pub fn begin(tool: Tool, mesh: &SculptMesh, before: Before) -> Stroke {
         let mut before = before;
         before.begin(mesh.pos.len(), matches!(tool, Tool::Clay | Tool::ClayBuildup | Tool::Scrape));
-        Stroke { tool, before, grabbed: Vec::new(), grab_origin: Vec3::ZERO, heading: Vec3::ZERO, last_centre: None, lean: None, lock_plane: false, set_id: 0, locked: None, auto: Auto::default(), size: 1.0, copies: vec![Affine3A::IDENTITY], pin: None, scratch: Default::default(), topo: None }
+        Stroke { tool, before, grabbed: Vec::new(), grab_origin: Vec3::ZERO, heading: Vec3::ZERO, last_centre: None, lean: None, lock_plane: false, set_id: 0, locked: None, auto: Auto::default(), size: 1.0, copies: vec![Affine3A::IDENTITY], pin: None, topo: None }
     }
 
     /// Turns on dynamic topology for the stroke: under each dab (and each symmetry copy of it) edges are split or collapsed to the settings' detail. Set once, as the stroke begins.
@@ -637,7 +636,7 @@ impl Stroke {
                 let turn = self.copies[k].matrix3;
                 let pages = mesh.pages_near(centre, r);
                 // Topological: each copy walks the surface from where it lands, once, as the stroke begins.
-                let reach = self.auto.topological.then(|| Reach::walk(mesh, &pages, centre, r, &self.scratch));
+                let reach = self.auto.topological.then(|| Reach::walk(mesh, &pages, centre, r));
                 let held = par_collect(&pages, DAB_PAR, |&p| {
                     let mut out = Vec::new();
                     for v in mesh.page_range(p) {
@@ -700,6 +699,45 @@ impl Stroke {
 
     /// One dab, and a copy of it for each symmetry the stroke has.
     pub fn dab(&mut self, mesh: &mut SculptMesh, dab: Dab, dirty: &mut Dirty) {
+        self.dab_with(mesh, dab, dirty, Vec::new());
+    }
+
+    /// The reach each copy of a frame's dabs will want, walked all at once (the walks share nothing,
+    /// so they go side by side on the pool: a frame of sixteen dabs costs about what its slowest walk
+    /// does, not sixteen of them), from where the dabs' centres and radii are as the frame begins.
+    /// One list for each, to hand to `dab_with` (empty where a dab has nothing to walk).
+    pub fn walks_ahead(&self, mesh: &SculptMesh, dabs: &[Option<(Vec3, f32)>]) -> Vec<Vec<Option<Reach>>> {
+        // Not for the tools that don't walk (Grab walks once, as it begins), nor a tip still waiting for its heading,
+        // nor while dynamic topology is splitting and collapsing the very edges the walks run along.
+        let walks = self.auto.topological && self.topo.is_none() && !matches!(self.tool, Tool::Grab | Tool::FaceSet) && !(self.tool.follows_heading() && self.heading == Vec3::ZERO);
+        if !walks || dabs.len() < 2 {
+            return (0..dabs.len()).map(|_| Vec::new()).collect();
+        }
+        let jobs: Vec<(usize, Vec3, f32)> = dabs
+            .iter()
+            .enumerate()
+            .flat_map(|(i, site)| {
+                let (centre, radius) = site.unwrap_or((Vec3::ZERO, 0.0));
+                let search = if self.tool == Tool::ClayBuildup { radius * SQUARE_REACH } else { radius };
+                self.landings(centre, radius).into_iter().filter(|_| site.is_some()).map(move |(_, at)| (i, at, search))
+            })
+            .collect();
+        let reaches: Vec<Option<Reach>> = jobs
+            .par_iter()
+            .map(|&(_, centre, search)| {
+                let pages = mesh.pages_near(centre, search);
+                (!pages.is_empty()).then(|| Reach::walk(mesh, &pages, centre, search))
+            })
+            .collect();
+        let mut out: Vec<Vec<Option<Reach>>> = (0..dabs.len()).map(|_| Vec::new()).collect();
+        for (&(i, ..), reach) in jobs.iter().zip(reaches) {
+            out[i].push(reach);
+        }
+        out
+    }
+
+    /// The same, with the reach of each copy walked ahead (see `walks_ahead`; none to walk as it goes).
+    pub fn dab_with(&mut self, mesh: &mut SculptMesh, dab: Dab, dirty: &mut Dirty, mut ahead: Vec<Option<Reach>>) {
         // Which way the stroke is going, a little smoothed so the square tip doesn't twitch.
         if let Some(last) = self.last_centre {
             let step = dab.centre - last;
@@ -735,14 +773,18 @@ impl Stroke {
         // Scrape's locked plane is taken at the stroke's first contact and carried through each copy's symmetry.
         if self.tool == Tool::Scrape && self.lock_plane && self.locked.is_none() {
             let pages = mesh.pages_near(dab.centre, dab.radius);
-            let reach = self.auto.topological.then(|| Reach::walk(mesh, &pages, dab.centre, dab.radius, &self.scratch));
+            let reach = self.auto.topological.then(|| Reach::walk(mesh, &pages, dab.centre, dab.radius));
             self.locked = self.surface(mesh, &pages, dab, reach.as_ref());
         }
         // Every copy reads the mesh as the dab found it, so none of them works on another's result.
         // A leaning pen turns the square tip by where it leans, where the stroke's own heading
         // would; the carving lines still cut along the stroke.
         let tip_way = if self.tool == Tool::ClayBuildup { self.lean.unwrap_or(self.heading) } else { self.heading };
-        let mut lists: Vec<Vec<Move>> = landings.iter().map(|&(k, centre)| self.moves(mesh, Dab { centre, ..dab }, self.copies[k].transform_vector3(tip_way), self.lean.map(|l| self.copies[k].transform_vector3(l)), self.locked.filter(|_| self.lock_plane).map(|(n, p)| (self.copies[k].transform_vector3(n).normalize_or(n), self.copies[k].transform_point3(p))))).collect();
+        // Walked ahead only when it was walked for each of the copies there are now.
+        if ahead.len() != landings.len() {
+            ahead = landings.iter().map(|_| None).collect();
+        }
+        let mut lists: Vec<Vec<Move>> = landings.iter().zip(ahead).map(|(&(k, centre), walked)| self.moves(mesh, Dab { centre, ..dab }, self.copies[k].transform_vector3(tip_way), self.lean.map(|l| self.copies[k].transform_vector3(l)), self.locked.filter(|_| self.lock_plane).map(|(n, p)| (self.copies[k].transform_vector3(n).normalize_or(n), self.copies[k].transform_point3(p))), walked)).collect();
         // Copies that reach one another (a dab near a plane) are merged, so the seam isn't done twice.
         let search = if self.tool == Tool::ClayBuildup { dab.radius * SQUARE_REACH } else { dab.radius };
         let reaching = landings.iter().enumerate().any(|(i, a)| landings[i + 1..].iter().any(|b| a.1.distance(b.1) < search * 2.0));
@@ -782,7 +824,7 @@ impl Stroke {
     }
 
     /// What one copy of a dab asks of the mesh as it stands, in vertex order.
-    fn moves(&self, mesh: &SculptMesh, dab: Dab, heading: Vec3, lean: Option<Vec3>, lock: Option<(Vec3, Vec3)>) -> Vec<Move> {
+    fn moves(&self, mesh: &SculptMesh, dab: Dab, heading: Vec3, lean: Option<Vec3>, lock: Option<(Vec3, Vec3)>, walked: Option<Reach>) -> Vec<Move> {
         // The square tip and the carving lines need to know which way the stroke goes, so they wait
         // for the first bit of travel (buildup's tip reaches back past it, so nothing is left bare).
         if self.tool.follows_heading() && heading == Vec3::ZERO {
@@ -798,7 +840,7 @@ impl Stroke {
         let sign = if dab.invert { -1.0 } else { 1.0 };
         // Topological: this copy's reach along the surface, walked once for the dab. Everything below
         // measures by it, so a vertex the surface doesn't reach within the radius is left alone.
-        let walk = (self.auto.topological && self.tool != Tool::Grab).then(|| Reach::walk(mesh, &pages, dab.centre, search, &self.scratch));
+        let walk = walked.or_else(|| (self.auto.topological && self.tool != Tool::Grab).then(|| Reach::walk(mesh, &pages, dab.centre, search)));
         let walk = walk.as_ref();
         if self.tool == Tool::Mask {
             return self.mask_moves(mesh, &pages, dab, walk);
@@ -1821,6 +1863,77 @@ mod tests {
         }
     }
 
+    /// `cargo test --release frame_timing -- --ignored --nocapture`: what a frame of sixteen Draw dabs costs
+    /// on a bumpy mesh (the fast zigzags' worst case), with Topological off, walking as it goes, and walked
+    /// ahead. Level from `BARRO_BENCH`, default 9; the radius from `FRAME_RADIUS`, default 0.1.
+    #[test]
+    #[ignore]
+    fn frame_timing() {
+        let level = std::env::var("BARRO_BENCH").ok().and_then(|v| v.parse().ok()).unwrap_or(9);
+        let radius: f32 = std::env::var("FRAME_RADIUS").ok().and_then(|v| v.parse().ok()).unwrap_or(0.1);
+        let (amp, freq): (f32, f32) = (std::env::var("FRAME_AMP").ok().and_then(|v| v.parse().ok()).unwrap_or(0.03), std::env::var("FRAME_FREQ").ok().and_then(|v| v.parse().ok()).unwrap_or(9.0));
+        let mut m = SculptMesh::icosphere(level, 1.0);
+        for p in m.pos.iter_mut() {
+            let q = *p * freq;
+            *p *= 1.0 + amp * (q.x.sin() * q.y.cos() + q.z.sin());
+        }
+        let all: Vec<u32> = (0..m.pos.len() as u32).collect();
+        m.refresh_normals(&all);
+        m.refit(&(0..m.pages.len()).collect::<Vec<_>>(), &all);
+        let centres: Vec<Vec3> = (0..16).map(|i| Vec3::new(i as f32 * radius * 0.15, 0.0, 1.0).normalize() * 1.0).collect();
+        for (name, topological, ahead) in [("off", false, false), ("on, as it goes", true, false), ("on, ahead", true, true)] {
+            let (mut times, mut walks) = (Vec::new(), Vec::new());
+            for _ in 0..15 {
+                let mut s = Stroke::begin(Tool::Draw, &m, Before::default());
+                s.auto_mask(Auto { topological, ..Auto::default() }, &m);
+                let mut d = Dirty::default();
+                d.begin(m.pos.len());
+                let started = std::time::Instant::now();
+                let sites: Vec<Option<(Vec3, f32)>> = centres.iter().map(|&c| Some((c, radius))).collect();
+                let mut walked = if ahead { s.walks_ahead(&m, &sites) } else { Vec::new() };
+                walked.resize_with(centres.len(), Vec::new);
+                walks.push(started.elapsed().as_secs_f32() * 1000.0);
+                for (i, &centre) in centres.iter().enumerate() {
+                    s.dab_with(&mut m, Dab { centre, radius, strength: 0.0, invert: false }, &mut d, std::mem::take(&mut walked[i]));
+                }
+                times.push(started.elapsed().as_secs_f32() * 1000.0);
+            }
+            times.sort_by(f32::total_cmp);
+            walks.sort_by(f32::total_cmp);
+            eprintln!("{name:>16}: frame median {:.2} ms (walking ahead {:.2})", times[times.len() / 2], walks[walks.len() / 2]);
+        }
+    }
+
+    /// `cargo test --release grab_timing -- --ignored --nocapture`: what Grab's press costs on the same rough mesh
+    /// (`FRAME_AMP`, `FRAME_FREQ`, `FRAME_RADIUS`, default radius 0.3), with Topological off and on.
+    #[test]
+    #[ignore]
+    fn grab_timing() {
+        let level = std::env::var("BARRO_BENCH").ok().and_then(|v| v.parse().ok()).unwrap_or(9);
+        let radius: f32 = std::env::var("FRAME_RADIUS").ok().and_then(|v| v.parse().ok()).unwrap_or(0.3);
+        let (amp, freq): (f32, f32) = (std::env::var("FRAME_AMP").ok().and_then(|v| v.parse().ok()).unwrap_or(0.05), std::env::var("FRAME_FREQ").ok().and_then(|v| v.parse().ok()).unwrap_or(25.0));
+        let mut m = SculptMesh::icosphere(level, 1.0);
+        for p in m.pos.iter_mut() {
+            let q = *p * freq;
+            *p *= 1.0 + amp * (q.x.sin() * q.y.cos() + q.z.sin());
+        }
+        let all: Vec<u32> = (0..m.pos.len() as u32).collect();
+        m.refresh_normals(&all);
+        m.refit(&(0..m.pages.len()).collect::<Vec<_>>(), &all);
+        for topological in [false, true] {
+            let mut times = Vec::new();
+            for _ in 0..15 {
+                let mut s = Stroke::begin(Tool::Grab, &m, Before::default());
+                s.auto_mask(Auto { topological, ..Auto::default() }, &m);
+                let started = std::time::Instant::now();
+                s.grab(&m, Dab { centre: Vec3::new(0.0, 0.0, 1.0), radius, strength: 1.0, invert: false });
+                times.push(started.elapsed().as_secs_f32() * 1000.0);
+            }
+            times.sort_by(f32::total_cmp);
+            eprintln!("topological {topological}: press median {:.2} ms", times[times.len() / 2]);
+        }
+    }
+
     // Symmetry: every brush lands the same in each copy, and copies that overlap at a plane aren't done twice.
 
     use crate::symmetry::{Axis, Symmetry};
@@ -2028,6 +2141,33 @@ mod tests {
             assert!(side(false, true) > 0 && side(true, true) == side(false, true), "{tool:?}: both copies move their own sheet ({} and {})", side(false, true), side(true, true));
             assert_eq!(side(false, false) + side(true, false), 0, "{tool:?}: neither copy reaches the sheet below");
         }
+    }
+
+    #[test]
+    fn a_frame_walked_ahead_lays_what_walking_as_it_goes_does() {
+        let centres = [Vec3::new(0.4, 0.8, 0.15), Vec3::new(0.5, 0.82, 0.15), Vec3::new(0.6, 0.84, 0.15)];
+        let run = |ahead: bool| {
+            let mut m = crate::geodesic::fixtures::folded_at(20, 0.1, 0.15, -1.0);
+            let mut s = Stroke::begin(Tool::Draw, &m, Before::default());
+            s.auto_mask(Auto { topological: true, ..Auto::default() }, &m);
+            s.symmetry(Symmetry { mirror: [true, false, false], ..Symmetry::default() }.copies(Affine3A::IDENTITY));
+            let mut d = Dirty::default();
+            d.begin(m.pos.len());
+            let sites: Vec<Option<(Vec3, f32)>> = centres.iter().map(|&c| Some((c, 0.4))).collect();
+            let mut walked = if ahead { s.walks_ahead(&m, &sites) } else { Vec::new() };
+            walked.resize_with(centres.len(), Vec::new);
+            for (i, &centre) in centres.iter().enumerate() {
+                s.dab_with(&mut m, Dab { centre, radius: 0.4, strength: 0.1, invert: false }, &mut d, std::mem::take(&mut walked[i]));
+            }
+            m
+        };
+        let (live, ahead) = (run(false), run(true));
+        // The walks were made on the clay as the frame began, so the dabs after the first see it a touch differently.
+        let worst = (0..live.pos.len()).map(|v| live.pos[v].distance(ahead.pos[v])).fold(0.0, f32::max);
+        assert!(worst < 0.001, "a frame walked at once moved the clay differently, by {worst}");
+        // Both copies and both dabs did something, and the sheet below stayed.
+        assert!((0..live.pos.len()).any(|v| live.pos[v].x < 0.0 && live.pos[v].z > 0.1 && live.pos[v].z != 0.15));
+        assert!((0..live.pos.len()).all(|v| live.pos[v].z != 0.0 || ahead.pos[v].z == 0.0));
     }
 
     #[test]

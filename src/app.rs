@@ -9,6 +9,7 @@ use crate::adjust::{self, Adjust};
 use crate::automask::{Auto, Curve};
 use crate::history::{self, History};
 use crate::brush::{Before, Dab, Dirty, Step, Stroke, Tool};
+use crate::geodesic::Reach;
 use crate::camera::OrbitCamera;
 use crate::mask_ui::{Ask, MaskTools, Pick};
 use crate::mesh::SculptMesh;
@@ -476,17 +477,23 @@ impl BarroApp {
         Some((right * l.x - up * l.y).clamp_length_max(1.0))
     }
 
-    fn dab_at(&mut self, rect: Rect, p: Pos2, invert: bool, spot: &Spot, boost: f32) {
-        let Some(centre) = self.hit(rect, p) else { return };
+    /// Where a dab at `p` lands on the clay as it is now, and how big it is there.
+    fn dab_site(&self, rect: Rect, p: Pos2, spot: &Spot) -> Option<(Vec3, f32)> {
+        let centre = self.hit(rect, p)?;
         let depth = self.cam.depth_of(centre);
-        let radius = sizemode::world_radius(self.world_size, self.radius * spot.size, self.cam.world_per_point(depth, rect.height()));
+        Some((centre, sizemode::world_radius(self.world_size, self.radius * spot.size, self.cam.world_per_point(depth, rect.height()))))
+    }
+
+    /// One dab. `ahead` is the reach walked for it as its frame began, if there was one (see `Stroke::walks_ahead`).
+    fn dab_at(&mut self, rect: Rect, p: Pos2, invert: bool, spot: &Spot, boost: f32, ahead: Vec<Option<Reach>>) {
+        let Some((centre, radius)) = self.dab_site(rect, p, spot) else { return };
         let lean = self.lean(spot.tilt);
         if let Some(a) = &mut self.active {
             let strength = self.strengths[a.stroke.tool as usize] * spot.pressure;
             // Dabs merged to keep the frame in budget press harder, so the stroke lays what it would have.
             let dab = Dab { centre, radius, strength: (strength * boost).min(1.0).max(strength), invert };
             a.stroke.set_lean(lean);
-            a.stroke.dab(&mut self.mesh, dab, &mut self.dirty);
+            a.stroke.dab_with(&mut self.mesh, dab, &mut self.dirty, ahead);
         }
     }
 
@@ -534,7 +541,7 @@ impl BarroApp {
         self.active = Some(Active { stroke, walker: Walker::new(spot), grab_depth, lazy: Some(Lazy::new(p)), pen_spot: spot, eraser });
         if tool != Tool::Grab {
             let invert = self.inverting(ctx);
-            self.dab_at(rect, p, invert, &spot, 1.0);
+            self.dab_at(rect, p, invert, &spot, 1.0, Vec::new());
         }
     }
 
@@ -591,8 +598,16 @@ impl BarroApp {
         let max = strokepath::dabs_in(DAB_BUDGET_MS, self.dab_ms);
         self.active.as_mut().unwrap().walker.walk(&spots, spacing, px, max, &mut dabs);
         let timed = Instant::now();
-        for &(spot, boost) in &dabs {
-            self.dab_at(rect, spot.at, invert, &spot, boost);
+        // With Topological on, every dab's reach along the surface is walked now, side by side, and each dab takes its own.
+        let mut ahead = match &self.active {
+            Some(a) if self.auto.topological => {
+                let sites: Vec<Option<(Vec3, f32)>> = dabs.iter().map(|(spot, _)| self.dab_site(rect, spot.at, spot)).collect();
+                a.stroke.walks_ahead(&self.mesh, &sites)
+            }
+            _ => (0..dabs.len()).map(|_| Vec::new()).collect(),
+        };
+        for (i, &(spot, boost)) in dabs.iter().enumerate() {
+            self.dab_at(rect, spot.at, invert, &spot, boost, std::mem::take(&mut ahead[i]));
         }
         // What a dab costs here and now (this card, this brush size, this mesh), for next frame's budget.
         if dabs.len() >= 4 {
@@ -623,7 +638,7 @@ impl BarroApp {
         let max = strokepath::dabs_in(DAB_BUDGET_MS, self.dab_ms);
         self.active.as_mut().unwrap().walker.walk(&[spot], spacing, px, max, &mut dabs);
         for &(s, boost) in &dabs {
-            self.dab_at(rect, s.at, invert, &s, boost);
+            self.dab_at(rect, s.at, invert, &s, boost, Vec::new());
         }
     }
 
