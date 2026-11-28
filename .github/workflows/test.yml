@@ -7,10 +7,11 @@ on:
   push:
   pull_request:
 
-# A newer push to the same branch makes the older run pointless, so it's cancelled.
+# New commits on a pull request make its older run pointless, so that one is cancelled. A push to a
+# branch is never cancelled: several people push to development, and each push wants its own result.
 concurrency:
-  group: tests-${{ github.ref }}
-  cancel-in-progress: true
+  group: tests-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
