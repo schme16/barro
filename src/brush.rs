@@ -240,7 +240,7 @@ impl Tip {
     /// 1 across the middle, easing to 0 at the edges; 0 outside the square.
     fn weight(&self, off: Vec3) -> f32 {
         let t = off.dot(self.along).abs().max(off.dot(self.across).abs()) / self.half;
-        let x = ((t - 0.5) * 2.0).clamp(0.0, 1.0);
+        let x = ((t - 0.65) / 0.35).clamp(0.0, 1.0);
         1.0 - x * x * (3.0 - 2.0 * x)
     }
 }
@@ -291,11 +291,14 @@ impl Stroke {
         // Which way the stroke is going, a little smoothed so the square tip doesn't twitch.
         if let Some(last) = self.last_centre {
             let step = dab.centre - last;
-            if step.length() > dab.radius * 0.02 {
+            // Measured over a third of a radius at least, so a shaky hand doesn't turn the tip.
+            if step.length() > dab.radius * 0.3 {
                 self.heading = (self.heading + step.normalize() * 0.5).normalize_or(step.normalize());
+                self.last_centre = Some(dab.centre);
             }
+        } else {
+            self.last_centre = Some(dab.centre);
         }
-        self.last_centre = Some(dab.centre);
         for (i, centre) in mirrored(dab.centre, mirror).enumerate() {
             let heading = if i == 0 { self.heading } else { Vec3::new(-self.heading.x, self.heading.y, self.heading.z) };
             self.one(mesh, Dab { centre, ..dab }, heading, dirty);
@@ -303,6 +306,11 @@ impl Stroke {
     }
 
     fn one(&mut self, mesh: &mut SculptMesh, dab: Dab, heading: Vec3, dirty: &mut Dirty) {
+        // The square tip needs to know which way the stroke goes, so buildup waits for the first
+        // bit of travel (the tip reaches back past it, so nothing is left bare).
+        if self.tool == Tool::ClayBuildup && heading == Vec3::ZERO {
+            return;
+        }
         // The square tip reaches past the radius at its corners.
         let search = if self.tool == Tool::ClayBuildup { dab.radius * SQUARE_REACH } else { dab.radius };
         let pages = mesh.pages_near(dab.centre, search);
@@ -642,7 +650,7 @@ mod tests {
         let a = long_stroke(Tool::Clay, &mut few, 8, 1);
         let b = long_stroke(Tool::Clay, &mut many, 8, 6);
         let c = long_stroke(Tool::Draw, &mut draw, 8, 6);
-        let layer = 0.25 * 0.12 * 2.0;
+        let layer = 0.25 * 0.12 * 3.0;
         assert!(highest_rise(&many, &b) <= layer * 1.1, "{} over {layer}", highest_rise(&many, &b));
         assert!(highest_rise(&few, &a) > layer * 0.2);
         assert!(highest_rise(&draw, &c) > layer * 2.0, "Draw {}", highest_rise(&draw, &c));
@@ -652,7 +660,7 @@ mod tests {
     fn clay_buildup_lays_a_strip_with_a_cap_and_a_next_pass_adds() {
         let mut m = SculptMesh::icosphere(7, 1.0);
         let a = long_stroke(Tool::ClayBuildup, &mut m, 10, 4);
-        let cap = 0.25 * 0.12 * 3.0;
+        let cap = 0.25 * 0.12 * 4.0;
         let top = highest_rise(&m, &a);
         assert!(top > cap * 0.6 && top <= cap * 1.05, "{top} of {cap}");
         // Square and soft: the strip is wide and doesn't reach far past its tip's half width.
@@ -676,6 +684,14 @@ mod tests {
             d.finish(&mut m);
             assert_eq!(m.pos, start, "{tool:?}");
         }
+    }
+
+    #[test]
+    fn buildup_waits_to_know_which_way_the_stroke_goes() {
+        let mut m = SculptMesh::icosphere(6, 1.0);
+        let start = m.pos.clone();
+        let (step, _) = stroke(Tool::ClayBuildup, &mut m, false);
+        assert!(step.verts.is_empty() && m.pos == start);
     }
 
     #[test]
