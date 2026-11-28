@@ -13,6 +13,7 @@ use crate::geodesic::Reach;
 use crate::camera::OrbitCamera;
 use crate::mask_ui::{Ask, MaskTools, Pick};
 use crate::mesh::SculptMesh;
+use crate::objects::Objects;
 use crate::pen::PenInput;
 use crate::penprefs::{self, Meter, PenPrefs};
 use crate::stabiliser::Lazy;
@@ -36,6 +37,7 @@ mod levels_bench;
 mod open_bench;
 mod remesh;
 mod remesh_bench;
+mod scene;
 mod sets;
 mod timeline;
 mod undo;
@@ -194,11 +196,19 @@ pub struct BarroApp {
     show_stats: bool,
     /// The last view drawn, so a frame where nothing moved doesn't draw it again.
     drawn: Option<([u32; 2], Vec<u8>)>,
+    /// What was drawn then (which objects, solid or ghost), since a different list is a different picture.
+    drawn_draws: Vec<crate::renderer::Draw>,
     bench: Option<crate::bench::Bench>,
     /// When the bench started waiting for autosave to go quiet.
     bench_wait: Option<Instant>,
     files: files::Files,
     updater: updater::Updater,
+    /// The scene: every object, which one is in hand (its mesh, history and level are this struct's own fields) and which show (`objects.rs`).
+    objs: Objects,
+    objpanel: crate::objpanel::Panel,
+    /// An object just added or restored, made the one in hand as soon as it is on the card (`app/scene.rs`).
+    pending: Option<u64>,
+    egui_ctx: egui::Context,
 }
 
 /// The two choices for where the brush size is kept, as the right click on the Size slider or its switch offers them.
@@ -309,11 +319,21 @@ impl BarroApp {
             stats: Stats::default(),
             show_stats: true,
             drawn: None,
+            drawn_draws: Vec::new(),
             bench,
             bench_wait: None,
             files,
             updater: updater::Updater::new(on),
+            objs: Objects::new("Sphere"),
+            objpanel: Default::default(),
+            pending: None,
+            egui_ctx: cc.egui_ctx.clone(),
         };
+        if app.bench.is_some()
+            && let Some(n) = std::env::var("BARRO_BENCH_OBJECTS").ok().and_then(|n| n.parse::<usize>().ok())
+        {
+            app.bench_objects(n, level);
+        }
         app.history_bench = app.bench.as_ref().and_then(|_| history_bench::HistoryBench::from_env());
         app.levels_bench = app.bench.as_ref().and_then(|_| levels_bench::LevelsBench::from_env());
         app.remesh_bench = app.bench.as_ref().and_then(|_| remesh_bench::RemeshBench::from_env());
@@ -343,6 +363,12 @@ impl BarroApp {
         self.active = None;
         self.mask_tools.reset();
         self.sets.reset();
+        self.objs.reset("Sphere");
+        self.pending = None;
+        self.object = Affine3A::IDENTITY;
+        if let Some(r) = &mut self.renderer {
+            r.clear_parked();
+        }
     }
 
     /// A ray through a point of the view.
@@ -356,9 +382,19 @@ impl BarroApp {
         (near, (far - near).normalize())
     }
 
+    /// Where the ray through a point of the view meets the object in hand, if it shows solid and nothing else is in front of it.
     fn hit(&self, rect: Rect, p: Pos2) -> Option<Vec3> {
         let (o, d) = self.ray(rect, p);
-        self.mesh.raycast(o, d).map(|(t, _)| o + d * t)
+        if !self.objs.reachable(self.objs.active) {
+            return None;
+        }
+        self.mesh.raycast(o, d).filter(|(t, _)| !self.objs.many() || !self.covered_by_other(o, d, *t)).map(|(t, _)| o + d * t)
+    }
+
+    /// The object a click at this point of the view lands on: the nearest that shows solid.
+    fn object_under(&self, rect: Rect, p: Pos2) -> Option<usize> {
+        let (o, d) = self.ray(rect, p);
+        self.pick_object(o, d).map(|(i, _)| i)
     }
 
     /// What the brush size can be right now: points on the screen, or units scaled to the model's reach in the world.
@@ -679,6 +715,10 @@ impl BarroApp {
         if self.history.busy() || self.swapping() {
             return;
         }
+        // Showing everything again changes what's hidden too, so it's no use on an object that can't be changed.
+        if !self.editable() {
+            return;
+        }
         if ask == Ask::Clear {
             if let Some(step) = self.mask_tools.clear(&mut self.mesh, &mut self.dirty) {
                 self.keep_step(step);
@@ -694,7 +734,7 @@ impl BarroApp {
 
     /// Asks for an undo or a redo; `history_frame` does it this frame, or when the step is ready.
     fn undo(&mut self, redo: bool) {
-        if self.active.is_none() && !self.swapping() && !self.mask_tools.busy() {
+        if self.active.is_none() && !self.swapping() && !self.mask_tools.busy() && self.editable() {
             self.history.request(redo);
         }
     }
@@ -972,7 +1012,7 @@ impl BarroApp {
         let ctx = ui.ctx().clone();
         let hover = ctx.input(|i| i.pointer.hover_pos()).filter(|p| rect.contains(*p));
         // A right click on the model picks the set it's on and opens what can be done with it; a right drag still turns the view.
-        if resp.secondary_clicked() && !self.brushes.over {
+        if resp.secondary_clicked() && !(self.brushes.over || self.objpanel.over) {
             self.sets.target = hover.and_then(|p| self.set_under(rect, p));
             if let Some(t) = self.sets.target {
                 self.sets.current = t;
@@ -988,7 +1028,7 @@ impl BarroApp {
         let held = adjust::Frame {
             key_down: ctx.input(|i| i.key_down(adjust::KEY)) && !ctx.egui_wants_keyboard_input(),
             pointer: ctx.input(|i| i.pointer.latest_pos()),
-            may_begin: hover.filter(|_| mods.is_none() && !self.brushes.over && self.active.is_none() && self.nav.is_none() && !self.mask_tools.dragging() && !self.history.busy() && !self.swapping()),
+            may_begin: hover.filter(|_| mods.is_none() && !(self.brushes.over || self.objpanel.over) && self.active.is_none() && self.nav.is_none() && !self.mask_tools.dragging() && !self.history.busy() && !self.swapping()),
             cancel: ctx.input(|i| i.key_pressed(egui::Key::Escape) || i.pointer.button_pressed(egui::PointerButton::Secondary)),
             range: self.size_range(),
         };
@@ -1015,11 +1055,25 @@ impl BarroApp {
             if (masking && self.mask_tools.busy()) || self.history.busy() || self.swapping() || self.remesh_holding() {
                 // The mask is being worked on, or undo is rebuilding the model; wait for it.
             } else if hiding && !space {
-                self.mask_tools.press(p, hide_lasso, true);
+                if self.editable() {
+                    self.mask_tools.press(p, hide_lasso, true);
+                }
             } else if selecting && !space {
-                self.mask_tools.press(p, self.mask_tools.pick == Pick::Lasso && !(mods.ctrl && mods.shift), false);
+                if self.editable() {
+                    self.mask_tools.press(p, self.mask_tools.pick == Pick::Lasso && !(mods.ctrl && mods.shift), false);
+                }
+            } else if !space && mods.shift && mods.alt && self.objs.many() && self.object_under(rect, p).is_some() {
+                // Shift+Alt on another object makes it the one the brushes work on.
+                if let Some(i) = self.object_under(rect, p) {
+                    self.activate(i);
+                }
             } else if !space && self.hit(rect, p).is_some() {
-                self.begin_stroke(&ctx, rect, p);
+                if self.editable() {
+                    self.begin_stroke(&ctx, rect, p);
+                }
+            } else if !space && self.objs.many() && self.object_under(rect, p).is_some_and(|i| i != self.objs.active) {
+                self.files.say("That's another object. Shift+Alt click it, or pick it in the Objects panel, to work on it");
+                self.nav = Some(if mods.shift { Nav::Pan } else if mods.ctrl { Nav::Zoom } else { Nav::Orbit });
             } else {
                 self.nav = Some(if mods.shift { Nav::Pan } else if mods.ctrl { Nav::Zoom } else { Nav::Orbit });
             }
@@ -1046,7 +1100,7 @@ impl BarroApp {
         // The view: right drag turns, middle drag pans, the wheel zooms, plus the primary
         // drags begun off the model.
         let delta = ctx.input(|i| i.pointer.delta());
-        let pivot = self.mesh.bounds().centre();
+        let pivot = self.scene_bounds().centre();
         let depth = self.cam.depth_of(pivot);
         let nav = if adjusting {
             None
@@ -1104,7 +1158,11 @@ impl BarroApp {
         let ppp = ctx.pixels_per_point();
         let size = [(rect.width() * ppp).round() as u32, (rect.height() * ppp).round() as u32];
         // With no triangle in a set the shader is told there's nothing to tint, so it skips the work.
-        let tint = self.tint_sets() && self.mesh.sets.any();
+        let tint = self.tint_sets() && self.any_sets();
+        if let Some(rs) = frame.wgpu_render_state() {
+            self.scene_upkeep(rs, &ctx);
+        }
+        let draws = self.draws();
         let card = crate::corner::card(rect).filter(|_| self.view.corner);
         self.right_stack = crate::corner::stack_bottom(rect, card.is_some());
         if let (Some(rs), Some(r)) = (frame.wgpu_render_state(), self.renderer.as_mut()) {
@@ -1159,12 +1217,13 @@ impl BarroApp {
             let bg = egui::Rgba::from(if self.view.silhouette { Color32::from_gray(SILHOUETTE_GROUND) } else { pal().viewport });
             // Anything that put the model in a new state left `drawn` empty; the corner silhouette needs to know.
             let model_changed = self.drawn.is_none();
-            let same = self.drawn.as_ref().is_some_and(|(s, g)| *s == size && g.as_slice() == bytemuck::bytes_of(&globals));
+            let same = self.drawn.as_ref().is_some_and(|(s, g)| *s == size && g.as_slice() == bytemuck::bytes_of(&globals)) && self.drawn_draws == draws;
             let id = if same {
                 r.texture_id()
             } else {
                 self.drawn = Some((size, bytemuck::bytes_of(&globals).to_vec()));
-                let id = r.render(rs, size, &globals, [bg.r() as f64, bg.g() as f64, bg.b() as f64], self.view.wire);
+                self.drawn_draws.clone_from(&draws);
+                let id = r.render(rs, size, &globals, [bg.r() as f64, bg.g() as f64, bg.b() as f64], self.view.wire, &draws);
                 self.stats.draw_ms = r.last_draw_ms;
                 self.stats.draw_gpu_ms = r.last_gpu_ms;
                 Some(id)
@@ -1179,10 +1238,10 @@ impl BarroApp {
                         self.corner.model_changed();
                     }
                     let px = (crate::corner::SIZE * ppp).round() as u32;
-                    let b = self.mesh.bounds();
+                    let b = scene::bounds(&self.objs, &self.mesh);
                     let (now, gap) = (Instant::now(), crate::corner::gap(self.mesh.tris.len()));
                     if self.corner.wants_fit(now, gap) {
-                        self.corner.radius = self.mesh.fit_radius(b.centre());
+                        self.corner.radius = scene::fit_radius(&self.objs, &self.mesh, b.centre());
                     }
                     let framing = crate::corner::Framing::new(&self.cam, b.centre(), self.corner.radius);
                     let globals = Globals::new(framing.view_proj, framing.view, [0.50, 0.40, 0.33], 0.0, &View { silhouette: true, wire: false, ..self.view });
@@ -1190,7 +1249,7 @@ impl BarroApp {
                     match self.corner.due(px, camera, now, gap) {
                         crate::corner::Due::Yes => {
                             let ground = egui::Rgba::from(Color32::from_gray(SILHOUETTE_GROUND));
-                            r.render_corner(rs, px, &globals, [ground.r() as f64, ground.g() as f64, ground.b() as f64]);
+                            r.render_corner(rs, px, &globals, [ground.r() as f64, ground.g() as f64, ground.b() as f64], &draws);
                             self.corner.drew(px, camera, now);
                             self.stats.corner_gpu_ms = r.last_corner_ms;
                         }
@@ -1200,7 +1259,7 @@ impl BarroApp {
                     if let Some(id) = r.corner_texture_id()
                         && self.corner.paint(ui, card, id, &framing, &self.cam, aspect)
                     {
-                        let b = self.mesh.bounds();
+                        let b = scene::bounds(&self.objs, &self.mesh);
                         self.cam.frame(b.centre(), b.radius());
                     }
                 }
@@ -1211,7 +1270,7 @@ impl BarroApp {
         // The brush ring, lying on the clay where it would land, and a fainter one at each symmetry copy.
         let proj = surfring::Projector::new(&self.cam, rect);
         let toward = self.cam.view().row(0).truncate();
-        let shown = hover.is_some() && !self.brushes.over && !self.camui.gizmo.over && !self.corner.over && self.nav.is_none() && !self.mask_tools.dragging() && !self.adjust.live();
+        let shown = hover.is_some() && !(self.brushes.over || self.objpanel.over) && !self.camui.gizmo.over && !self.corner.over && self.nav.is_none() && !self.mask_tools.dragging() && !self.adjust.live();
         let hover_hit = hover.filter(|_| shown).and_then(|p| self.hit(rect, p));
         let mut landed: Option<(surfring::Spot, surfring::Look)> = None;
         if let Some(p) = hover
@@ -1283,6 +1342,12 @@ impl BarroApp {
             self.sets.current = self.next_set();
         }
 
+        // The objects, over the view at the bottom right, above the chords line.
+        let busy = self.switch_blocked();
+        let counts: Vec<usize> = (0..self.objs.len()).map(|i| self.tris_of_object(i)).collect();
+        let actions = self.objpanel.show(&ctx, rect, 30.0, &mut self.objs, busy, &|i| counts[i]);
+        self.objects_actions(&ctx, actions);
+
         // The pen popover, hung from the top bar's Pen button.
         if self.pen_open {
             let changes = penprefs::popover(&ctx, self.pen_button, &mut self.pen_open, &mut self.prefs, &self.pen.status(), &mut self.meter);
@@ -1309,9 +1374,9 @@ impl BarroApp {
                 self.stats.frame_ms = self.stats.frame_ms * 0.9 + (now - last).as_secs_f32() * 1000.0 * 0.1;
             }
             self.stats.last_frame = Some(now);
+            let tris = if self.objs.many() { format!("{} triangles in {} ({} in {} objects)", group(self.mesh.tris.len()), self.objs.current().name, group((0..self.objs.len()).map(|i| self.tris_of_object(i)).sum()), self.objs.len()) } else { format!("{} triangles", group(self.mesh.tris.len())) };
             let text = format!(
-                "{} triangles · frame {:.1} ms · brush {:.2} ms · normals {:.2} ms · sent {:.0} KB · {}",
-                group(self.mesh.tris.len()),
+                "{tris} · frame {:.1} ms · brush {:.2} ms · normals {:.2} ms · sent {:.0} KB · {}",
                 self.stats.frame_ms,
                 self.stats.brush_ms,
                 self.stats.finish_ms,

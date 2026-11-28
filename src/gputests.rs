@@ -9,7 +9,7 @@
 use crate::brush::{Before, Dab, Dirty, Stroke, Tool};
 use crate::camera::OrbitCamera;
 use crate::mesh::SculptMesh;
-use crate::renderer::{Globals, Renderer};
+use crate::renderer::{Draw, Globals, Renderer};
 use crate::view::View;
 use eframe::egui_wgpu::{RenderState, RendererOptions, WgpuConfiguration};
 use std::sync::Mutex;
@@ -47,9 +47,14 @@ fn framed(mesh: &SculptMesh) -> OrbitCamera {
 
 /// The mesh seen through `cam`, read back as RGBA bytes.
 fn draw_sphere(rs: &RenderState, cam: &OrbitCamera, r: &mut Renderer) -> Vec<u8> {
+    draw_objects(rs, cam, r, &[Draw { id: None, ghost: false }])
+}
+
+/// The same for these objects (the active one is `id: None`).
+fn draw_objects(rs: &RenderState, cam: &OrbitCamera, r: &mut Renderer, draws: &[Draw]) -> Vec<u8> {
     let view = cam.view();
     let globals = Globals::new(cam.projection(SIZE[0] as f32 / SIZE[1] as f32) * view, view, [0.50, 0.40, 0.33], 0.8, &View::default());
-    r.render(rs, SIZE, &globals, GROUND, false);
+    r.render(rs, SIZE, &globals, GROUND, false, draws);
     r.read_view(rs)
 }
 
@@ -135,4 +140,66 @@ fn gpu_the_picture_is_the_same_drawn_twice() {
     let a = draw_sphere(&rs, &cam, &mut r);
     let b = draw_sphere(&rs, &cam, &mut r);
     assert!(not_ground(&a) > 0 && a == b, "two draws of the same model differ");
+}
+
+/// A ball and a second one beside it, as two objects on the card: the first the active one, the second parked.
+fn two_balls(rs: &RenderState) -> (Renderer, OrbitCamera, SculptMesh, SculptMesh) {
+    let a = SculptMesh::icosphere(4, 1.0);
+    let mut b = SculptMesh::icosphere(4, 1.0);
+    let moved = b.pos.iter().map(|p| *p + glam::Vec3::new(2.6, 0.0, 0.0)).collect();
+    b.set_positions(moved);
+    let mut r = Renderer::new(&rs.device, &rs.queue);
+    r.set_mesh(&rs.device, &rs.queue, &a);
+    r.park_mesh(&rs.device, &rs.queue, 7, &b);
+    // Framed on both, so both are in the picture.
+    let mut cam = OrbitCamera::default();
+    cam.frame(glam::Vec3::new(1.3, 0.0, 0.0), 2.6);
+    (r, cam, a, b)
+}
+
+#[test]
+fn gpu_a_parked_object_is_drawn_beside_the_active_one() {
+    let _one_at_a_time = GPU.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(rs) = card() else { return };
+    let (mut r, cam, _a, _b) = two_balls(&rs);
+    let alone = not_ground(&draw_objects(&rs, &cam, &mut r, &[Draw { id: None, ghost: false }]));
+    let both = not_ground(&draw_objects(&rs, &cam, &mut r, &[Draw { id: None, ghost: false }, Draw { id: Some(7), ghost: false }]));
+    let only_parked = not_ground(&draw_objects(&rs, &cam, &mut r, &[Draw { id: Some(7), ghost: false }]));
+    assert!(alone > 500 && only_parked > 500, "each ball is on its own: {alone}, {only_parked}");
+    assert!(both > alone + only_parked * 9 / 10, "both together cover about the two of them: {both} against {alone} and {only_parked}");
+    // Nothing to draw is the ground alone.
+    assert_eq!(not_ground(&draw_objects(&rs, &cam, &mut r, &[])), 0);
+}
+
+#[test]
+fn gpu_switching_the_active_object_keeps_every_object_on_the_card() {
+    let _one_at_a_time = GPU.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(rs) = card() else { return };
+    let (mut r, cam, _a, _b) = two_balls(&rs);
+    let before = draw_objects(&rs, &cam, &mut r, &[Draw { id: None, ghost: false }, Draw { id: Some(7), ghost: false }]);
+    // Object 7 becomes the active one and the first (which was the active one, call it 3) is parked: the same picture, drawn the other way round.
+    r.switch(3, 7);
+    let after = draw_objects(&rs, &cam, &mut r, &[Draw { id: Some(3), ghost: false }, Draw { id: None, ghost: false }]);
+    assert_eq!(before, after, "the same two balls, with no upload between");
+    // An object the card has never heard of leaves the active slot empty, for the window to fill.
+    r.switch(7, 99);
+    assert!(!r.has_mesh());
+}
+
+#[test]
+fn gpu_a_ghost_covers_the_same_pixels_but_shows_less_of_itself() {
+    let _one_at_a_time = GPU.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(rs) = card() else { return };
+    let (mut r, cam, _a, _b) = two_balls(&rs);
+    let solid = draw_objects(&rs, &cam, &mut r, &[Draw { id: Some(7), ghost: false }]);
+    let ghost = draw_objects(&rs, &cam, &mut r, &[Draw { id: Some(7), ghost: true }]);
+    let ground = pixel(&solid, 0, 0);
+    // The middle of the parked ball, which sits at the right of the picture.
+    let (x, y) = (SIZE[0] * 3 / 4, SIZE[1] / 2);
+    let (s, g) = (pixel(&solid, x, y), pixel(&ghost, x, y));
+    assert_ne!(s, ground, "the solid ball is at that pixel");
+    assert_ne!(g, ground, "and so is the ghost");
+    let away = |p: [u8; 4]| (0..3).map(|i| (p[i] as i32 - ground[i] as i32).abs()).sum::<i32>();
+    assert!(away(g) < away(s), "the ghost is nearer the ground than the solid ball: {g:?}, {s:?}, ground {ground:?}");
+    assert!(away(g) > 0);
 }

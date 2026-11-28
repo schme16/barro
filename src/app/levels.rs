@@ -157,6 +157,9 @@ impl BarroApp {
     }
 
     fn can_step(&self, op: Op) -> Result<(), &'static str> {
+        if let Some(why) = self.objs.why_not() {
+            return Err(why);
+        }
         if self.swapping() || self.history.busy() || self.mask_tools.busy() || self.active.is_some() {
             return Err("Wait for what's under way to finish");
         }
@@ -189,7 +192,7 @@ impl BarroApp {
             Op::Lower => now - 1,
             Op::DeleteAbove | Op::DeleteBelow => now,
         };
-        let snap = self.snapshot();
+        let snap = self.snapshot_active();
         let adj = self.mesh.adj.clone();
         let multi = self.mesh.multi.clone();
         let progress = Progress::default();

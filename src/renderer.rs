@@ -46,16 +46,24 @@ pub struct Globals {
     pub grid: [f32; 4],
     /// x: how strongly the face sets are tinted (0 is off).
     pub sets: [f32; 4],
+    /// x: drawn as a ghost (1), y: how much of it shows through.
+    pub ghost: [f32; 4],
 }
 
 impl Globals {
     pub fn new(view_proj: Mat4, view: Mat4, clay: [f32; 3], cavity: f32, shown: &View) -> Globals {
-        Globals { view_proj: view_proj.to_cols_array_2d(), view: view.to_cols_array_2d(), clay: [clay[0], clay[1], clay[2], 1.0], look: [cavity, 0.6, 0.0, 0.0], show: shown.shader_numbers(), grid: [0.0; 4], sets: [0.0; 4] }
+        Globals { view_proj: view_proj.to_cols_array_2d(), view: view.to_cols_array_2d(), clay: [clay[0], clay[1], clay[2], 1.0], look: [cavity, 0.6, 0.0, 0.0], show: shown.shader_numbers(), grid: [0.0; 4], sets: [0.0; 4], ghost: [0.0; 4] }
     }
 
     /// The same, with the face sets tinted (or not).
     pub fn with_sets(mut self, on: bool) -> Globals {
         self.sets = [if on { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0];
+        self
+    }
+
+    /// The same, for a ghosted object: faded and desaturated, and `strength` of it showing.
+    pub fn as_ghost(mut self, strength: f32) -> Globals {
+        self.ghost = [1.0, strength, 0.0, 0.0];
         self
     }
 
@@ -104,23 +112,46 @@ struct IndexStream {
 /// couple of milliseconds, so a 5 million triangle model comes over in 14 frames.
 pub const STREAM_BYTES: usize = 8 << 20;
 
-pub struct Renderer {
-    pipeline: wgpu::RenderPipeline,
-    /// The wireframe's pipeline: the same look, drawn from the mesh in storage (see `clay.wgsl`).
-    wire_pipeline: wgpu::RenderPipeline,
-    wire_layout: wgpu::BindGroupLayout,
+/// One object to draw: the active one (`None`) or a parked one by id, solid or as a ghost.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Draw {
+    pub id: Option<u64>,
+    pub ghost: bool,
+}
+
+/// How much of a ghosted object shows through.
+pub const GHOST_ALPHA: f32 = 0.34;
+
+/// What one object has on the card: its points, the list of triangles to draw and the wireframe's view of both.
+/// The active object's are in `Renderer::cur`, every other object's are parked beside it (see `objects.rs`).
+#[derive(Default)]
+struct Buffers {
     wire_bind: Option<wgpu::BindGroup>,
-    globals: wgpu::Buffer,
-    bind_group: wgpu::BindGroup,
     vbuf: Option<wgpu::Buffer>,
     ibuf: Option<wgpu::Buffer>,
     index_count: u32,
+    /// A whole new mesh on its way, and a new list of visible triangles on its way.
+    stream: Option<Stream>,
+    index_stream: Option<IndexStream>,
+}
+
+pub struct Renderer {
+    pipeline: wgpu::RenderPipeline,
+    /// The same look blended over what's behind, for ghosted objects (they don't write depth, so ghosts show through each other).
+    ghost_pipeline: wgpu::RenderPipeline,
+    /// The wireframe's pipeline: the same look, drawn from the mesh in storage (see `clay.wgsl`).
+    wire_pipeline: wgpu::RenderPipeline,
+    wire_layout: wgpu::BindGroupLayout,
+    globals: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
+    /// The same numbers with the ghost switch on, for the ghosted objects.
+    ghost_globals: wgpu::Buffer,
+    ghost_bind: wgpu::BindGroup,
+    /// The active object's buffers, and the parked objects' by id.
+    cur: Buffers,
+    parked: Vec<(u64, Buffers)>,
     targets: Option<Targets>,
     scratch: Vec<GpuVertex>,
-    /// A new model being sent over a few frames, while the old one stays on screen.
-    stream: Option<Stream>,
-    /// A new list of visible triangles being sent while the old one stays drawn.
-    index_stream: Option<IndexStream>,
     /// Triangles gathered for a write.
     gathered: Vec<[u32; 3]>,
     /// Bytes of vertices sent last time `upload_pages` ran.
@@ -247,6 +278,16 @@ impl Renderer {
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&sampler) },
             ],
         });
+        let ghost_globals = device.create_buffer(&wgpu::BufferDescriptor { label: Some("ghost globals"), size: std::mem::size_of::<Globals>() as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let ghost_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("ghost globals"),
+            layout: &layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: ghost_globals.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&matcaps) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&sampler) },
+            ],
+        });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("clay layout"), bind_group_layouts: &[Some(&layout)], ..Default::default() });
         let wire_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("wire layout"), bind_group_layouts: &[Some(&layout), Some(&wire_layout)], ..Default::default() });
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -285,6 +326,43 @@ impl Renderer {
             multiview_mask: None,
             cache: None,
         });
+        // The same shader, blended, and not writing depth: a ghost is seen through, and what's behind it is still drawn.
+        let ghost_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("clay ghost"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<GpuVertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &[
+                        wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x3, offset: 0, shader_location: 0 },
+                        wgpu::VertexAttribute { format: wgpu::VertexFormat::Snorm16x4, offset: 12, shader_location: 1 },
+                        wgpu::VertexAttribute { format: wgpu::VertexFormat::Uint16x2, offset: 16, shader_location: 2 },
+                    ],
+                })],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: COLOR_FORMAT,
+                    blend: Some(wgpu::BlendState {
+                        color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::SrcAlpha, dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha, operation: wgpu::BlendOperation::Add },
+                        alpha: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Zero, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add },
+                    }),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, cull_mode: None, ..Default::default() },
+            depth_stencil: Some(wgpu::DepthStencilState { format: DEPTH_FORMAT, depth_write_enabled: Some(false), depth_compare: Some(wgpu::CompareFunction::Less), stencil: Default::default(), bias: Default::default() }),
+            multisample: wgpu::MultisampleState { count: SAMPLES, ..Default::default() },
+            multiview_mask: None,
+            cache: None,
+        });
         let wire_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("clay wire"),
             layout: Some(&wire_pipeline_layout),
@@ -301,7 +379,7 @@ impl Renderer {
             multiview_mask: None,
             cache: None,
         });
-        Renderer { pipeline, wire_pipeline, wire_layout, wire_bind: None, globals, bind_group, vbuf: None, ibuf: None, index_count: 0, targets: None, scratch: Vec::new(), stream: None, index_stream: None, gathered: Vec::new(), last_upload: 0, last_index_upload: 0, time_draws: false, last_draw_ms: 0.0, last_gpu_ms: None, timer: device.features().contains(wgpu::Features::TIMESTAMP_QUERY).then(|| GpuTimer::new(device, queue)), corner: None, corner_globals, corner_bind, corner_timer: device.features().contains(wgpu::Features::TIMESTAMP_QUERY).then(|| GpuTimer::new(device, queue)), last_corner_ms: None }
+        Renderer { pipeline, ghost_pipeline, wire_pipeline, wire_layout, globals, bind_group, ghost_globals, ghost_bind, cur: Buffers::default(), parked: Vec::new(), targets: None, scratch: Vec::new(), gathered: Vec::new(), last_upload: 0, last_index_upload: 0, time_draws: false, last_draw_ms: 0.0, last_gpu_ms: None, timer: device.features().contains(wgpu::Features::TIMESTAMP_QUERY).then(|| GpuTimer::new(device, queue)), corner: None, corner_globals, corner_bind, corner_timer: device.features().contains(wgpu::Features::TIMESTAMP_QUERY).then(|| GpuTimer::new(device, queue)), last_corner_ms: None }
     }
 
     /// Fresh buffers for a mesh, and the bind group the wireframe reads them through. Nothing is sent yet.
@@ -333,45 +411,110 @@ impl Renderer {
         self.gathered.clear();
         gather(mesh, 0, usize::MAX, &mut self.gathered);
         queue.write_buffer(&ibuf, 0, bytemuck::cast_slice(&self.gathered));
-        self.index_count = self.gathered.len() as u32 * 3;
-        self.wire_bind = Some(wire_bind);
-        self.vbuf = Some(vbuf);
-        self.ibuf = Some(ibuf);
-        self.stream = None;
-        self.index_stream = None;
+        self.cur.index_count = self.gathered.len() as u32 * 3;
+        self.cur.wire_bind = Some(wire_bind);
+        self.cur.vbuf = Some(vbuf);
+        self.cur.ibuf = Some(ibuf);
+        self.cur.stream = None;
+        self.cur.index_stream = None;
         let all: Vec<usize> = (0..mesh.pages.len()).collect();
         self.upload_pages(queue, mesh, &all);
     }
 
+    fn buffers(&self, id: Option<u64>) -> Option<&Buffers> {
+        match id {
+            None => Some(&self.cur),
+            Some(id) => self.parked.iter().find(|(i, _)| *i == id).map(|(_, b)| b),
+        }
+    }
+
+    /// Makes the object with id `next` the active one on the card, parking the one that was (`prev`) under its id.
+    /// A parked object with no buffers yet leaves the active slot empty, which `has_mesh` says.
+    pub fn switch(&mut self, prev: u64, next: u64) {
+        let old = std::mem::take(&mut self.cur);
+        self.parked.retain(|(i, _)| *i != prev);
+        self.parked.push((prev, old));
+        if let Some(at) = self.parked.iter().position(|(i, _)| *i == next) {
+            self.cur = self.parked.swap_remove(at).1;
+        }
+    }
+
+    /// Whether the card has buffers for this parked object (or is getting them).
+    pub fn knows(&self, id: u64) -> bool {
+        self.parked.iter().any(|(i, _)| *i == id)
+    }
+
+    /// A new scene: every parked object's buffers go.
+    pub fn clear_parked(&mut self) {
+        self.parked.clear();
+    }
+
+    /// Lets go of a deleted object's buffers (the active object's are `forget_active`).
+    pub fn forget(&mut self, id: u64) {
+        self.parked.retain(|(i, _)| *i != id);
+    }
+
+    /// A parked object's mesh goes to the card whole, at once (for a small one).
+    pub fn park_mesh(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, id: u64, mesh: &SculptMesh) {
+        let active = std::mem::take(&mut self.cur);
+        self.set_mesh(device, queue, mesh);
+        let made = std::mem::replace(&mut self.cur, active);
+        self.parked.retain(|(i, _)| *i != id);
+        self.parked.push((id, made));
+    }
+
+    /// A parked object's mesh starts coming over a slice a frame (`pump_parked`); it shows once it's whole.
+    pub fn park_stream(&mut self, device: &wgpu::Device, id: u64, mesh: &SculptMesh) {
+        let active = std::mem::take(&mut self.cur);
+        self.begin_stream(device, mesh);
+        let made = std::mem::replace(&mut self.cur, active);
+        self.parked.retain(|(i, _)| *i != id);
+        self.parked.push((id, made));
+    }
+
+    /// Whether this parked object is still being sent.
+    pub fn parked_streaming(&self, id: u64) -> bool {
+        self.parked.iter().any(|(i, b)| *i == id && b.stream.is_some())
+    }
+
+    /// Sends the next `budget` bytes of a parked object's mesh. True when it's whole (or wasn't being sent).
+    pub fn pump_parked(&mut self, queue: &wgpu::Queue, id: u64, mesh: &SculptMesh, budget: usize) -> bool {
+        let Some(at) = self.parked.iter().position(|(i, _)| *i == id) else { return true };
+        std::mem::swap(&mut self.cur, &mut self.parked[at].1);
+        let done = self.pump_stream(queue, mesh, budget);
+        std::mem::swap(&mut self.cur, &mut self.parked[at].1);
+        done
+    }
+
     /// Whether there's a model on the card to keep showing while a new one comes over.
     pub fn has_mesh(&self) -> bool {
-        self.vbuf.is_some()
+        self.cur.vbuf.is_some()
     }
 
     /// Starts sending a mesh that replaces the one on screen: its buffers are made now and filled by
     /// `pump_stream` a slice a frame. The old model stays drawn until the new one is whole.
     pub fn begin_stream(&mut self, device: &wgpu::Device, mesh: &SculptMesh) {
         let (vbuf, ibuf, wire_bind) = self.make_buffers(device, mesh);
-        self.stream = Some(Stream { vbuf, ibuf, wire_bind, index_count: mesh.hide.visible(mesh.tris.len()) as u32 * 3, tris_done: 0, written: 0, pages_done: 0 });
-        self.index_stream = None;
+        self.cur.stream = Some(Stream { vbuf, ibuf, wire_bind, index_count: mesh.hide.visible(mesh.tris.len()) as u32 * 3, tris_done: 0, written: 0, pages_done: 0 });
+        self.cur.index_stream = None;
     }
 
     /// Triangles were hidden or shown: starts a new list of the ones to draw, sent by `pump_indices` while the old list
     /// stays on screen. A list still on its way is dropped for the new one.
     pub fn begin_indices(&mut self, device: &wgpu::Device, mesh: &SculptMesh) {
-        let (Some(vbuf), None) = (&self.vbuf, &self.stream) else { return };
+        let (Some(vbuf), None) = (&self.cur.vbuf, &self.cur.stream) else { return };
         let ibuf = self.make_indices(device, mesh);
         let wire_bind = self.wire_bind_for(device, vbuf, &ibuf);
-        self.index_stream = Some(IndexStream { ibuf, wire_bind, index_count: mesh.hide.visible(mesh.tris.len()) as u32 * 3, tris_done: 0, written: 0 });
+        self.cur.index_stream = Some(IndexStream { ibuf, wire_bind, index_count: mesh.hide.visible(mesh.tris.len()) as u32 * 3, tris_done: 0, written: 0 });
     }
 
     pub fn indexing(&self) -> bool {
-        self.index_stream.is_some()
+        self.cur.index_stream.is_some()
     }
 
     /// Sends the next `budget` bytes of the new list, and once it's whole swaps it in. True when that happened (or none was on its way).
     pub fn pump_indices(&mut self, queue: &wgpu::Queue, mesh: &SculptMesh, budget: usize) -> bool {
-        let Some(s) = &mut self.index_stream else { return true };
+        let Some(s) = &mut self.cur.index_stream else { return true };
         self.last_index_upload = 0;
         self.gathered.clear();
         s.tris_done = gather(mesh, s.tris_done, budget / 12, &mut self.gathered);
@@ -383,26 +526,26 @@ impl Renderer {
         if s.tris_done < mesh.tris.len() {
             return false;
         }
-        let s = self.index_stream.take().unwrap();
-        self.ibuf = Some(s.ibuf);
-        self.wire_bind = Some(s.wire_bind);
-        self.index_count = s.index_count;
+        let s = self.cur.index_stream.take().unwrap();
+        self.cur.ibuf = Some(s.ibuf);
+        self.cur.wire_bind = Some(s.wire_bind);
+        self.cur.index_count = s.index_count;
         true
     }
 
     /// Draws nothing until the model that is being streamed is whole (a different model is coming, so the old one would be wrong to keep showing).
     pub fn hide(&mut self) {
-        self.index_count = 0;
+        self.cur.index_count = 0;
     }
 
     pub fn streaming(&self) -> bool {
-        self.stream.is_some()
+        self.cur.stream.is_some()
     }
 
     /// Sends the next `budget` bytes of the mesh that `begin_stream` started on, and once it's all
     /// there makes it the one on screen. True when that happened (or nothing was streaming).
     pub fn pump_stream(&mut self, queue: &wgpu::Queue, mesh: &SculptMesh, budget: usize) -> bool {
-        let Some(s) = &mut self.stream else { return true };
+        let Some(s) = &mut self.cur.stream else { return true };
         self.last_upload = 0;
         let mut left = budget;
         if left > 0 && s.tris_done < mesh.tris.len() {
@@ -431,18 +574,18 @@ impl Renderer {
         if s.tris_done < mesh.tris.len() || s.pages_done < mesh.pages.len() {
             return false;
         }
-        let s = self.stream.take().unwrap();
-        self.vbuf = Some(s.vbuf);
-        self.ibuf = Some(s.ibuf);
-        self.wire_bind = Some(s.wire_bind);
-        self.index_count = s.index_count;
+        let s = self.cur.stream.take().unwrap();
+        self.cur.vbuf = Some(s.vbuf);
+        self.cur.ibuf = Some(s.ibuf);
+        self.cur.wire_bind = Some(s.wire_bind);
+        self.cur.index_count = s.index_count;
         true
     }
 
     /// Room on the card for a mesh that grew (dynamic topology added pages of vertices or triangles). The buffers are made again with a
     /// quarter to spare and the old ones copied across on the card's side, so a stroke that adds detail never sends the whole model.
     pub fn make_room(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, mesh: &SculptMesh) {
-        let (Some(vbuf), Some(ibuf), None, None) = (&self.vbuf, &self.ibuf, &self.stream, &self.index_stream) else { return };
+        let (Some(vbuf), Some(ibuf), None, None) = (&self.cur.vbuf, &self.cur.ibuf, &self.cur.stream, &self.cur.index_stream) else { return };
         let vsize = std::mem::size_of::<GpuVertex>() as u64;
         let (vcap, icap) = (vbuf.size() / vsize, ibuf.size() / 12);
         if mesh.pos.len() as u64 <= vcap && mesh.tris.len() as u64 <= icap {
@@ -468,19 +611,19 @@ impl Renderer {
         };
         queue.submit([enc.finish()]);
         if let Some(b) = new_v {
-            self.vbuf = Some(b);
+            self.cur.vbuf = Some(b);
         }
         if let Some(b) = new_i {
-            self.ibuf = Some(b);
+            self.cur.ibuf = Some(b);
         }
-        self.wire_bind = Some(self.wire_bind_for(device, self.vbuf.as_ref().unwrap(), self.ibuf.as_ref().unwrap()));
+        self.cur.wire_bind = Some(self.wire_bind_for(device, self.cur.vbuf.as_ref().unwrap(), self.cur.ibuf.as_ref().unwrap()));
     }
 
     /// Sends the triangle slots dynamic topology wrote (any order, repeats allowed) and draws the mesh's whole list of slots. Needs
     /// nothing hidden: the list of what to draw is the mesh's triangles slot for slot.
     pub fn upload_tris(&mut self, queue: &wgpu::Queue, mesh: &SculptMesh, slots: &mut Vec<u32>) {
-        let Some(ibuf) = &self.ibuf else { return };
-        if slots.is_empty() || mesh.hide.any() || self.stream.is_some() || self.index_stream.is_some() {
+        let Some(ibuf) = &self.cur.ibuf else { return };
+        if slots.is_empty() || mesh.hide.any() || self.cur.stream.is_some() || self.cur.index_stream.is_some() {
             return;
         }
         slots.sort_unstable();
@@ -501,12 +644,12 @@ impl Renderer {
             i = j + 1;
         }
         self.last_upload += sent;
-        self.index_count = mesh.tris.len() as u32 * 3;
+        self.cur.index_count = mesh.tris.len() as u32 * 3;
     }
 
     /// Sends these pages (sorted) of the mesh, joined into runs of neighbouring pages.
     pub fn upload_pages(&mut self, queue: &wgpu::Queue, mesh: &SculptMesh, pages: &[usize]) {
-        let Some(vbuf) = &self.vbuf else { return };
+        let Some(vbuf) = &self.cur.vbuf else { return };
         self.last_upload = 0;
         let mut i = 0;
         while i < pages.len() {
@@ -562,11 +705,14 @@ impl Renderer {
     }
 
     /// Draws the view at `size` pixels and returns the texture egui shows it with.
-    pub fn render(&mut self, rs: &RenderState, size: [u32; 2], globals: &Globals, background: [f64; 3], wire: bool) -> egui::TextureId {
+    pub fn render(&mut self, rs: &RenderState, size: [u32; 2], globals: &Globals, background: [f64; 3], wire: bool, draws: &[Draw]) -> egui::TextureId {
         let size = [size[0].max(1), size[1].max(1)];
         self.ensure_targets(rs, size);
         let t = self.targets.as_ref().unwrap();
         rs.queue.write_buffer(&self.globals, 0, bytemuck::bytes_of(globals));
+        if draws.iter().any(|d| d.ghost) {
+            rs.queue.write_buffer(&self.ghost_globals, 0, bytemuck::bytes_of(&(*globals).as_ghost(GHOST_ALPHA)));
+        }
         let started = std::time::Instant::now();
         let timer = self.timer.as_ref().filter(|_| self.time_draws);
         let mut enc = rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("view") });
@@ -587,17 +733,27 @@ impl Renderer {
                 }),
                 ..Default::default()
             });
-            if let (Some(v), Some(i)) = (&self.vbuf, &self.ibuf) {
+            for d in draws {
+                let Some(b) = self.buffers(d.id) else { continue };
+                let (Some(v), Some(i)) = (&b.vbuf, &b.ibuf) else { continue };
+                if d.ghost {
+                    pass.set_pipeline(&self.ghost_pipeline);
+                    pass.set_bind_group(0, &self.ghost_bind, &[]);
+                    pass.set_vertex_buffer(0, v.slice(..));
+                    pass.set_index_buffer(i.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..b.index_count, 0, 0..1);
+                    continue;
+                }
                 pass.set_bind_group(0, &self.bind_group, &[]);
-                if let (true, Some(mesh)) = (wire, &self.wire_bind) {
+                if let (true, Some(mesh)) = (wire, &b.wire_bind) {
                     pass.set_pipeline(&self.wire_pipeline);
                     pass.set_bind_group(1, mesh, &[]);
-                    pass.draw(0..self.index_count, 0..1);
+                    pass.draw(0..b.index_count, 0..1);
                 } else {
                     pass.set_pipeline(&self.pipeline);
                     pass.set_vertex_buffer(0, v.slice(..));
                     pass.set_index_buffer(i.slice(..), wgpu::IndexFormat::Uint32);
-                    pass.draw_indexed(0..self.index_count, 0, 0..1);
+                    pass.draw_indexed(0..b.index_count, 0, 0..1);
                 }
             }
         }
@@ -617,7 +773,7 @@ impl Renderer {
     /// Draws the whole model again, small, for the corner silhouette: a square of `size` pixels, flat black on
     /// `background`, from `globals` (the model's own camera, framed to fit). It is a second pass over every triangle,
     /// so the caller draws it only when the model or the way it's turned has changed. Returns the texture egui shows.
-    pub fn render_corner(&mut self, rs: &RenderState, size: u32, globals: &Globals, background: [f64; 3]) -> egui::TextureId {
+    pub fn render_corner(&mut self, rs: &RenderState, size: u32, globals: &Globals, background: [f64; 3], draws: &[Draw]) -> egui::TextureId {
         let size = [size.max(1), size.max(1)];
         if !self.corner.as_ref().is_some_and(|t| t.size == size) {
             self.corner = Some(make_targets(rs, size, self.corner.as_ref().map(|t| t.egui_id)));
@@ -643,12 +799,14 @@ impl Renderer {
                 }),
                 ..Default::default()
             });
-            if let (Some(v), Some(i)) = (&self.vbuf, &self.ibuf) {
-                pass.set_pipeline(&self.pipeline);
-                pass.set_bind_group(0, &self.corner_bind, &[]);
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &self.corner_bind, &[]);
+            for d in draws {
+                let Some(b) = self.buffers(d.id) else { continue };
+                let (Some(v), Some(i)) = (&b.vbuf, &b.ibuf) else { continue };
                 pass.set_vertex_buffer(0, v.slice(..));
                 pass.set_index_buffer(i.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..self.index_count, 0, 0..1);
+                pass.draw_indexed(0..b.index_count, 0, 0..1);
             }
         }
         if let Some(t) = timer {

@@ -25,6 +25,8 @@ mod mask_ui;
 mod maskops;
 mod mesh;
 mod numpad;
+mod objects;
+mod objpanel;
 mod multires;
 #[allow(dead_code)]
 mod pen;

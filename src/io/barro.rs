@@ -31,6 +31,10 @@
 //!   triangle of the level below splits into `4t` to `4t + 3`, and the new triangles are then sorted into pages, so this is how
 //!   the hidden triangles and the face sets of one level are carried to the next. A level without it has its triangles as they were made
 //!   (a small-letter tag, so a Barro from before it skips it).
+//! - `OBJT` (more than one object, see `objects.rs`): starts the next object. JSON with its `name`, `verts`, `tris` and `props` (whether it shows, is
+//!   locked or ghosted, and its `transform`). Every chunk after it up to the next `OBJT` or `FEND` is that object's own `VERT`, `TRIS`, `VLYR`,
+//!   `HIDE`, `FSET` and `MRES` family. The chunks before the first `OBJT` are the first object's, whose `props` (with its own `name`, since `HEAD`'s
+//!   is the project's) and the `active` object's number are in `HEAD`; a file from before objects has none, and opens as one object.
 //! - `FEND`: empty. A file without it was cut short.
 //!
 //! **Compatibility.** The version is 1 and changes only when an old chunk changes meaning or a file
@@ -39,7 +43,7 @@
 //! mesh in it would open in version 1, but the levels would be lost on the next save, so the version
 //! says so); a file with hidden triangles is version 3 (an older Barro would show them all and lose
 //! what was hidden on the next save); one with a level made the simple way is version 4 (an older Barro would step
-//! through it with Loop and bend the model); a file with face sets is version 5 (an older Barro would drop them); a file with none of these is still written as version 1. New kinds of data arrive as new chunks. A tag that starts with a capital letter is one the work
+//! through it with Loop and bend the model); a file with face sets is version 5 (an older Barro would drop them); a file with more than one object is version 6 (an older Barro would show the first and lose the rest on the next save); a file with none of these is still written as version 1. New kinds of data arrive as new chunks. A tag that starts with a capital letter is one the work
 //! depends on, so a Barro that doesn't know it refuses the file rather than quietly lose it; a
 //! tag that starts with a small letter (a thumbnail, say) is skipped. New fields in `HEAD` are
 //! ignored by older Barros.
@@ -54,7 +58,7 @@ use glam::Vec3;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use super::{Layer, Progress, Scene, View};
+use super::{Layer, Progress, Props, Scene, View};
 use crate::multires::{Level, Multires, Parent, Rule};
 
 const _: () = assert!(cfg!(target_endian = "little"), "the .barro format is little-endian and Barro writes it by copying memory");
@@ -62,7 +66,7 @@ const _: () = assert!(cfg!(target_endian = "little"), "the .barro format is litt
 pub const EXTENSION: &str = "barro";
 pub const MAGIC: [u8; 8] = *b"\x89BARRO\r\n";
 /// The newest version this Barro writes and the newest it reads.
-pub const VERSION: u32 = 5;
+pub const VERSION: u32 = 6;
 
 const RAW: u8 = 0;
 const LZ4: u8 = 1;
@@ -84,6 +88,11 @@ struct Head {
     settings: serde_json::Value,
     #[serde(default)]
     origin: Option<String>,
+    /// How the first object sits in the scene (a project from before objects has none), and which object was in hand.
+    #[serde(default)]
+    props: Props,
+    #[serde(default)]
+    active: usize,
 }
 
 #[allow(dead_code)]
@@ -135,17 +144,36 @@ fn put(w: &mut impl Write, tag: &[u8; 4], raw: &[u8], packed: bool) -> Result<()
     Ok(())
 }
 
-pub fn write(w: &mut impl Write, scene: &Scene, progress: &Progress) -> Result<()> {
-    ensure!(!scene.pos.is_empty() && !scene.tris.is_empty(), "there's no mesh to save");
-    for l in &scene.layers {
-        ensure!(l.values.len() == scene.pos.len(), "the layer {} doesn't match the mesh", l.name);
-    }
-    w.write_all(&MAGIC)?;
-    // Only a file that needs version 2 says so, so a plain one still opens in an older Barro.
+/// The version a scene's own parts need (see the notes at the top).
+fn needed_version(scene: &Scene) -> u32 {
     let hidden = scene.hidden.iter().any(|&w| w != 0);
     let simple = scene.multires.as_ref().is_some_and(|m| m.levels.iter().any(|l| l.rule == Rule::Simple));
     let sets = scene.sets.iter().any(|&i| i != 0);
-    w.write_all(&(if sets { 5u32 } else if simple { 4 } else if hidden { 3 } else if scene.multires.is_some() { 2 } else { 1 }).to_le_bytes())?;
+    if sets { 5 } else if simple { 4 } else if hidden { 3 } else if scene.multires.is_some() { 2 } else { 1 }
+}
+
+/// What starts each object after the first: its name, its size and how it sits in the scene.
+#[derive(Serialize, Deserialize)]
+struct ObjectHead {
+    name: String,
+    verts: u64,
+    tris: u64,
+    #[serde(default)]
+    props: Props,
+}
+
+pub fn write(w: &mut impl Write, scene: &Scene, progress: &Progress) -> Result<()> {
+    let all: Vec<&Scene> = std::iter::once(scene).chain(scene.more.iter()).collect();
+    for s in &all {
+        ensure!(!s.pos.is_empty() && !s.tris.is_empty(), "there's no mesh to save");
+        for l in &s.layers {
+            ensure!(l.values.len() == s.pos.len(), "the layer {} doesn't match the mesh", l.name);
+        }
+    }
+    w.write_all(&MAGIC)?;
+    // Only a file that needs a version says so, so a plain one still opens in an older Barro. Several objects are version 6.
+    let version = all.iter().map(|s| needed_version(s)).max().unwrap_or(1).max(if scene.more.is_empty() { 1 } else { 6 });
+    w.write_all(&version.to_le_bytes())?;
     let head = Head {
         app: format!("Barro {}", env!("CARGO_PKG_VERSION")),
         saved: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()),
@@ -155,14 +183,30 @@ pub fn write(w: &mut impl Write, scene: &Scene, progress: &Progress) -> Result<(
         view: scene.view.clone(),
         settings: scene.settings.clone(),
         origin: scene.origin.clone(),
+        props: scene.props.clone(),
+        active: scene.active,
     };
     put(w, b"HEAD", &serde_json::to_vec(&head)?, false)?;
-    let total = (scene.pos.len() * 12 + scene.tris.len() * 12 + scene.layers.iter().map(|l| l.values.len() * 4).sum::<usize>()).max(1) as f32;
+    let total = all.iter().map(|s| s.pos.len() * 12 + s.tris.len() * 12 + s.layers.iter().map(|l| l.values.len() * 4).sum::<usize>()).sum::<usize>().max(1) as f32;
     let mut done = 0usize;
     let mut step = |bytes: usize| {
         done += bytes;
         progress.set(done as f32 / total * 0.95);
     };
+    for (k, s) in all.iter().enumerate() {
+        if k > 0 {
+            put(w, b"OBJT", &serde_json::to_vec(&ObjectHead { name: s.name.clone(), verts: s.pos.len() as u64, tris: s.tris.len() as u64, props: s.props.clone() })?, false)?;
+        }
+        write_object(w, s, &mut step)?;
+    }
+    put(w, b"FEND", &[], false)?;
+    Ok(())
+}
+
+/// One object's chunks: its points, triangles, layers, hidden triangles, face sets and levels.
+fn write_object(w: &mut impl Write, scene: &Scene, step: &mut impl FnMut(usize)) -> Result<()> {
+    let hidden = scene.hidden.iter().any(|&w| w != 0);
+    let sets = scene.sets.iter().any(|&i| i != 0);
     put(w, b"VERT", bytemuck::cast_slice(&scene.pos), true)?;
     step(scene.pos.len() * 12);
     put(w, b"TRIS", bytemuck::cast_slice(&scene.tris), true)?;
@@ -190,9 +234,8 @@ pub fn write(w: &mut impl Write, scene: &Scene, progress: &Progress) -> Result<(
         step(scene.sets.len() * 2);
     }
     if let Some(m) = &scene.multires {
-        write_levels(w, m, &mut step)?;
+        write_levels(w, m, step)?;
     }
-    put(w, b"FEND", &[], false)?;
     Ok(())
 }
 
@@ -370,35 +413,37 @@ pub fn summary(path: &Path) -> Result<Summary> {
     Ok(Summary { name: head.name, saved: head.saved, verts: head.verts, tris: head.tris, origin: head.origin })
 }
 
-pub fn read(path: &Path, progress: &Progress) -> Result<Scene> {
-    let file = File::open(path)?;
-    let limit = file.metadata()?.len();
-    let mut r = BufReader::with_capacity(1 << 20, file);
-    start(&mut r)?;
-    let head = parse_head(&next_chunk(&mut r, limit)?)?;
-    ensure!(head.verts <= u32::MAX as u64 && head.tris <= u32::MAX as u64, "the project is larger than Barro can hold");
-    let (n, tn) = (head.verts as usize, head.tris as usize);
-    let mut pos: Option<Vec<Vec3>> = None;
-    let mut tris: Option<Vec<[u32; 3]>> = None;
-    let mut layers = Vec::new();
-    let mut hidden: Vec<u64> = Vec::new();
-    let mut sets: Vec<u16> = Vec::new();
-    let mut levels = LevelsRead::default();
-    let mut finished = false;
-    let mut read_bytes = 0f32;
-    let total = limit.max(1) as f32;
-    while !finished {
-        let c = next_chunk(&mut r, limit)?;
-        read_bytes += (c.data.len() + CHUNK_HEADER + 4) as f32;
-        progress.set(read_bytes / total * 0.9);
+/// One object as its chunks arrive, before it's checked and made into a [`Scene`].
+struct ObjectRead {
+    name: String,
+    props: Props,
+    n: usize,
+    tn: usize,
+    pos: Option<Vec<Vec3>>,
+    tris: Option<Vec<[u32; 3]>>,
+    layers: Vec<Layer>,
+    hidden: Vec<u64>,
+    sets: Vec<u16>,
+    levels: LevelsRead,
+}
+
+impl ObjectRead {
+    fn new(name: String, props: Props, verts: u64, tris: u64) -> Result<ObjectRead> {
+        ensure!(verts <= u32::MAX as u64 && tris <= u32::MAX as u64, "the project is larger than Barro can hold");
+        Ok(ObjectRead { name, props, n: verts as usize, tn: tris as usize, pos: None, tris: None, layers: Vec::new(), hidden: Vec::new(), sets: Vec::new(), levels: LevelsRead::default() })
+    }
+
+    /// Takes the chunk if it's one of an object's. `false` when it isn't (the caller decides what it is).
+    fn chunk(&mut self, c: &Chunk) -> Result<bool> {
+        let (n, tn) = (self.n, self.tn);
         match &c.tag {
             b"VERT" => {
                 ensure!(c.data.len() == n * 12, "the points don't match the project's description");
-                pos = Some(vec_from_bytes::<Vec3>(&c.data));
+                self.pos = Some(vec_from_bytes::<Vec3>(&c.data));
             }
             b"TRIS" => {
                 ensure!(c.data.len() == tn * 12, "the triangles don't match the project's description");
-                tris = Some(vec_from_bytes::<[u32; 3]>(&c.data));
+                self.tris = Some(vec_from_bytes::<[u32; 3]>(&c.data));
             }
             b"VLYR" => {
                 ensure!(c.data.len() >= 4, "a layer is damaged");
@@ -406,35 +451,79 @@ pub fn read(path: &Path, progress: &Progress) -> Result<Scene> {
                 let values_at = (2 + name_len).next_multiple_of(4);
                 ensure!(c.data.len() == values_at + n * 4, "a layer doesn't match the mesh");
                 let name = String::from_utf8_lossy(&c.data[2..2 + name_len]).into_owned();
-                layers.push(Layer { name, values: vec_from_bytes::<f32>(&c.data[values_at..]) });
+                self.layers.push(Layer { name, values: vec_from_bytes::<f32>(&c.data[values_at..]) });
             }
-            b"MRES" => levels.head(&c)?,
-            b"MPAR" => levels.level(&c, |v| Some(v), |l| &mut l.parent)?,
-            b"MTRI" => levels.level(&c, |_| None, |l| &mut l.tris)?,
-            b"MDET" => levels.level(&c, |v| Some(v), |l| &mut l.detail)?,
-            b"MMSK" => levels.level(&c, |v| Some(v), |l| &mut l.mask)?,
-            b"MHID" => levels.level(&c, |_| None, |l| &mut l.hide)?,
-            b"MSET" => levels.level(&c, |_| None, |l| &mut l.sets)?,
-            b"mkid" => levels.level(&c, |_| None, |l| &mut l.made)?,
+            b"MRES" => self.levels.head(c)?,
+            b"MPAR" => self.levels.level(c, |v| Some(v), |l| &mut l.parent)?,
+            b"MTRI" => self.levels.level(c, |_| None, |l| &mut l.tris)?,
+            b"MDET" => self.levels.level(c, |v| Some(v), |l| &mut l.detail)?,
+            b"MMSK" => self.levels.level(c, |v| Some(v), |l| &mut l.mask)?,
+            b"MHID" => self.levels.level(c, |_| None, |l| &mut l.hide)?,
+            b"MSET" => self.levels.level(c, |_| None, |l| &mut l.sets)?,
+            b"mkid" => self.levels.level(c, |_| None, |l| &mut l.made)?,
             b"FSET" => {
                 ensure!(c.data.len() == tn * 2, "the face sets don't match the project's description");
-                sets = vec_from_bytes::<u16>(&c.data);
+                self.sets = vec_from_bytes::<u16>(&c.data);
             }
             b"HIDE" => {
                 ensure!(c.data.len() == crate::hide::words_for(tn) * 8, "the hidden triangles don't match the project's description");
-                hidden = vec_from_bytes::<u64>(&c.data);
+                self.hidden = vec_from_bytes::<u64>(&c.data);
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    fn finish(self) -> Result<Scene> {
+        let (n, tn) = (self.n, self.tn);
+        let (Some(pos), Some(tris)) = (self.pos, self.tris) else { bail!("the project has no mesh in it") };
+        ensure!(pos.iter().all(|p| p.is_finite()), "the project has points that aren't numbers");
+        ensure!(tris.iter().all(|t| t.iter().all(|&i| (i as usize) < n)), "a triangle points outside the mesh");
+        let tris = Arc::new(tris);
+        let multires = if self.levels.head.is_some() { Some(Arc::new(self.levels.into_multires(n, tn).context("the project's subdivision levels are damaged")?)) } else { None };
+        Ok(Scene { name: self.name, pos, tris, layers: self.layers, multires, hidden: Arc::new(self.hidden), sets: Arc::new(self.sets), props: self.props, ..Scene::default() })
+    }
+}
+
+pub fn read(path: &Path, progress: &Progress) -> Result<Scene> {
+    let file = File::open(path)?;
+    let limit = file.metadata()?.len();
+    let mut r = BufReader::with_capacity(1 << 20, file);
+    start(&mut r)?;
+    let head = parse_head(&next_chunk(&mut r, limit)?)?;
+    let mut current = ObjectRead::new(head.name.clone(), head.props.clone(), head.verts, head.tris)?;
+    // The objects after the first, each finished when the next begins.
+    let mut done: Vec<Scene> = Vec::new();
+    let mut finished = false;
+    let mut read_bytes = 0f32;
+    let total = limit.max(1) as f32;
+    while !finished {
+        let c = next_chunk(&mut r, limit)?;
+        read_bytes += (c.data.len() + CHUNK_HEADER + 4) as f32;
+        progress.set(read_bytes / total * 0.9);
+        if current.chunk(&c)? {
+            continue;
+        }
+        match &c.tag {
+            b"OBJT" => {
+                let oh: ObjectHead = serde_json::from_slice(&c.data).context("an object's description is damaged")?;
+                let next = ObjectRead::new(oh.name, oh.props, oh.verts, oh.tris)?;
+                done.push(std::mem::replace(&mut current, next).finish()?);
             }
             b"FEND" => finished = true,
             tag if tag[0].is_ascii_lowercase() => {}
             tag => bail!("this project has a part ({}) from a newer Barro, and opening it here could lose work; update Barro to open it", String::from_utf8_lossy(tag)),
         }
     }
-    let (Some(pos), Some(tris)) = (pos, tris) else { bail!("the project has no mesh in it") };
-    ensure!(pos.iter().all(|p| p.is_finite()), "the project has points that aren't numbers");
-    ensure!(tris.iter().all(|t| t.iter().all(|&i| (i as usize) < n)), "a triangle points outside the mesh");
-    let tris = Arc::new(tris);
-    let multires = if levels.head.is_some() { Some(Arc::new(levels.into_multires(n, tn).context("the project's subdivision levels are damaged")?)) } else { None };
-    Ok(Scene { name: head.name, pos, tris, layers, view: head.view, settings: head.settings, origin: head.origin, multires, hidden: Arc::new(hidden), sets: Arc::new(sets) })
+    done.push(current.finish()?);
+    let mut first = done.remove(0);
+    ensure!(done.len() < 4096, "the project has more objects than Barro can hold");
+    first.view = head.view;
+    first.settings = head.settings;
+    first.origin = head.origin;
+    first.active = head.active.min(done.len());
+    first.more = done;
+    Ok(first)
 }
 
 /// Copies bytes into a vector of plain values (the bytes needn't be aligned).
@@ -470,6 +559,87 @@ mod tests {
         assert_eq!(back.layers[0].values, scene.layers[0].values);
         assert_eq!(back.view, scene.view);
         assert_eq!(back.settings, scene.settings);
+    }
+
+    /// A second object, smaller and with its own mask, hidden triangles and face sets.
+    fn second() -> Scene {
+        let m = crate::mesh::SculptMesh::icosphere(2, 0.5);
+        let mut sets = vec![0u16; m.tris.len()];
+        sets[3] = 2;
+        let mut hidden = vec![0u64; crate::hide::words_for(m.tris.len())];
+        hidden[0] = 0b101;
+        Scene {
+            name: "hat".into(),
+            pos: m.pos.iter().map(|p| *p + Vec3::new(0.0, 2.0, 0.0)).collect(),
+            tris: m.tris.clone(),
+            layers: vec![Layer { name: "mask".into(), values: vec![1.0; m.pos.len()] }],
+            hidden: Arc::new(hidden),
+            sets: Arc::new(sets),
+            props: Props { visible: false, locked: true, ghost: true, ..Props::default() },
+            ..Scene::default()
+        }
+    }
+
+    #[test]
+    fn several_objects_come_back_each_with_its_own_parts() {
+        let mut scene = sample();
+        scene.props = Props { name: "body".into(), locked: true, ..Props::default() };
+        scene.more = vec![second()];
+        scene.active = 1;
+        let back = round_trip(&scene);
+        assert_eq!((back.name.as_str(), back.props.name.as_str(), back.active), ("ball", "body", 1));
+        assert!(back.props.locked && back.props.visible && !back.props.ghost);
+        assert_eq!(back.pos, scene.pos);
+        assert_eq!(back.layers[0].values, scene.layers[0].values);
+        assert_eq!(back.more.len(), 1);
+        let (a, b) = (&back.more[0], &scene.more[0]);
+        assert_eq!(a.name, "hat");
+        assert_eq!((a.pos.len(), a.tris.len()), (b.pos.len(), b.tris.len()));
+        assert_eq!(a.pos, b.pos);
+        assert_eq!(a.layers[0].values, b.layers[0].values);
+        assert_eq!(a.hidden, b.hidden);
+        assert_eq!(a.sets, b.sets);
+        assert_eq!(a.props, b.props, "an object's eye, lock and ghost are kept");
+        assert!(back.hidden.is_empty() && back.sets.is_empty(), "the first object's parts aren't mixed with the second's");
+    }
+
+    #[test]
+    fn more_than_one_object_is_version_six_and_a_plain_file_stays_version_one() {
+        let version = |s: &Scene| {
+            let mut b = Vec::new();
+            write(&mut b, s, &Progress::default()).unwrap();
+            u32::from_le_bytes(b[8..12].try_into().unwrap())
+        };
+        let mut scene = sample();
+        assert_eq!(version(&scene), 1);
+        scene.more = vec![second()];
+        assert_eq!(version(&scene), 6);
+        // The version is what the parts need: the second object's face sets would make a single file version 5.
+        assert_eq!(version(&second()), 5);
+    }
+
+    #[test]
+    fn a_project_from_before_objects_opens_as_one_object() {
+        // A HEAD as the versions before objects wrote it: no props, no active.
+        let old = r#"{"app":"Barro 0.1","saved":1,"name":"old","verts":4,"tris":2}"#;
+        let head: Head = serde_json::from_str(old).unwrap();
+        assert_eq!(head.props, Props::default());
+        assert_eq!(head.active, 0);
+        assert!(head.props.visible && !head.props.locked && !head.props.ghost);
+        let back = round_trip(&sample());
+        assert!(back.more.is_empty());
+        assert_eq!(back.props, Props::default());
+    }
+
+    #[test]
+    fn a_cut_short_second_object_is_refused() {
+        let mut scene = sample();
+        scene.more = vec![second()];
+        let mut bytes = Vec::new();
+        write(&mut bytes, &scene, &Progress::default()).unwrap();
+        // Drop the file's last 200 bytes: the second object and the end are damaged.
+        bytes.truncate(bytes.len() - 200);
+        assert!(read_bytes(&bytes).is_err());
     }
 
     /// A model with three levels, stepped down to the middle one, with detail above it and a mask on it.
@@ -747,6 +917,23 @@ mod timing {
         let level: u32 = std::env::var("BARRO_BENCH").ok().and_then(|v| v.parse().ok()).unwrap_or(9);
         let mesh = crate::mesh::SculptMesh::icosphere(level, 1.0);
         let scene = Scene { name: "sphere".into(), pos: mesh.pos.clone(), tris: mesh.tris.clone(), ..Scene::default() };
+        crate::io::save(Path::new(&path), &scene, false, &Progress::default()).unwrap();
+    }
+
+    /// `BARRO_WRITE_SCENE=<file> BARRO_BENCH=<level> cargo test --release write_a_scene_project -- --ignored`: a project of three objects
+    /// (a body, a head and a hat, each a sphere at that level, 6 by default) to open in a capture.
+    #[test]
+    #[ignore]
+    fn write_a_scene_project() {
+        let path = std::env::var("BARRO_WRITE_SCENE").expect("BARRO_WRITE_SCENE names the file to write");
+        let level: u32 = std::env::var("BARRO_BENCH").ok().and_then(|v| v.parse().ok()).unwrap_or(6);
+        let ball = |name: &str, radius: f32, at: Vec3, squash: Vec3| {
+            let m = crate::mesh::SculptMesh::icosphere(level, radius);
+            Scene { name: name.into(), pos: m.pos.iter().map(|p| *p * squash + at).collect(), tris: m.tris.clone(), ..Scene::default() }
+        };
+        let mut scene = ball("Sphere", 1.0, Vec3::ZERO, Vec3::new(1.0, 0.9, 1.0));
+        scene.props.name = "Body".into();
+        scene.more = vec![ball("Head", 0.62, Vec3::new(0.0, 1.45, 0.0), Vec3::ONE), ball("Hat", 0.5, Vec3::new(0.0, 2.15, 0.0), Vec3::new(1.0, 0.55, 1.0))];
         crate::io::save(Path::new(&path), &scene, false, &Progress::default()).unwrap();
     }
 

@@ -53,7 +53,12 @@ stack, its look and its lessons (`docs/LESSONS.md`).
   jobs, the xor change undo keeps, and how the bits cross subdivision levels; `SculptMesh::free` is what brushes ask
 - `src/faceset.rs`: face sets (a `u16` a triangle, 0 for none), the point each patch is drawn by, the brush's reach, hide, isolate,
   mask, grow, shrink, new set from the mask or the hidden, the xor change undo keeps, how the numbers cross levels and a remesh,
-  and the split that doubles a set's border points (`app/sets.rs` is the window's side: the menus and the split's worker)
+  and the separation that cuts a set off as two meshes (`app/sets.rs` is the window's side: the menus and the split's worker)
+- `src/objects.rs`: the scene (see **Objects** below): a list of objects with an eye, solo, lock and ghost each, which show solid or ghosted,
+  which the brush and picks can reach, which are exported; GPU-free
+- `src/objpanel.rs`: the Objects panel, floating at the bottom right, folding like the brush panel
+- `src/app/scene.rs`: making another object active (a swap), adding, copying, deleting and bringing back, importing, picking across
+  objects, parked objects' uploads
 - `src/seen.rs`: what the camera sees of the model for a box or lasso (a depth grid laid from the triangles; used by the mask's box and hiding)
 - `src/maskops.rs`: whole-mask operations (invert, blur, sharpen, grow, shrink, by cavity or peaks,
   box and lasso) as jobs that work a pass at a time on a copy, so a dense mesh never holds a frame
@@ -311,6 +316,30 @@ older Barro refuses the file rather than lose it); a small letter is skippable.
   `apply_loaded` (`src/app/files.rs`).
 - **Scripts:** `barro <file>` opens a file on start; `BARRO_AUTOSAVE_SECS` shortens the wait for
   captures; `BARRO_RECOVERY_DIR` moves the recovery folder.
+
+## Objects
+
+The scene is a list of objects (`objects.rs`), each with its own mesh, mask, hidden triangles, face sets, subdivision levels, undo
+history and save caches. The window keeps working on **one** mesh in `BarroApp`'s own fields (`mesh`, `history`, `level`, the caches
+in `files`) exactly as it did before there were objects: that is the active object, and every brush, mask, remesh and level step acts
+on it without knowing there is a scene. Every other object is parked in a `Slot`, and making another one active swaps the two (moves,
+no copying) while the card swaps buffers the same way (`Renderer::switch`), so a parked object stays on screen with its buffers
+untouched and one object costs what it always did. Switching waits for a stroke, an undo, a rebuild or a stream to finish.
+
+- Undo is per object: the active object's history. A topology step (levels, remesh, split) is that object's.
+- Eye, solo, lock and ghost: an object with its eye off isn't drawn. Soloing any object draws the soloed ones solid and the rest
+  that are on as ghosts. A ghost is drawn faint (blended, desaturated, no depth write) and can't be sculpted or picked. A locked
+  object can be seen and picked but nothing changes it (brush, mask, hide, face sets, levels, remesh and undo say why and refuse).
+- Picking: a ray takes the nearest object that shows solid; the brush acts on the active object only where nothing else is in front
+  of it. **Shift+Alt click** on another object (or its name in the panel) makes it active.
+- `.barro` version 6 holds every object: the first object's chunks as before, then `OBJT` and that object's chunks for each of the
+  others (see `io/barro.rs`); a file from before objects, or with one, opens as one object. Export writes the objects that show (or
+  the soloed ones): OBJ as one `o` group each, STL and glTF joined into one mesh. **File > Import model** and the panel's
+  **Import** add an OBJ, STL, glTF or project's objects to the scene.
+- **Split off as an object** (face sets) cuts the set's triangles into a new object next to the active one; what's left stays.
+  Undo restores the active object's shape, and the new object is deleted from the panel (the last deleted object can be brought back).
+- Not yet: moving an object (the transform is kept and saved, an identity until task 29), mirror, merge and folders, and one budget
+  for every object's undo (each has the whole of it).
 
 ## Undo
 

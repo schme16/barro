@@ -102,6 +102,9 @@ fn size_text(size: f32) -> String {
 impl BarroApp {
     /// What stops a remesh starting.
     fn can_remesh(&self) -> Result<(), &'static str> {
+        if let Some(why) = self.objs.why_not() {
+            return Err(why);
+        }
         if self.swapping() || self.history.busy() || self.mask_tools.busy() || self.active.is_some() {
             return Err("Wait for what's under way to finish");
         }
@@ -151,7 +154,7 @@ impl BarroApp {
             self.files.problem = Some(format!("A voxel size of {} would make over {} million triangles, more than Barro holds.\n\nTry a bigger one.", size_text(size), MAX_TRIS / 1_000_000));
             return false;
         }
-        let snap = self.snapshot();
+        let snap = self.snapshot_active();
         let adj = self.mesh.adj.clone();
         let multi = self.mesh.multi.clone();
         let progress = Progress::default();

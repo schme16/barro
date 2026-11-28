@@ -476,56 +476,48 @@ pub fn carry_remesh(ids: &[u16], new_tris: &[[u32; 3]], source: &[crate::remesh:
 // ---------------------------------------------------------------------------------------------
 // Splitting a set off
 
-/// A model with one set cut loose from the rest: the points along its border are doubled, so the set's triangles keep one
-/// copy and the rest of the model the other, and the two are no longer joined. Everything per triangle or per point goes along.
+/// Part of a model: some of its triangles, and the points they use, in the same order they had.
 pub struct Split {
     pub pos: Vec<glam::Vec3>,
     pub tris: Vec<[u32; 3]>,
-    /// Where each new point came from in the old model.
+    /// Where each point came from in the old model.
     pub from: Vec<u32>,
-    /// Where each new triangle came from in the old model.
+    /// Where each triangle came from in the old model.
     pub tri_from: Vec<u32>,
 }
 
-/// Cuts `set` off. `None` when the set has no border (it is the whole model, or nothing) so there is nothing to cut.
-pub fn split(pos: &[glam::Vec3], tris: &[[u32; 3]], ids: &[u16], set: u16) -> Option<Split> {
+/// Cuts `set` off into an object of its own: the triangles in it make one part and all the others make the other, each with
+/// only the points it uses (so the points along the border are in both, one copy each, and the parts no longer touch).
+/// Returns `(rest, piece)`; `None` when the set is none of the model or all of it, so there is nothing to cut.
+pub fn separate(pos: &[glam::Vec3], tris: &[[u32; 3]], ids: &[u16], set: u16) -> Option<(Split, Split)> {
     let at = |t: usize| ids.get(t).copied().unwrap_or(0);
-    let n = pos.len();
-    // Points used by both sides.
-    let mut inside = vec![false; n];
-    let mut outside = vec![false; n];
-    for (t, tri) in tris.iter().enumerate() {
-        let flags = if at(t) == set { &mut inside } else { &mut outside };
-        for &v in tri {
-            flags[v as usize] = true;
-        }
-    }
-    let border: Vec<u32> = (0..n as u32).filter(|&v| inside[v as usize] && outside[v as usize]).collect();
-    if border.is_empty() {
+    let (piece, rest): (Vec<u32>, Vec<u32>) = (0..tris.len() as u32).partition(|&t| at(t as usize) == set);
+    if piece.is_empty() || rest.is_empty() {
         return None;
     }
-    // The set's side gets the copy.
-    let mut copy = vec![u32::MAX; n];
-    let mut new_pos = pos.to_vec();
-    let mut from: Vec<u32> = (0..n as u32).collect();
-    for &v in &border {
-        copy[v as usize] = new_pos.len() as u32;
-        new_pos.push(pos[v as usize]);
-        from.push(v);
+    Some((carve(pos, tris, rest), carve(pos, tris, piece)))
+}
+
+/// The triangles `keep` (in the order they have) and the points they use (in the order those have, so the model's page order and
+/// the triangles' order by lowest corner both hold).
+fn carve(pos: &[glam::Vec3], tris: &[[u32; 3]], keep: Vec<u32>) -> Split {
+    let mut used = vec![false; pos.len()];
+    for &t in &keep {
+        for &v in &tris[t as usize] {
+            used[v as usize] = true;
+        }
     }
-    let new_tris: Vec<[u32; 3]> = tris.iter().enumerate().map(|(t, tri)| if at(t) == set { tri.map(|v| if copy[v as usize] != u32::MAX { copy[v as usize] } else { v }) } else { *tri }).collect();
-    // Into the order the pages want (see `mesh.rs`), the triangles with their numbers following.
-    let order = crate::mesh::paged_order(&new_pos);
-    let mut remap = vec![0u32; new_pos.len()];
-    for (new, &old) in order.iter().enumerate() {
-        remap[old as usize] = new as u32;
+    let mut remap = vec![u32::MAX; pos.len()];
+    let mut from = Vec::new();
+    for (v, &u) in used.iter().enumerate() {
+        if u {
+            remap[v] = from.len() as u32;
+            from.push(v as u32);
+        }
     }
-    let pos_sorted: Vec<glam::Vec3> = order.par_iter().map(|&o| new_pos[o as usize]).collect();
-    let from_sorted: Vec<u32> = order.par_iter().map(|&o| from[o as usize]).collect();
-    let mut keyed: Vec<([u32; 3], u32)> = new_tris.par_iter().enumerate().map(|(t, tri)| (tri.map(|v| remap[v as usize]), t as u32)).collect();
-    keyed.par_sort_unstable_by_key(|(tri, _)| tri[0].min(tri[1]).min(tri[2]));
-    let (tris_sorted, tri_from): (Vec<[u32; 3]>, Vec<u32>) = keyed.into_iter().unzip();
-    Some(Split { pos: pos_sorted, tris: tris_sorted, from: from_sorted, tri_from })
+    let new_pos = from.iter().map(|&v| pos[v as usize]).collect();
+    let new_tris = keep.iter().map(|&t| tris[t as usize].map(|v| remap[v as usize])).collect();
+    Split { pos: new_pos, tris: new_tris, from, tri_from: keep }
 }
 
 impl Split {
@@ -785,7 +777,7 @@ mod tests {
         time("diff+install", &mut || c = m.set_face_sets(grown.clone()).0);
         time("undo", &mut || drop(m.apply_face_sets(&c)));
         time("tally", &mut || drop(tally(m.sets.ids())));
-        time("split", &mut || drop(split(&m.pos, &m.tris, m.sets.ids(), 3)));
+        time("separate", &mut || drop(separate(&m.pos, &m.tris, m.sets.ids(), 3)));
         let t = Instant::now();
         let _ = reach(&m, Vec3::new(0.0, 0.0, 1.0), 0.15, 9);
         println!("one dab reach  {:.2} ms", t.elapsed().as_secs_f32() * 1000.0);
@@ -815,43 +807,42 @@ mod tests {
     }
 
     #[test]
-    fn splitting_a_set_off_makes_two_parts_that_share_no_point() {
+    fn separating_a_set_makes_two_parts_that_share_no_point() {
         let m = painted(4);
-        let s = split(&m.pos, &m.tris, m.sets.ids(), 1).expect("the cap has a border");
-        let was = m.pos.len();
-        assert!(s.pos.len() > was, "the border points are doubled");
-        assert_eq!(s.tris.len(), m.tris.len());
-        let ids = s.numbers(m.sets.ids());
-        let (mut inside, mut outside) = (vec![false; s.pos.len()], vec![false; s.pos.len()]);
-        for (t, tri) in s.tris.iter().enumerate() {
-            for &v in tri {
-                if ids[t] == 1 { inside[v as usize] = true } else { outside[v as usize] = true }
-            }
+        let (rest, piece) = separate(&m.pos, &m.tris, m.sets.ids(), 1).expect("the cap is part of the model");
+        let in_set = m.sets.ids().iter().filter(|&&i| i == 1).count();
+        assert_eq!(piece.tris.len(), in_set);
+        assert_eq!(rest.tris.len(), m.tris.len() - in_set);
+        for part in [&rest, &piece] {
+            assert!(part.tris.iter().flatten().all(|&v| (v as usize) < part.pos.len()));
+            assert!((0..part.pos.len()).all(|v| part.pos[v] == m.pos[part.from[v] as usize]), "a point sits where its original did");
+            assert!(part.tris.iter().flatten().collect::<std::collections::HashSet<_>>().len() == part.pos.len(), "every point is used");
+            // The order the pages and the triangle pages want holds.
+            assert!(part.from.windows(2).all(|w| w[0] < w[1]));
+            assert!(part.tris.windows(2).all(|w| w[0].iter().min() <= w[1].iter().min()));
         }
-        assert!((0..s.pos.len()).all(|v| !(inside[v] && outside[v])), "no point is on both sides now");
-        assert!(s.tris.iter().flatten().all(|&v| (v as usize) < s.pos.len()));
-        // A copy sits where its original did.
-        assert!((0..s.pos.len()).all(|v| s.pos[v] == m.pos[s.from[v] as usize]));
-        // The set keeps its triangles and the numbers follow the triangles through the new order.
-        assert_eq!(ids.iter().filter(|&&i| i == 1).count(), m.sets.ids().iter().filter(|&&i| i == 1).count());
-        // Built into a mesh, the cap is a part of its own.
-        let mesh = SculptMesh::from_paged(s.pos.clone(), s.tris.clone());
-        assert_eq!(mesh.pos.len(), s.pos.len());
-        assert!(split(&m.pos, &m.tris, &vec![0; m.tris.len()], 1).is_none(), "nothing to cut");
-        assert!(split(&m.pos, &m.tris, &vec![1; m.tris.len()], 1).is_none(), "no border to cut along");
+        assert!(piece.tri_from.iter().all(|&t| m.sets.id(t as usize) == 1) && rest.tri_from.iter().all(|&t| m.sets.id(t as usize) != 1));
+        // The border points are in both, once each: together the parts have more points than the model.
+        assert!(rest.pos.len() + piece.pos.len() > m.pos.len());
+        let mesh = SculptMesh::from_paged(piece.pos.clone(), piece.tris.clone());
+        assert_eq!(mesh.pos.len(), piece.pos.len());
+        assert!(separate(&m.pos, &m.tris, &vec![0; m.tris.len()], 1).is_none(), "nothing to cut");
+        assert!(separate(&m.pos, &m.tris, &vec![1; m.tris.len()], 1).is_none(), "all of it is nothing to cut off");
     }
 
     #[test]
-    fn a_split_takes_the_hidden_triangles_and_points_along() {
+    fn a_separated_part_takes_the_hidden_triangles_and_points_along() {
         let m = painted(3);
         let hid = hide_bits(m.sets.ids(), m.tris.len(), &[], 2, false);
-        let s = split(&m.pos, &m.tris, m.sets.ids(), 1).unwrap();
-        let (ids, bits) = (s.numbers(m.sets.ids()), s.bits(&hid));
-        assert!((0..s.tris.len()).all(|t| bit(&bits, t) == (ids[t] == 2)));
-        let mask: Vec<f32> = (0..m.pos.len()).map(|v| v as f32).collect();
-        let moved = s.points(&mask);
-        assert!((0..s.pos.len()).all(|v| moved[v] == s.from[v] as f32));
-        assert!(s.points::<f32>(&[]).is_empty());
+        let (rest, piece) = separate(&m.pos, &m.tris, m.sets.ids(), 1).unwrap();
+        for part in [&rest, &piece] {
+            let (ids, bits) = (part.numbers(m.sets.ids()), part.bits(&hid));
+            assert!((0..part.tris.len()).all(|t| bit(&bits, t) == (ids[t] == 2)));
+            let mask: Vec<f32> = (0..m.pos.len()).map(|v| v as f32).collect();
+            let moved = part.points(&mask);
+            assert!((0..part.pos.len()).all(|v| moved[v] == part.from[v] as f32));
+            assert!(part.points::<f32>(&[]).is_empty());
+        }
     }
 
     #[test]

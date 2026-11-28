@@ -46,6 +46,48 @@ pub struct Scene {
     pub hidden: Arc<Vec<u64>>,
     /// Which face set each triangle is in (`faceset.rs`), or empty when none are. Shared with the mesh.
     pub sets: Arc<Vec<u16>>,
+    /// How this object sits in the scene: whether it shows, is locked or ghosted, and where it is.
+    pub props: Props,
+    /// The objects after this one, each a scene of its own with no `more`; the project's camera, settings and `origin` are this one's.
+    pub more: Vec<Scene>,
+    /// Which object (0 is this one, then `more` in order) was in hand.
+    pub active: usize,
+}
+
+/// What an object keeps in the project besides its mesh. Solo is a way of looking, so it isn't kept.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Props {
+    /// The first object's own name (the scene's `name` is the project's); empty in a project from before objects.
+    pub name: String,
+    pub visible: bool,
+    pub locked: bool,
+    pub ghost: bool,
+    /// Its place in the scene (the columns of an affine transform), an identity until objects can be moved.
+    pub transform: [f32; 12],
+}
+
+impl Default for Props {
+    fn default() -> Props {
+        Props { name: String::new(), visible: true, locked: false, ghost: false, transform: glam::Affine3A::IDENTITY.to_cols_array() }
+    }
+}
+
+impl Scene {
+    /// The scene's objects as one mesh (a copy; this scene when it has only the one). Layers other than the first object's are left out.
+    pub fn joined(&self) -> std::borrow::Cow<'_, Scene> {
+        if self.more.is_empty() {
+            return std::borrow::Cow::Borrowed(self);
+        }
+        let mut pos = self.pos.clone();
+        let mut tris: Vec<[u32; 3]> = (*self.tris).clone();
+        for s in &self.more {
+            let base = pos.len() as u32;
+            pos.extend_from_slice(&s.pos);
+            tris.extend(s.tris.iter().map(|t| t.map(|v| v + base)));
+        }
+        std::borrow::Cow::Owned(Scene { name: self.name.clone(), pos, tris: Arc::new(tris), ..Scene::default() })
+    }
 }
 
 #[derive(Clone)]
@@ -152,9 +194,10 @@ pub fn export(path: &Path, scene: &Scene, progress: &Progress) -> Result<()> {
     });
     let scene = tidy.as_ref().unwrap_or(scene);
     atomic::write(path, false, |w| match format {
+        // OBJ keeps the objects apart; the others hold one mesh, so the objects are joined into it.
         Format::Obj => obj::write(w, scene, progress),
-        Format::Stl => stl::write(w, scene, progress),
-        Format::Gltf => glb::write(w, scene, progress),
+        Format::Stl => stl::write(w, &scene.joined(), progress),
+        Format::Gltf => glb::write(w, &scene.joined(), progress),
         Format::Barro => barro::write(w, scene, progress),
     })
     .with_context(|| format!("couldn't write {}", path.display()))
@@ -209,6 +252,7 @@ pub(crate) mod tests {
             multires: None,
             hidden: Default::default(),
             sets: Default::default(),
+            ..Scene::default()
         }
     }
 

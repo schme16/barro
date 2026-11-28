@@ -14,6 +14,8 @@ struct Globals {
     grid: vec4<f32>,
     // x: how strongly the face sets are tinted (0 is off)
     sets: vec4<f32>,
+    // x: drawn as a ghost (1), y: how much of it shows through
+    ghost: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> g: Globals;
@@ -155,7 +157,13 @@ fn voxel_grid(col: vec3<f32>, p_world: vec3<f32>) -> vec3<f32> {
 
 @fragment
 fn fs_main(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
-    return vec4<f32>(voxel_grid(shade(in.n_view, in.p_view, in.mask, in.tinted, front), in.p_world), 1.0);
+    let rgb = voxel_grid(shade(in.n_view, in.p_view, in.mask, in.tinted, front), in.p_world);
+    if g.ghost.x > 0.0 {
+        // A ghost: the same shading, drained of colour and see-through (the inside of it a little more so).
+        let grey = dot(rgb, vec3<f32>(0.3, 0.59, 0.11));
+        return vec4<f32>(mix(rgb, vec3<f32>(grey), 0.6), g.ghost.y * select(0.6, 1.0, front));
+    }
+    return vec4<f32>(rgb, 1.0);
 }
 
 struct WireOut {

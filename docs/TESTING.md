@@ -85,6 +85,8 @@ frame, as opening used to. `BARRO_WRITE_PROJECT=<file> BARRO_BENCH=9 cargo test 
 
 `BARRO_BENCH_HISTORY=<n>` (with `BARRO_BENCH`) first makes n Draw strokes through the stroke and history code, scrubs the History panel's way back to the start and forward to the end (frames while it walked, what undo cost the window), pins the model (the copy on the window, the packing and the unpacking on the worker, the packed size) and times a History dab beside a Smooth dab of the same size on the same clay. `BARRO_BENCH=9 BARRO_BENCH_HISTORY=50` is the 50 strokes at level 9.
 
+`BARRO_BENCH_OBJECTS=<n>` (with `BARRO_BENCH`) puts n objects in the scene, each a sphere at the bench's level, side by side, so `draw ms (card)` can be read with several (the strokes still sculpt the first). `BARRO_WRITE_SCENE=<file> BARRO_BENCH=<level> cargo test --release write_a_scene_project -- --ignored` writes a project of three objects to open in a capture; `scripts/captures/objects.sh` opens it and shows the Objects panel, ghosting, solo, lock and picking.
+
 `BARRO_BENCH_REMESH=<size>,<size>,...` (with `BARRO_BENCH`) first remeshes the sphere at each voxel size, undoing each so every
 one starts from the same model, and prints for each what the worker took, the triangles it made, what the window spent
 swapping the mesh in, and the window's frame cost while the worker ran and while the card was sent the new mesh. `cargo test

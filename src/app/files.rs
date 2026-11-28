@@ -17,7 +17,8 @@ use super::BarroApp;
 use crate::brush::Tool;
 use crate::io::session::{self, Edits, Recoverable};
 use crate::io::snapshot::{PageCache, PageSnap};
-use crate::io::{self, Format, Layer, Progress, Scene, View};
+use crate::io::{self, Format, Layer, Progress, Props, Scene, View};
+use crate::objects::Objects;
 use crate::mesh::SculptMesh;
 use crate::theme::{self, pal};
 
@@ -35,12 +36,14 @@ enum Purpose {
     Open,
     SaveAs(Option<After>),
     Export(Format),
+    Import,
 }
 
 enum Kind {
     Open { path: PathBuf, recovered: bool },
     Save { path: PathBuf, after: Option<After>, count: u64 },
     Export { path: PathBuf },
+    Import { path: PathBuf },
     Autosave { count: u64 },
 }
 
@@ -49,31 +52,74 @@ pub(super) struct Snapshot {
     pub(super) scene: Scene,
     pos: PageSnap<Vec3>,
     mask: Option<PageSnap<f32>>,
+    /// The objects after this one.
+    more: Vec<Snapshot>,
 }
 
 impl Snapshot {
     pub(super) fn into_scene(self) -> Scene {
-        let Snapshot { mut scene, pos, mask } = self;
+        let Snapshot { mut scene, pos, mask, more } = self;
         scene.pos = pos.flatten();
         if let Some(m) = mask {
             scene.layers.push(Layer { name: crate::mask::LAYER.into(), values: m.flatten() });
         }
+        scene.more = more.into_iter().map(Snapshot::into_scene).collect();
         scene
     }
 }
 
+/// One mesh as a worker will write it: its triangles shared, and only the pages of points (and mask) that moved since the last copy taken.
+fn object_snapshot(mesh: &SculptMesh, pos_cache: &mut PageCache<Vec3>, mask_cache: &mut PageCache<f32>, mask_epoch: &mut u32) -> Snapshot {
+    let pos = pos_cache.snapshot(&mesh.pos);
+    // The mask only has a layer once something is masked; a whole new mask starts its copy over.
+    let mask = if mesh.mask.is_empty() {
+        *mask_cache = PageCache::default();
+        None
+    } else {
+        if *mask_epoch != mesh.mask.epoch() {
+            *mask_cache = PageCache::default();
+            *mask_epoch = mesh.mask.epoch();
+        }
+        Some(mask_cache.snapshot(mesh.mask.values()))
+    };
+    let scene = Scene {
+        // Per-vertex layers (later paint too) are stitched in by the worker, in the mesh's vertex order.
+        tris: mesh.tris.clone(),
+        multires: mesh.multi.clone(),
+        hidden: mesh.hide.bits().clone(),
+        sets: mesh.sets.ids().clone(),
+        ..Scene::default()
+    };
+    Snapshot { scene, pos, mask, more: Vec::new() }
+}
+
+/// An object of a file other than the one in hand, built on the worker and ready to be parked.
+pub(super) struct Placed {
+    pub(super) at: usize,
+    pub(super) name: String,
+    pub(super) props: Props,
+    pub(super) mesh: SculptMesh,
+    pub(super) pos_cache: PageCache<Vec3>,
+}
+
 /// A mesh read from a file, built on the worker so the window only has to swap it in.
-struct Loaded {
-    mesh: SculptMesh,
+pub(super) struct Loaded {
+    pub(super) mesh: SculptMesh,
     /// The mesh's points in pages, ready for the first save to share.
-    pos_cache: PageCache<Vec3>,
-    name: String,
-    layers: Vec<Layer>,
-    view: Option<View>,
-    settings: serde_json::Value,
-    origin: Option<String>,
-    format: Format,
-    notes: Vec<String>,
+    pub(super) pos_cache: PageCache<Vec3>,
+    pub(super) name: String,
+    pub(super) layers: Vec<Layer>,
+    pub(super) view: Option<View>,
+    pub(super) settings: serde_json::Value,
+    pub(super) origin: Option<String>,
+    pub(super) format: Format,
+    pub(super) notes: Vec<String>,
+    /// The object in hand: its name, how it sits, and where it is in the scene's list.
+    pub(super) object: String,
+    pub(super) props: Props,
+    pub(super) at: usize,
+    /// Every other object of the file.
+    pub(super) others: Vec<Placed>,
 }
 
 enum Output {
@@ -112,7 +158,7 @@ pub struct Files {
     pub pos_cache: PageCache<Vec3>,
     /// The same for the mask, and the mask's `epoch` it was copied at.
     pub mask_cache: PageCache<f32>,
-    mask_epoch: u32,
+    pub(super) mask_epoch: u32,
     /// Off for the bench, which closes itself and shouldn't write to your recovery folder (unless
     /// it's asked to bench autosave, and then it writes to a folder of its own).
     on: bool,
@@ -206,6 +252,54 @@ fn short(path: &Path) -> String {
     path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
+/// A mesh from a scene's parts, as the sculpt mesh wants it (a project's points are already in page order).
+fn mesh_of(format: Format, pos: Vec<Vec3>, tris: Arc<Vec<[u32; 3]>>, multires: Option<Arc<crate::multires::Multires>>, hidden: &Arc<Vec<u64>>, sets: &Arc<Vec<u16>>, layers: Vec<Layer>) -> SculptMesh {
+    // Read fresh, so nothing else holds the triangles yet.
+    let tris = Arc::try_unwrap(tris).unwrap_or_else(|shared| (*shared).clone());
+    let mut mesh = if format == Format::Barro { SculptMesh::from_paged(pos, tris) } else { SculptMesh::new(pos, tris) };
+    mesh.multi = multires;
+    if !hidden.is_empty() {
+        mesh.hide.install((**hidden).clone(), &mesh.tris, &mesh.adj, mesh.pos.len());
+    }
+    if !sets.is_empty() {
+        mesh.sets.install((**sets).clone(), &mesh.tris, &mesh.adj, mesh.pos.len());
+    }
+    mesh.mask = crate::mask::Mask::from_layers(layers, mesh.pos.len());
+    mesh
+}
+
+/// Reads a file on a worker: every object in it, built into sculpt meshes, the one in hand set apart from the rest.
+fn load(path: &Path, progress: &Progress) -> anyhow::Result<Loaded> {
+    let io::Opened { mut scene, format, notes } = io::open(path, progress)?;
+    // A file saved before it was put in order (a recovery copy, an older save) of a model worked with dynamic topology: closed up and sorted now.
+    if format == Format::Barro {
+        crate::tidy::tidy_scene(&mut scene);
+    }
+    let Scene { name, pos, tris, layers, view, settings, origin, multires, hidden, sets, props, more, active } = scene;
+    let first_name = if props.name.is_empty() { name.clone() } else { props.name.clone() };
+    let mut parts = vec![(first_name, props, mesh_of(format, pos, tris, multires, &hidden, &sets, Vec::new()), layers)];
+    for s in more {
+        let mesh = mesh_of(format, s.pos, s.tris, s.multires, &s.hidden, &s.sets, Vec::new());
+        parts.push((s.name, s.props, mesh, s.layers));
+    }
+    let at = active.min(parts.len() - 1);
+    let mut others = Vec::new();
+    let mut mine = None;
+    for (k, (object, props, mut mesh, layers)) in parts.into_iter().enumerate() {
+        if k == at {
+            mine = Some((object, props, mesh, layers));
+        } else {
+            // A parked object's mask is applied here; the one in hand gets its own in `apply_loaded`.
+            mesh.mask = crate::mask::Mask::from_layers(layers, mesh.pos.len());
+            let pos_cache = PageCache::build(&mesh.pos);
+            others.push(Placed { at: k, name: object, props, mesh, pos_cache });
+        }
+    }
+    let (object, props, mesh, layers) = mine.expect("one of the objects is the one in hand");
+    let pos_cache = PageCache::build(&mesh.pos);
+    Ok(Loaded { mesh, pos_cache, name, layers, view, settings, origin, format, notes, object, props, at, others })
+}
+
 impl BarroApp {
     /// Called once the window exists: offers back crashed work, and opens a file given on the command line.
     pub fn files_start(&mut self, ctx: &Context) {
@@ -224,44 +318,58 @@ impl BarroApp {
     /// of points that moved since the last one are copied, so this costs the window next to nothing
     /// (the worker stitches the points into one list; see `io::snapshot`).
     pub(super) fn snapshot(&mut self) -> Snapshot {
-        let pos = self.files.pos_cache.snapshot(&self.mesh.pos);
-        // The mask only has a layer once something is masked; a whole new mask starts its copy over.
-        let mask = if self.mesh.mask.is_empty() {
-            self.files.mask_cache = PageCache::default();
-            None
-        } else {
-            if self.files.mask_epoch != self.mesh.mask.epoch() {
-                self.files.mask_cache = PageCache::default();
-                self.files.mask_epoch = self.mesh.mask.epoch();
-            }
-            Some(self.files.mask_cache.snapshot(self.mesh.mask.values()))
-        };
-        let c = &self.cam;
-        let scene = Scene {
-            name: self.files.name.clone(),
-            pos: Vec::new(),
-            tris: self.mesh.tris.clone(),
-            // Per-vertex layers (later paint too) are stitched in by the worker, in the mesh's vertex order.
-            layers: Vec::new(),
-            view: Some(View { target: c.target.to_array(), distance: c.distance, rot: c.rot.to_array(), fov_y: c.fov_y, ortho: c.ortho }),
-            settings: serde_json::json!({
-                "tool": self.tool.name(),
-                "radius": self.radius,
-                "world_size": self.world_size,
-                "strengths": Tool::ALL.iter().map(|t| (t.name().to_string(), serde_json::json!(self.strengths[*t as usize]))).collect::<serde_json::Map<_, _>>(),
-                "symmetry": self.sym.to_json(),
-                "auto": serde_json::json!({ "backface": self.auto.backface, "curve": self.auto.curve_name() }),
-                "views": self.camui.views.to_json(),
-            }),
-            origin: self.files.path.as_ref().map(|p| p.to_string_lossy().into_owned()),
-            multires: self.mesh.multi.clone(),
-            hidden: self.mesh.hide.bits().clone(),
-            sets: self.mesh.sets.ids().clone(),
-        };
-        Snapshot { scene, pos, mask }
+        self.snapshot_of(|_, _| true)
     }
 
-    fn apply_loaded(&mut self, l: Loaded, path: Option<PathBuf>, recovered: bool) {
+    /// Only the objects `wanted` says yes to, in the scene's order (the first of them carries the camera and the settings).
+    /// With none wanted, the active one.
+    pub(super) fn snapshot_of(&mut self, wanted: impl Fn(&Objects, usize) -> bool) -> Snapshot {
+        // The active object's place is kept in the window while it's in hand.
+        self.objs.current_mut().transform = self.object;
+        let mut order: Vec<usize> = (0..self.objs.len()).filter(|&i| wanted(&self.objs, i)).collect();
+        if order.is_empty() {
+            order.push(self.objs.active);
+        }
+        let mut parts: Vec<Snapshot> = Vec::new();
+        for &i in &order {
+            let mut part = if i == self.objs.active {
+                let f = &mut self.files;
+                object_snapshot(&self.mesh, &mut f.pos_cache, &mut f.mask_cache, &mut f.mask_epoch)
+            } else {
+                let slot = self.objs.list[i].parked.as_mut().expect("an object that isn't active is parked");
+                object_snapshot(&slot.mesh, &mut slot.pos_cache, &mut slot.mask_cache, &mut slot.mask_epoch)
+            };
+            let o = &self.objs.list[i];
+            part.scene.name = o.name.clone();
+            part.scene.props = Props { name: String::new(), visible: o.visible, locked: o.locked, ghost: o.ghost, transform: o.transform.to_cols_array() };
+            parts.push(part);
+        }
+        let mut first = parts.remove(0);
+        // The first object's own name is kept in its props, because its `name` is the project's.
+        first.scene.props.name = std::mem::replace(&mut first.scene.name, self.files.name.clone());
+        let c = &self.cam;
+        first.scene.view = Some(View { target: c.target.to_array(), distance: c.distance, rot: c.rot.to_array(), fov_y: c.fov_y, ortho: c.ortho });
+        first.scene.settings = serde_json::json!({
+            "tool": self.tool.name(),
+            "radius": self.radius,
+            "world_size": self.world_size,
+            "strengths": Tool::ALL.iter().map(|t| (t.name().to_string(), serde_json::json!(self.strengths[*t as usize]))).collect::<serde_json::Map<_, _>>(),
+            "symmetry": self.sym.to_json(),
+            "auto": serde_json::json!({ "backface": self.auto.backface, "curve": self.auto.curve_name() }),
+            "views": self.camui.views.to_json(),
+        });
+        first.scene.origin = self.files.path.as_ref().map(|p| p.to_string_lossy().into_owned());
+        first.scene.active = order.iter().position(|&i| i == self.objs.active).unwrap_or(0);
+        first.more = parts;
+        first
+    }
+
+    /// Only the active object, which is what a worker that rebuilds the mesh (levels, remesh, a split) starts from.
+    pub(super) fn snapshot_active(&mut self) -> Snapshot {
+        self.snapshot_of(|o, i| i == o.active)
+    }
+
+    fn apply_loaded(&mut self, mut l: Loaded, path: Option<PathBuf>, recovered: bool) {
         self.mesh = l.mesh;
         self.files.pos_cache = l.pos_cache;
         self.files.mask_cache = PageCache::default();
@@ -277,7 +385,9 @@ impl BarroApp {
         self.mesh.mask = crate::mask::Mask::from_layers(l.layers, self.mesh.pos.len());
         self.mask_tools.reset();
         self.sets.reset();
-        let b = self.mesh.bounds();
+        self.pending = None;
+        self.assemble_scene(l.object.clone(), &l.props, l.at, std::mem::take(&mut l.others));
+        let b = self.scene_bounds();
         match &l.view {
             Some(v) => {
                 self.cam.target = Vec3::from_array(v.target);
@@ -345,27 +455,13 @@ impl BarroApp {
 
     pub(super) fn start_open(&mut self, ctx: &Context, path: PathBuf, recovered: bool) {
         let p = path.clone();
-        self.start_job(ctx, Kind::Open { path, recovered }, move |progress| {
-            let opened = io::open(&p, progress)?;
-            let io::Opened { mut scene, format, notes } = opened;
-            // A file saved before it was put in order (a recovery copy, an older save) of a model worked with dynamic topology: closed up and sorted now.
-            if format == Format::Barro {
-                crate::tidy::tidy_scene(&mut scene);
-            }
-            let Scene { name, pos, tris, layers, view, settings, origin, multires, hidden, sets } = scene;
-            // Read fresh, so nothing else holds the triangles yet.
-            let tris = Arc::try_unwrap(tris).unwrap_or_else(|shared| (*shared).clone());
-            let mut mesh = if format == Format::Barro { SculptMesh::from_paged(pos, tris) } else { SculptMesh::new(pos, tris) };
-            mesh.multi = multires;
-            if !hidden.is_empty() {
-                mesh.hide.install((*hidden).clone(), &mesh.tris, &mesh.adj, mesh.pos.len());
-            }
-            if !sets.is_empty() {
-                mesh.sets.install((*sets).clone(), &mesh.tris, &mesh.adj, mesh.pos.len());
-            }
-            let pos_cache = PageCache::build(&mesh.pos);
-            Ok(Output::Opened(Box::new(Loaded { mesh, pos_cache, name, layers, view, settings, origin, format, notes })))
-        });
+        self.start_job(ctx, Kind::Open { path, recovered }, move |progress| Ok(Output::Opened(Box::new(load(&p, progress)?))));
+    }
+
+    /// Reads a model and adds it to the scene as a new object (or objects, from a project of several).
+    pub(super) fn start_import(&mut self, ctx: &Context, path: PathBuf) {
+        let p = path.clone();
+        self.start_job(ctx, Kind::Import { path }, move |progress| Ok(Output::Opened(Box::new(load(&p, progress)?))));
     }
 
     fn start_save(&mut self, ctx: &Context, path: PathBuf, after: Option<After>) {
@@ -394,7 +490,11 @@ impl BarroApp {
             self.files.say("Wait a moment: the undo is still going in");
             return;
         }
-        let snap = self.snapshot();
+        // What's showing goes out (or only what's soloed); an OBJ keeps the objects apart, the others hold the one mesh they're joined into.
+        let mut snap = self.snapshot_of(|o, i| o.exported(i));
+        if !snap.more.is_empty() {
+            snap.scene.name = snap.scene.props.name.clone();
+        }
         let p = path.clone();
         self.start_job(ctx, Kind::Export { path }, move |progress| {
             io::export(&p, &snap.into_scene(), progress)?;
@@ -419,12 +519,19 @@ impl BarroApp {
         });
     }
 
+    pub(super) fn import_pick(&mut self, ctx: &Context) {
+        if !self.files.busy() {
+            self.pick(ctx, Purpose::Import);
+        }
+    }
+
     fn pick(&mut self, ctx: &Context, purpose: Purpose) {
         let (tx, rx) = channel();
         let ctx2 = ctx.clone();
         let dir = self.files.dir.clone();
         let name = self.files.name.clone();
-        let (open, save_as) = (matches!(purpose, Purpose::Open), matches!(purpose, Purpose::SaveAs(_)));
+        let (open, save_as) = (matches!(purpose, Purpose::Open | Purpose::Import), matches!(purpose, Purpose::SaveAs(_)));
+        let import = matches!(purpose, Purpose::Import);
         let export = if let Purpose::Export(f) = &purpose { Some(*f) } else { None };
         std::thread::spawn(move || {
             let mut d = rfd::FileDialog::new();
@@ -432,7 +539,7 @@ impl BarroApp {
                 d = d.set_directory(dir);
             }
             let picked = if open {
-                d.set_title("Open").add_filter("Barro projects and 3D models", &["barro", "obj", "stl", "glb", "gltf"]).add_filter("Barro project", &["barro"]).add_filter("OBJ", &["obj"]).add_filter("STL", &["stl"]).add_filter("glTF", &["glb", "gltf"]).pick_file()
+                d.set_title(if import { "Add a model to the scene" } else { "Open" }).add_filter("Barro projects and 3D models", &["barro", "obj", "stl", "glb", "gltf"]).add_filter("Barro project", &["barro"]).add_filter("OBJ", &["obj"]).add_filter("STL", &["stl"]).add_filter("glTF", &["glb", "gltf"]).pick_file()
             } else if save_as {
                 d.set_title("Save as").add_filter("Barro project", &["barro"]).set_file_name(format!("{name}.barro")).save_file().map(|p| with_extension(p, "barro"))
             } else {
@@ -509,6 +616,7 @@ impl BarroApp {
                         Purpose::Open => self.start_open(ctx, path, false),
                         Purpose::SaveAs(after) => self.start_save(ctx, path, after),
                         Purpose::Export(_) => self.start_export(ctx, path),
+                        Purpose::Import => self.start_import(ctx, path),
                     }
                 }
             }
@@ -523,7 +631,7 @@ impl BarroApp {
         match (kind, done) {
             (Kind::Open { path, recovered }, Ok(Output::Opened(mut l))) => {
                 let notes = std::mem::take(&mut l.notes);
-                let tris = l.mesh.tris.len();
+                let tris = l.mesh.tris.len() + l.others.iter().map(|p| p.mesh.tris.len()).sum::<usize>();
                 let project = if recovered {
                     // The project it was work on, if that was ever saved and its folder is still there.
                     l.origin.as_deref().map(PathBuf::from).filter(|p| p.parent().is_some_and(|d| d.is_dir()))
@@ -540,6 +648,17 @@ impl BarroApp {
                 }
                 self.files.say(text);
             }
+            (Kind::Import { path }, Ok(Output::Opened(mut l))) => {
+                let notes = std::mem::take(&mut l.notes);
+                let tris = l.mesh.tris.len() + l.others.iter().map(|p| p.mesh.tris.len()).sum::<usize>();
+                let n = self.import_loaded(*l);
+                let mut text = format!("Added {}{}: {} triangles in {took:.1} s", short(&path), if n > 1 { format!(" ({n} objects)") } else { String::new() }, io::group_digits(tris));
+                if !notes.is_empty() {
+                    text.push_str(&format!(" ({})", notes.join(", ")));
+                }
+                self.files.say(text);
+            }
+            (Kind::Import { path }, Err(e)) => self.files.problem = Some(format!("Couldn't add {}: {e}", short(&path))),
             (Kind::Save { path, after, count }, Ok(_)) => {
                 self.files.edits.mark_saved(count);
                 self.files.name = stem(&path);
@@ -739,6 +858,7 @@ impl BarroApp {
                 Kind::Open { path, .. } => format!("Opening {}", short(path)),
                 Kind::Save { path, .. } => format!("Saving {}", short(path)),
                 Kind::Export { path } => format!("Exporting {}", short(path)),
+                Kind::Import { path } => format!("Adding {}", short(path)),
                 Kind::Autosave { .. } => String::new(),
             };
             (!what.is_empty()).then(|| format!("{what}: {:.0}%", j.progress.get() * 100.0))
@@ -782,6 +902,10 @@ impl BarroApp {
                 ui.close();
             }
             ui.separator();
+            if ui.add_enabled(idle, egui::Button::new("Import model...")).on_hover_text("Add an OBJ, STL, glTF or Barro file to this scene as a new object").clicked() {
+                self.import_pick(&ctx);
+                ui.close();
+            }
             ui.add_enabled_ui(idle, |ui| {
                 let label = super::LEVELS.iter().find(|l| l.0 == self.level).map_or("?", |l| l.1);
                 ui.menu_button(if self.level == 0 { "New sphere".to_string() } else { format!("New sphere ({label})") }, |ui| {
@@ -815,4 +939,51 @@ fn ago(secs: u64) -> String {
         _ => (secs / 86400, "day"),
     };
     format!("{n} {unit}{} ago", if n == 1 { "" } else { "s" })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two objects as the window would hold them (one parked), taken, written, read and built into meshes again: each comes back with its own
+    /// points, mask, hidden triangles and face sets, and the one that was in hand is the one that's in hand.
+    #[test]
+    fn two_objects_survive_being_taken_written_and_opened() {
+        let mut body = SculptMesh::icosphere(3, 1.0);
+        body.mask = crate::mask::Mask::from_layers(vec![Layer { name: crate::mask::LAYER.into(), values: (0..body.pos.len()).map(|i| (i % 3) as f32 / 2.0).collect() }], body.pos.len());
+        let mut head = SculptMesh::icosphere(2, 0.5);
+        let ids: Vec<u16> = (0..head.tris.len()).map(|t| (t % 4) as u16).collect();
+        head.sets.install(ids, &head.tris, &head.adj, head.pos.len());
+        let moved: Vec<Vec3> = head.pos.iter().map(|p| *p + Vec3::Y * 2.0).collect();
+        head.set_positions(moved);
+
+        let (mut c1, mut c2, mut c3, mut c4, mut e1, mut e2) = (PageCache::build(&body.pos), PageCache::default(), PageCache::build(&head.pos), PageCache::default(), 0, 0);
+        let mut first = object_snapshot(&body, &mut c1, &mut c2, &mut e1);
+        first.scene.name = "Project".into();
+        first.scene.props.name = "Body".into();
+        first.scene.active = 1;
+        let mut second = object_snapshot(&head, &mut c3, &mut c4, &mut e2);
+        second.scene.name = "Head".into();
+        second.scene.props = Props { locked: true, ..Props::default() };
+        first.more = vec![second];
+
+        let dir = std::env::temp_dir().join(format!("barro-scene-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("two.barro");
+        io::save(&path, &first.into_scene(), false, &Progress::default()).unwrap();
+        let loaded = load(&path, &Progress::default()).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        assert_eq!((loaded.at, loaded.object.as_str(), loaded.name.as_str()), (1, "Head", "Project"));
+        assert!(loaded.props.locked);
+        // The one in hand is the head; its mask layer comes back as a layer for `apply_loaded`, and its sets are installed.
+        assert_eq!(loaded.mesh.pos, head.pos);
+        assert_eq!(loaded.mesh.sets.ids(), head.sets.ids());
+        assert_eq!(loaded.others.len(), 1);
+        let other = &loaded.others[0];
+        assert_eq!((other.at, other.name.as_str()), (0, "Body"));
+        assert_eq!(other.mesh.pos, body.pos);
+        assert_eq!(other.mesh.mask.values(), body.mask.values(), "a parked object's mask is applied on the worker");
+        assert!(other.props.visible && !other.props.locked);
+    }
 }

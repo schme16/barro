@@ -83,6 +83,15 @@ pub fn tidy(pos: &[Vec3], tris: &[[u32; 3]], layers: &[&[f32]], hidden: &[u64], 
 /// Puts a scene about to be saved (or just opened) in order, when it needs it. Levels of subdivision are left as they are: a mesh with
 /// levels has no empty slots (dynamic topology drops them), and their numbering is the levels' own. Says whether anything changed.
 pub fn tidy_scene(scene: &mut Scene) -> bool {
+    // Every object of a scene is tidied, the first and the ones after it.
+    let mut changed = false;
+    for s in &mut scene.more {
+        changed |= tidy_scene(s);
+    }
+    changed | tidy_object(scene)
+}
+
+fn tidy_object(scene: &mut Scene) -> bool {
     if scene.multires.is_some() {
         return false;
     }

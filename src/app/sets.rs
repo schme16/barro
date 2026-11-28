@@ -2,8 +2,8 @@
 //! patch opens, the Face set brush's current set, and splitting a set off on a worker.
 //!
 //! Every operation but the split works on the whole list of triangles in parallel and takes a few milliseconds even at
-//! 5 million, so it runs on the spot and is one undo step. The split builds a new mesh (the border points are doubled),
-//! so like a remesh it runs on a worker and swaps in when whole.
+//! 5 million, so it runs on the spot and is one undo step. The split builds two new meshes (the border points are in both): what's
+//! left takes the object's place, like a remesh, and the piece becomes an object of its own next to it (`app/scene.rs`).
 
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
@@ -24,10 +24,12 @@ use crate::theme::pal;
 
 /// What a finished split brings back.
 struct Done {
+    /// What's left of the model, and the piece cut off it (an object of its own).
     mesh: SculptMesh,
     pos_cache: PageCache<Vec3>,
     before: MeshData,
     after: MeshData,
+    piece: SculptMesh,
 }
 
 struct SplitJob {
@@ -99,7 +101,7 @@ fn name_of(id: u16) -> String {
 impl BarroApp {
     /// What stops an operation on the sets: something else is working on the model.
     fn sets_free(&self) -> bool {
-        !(self.swapping() || self.history.busy() || self.mask_tools.busy() || self.active.is_some() || self.sets.busy())
+        !(self.swapping() || self.history.busy() || self.mask_tools.busy() || self.active.is_some() || self.sets.busy() || self.objs.why_not().is_some())
     }
 
     /// The set under the pointer, when it's over the model.
@@ -197,6 +199,9 @@ impl BarroApp {
 
     /// Whether an operation can do anything now, and if not why not.
     fn sets_can(&self, op: Op) -> Result<(), &'static str> {
+        if let Some(why) = self.objs.why_not() {
+            return Err(why);
+        }
         if !self.sets_free() {
             return Err("Wait for what's under way to finish");
         }
@@ -227,7 +232,7 @@ impl BarroApp {
         let ctx = ui.ctx().clone();
         ui.separator();
         ui.label(RichText::new("Face sets").color(pal().text_2));
-        ui.label(RichText::new("Paint parts of the model with the Face set brush (G), then hide, isolate, mask or split a part off. Right click a patch to pick its set.").size(11.5).color(pal().text_3));
+        ui.label(RichText::new("Paint parts of the model with the Face set brush (G), then hide, isolate, mask or split a part off as an object of its own. Right click a patch to pick its set.").size(11.5).color(pal().text_3));
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             swatch(ui, self.sets.current, 18.0);
@@ -265,7 +270,7 @@ impl BarroApp {
                 (Op::MaskRest, "Mask the rest", "Mask everything that doesn't touch it, to work on this part alone"),
                 (Op::Grow, "Grow", "Spread it a ring of triangles, into what isn't hidden"),
                 (Op::Shrink, "Shrink", "Take a ring of triangles off its edge, out of any set"),
-                (Op::Split, "Split off", "Cut it loose from the rest as a piece of its own (the points along its border are doubled, so the two no longer touch)"),
+                (Op::Split, "Split off as object", "Cut it loose from the rest as an object of its own, in the Objects panel (the points along its border are doubled, so the two no longer touch). Undo puts the shape back; the new object is deleted from the panel"),
             ] {
                 let can = self.sets_can(op);
                 let button = ui.add_enabled(can.is_ok(), egui::Button::new(name));
@@ -327,7 +332,7 @@ impl BarroApp {
             self.tool = crate::brush::Tool::FaceSet;
             ui.close();
         }
-        for (op, name) in [(Op::Hide, "Hide it"), (Op::Isolate, "Isolate it"), (Op::Mask, "Mask it"), (Op::MaskRest, "Mask the rest"), (Op::Grow, "Grow it"), (Op::Shrink, "Shrink it"), (Op::Split, "Split it off")] {
+        for (op, name) in [(Op::Hide, "Hide it"), (Op::Isolate, "Isolate it"), (Op::Mask, "Mask it"), (Op::MaskRest, "Mask the rest"), (Op::Grow, "Grow it"), (Op::Shrink, "Shrink it"), (Op::Split, "Split it off as an object")] {
             let can = self.sets_can(op);
             let button = ui.add_enabled(can.is_ok(), egui::Button::new(name));
             let button = match can {
@@ -352,7 +357,7 @@ impl BarroApp {
         if !self.sets_free() {
             return;
         }
-        let snap = self.snapshot();
+        let snap = self.snapshot_active();
         let multi = self.mesh.multi.clone();
         let progress = Progress::default();
         let (p, ctx2) = (progress.clone(), ctx.clone());
@@ -364,16 +369,17 @@ impl BarroApp {
                     let mask: Vec<f32> = scene.layers.iter().find(|l| l.name == crate::mask::LAYER).map(|l| l.values.clone()).unwrap_or_default();
                     let before = MeshData { pos: scene.pos.clone(), tris: scene.tris.clone(), mask: mask.clone(), hidden: scene.hidden.clone(), sets: scene.sets.clone(), multi };
                     p.set(0.1);
-                    let Some(split) = faceset::split(&scene.pos, &scene.tris, &scene.sets, set) else {
-                        return Err("it has no border to cut along: it's all of the model, or none of it".to_string());
+                    let Some((rest, cut)) = faceset::separate(&scene.pos, &scene.tris, &scene.sets, set) else {
+                        return Err("it's all of the model, or none of it, so there's nothing to cut it from".to_string());
                     };
-                    p.set(0.6);
-                    let (mask_after, sets_after, hidden_after) = (split.points(&mask), split.numbers(&scene.sets), split.bits(&scene.hidden));
-                    let mesh = MeshData { pos: split.pos, tris: Arc::new(split.tris), mask: mask_after, hidden: Arc::new(hidden_after), sets: Arc::new(sets_after), multi: None }.into_mesh();
+                    p.set(0.5);
+                    // What's left keeps its own sets and hidden triangles; the piece starts plain, with its hidden ones and its mask.
+                    let mesh = MeshData { pos: rest.pos.clone(), tris: Arc::new(rest.tris.clone()), mask: rest.points(&mask), hidden: Arc::new(rest.bits(&scene.hidden)), sets: Arc::new(rest.numbers(&scene.sets)), multi: None }.into_mesh();
+                    let piece = MeshData { pos: cut.pos.clone(), tris: Arc::new(cut.tris.clone()), mask: cut.points(&mask), hidden: Arc::new(cut.bits(&scene.hidden)), sets: Default::default(), multi: None }.into_mesh();
                     let after = MeshData::of(&mesh);
                     let pos_cache = PageCache::build(&mesh.pos);
                     p.set(1.0);
-                    Ok(Done { mesh, pos_cache, before, after })
+                    Ok(Done { mesh, pos_cache, before, after, piece })
                 })
             }));
             let done = done.unwrap_or_else(|_| Err("something went wrong inside Barro while doing this".to_string()));
@@ -393,9 +399,11 @@ impl BarroApp {
                     self.sets.job = None;
                     match result {
                         Err(why) => self.files.problem = Some(format!("Couldn't split this set off: {why}.\n\nIt's as it was.")),
-                        Ok(Done { mesh, pos_cache, before, after }) => {
+                        Ok(Done { mesh, pos_cache, before, after, piece }) => {
                             let t = Instant::now();
+                            let name = format!("{} part", self.objs.current().name);
                             self.adopt_mesh(mesh, pos_cache, before, after);
+                            self.add_piece(&name, piece);
                             log::info!("swapped the split model in {:.1} ms", t.elapsed().as_secs_f32() * 1000.0);
                         }
                     }
