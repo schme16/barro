@@ -35,6 +35,8 @@ mod levels;
 mod history_bench;
 mod levels_bench;
 mod open_bench;
+mod decimate;
+mod decimate_bench;
 mod remesh;
 mod recent;
 mod remesh_bench;
@@ -127,7 +129,10 @@ pub struct BarroApp {
     history_bench: Option<history_bench::HistoryBench>,
     /// The voxel remesh: the size, and one under way on a worker (`app/remesh.rs`).
     remesh: remesh::Remesh,
+    /// Decimate: how many triangles to keep, and one under way on a worker (`app/decimate.rs`).
+    decimate: decimate::Decimate,
     remesh_bench: Option<remesh_bench::RemeshBench>,
+    decimate_bench: Option<decimate_bench::DecimateBench>,
     open_bench: Option<open_bench::OpenBench>,
     cam: OrbitCamera,
     /// The axis gizmo, the saved views and the snap-while-turning aim (`app/cameraview.rs`).
@@ -269,7 +274,9 @@ impl BarroApp {
             levels_bench: None,
             history_bench: None,
             remesh: Default::default(),
+            decimate: Default::default(),
             remesh_bench: None,
+            decimate_bench: None,
             open_bench: None,
             cam,
             camui: Default::default(),
@@ -341,6 +348,7 @@ impl BarroApp {
         app.history_bench = app.bench.as_ref().and_then(|_| history_bench::HistoryBench::from_env());
         app.levels_bench = app.bench.as_ref().and_then(|_| levels_bench::LevelsBench::from_env());
         app.remesh_bench = app.bench.as_ref().and_then(|_| remesh_bench::RemeshBench::from_env());
+        app.decimate_bench = app.bench.as_ref().and_then(|_| decimate_bench::DecimateBench::from_env());
         app.open_bench = app.bench.as_ref().and_then(|_| open_bench::OpenBench::from_env());
         app.files_start(&cc.egui_ctx);
         app.update_start(&cc.egui_ctx);
@@ -362,6 +370,7 @@ impl BarroApp {
         self.stream_blank = self.stream_new;
         self.levels.cancel();
         self.remesh.cancel();
+        self.decimate.cancel();
         self.dirty.begin(self.mesh.pos.len());
         self.history.clear();
         self.active = None;
@@ -1450,6 +1459,7 @@ impl eframe::App for BarroApp {
         self.levels_frame(&ctx);
         self.levels_ui(&ctx);
         self.remesh_frame(&ctx);
+        self.decimate_frame(&ctx);
         self.sets_frame(&ctx);
         self.dyntopo_frame(&ctx);
         let saving = Instant::now();

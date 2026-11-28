@@ -132,7 +132,7 @@ pub(super) fn short_count(n: usize) -> String {
 impl BarroApp {
     /// What stops a step starting or sculpting going on: one under way, or the card still being sent the last.
     pub(super) fn swapping(&self) -> bool {
-        self.levels.busy() || self.remesh.busy() || self.sets.busy() || self.renderer.as_ref().is_some_and(|r| r.streaming())
+        self.levels.busy() || self.remesh.busy() || self.decimate.busy() || self.sets.busy() || self.renderer.as_ref().is_some_and(|r| r.streaming())
     }
 
     /// Swaps in a mesh a worker built (a level, a remesh) and keeps both sides for undo; the card gets it a slice a frame.

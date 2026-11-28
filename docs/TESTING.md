@@ -98,6 +98,15 @@ beside the winding number's (`BARRO_REMESH_SIGN=local` does the first in the app
 opens an OBJ with holes and remeshes it `scripts/captures/remesh.sh` shows the size grid on the clay, a remesh at two sizes and the mask
 carried.
 
+`BARRO_BENCH_DECIMATE=<per cent>,<per cent>,...` (with `BARRO_BENCH`) does the same for decimate: it thins the sphere to each share,
+undoing each, and prints the worker's time, the triangles left, the swap on the window and the frame cost while it worked and while
+the card was sent the mesh. `BARRO_BENCH=9 cargo test --release decimate_timing -- --ignored --nocapture` times it alone (no window)
+on a sculpted sphere (bumps and two flat cuts, so it has fine detail and sharp rims) at 10 and 1 per cent, with sharp edges kept and
+as a plain quadric, and measures how far the result strays: the largest and the average distance from the new mesh's points, edge
+middles and triangle centres to the old surface, and from the old mesh's points to the new one (`DECIMATE_WORST=1` also says where
+the worst is). `DECIMATE_OUT=<dir> BARRO_BENCH=8 cargo test --release decimate_models -- --ignored` writes the model and its copies as
+OBJs; `scripts/captures/decimate.sh <obj>` opens one and shoots it solid and in wireframe (`MENU=1` shoots the **Remesh** menu instead).
+
 The machine is shared, so one run is a guess. `BARRO_BENCH_RUNS=5` sculpts a fresh sphere five
 times in one go; the usual lines then pool every frame, and a spread below them gives, for each
 number, the min, median, p95 and worst of the runs' medians and again of their p95s. Quote the

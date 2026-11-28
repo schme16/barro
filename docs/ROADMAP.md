@@ -49,6 +49,9 @@ stack, its look and its lessons (`docs/LESSONS.md`).
   next to a hole
 - `src/remesh.rs`: the voxel remesh: signed distance in a narrow band of blocks, surface nets, each new point's
   place on the old surface kept so the mask, the face sets (`faceset::carry_remesh`) and later colour can go across; GPU-free, on a worker
+- `src/decimate.rs`: decimate: quadric error edge collapse that keeps sharp edges (creases, the rims of holes, the borders of
+  face sets and of what's hidden), optionally holding the mask still or thinning only it; cut into regions for the cores and
+  put back together; GPU-free, on a worker, and `decimate_copy` is the call for an exporter that wants a thinned copy
 - `src/mask.rs`: the per-vertex mask (0 free, 1 protected), allocated on the first mask stroke; brushes
   skip masked clay, and the vertex's fourth normal slot carries it to the shader
 - `src/hide.rs`: hidden triangles (a bit each, and a bit a point when all its triangles are), the hide operations as chunked
@@ -105,6 +108,8 @@ stack, its look and its lessons (`docs/LESSONS.md`).
   (`BARRO_BENCH_OPEN`, `BARRO_BENCH_NEW`)
 - `src/app/remesh.rs`: the **Remesh** menu, V held and dragged, Ctrl+R, the worker, the progress pill with Cancel and
   the question about dropping levels; `remesh_bench.rs` is its bench (`BARRO_BENCH_REMESH`)
+- `src/app/decimate.rs`: the **Decimate** section of the **Remesh** menu (how much to keep, sharp edges, the mask), the worker, the
+  progress pill with Cancel and the question about dropping levels; `decimate_bench.rs` is its bench (`BARRO_BENCH_DECIMATE`)
 - `src/app/dyntopo.rs`: the **Dynamic topology** switch and its detail in the **Remesh** menu, the pill, the question about
   levels, and the hook that starts a stroke with it
 - `src/app/files.rs`: the window's side of it: the **File** menu, Ctrl+O, Ctrl+S and
@@ -500,6 +505,43 @@ It is for after heavy pulling has stretched the triangles, or to make the mesh e
   and both sides to `adopt_mesh` (shared with a level step), which swaps it in, pushes the topology step and starts the
   8 MB a frame stream to the card. Sculpting waits for it (`BarroApp::swapping`).
 
+### Decimate (`decimate.rs`, `app/decimate.rs`)
+
+Takes triangles away and keeps the shape, for printing and game engines.
+
+- **The collapse.** Garland and Heckbert: every point holds the squared distance from the planes of its triangles (area
+  weighted, ten numbers in `f64`), the cheapest edge goes first from a heap, the two points meet where the summed quadric is
+  least (leaning towards the middle where it leaves them free, so a flat patch never blows up), and the edges round the new
+  point are queued again. Nothing is searched for: entries carry the sum of their two points' stamps, so a changed point
+  makes them stale and they are dropped as they come off. Costs are looked at again when popped and queued back if they have
+  grown. A collapse is refused when the two points share more neighbours than the edge has triangles (a fold or a pinch),
+  when fewer than three neighbours would be left, when two rims would be pulled together, when a triangle round it would turn
+  by more than about 84 degrees, or when it would become a sliver it wasn't.
+- **Sharp edges.** Edges are marked: a rim, the border between two face sets, the border of what's hidden, a fold sharper than the
+  crease angle (35 degrees by default, measured against each triangle's own first normal, however the mesh changes). A marked
+  edge adds a plane through it square to its triangle (weight ten triangles' worth), so a point can't leave it for free.
+  A point with no marked edge is free; with exactly two, and a turn of under 60 degrees, it's on a line and only collapses
+  along it, to one of its own ends; any other count is a corner and doesn't move. Two corners never meet. The marks live
+  in six bits a triangle and are patched where a collapse joined two triangles. With **Keep sharp edges** off none of
+  this runs (the plain quadric, for comparing); a rim still can't be pinched shut.
+- **The mask.** `MaskUse::Keep` holds masked points (0.5 and over) where they are, `Only` holds the unmasked ones, so
+  only the masked part thins; a held point takes anything free that meets it. The mask goes across by the point each new
+  one stands for (`Carry` on a corner of an old triangle, so `remesh::carry` does it).
+- **What goes across.** A collapse only takes triangles away, so every triangle that's left is an old one (`tri_from`) and
+  face sets and hidden bits go across exactly, by `faceset::gather_ids` and `hide::gather_bits`, not by a majority of
+  corners like a remesh's.
+- **Cores.** A model of 200 thousand triangles or more is cut along the page order into a couple of regions a core, each thinned on
+  its own core to twice the target with the points on the cuts held still, then put back together (a cut point is one point)
+  and thinned again whole to the target with the cuts let go. The creases of the second go by the old triangles' own normals
+  (`tri_from`). A region with a long cut stops early (four triangles to a point on its cuts) so the cuts are never what
+  squeezes it. This took 5.2 million triangles to 10 percent from 26 s to 4 s, at about the same error.
+- **Where it runs.** `app/decimate.rs` takes the model the way a remesh does, runs `decimate::decimate` on the levels pool,
+  carries the layers, builds the `SculptMesh` there and hands it to `adopt_mesh`, so it undoes as one step and the card gets it
+  a slice a frame. The model's levels go, and it asks first. It stops where the heap has nothing left it may collapse
+  (sharp edges and the mask can hold it above the target) and says so.
+- **For the exporter.** `decimate::decimate_copy(pos, tris, &Options, &Ctl)` works on slices and returns a new pair, leaving the
+  scene alone.
+
 ## Research
 
 `docs/SCULPTING_RESEARCH.md` surveys ZBrush, Nomad, Blender, 3DCoat and the SDF tools: what
@@ -528,7 +570,7 @@ Start a ball, sculpt it with a pen, add detail, save, open again, export to Blen
 
 - Layers of sculpting (like Nomad's), vertex paint and PBR paint (share Umber's painter?).
 - Brushes on the GPU in compute, for 20 million triangles and up.
-- Retopology helpers, decimation for game export, baking normal maps to a low-poly (Umber's
+- Retopology helpers, baking normal maps to a low-poly (Umber's
   baker could do this).
 - Send to Umber: sculpt, then paint, in one trip.
 

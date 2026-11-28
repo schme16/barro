@@ -18,6 +18,7 @@ mod hide;
 mod gputests;
 mod camviews;
 mod corner;
+mod decimate;
 mod history;
 mod icon;
 mod mask;
