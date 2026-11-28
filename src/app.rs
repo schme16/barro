@@ -3,7 +3,7 @@
 use std::time::Instant;
 
 use egui::{Color32, Margin, Pos2, Rect, Sense, Stroke as Line, Vec2};
-use glam::Vec3;
+use glam::{Affine3A, Vec3};
 
 use crate::automask::{Auto, Curve};
 use crate::history::{self, History};
@@ -15,6 +15,8 @@ use crate::pen::{PenInput, PressureCurve};
 use crate::pills::Pill;
 use crate::strokepath::{self, Spot, Walker};
 use crate::renderer::{Globals, Renderer};
+use crate::sym_ui::{self, Guides};
+use crate::symmetry::Symmetry;
 use crate::theme::{self, pal};
 use crate::view::{Look, SILHOUETTE_GROUND, View};
 
@@ -42,7 +44,7 @@ enum Nav {
 /// What a pill turns off.
 #[derive(Clone, Copy)]
 enum Switch {
-    Mirror,
+    Symmetry,
     Backface,
     Curve,
 }
@@ -99,7 +101,13 @@ pub struct BarroApp {
     radius: f32,
     /// Each brush keeps its own strength, so Shift smooths at Smooth's and Ctrl masks at Mask's.
     strengths: [f32; Tool::ALL.len()],
-    mirror: bool,
+    /// Which copies each dab lands as (mirror planes, radial), and the guides drawn for them.
+    sym: Symmetry,
+    guides: Guides,
+    /// The model's own transform, which local symmetry follows. An identity until the model can be moved and turned.
+    object: Affine3A,
+    /// Counts every change to the model's shape, so the guides know when to look again.
+    rev: u64,
     /// What a stroke protects for itself (backface, cavity, peaks), apart from the painted mask.
     auto: Auto,
     /// Which look, silhouette and wireframe are on.
@@ -172,7 +180,10 @@ impl BarroApp {
                 s[Tool::Mask as usize] = 1.0;
                 s
             },
-            mirror: true,
+            sym: Symmetry::from_env().unwrap_or_else(Symmetry::start),
+            guides: Guides::default(),
+            object: Affine3A::IDENTITY,
+            rev: 0,
             auto: Auto::from_env(),
             view: View::from_env(),
             mask_tools: MaskTools::default(),
@@ -258,12 +269,11 @@ impl BarroApp {
         let Some(centre) = self.hit(rect, p) else { return };
         let depth = self.cam.depth_of(centre);
         let radius = self.radius * self.cam.world_per_point(depth, rect.height());
-        let mirror = self.mirror;
         if let Some(a) = &mut self.active {
             let strength = self.strengths[a.stroke.tool as usize] * pressure;
             // Dabs merged to keep the frame in budget press harder, so the stroke lays what it would have.
             let dab = Dab { centre, radius, strength: (strength * boost).min(1.0).max(strength), invert };
-            a.stroke.dab(&mut self.mesh, dab, mirror, &mut self.dirty);
+            a.stroke.dab(&mut self.mesh, dab, &mut self.dirty);
         }
     }
 
@@ -272,13 +282,14 @@ impl BarroApp {
         let before = std::mem::take(&mut self.spare);
         let mut stroke = Stroke::begin(tool, &self.mesh, before);
         stroke.auto_mask(self.auto, &self.mesh);
+        stroke.symmetry(self.sym.copies(self.object));
         let mut grab_depth = 0.0;
         if tool == Tool::Grab
             && let Some(centre) = self.hit(rect, p)
         {
             grab_depth = self.cam.depth_of(centre);
             let radius = self.radius * self.cam.world_per_point(grab_depth, rect.height());
-            stroke.grab(&self.mesh, Dab { centre, radius, strength: 1.0, invert: false }, self.mirror);
+            stroke.grab(&self.mesh, Dab { centre, radius, strength: 1.0, invert: false });
         }
         let pressure = self.pressure();
         self.active = Some(Active { stroke, walker: Walker::new(Spot { at: p, pressure }), grab_depth });
@@ -395,7 +406,7 @@ impl BarroApp {
                 }
             }
             if i.key_pressed(egui::Key::X) && i.modifiers.is_none() {
-                self.mirror = !self.mirror;
+                self.sym.mirror[0] = !self.sym.mirror[0];
             }
             if i.key_pressed(egui::Key::M) && !i.modifiers.command {
                 self.view.look = self.view.look.step(i.modifiers.shift);
@@ -446,7 +457,8 @@ impl BarroApp {
             let own = format!("How hard {} works. Every brush keeps its own strength.", self.tool.name());
             ui.add(egui::Slider::new(&mut self.strengths[self.tool as usize], 0.0..=1.0).show_value(false)).on_hover_text(own);
             ui.add_space(8.0);
-            ui.toggle_value(&mut self.mirror, "Mirror X").on_hover_text("Sculpt both sides at once (X)");
+            let sym = ui.menu_button(if self.sym.is_on() { "Symmetry \u{2022}" } else { "Symmetry" }, |ui| sym_ui::menu(ui, &mut self.sym));
+            sym.response.on_hover_text("Sculpt more than one place at once: mirror across X, Y or Z, or copy round an axis (X mirrors)");
             ui.add_space(8.0);
             self.undo_buttons(ui);
         });
@@ -475,21 +487,21 @@ impl BarroApp {
     /// What's left on that changes how a stroke lands, as the pills over the view show it.
     fn pill_list(&self) -> (Vec<Pill>, Vec<Switch>) {
         let (mut pills, mut which) = (Vec::new(), Vec::new());
-        if self.mirror {
-            pills.push(Pill { label: "Mirror X", tip: "Every dab lands on both sides. Click to turn it off (X)" });
-            which.push(Switch::Mirror);
+        if self.sym.is_on() {
+            pills.push(Pill { label: self.sym.label(), tip: "Every dab lands in each of its copies. Click to turn symmetry off (X turns the X plane on or off)" });
+            which.push(Switch::Symmetry);
         }
         if self.auto.backface {
-            pills.push(Pill { label: "Backface", tip: "Strokes skip clay facing away from the brush. Click to turn it off" });
+            pills.push(Pill { label: "Backface".into(), tip: "Strokes skip clay facing away from the brush. Click to turn it off" });
             which.push(Switch::Backface);
         }
         match self.auto.curve {
             Curve::Cavity => {
-                pills.push(Pill { label: "Cavity", tip: "Strokes only work the hollows. Click to turn it off" });
+                pills.push(Pill { label: "Cavity".into(), tip: "Strokes only work the hollows. Click to turn it off" });
                 which.push(Switch::Curve);
             }
             Curve::Peaks => {
-                pills.push(Pill { label: "Peaks", tip: "Strokes only work the ridges. Click to turn it off" });
+                pills.push(Pill { label: "Peaks".into(), tip: "Strokes only work the ridges. Click to turn it off" });
                 which.push(Switch::Curve);
             }
             Curve::Off => {}
@@ -590,6 +602,9 @@ impl BarroApp {
             ctx.request_repaint();
         }
         let finish = Instant::now();
+        if !self.dirty.pages.is_empty() || self.mesh_new {
+            self.rev += 1;
+        }
         self.dirty.finish(&mut self.mesh);
         // The pages that moved are the ones the next save has to copy again.
         self.files.pos_cache.note(&self.dirty.pages);
@@ -654,20 +669,12 @@ impl BarroApp {
                 _ => pal().accent,
             };
             ui.painter().circle_stroke(p, self.radius, Line::new(1.5, col));
-            if self.mirror {
-                // Where the mirrored dab lands, if the model is under it.
-                if let Some(h) = self.hit(rect, p) {
-                    let m = Vec3::new(-h.x, h.y, h.z);
-                    let aspect = rect.width() / rect.height().max(1.0);
-                    let clip = self.cam.projection(aspect) * self.cam.view() * m.extend(1.0);
-                    if clip.w > 0.0 {
-                        let ndc = clip.truncate() / clip.w;
-                        let s = Pos2::new(rect.min.x + (ndc.x + 1.0) * 0.5 * rect.width(), rect.min.y + (1.0 - ndc.y) * 0.5 * rect.height());
-                        ui.painter().circle_stroke(s, self.radius, Line::new(1.0, pal().accent.gamma_multiply(0.45)));
-                    }
-                }
-            }
         }
+
+        // The mirror planes, and a ghost ring where each copy of the brush lands.
+        let aiming = hover.filter(|_| self.sym.is_on() && self.nav.is_none() && !self.mask_tools.dragging());
+        let hit = aiming.and_then(|p| self.hit(rect, p)).map(|h| (h, self.radius * self.cam.world_per_point(self.cam.depth_of(h), rect.height())));
+        self.guides.paint(&ui.painter().with_clip_rect(rect), rect, &self.cam, &self.mesh, &self.sym, self.object, self.rev, self.active.is_some(), hit);
 
         self.mask_tools.paint(ui.painter(), mods.alt);
 
@@ -675,7 +682,7 @@ impl BarroApp {
         let (pills, which) = self.pill_list();
         let shown = crate::pills::show(ui, rect.left_top() + Vec2::new(self.brushes.right + 12.0, 12.0), &pills);
         match shown.clicked.map(|i| which[i]) {
-            Some(Switch::Mirror) => self.mirror = false,
+            Some(Switch::Symmetry) => self.sym.off(),
             Some(Switch::Backface) => self.auto.backface = false,
             Some(Switch::Curve) => self.auto.curve = Curve::Off,
             None => {}

@@ -43,6 +43,8 @@ stack, its look and its lessons (`docs/LESSONS.md`).
   box and lasso) as jobs that work a pass at a time on a copy, so a dense mesh never holds a frame
 - `src/automask.rs`: the auto-masks (backface, cavity, peaks) a stroke works out per dab without touching the
   painted mask; `maskops::cavity_value` is the one curvature measure it shares with by-cavity and by-peaks
+- `src/symmetry.rs`: the symmetry settings and the copies of a dab they give (mirror planes, radial, world or local)
+- `src/sym_ui.rs`: the Symmetry menu, and the planes, cut lines and ghost rings drawn over the view
 - `src/pills.rs`: the pills on the view for what's left on that changes how a stroke lands
 - `src/mask_ui.rs`: the **Masking** menu, the box and lasso you drag, and the job that's running
 - `src/renderer.rs` + `src/shaders/clay.wgsl`: the offscreen MSAA view, page uploads, the clay
@@ -81,7 +83,7 @@ The brushes live in a panel floating at the top left of the view (Umber's rail l
 keys because Barro has no brush icons yet), grouped **Build**, **Shape**, **Carve** and **Move and
 mask**; the brush in hand is lit, and a click on the header folds the panel to just that brush. The top
 bar is only menus (**File**, **Masking**, **Auto-mask**, **Levels**, **View**) and what you reach for
-mid-stroke (**Size**, **Strength**, **Mirror X**, **Undo**, **Redo**), so a new brush goes in the
+mid-stroke (**Size**, **Strength**, **Symmetry**, **Undo**, **Redo**), so a new brush goes in the
 panel (give it a group in `Tool::group` and a key) and a new menu entry in the menu it belongs to,
 and neither widens the bar. **New sphere** is under **File**; **Shift smooths**, the strength Shift
 uses with every brush, is the slider at the foot of the panel. At 1280 px the bar uses about three
@@ -90,7 +92,7 @@ quarters of its width. The pills sit to the right of the panel.
 **Keys for brushes.** The number row, **1** to **9** then **0**, is for the ten brushes you reach for
 most, in the panel's order: Draw 1, Clay 2, Clay buildup 3, Inflate 4, Smooth 5, Flatten 6, Pinch 7,
 Grab 8, Dam standard 9, Mask 0. Every other brush takes a letter that says its name (Crease is **C**).
-A new brush takes the nearest free letter; the letters already spoken for are **X** (mirror), **M**,
+A new brush takes the nearest free letter; the letters already spoken for are **X** (the X mirror plane), **M**,
 **S**, **W** (look, silhouette, wireframe), **F** (frame), **D** (levels), **I** (invert, with Ctrl),
 **N**, **O**, **Z** and **Y**. A test in `toolpanel.rs` fails when two brushes share a key or one takes a
 reserved letter. The key editor (task 48) is where people change them.
@@ -130,8 +132,21 @@ Masking menu's by-cavity and by-peaks do, averaged over two rings of neighbours 
 vertex per stroke, so a stroke that builds a ridge doesn't find more ridge to build on.
 
 A pill sits along the top left of the view for everything that's on and changes how a stroke lands
-(**Mirror X**, **Backface**, **Cavity**, **Peaks**); click one to turn it off. The settings are saved with
+(**Mirror X**, or whichever symmetry is on, **Backface**, **Cavity**, **Peaks**); click one to turn it off. The settings are saved with
 the project. `BARRO_AUTO=backface+peaks` opens with them on (for benches and captures).
+
+## Symmetry
+
+The **Symmetry** menu mirrors across X, Y and Z (any mix) and copies round an axis (**Radial**, 2 to 16
+copies, about X, Y or Z); they stack, so X with radial 6 is twelve copies. **World** works about the scene's
+axes, **Local** about the model's own (a transform on the app that is an identity until the model can be
+moved; task 29's gizmo will set it). Every brush lands each copy the same way: Grab drags each copy its own
+way, Clay's height cap and Clay buildup's square tip turn with the copy, and Mask paints in every copy. Copies
+that reach one another (a dab near a plane) are worked out from the same mesh and merged per vertex, averaged
+by brush weight at the strongest's strength, so the seam is done once and not twice. A faint sheet marks each
+plane with a line where it cuts the model, a line marks the radial axis, and a ghost ring shows where each
+copy lands. The pill names what's on (**Mirror XZ**, **Radial 8 on Y (local)**). Saved with the project (a
+file from before has only Mirror X). `BARRO_SYM=off|x|xyz|radial8|x+radial6z|...+local` opens with it set.
 
 ## How sculpting works now
 
@@ -252,7 +267,7 @@ Start a ball, sculpt it with a pen, add detail, save, open again, export to Blen
   topology (local subdivide and collapse under the brush, Nomad and Sculptris style).
 - Voxel remesh, for an even mesh after heavy pulling.
 - Masking and hiding: paint a mask, invert, hide parts.
-- Symmetry on any axis, radial symmetry.
+- Symmetry on any axis, radial symmetry (done: see below).
 - Matcaps and a studio light, cavity, a wireframe view.
 - Open and save: own project format (versioned from the first save, atomic writes, recovery),
   glTF and OBJ in and out.

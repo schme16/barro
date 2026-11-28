@@ -21,6 +21,8 @@ mod multires;
 mod pen;
 mod pills;
 mod strokepath;
+mod sym_ui;
+mod symmetry;
 mod renderer;
 #[allow(dead_code)]
 mod theme;

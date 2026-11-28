@@ -5,7 +5,7 @@
 //! the first position of every vertex it moved, which is all undo needs. What a frame changed is
 //! gathered in `Dirty`, so normals, bounds and the GPU upload cover only that.
 
-use glam::Vec3;
+use glam::{Affine3A, Mat3A, Vec3};
 
 use crate::automask::{Auto, Curve};
 use crate::mesh::{DAB_PAR, SculptMesh, par_collect};
@@ -243,7 +243,7 @@ impl Before {
 pub struct Stroke {
     pub tool: Tool,
     pub before: Before,
-    /// Grab: the vertices it holds, how strongly, and where they started.
+    /// Grab: the vertices it holds, how a drag turns into each one's own movement, and where they started.
     grabbed: Vec<Held>,
     pub grab_origin: Vec3,
     /// Clay buildup: which way the stroke is heading (smoothed) and where its last dab was, so the
@@ -253,15 +253,105 @@ pub struct Stroke {
     /// What this stroke protects for itself, and the model's size the curvature is measured against.
     auto: Auto,
     size: f32,
+    /// Where each dab lands: the dab itself (the identity) and then its symmetry copies.
+    copies: Vec<Affine3A>,
 }
 
-/// A vertex Grab holds: its hold from the dab itself and from the dab's mirror (0 where that one
-/// doesn't reach it), and where it stood when the stroke began.
+/// One vertex a dab asks to change, kept as a change (not a place) so the copies of a dab that
+/// overlap can be merged into one. A mask stroke keeps its change to the mask in `d.x`.
+#[derive(Clone, Copy)]
+struct Move {
+    v: u32,
+    d: Vec3,
+    /// The brush weight(s) behind `d`: summed over the copies that reached the vertex, and the
+    /// largest of them.
+    w_sum: f32,
+    w_max: f32,
+    /// The vertex's curvature, when this dab is the first of the stroke to reach it.
+    fresh: f32,
+}
+
+impl Move {
+    /// What the vertex does: the copies' changes averaged by weight, at the strength of the
+    /// strongest, so a vertex two copies both reach is moved once and not twice.
+    fn delta(&self) -> Vec3 {
+        if self.w_sum > 0.0 { self.d * (self.w_max / self.w_sum) } else { Vec3::ZERO }
+    }
+}
+
+/// The pages' moves one after another, in one list (sized first, so it isn't grown as it fills).
+fn joined(parts: Vec<Vec<Move>>) -> Vec<Move> {
+    let mut out = Vec::with_capacity(parts.iter().map(Vec::len).sum());
+    for p in parts {
+        out.extend_from_slice(&p);
+    }
+    out
+}
+
+/// Two lists of moves, each in vertex order, as one in vertex order with the repeats combined.
+fn merge_moves(a: Vec<Move>, b: Vec<Move>) -> Vec<Move> {
+    let mut out = Vec::with_capacity(a.len() + b.len());
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        match a[i].v.cmp(&b[j].v) {
+            std::cmp::Ordering::Less => {
+                out.push(a[i]);
+                i += 1;
+            }
+            std::cmp::Ordering::Greater => {
+                out.push(b[j]);
+                j += 1;
+            }
+            std::cmp::Ordering::Equal => {
+                let (x, y) = (a[i], b[j]);
+                out.push(Move { v: x.v, d: x.d + y.d, w_sum: x.w_sum + y.w_sum, w_max: x.w_max.max(y.w_max), fresh: if x.fresh.is_nan() { y.fresh } else { x.fresh } });
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    out.extend_from_slice(&a[i..]);
+    out.extend_from_slice(&b[j..]);
+    out
+}
+
+/// A vertex Grab holds: how a drag turns into its own movement (the copies' linear parts, averaged
+/// by their holds), the strongest hold on it, and where it stood when the stroke began.
 struct Held {
     v: u32,
-    direct: f32,
-    across: f32,
+    w_max: f32,
+    turn: Mat3A,
     start: Vec3,
+}
+
+/// A hold while the copies' finds are merged: vertex, holds summed, strongest hold, where it started, and each copy's linear part times its hold, summed.
+type Hold = (u32, f32, f32, Vec3, Mat3A);
+
+/// Two lists of holds, each in vertex order, as one in vertex order with the repeats combined.
+fn merge_holds(a: Vec<Hold>, b: Vec<Hold>) -> Vec<Hold> {
+    let mut out = Vec::with_capacity(a.len() + b.len());
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        match a[i].0.cmp(&b[j].0) {
+            std::cmp::Ordering::Less => {
+                out.push(a[i]);
+                i += 1;
+            }
+            std::cmp::Ordering::Greater => {
+                out.push(b[j]);
+                j += 1;
+            }
+            std::cmp::Ordering::Equal => {
+                let (x, y) = (a[i], b[j]);
+                out.push((x.0, x.1 + y.1, x.2.max(y.2), x.3, x.4 + y.4));
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    out.extend_from_slice(&a[i..]);
+    out.extend_from_slice(&b[j..]);
+    out
 }
 
 /// How far past its radius the square tip's corners reach, so the search takes them in.
@@ -328,7 +418,25 @@ impl Stroke {
     pub fn begin(tool: Tool, mesh: &SculptMesh, before: Before) -> Stroke {
         let mut before = before;
         before.begin(mesh.pos.len(), matches!(tool, Tool::Clay | Tool::ClayBuildup));
-        Stroke { tool, before, grabbed: Vec::new(), grab_origin: Vec3::ZERO, heading: Vec3::ZERO, last_centre: None, auto: Auto::default(), size: 1.0 }
+        Stroke { tool, before, grabbed: Vec::new(), grab_origin: Vec3::ZERO, heading: Vec3::ZERO, last_centre: None, auto: Auto::default(), size: 1.0, copies: vec![Affine3A::IDENTITY] }
+    }
+
+    /// Sets where each dab of the stroke lands (see `Symmetry::copies`). Set once, as the stroke begins.
+    pub fn symmetry(&mut self, copies: Vec<Affine3A>) {
+        self.copies = if copies.is_empty() { vec![Affine3A::IDENTITY] } else { copies };
+    }
+
+    /// Where a dab at `c` lands in each copy, the dab itself first. A copy that lands on the dab
+    /// (it's on the plane, or on the axis) is the same dab and is left out.
+    fn landings(&self, c: Vec3, radius: f32) -> Vec<(usize, Vec3)> {
+        let mut out: Vec<(usize, Vec3)> = Vec::with_capacity(self.copies.len());
+        for (k, t) in self.copies.iter().enumerate() {
+            let at = t.transform_point3(c);
+            if !out.iter().any(|(_, o)| o.distance_squared(at) < (radius * 0.02).powi(2)) {
+                out.push((k, at));
+            }
+        }
+        out
     }
 
     /// Holds the stroke to what `auto` lets through. Set once, as the stroke begins.
@@ -341,53 +449,64 @@ impl Stroke {
         }
     }
 
-    /// Grab takes hold of what's under its first dab (and under its mirror, when `mirror` is on).
-    /// Each vertex keeps how strongly each of the two holds it, so a grab near the mirror line, where
-    /// the two overlap, pulls the middle both ways at once instead of tearing along the line.
-    pub fn grab(&mut self, mesh: &SculptMesh, dab: Dab, mirror: bool) {
+    /// Grab takes hold of what's under its first dab, and under each copy of it. A vertex two
+    /// copies hold follows both drags, each by its weight, so a grab near a plane pulls the middle
+    /// both ways at once instead of tearing along the line, and goes as far as the stronger hold says.
+    pub fn grab(&mut self, mesh: &SculptMesh, dab: Dab) {
         self.grab_origin = dab.centre;
-        let far = mirrored(dab.centre, mirror).nth(1);
-        let mut pages = mesh.pages_near(dab.centre, dab.radius);
-        if let Some(c) = far {
-            pages.extend(mesh.pages_near(c, dab.radius));
-            pages.sort_unstable();
-            pages.dedup();
-        }
+        let landings = self.landings(dab.centre, dab.radius);
         let r = dab.radius;
-        let held = par_collect(&pages, DAB_PAR, |&p| {
-            let mut out = Vec::new();
-            for v in mesh.page_range(p) {
-                let free = mesh.mask.free(v);
-                if free <= 0.0 {
-                    continue;
-                }
-                let pos = mesh.pos[v];
-                let hold = |c: Vec3| { let d = pos.distance(c); if d < r { falloff(d, r) * free } else { 0.0 } };
-                let (direct, across) = (hold(dab.centre), far.map_or(0.0, hold));
-                if direct > 0.0 || across > 0.0 {
-                    out.push(Held { v: v as u32, direct, across, start: pos });
-                }
+        // Each copy's find, in vertex order.
+        let mut lists: Vec<Vec<Hold>> = landings
+            .iter()
+            .map(|&(k, centre)| {
+                let turn = self.copies[k].matrix3;
+                let pages = mesh.pages_near(centre, r);
+                let held = par_collect(&pages, DAB_PAR, |&p| {
+                    let mut out = Vec::new();
+                    for v in mesh.page_range(p) {
+                        let free = mesh.mask.free(v);
+                        if free <= 0.0 {
+                            continue;
+                        }
+                        let pos = mesh.pos[v];
+                        let d = pos.distance(centre);
+                        if d < r {
+                            let w = falloff(d, r) * free;
+                            out.push((v as u32, w, w, pos, turn * w));
+                        }
+                    }
+                    out
+                });
+                held.into_iter().flatten().collect()
+            })
+            .collect();
+        // Merge the copies' lists, which are each in vertex order, two at a time.
+        while lists.len() > 1 {
+            let mut next = Vec::with_capacity(lists.len().div_ceil(2));
+            let mut it = lists.into_iter();
+            while let Some(a) = it.next() {
+                next.push(match it.next() {
+                    Some(b) => merge_holds(a, b),
+                    None => a,
+                });
             }
-            out
-        });
-        self.grabbed = held.into_iter().flatten().collect();
+            lists = next;
+        }
+        self.grabbed = lists.pop().unwrap_or_default().into_iter().map(|(v, w_sum, w_max, start, sum)| Held { v, w_max, turn: sum * (1.0 / w_sum), start }).collect();
     }
 
-    /// Grab: move what it holds by `offset` from where the stroke began. What the mirror holds moves
-    /// by the offset mirrored across X; a vertex both hold goes the weighted mean of the two, as far
-    /// as the stronger hold says, so the pull is smooth and symmetric across the line.
+    /// Grab: move what it holds by `offset` from where the stroke began (each copy's own way).
     pub fn drag(&mut self, mesh: &mut SculptMesh, offset: Vec3, dirty: &mut Dirty) {
-        let mirrored_offset = Vec3::new(-offset.x, offset.y, offset.z);
         for h in &self.grabbed {
             self.before.keep(h.v, mesh.pos[h.v as usize]);
-            let total = h.direct + h.across;
-            mesh.pos[h.v as usize] = h.start + (offset * h.direct + mirrored_offset * h.across) * (h.direct.max(h.across) / total);
+            mesh.pos[h.v as usize] = h.start + h.turn.mul_vec3(offset) * h.w_max;
             dirty.note(h.v);
         }
     }
 
-    /// One dab, and its mirror across X when `mirror` is on.
-    pub fn dab(&mut self, mesh: &mut SculptMesh, dab: Dab, mirror: bool, dirty: &mut Dirty) {
+    /// One dab, and a copy of it for each symmetry the stroke has.
+    pub fn dab(&mut self, mesh: &mut SculptMesh, dab: Dab, dirty: &mut Dirty) {
         // Which way the stroke is going, a little smoothed so the square tip doesn't twitch.
         if let Some(last) = self.last_centre {
             let step = dab.centre - last;
@@ -399,29 +518,67 @@ impl Stroke {
         } else {
             self.last_centre = Some(dab.centre);
         }
-        for (i, centre) in mirrored(dab.centre, mirror).enumerate() {
-            let heading = if i == 0 { self.heading } else { Vec3::new(-self.heading.x, self.heading.y, self.heading.z) };
-            self.one(mesh, Dab { centre, ..dab }, heading, dirty);
+        if self.tool == Tool::Mask {
+            mesh.mask.ensure(mesh.pos.len());
+        }
+        let landings = self.landings(dab.centre, dab.radius);
+        // Every copy reads the mesh as the dab found it, so none of them works on another's result.
+        let mut lists: Vec<Vec<Move>> = landings.iter().map(|&(k, centre)| self.moves(mesh, Dab { centre, ..dab }, self.copies[k].transform_vector3(self.heading))).collect();
+        // Copies that reach one another (a dab near a plane) are merged, so the seam isn't done twice.
+        let search = if self.tool == Tool::ClayBuildup { dab.radius * SQUARE_REACH } else { dab.radius };
+        let reaching = landings.iter().enumerate().any(|(i, a)| landings[i + 1..].iter().any(|b| a.1.distance(b.1) < search * 2.0));
+        if reaching {
+            while lists.len() > 1 {
+                let mut next = Vec::with_capacity(lists.len().div_ceil(2));
+                let mut it = lists.into_iter();
+                while let Some(a) = it.next() {
+                    next.push(match it.next() {
+                        Some(b) => merge_moves(a, b),
+                        None => a,
+                    });
+                }
+                lists = next;
+            }
+        }
+        for &m in lists.iter().flatten() {
+            if !m.fresh.is_nan() {
+                self.before.curve[m.v as usize] = m.fresh;
+            }
+            if m.w_sum <= 0.0 {
+                continue;
+            }
+            let d = m.delta();
+            let v = m.v as usize;
+            if self.tool == Tool::Mask {
+                let old = mesh.mask.get(v);
+                self.before.keep_mask(m.v, old);
+                mesh.mask.set(v, (old + d.x).clamp(0.0, 1.0));
+                dirty.note_mask(m.v);
+            } else {
+                self.before.keep(m.v, mesh.pos[v]);
+                mesh.pos[v] += d;
+                dirty.note(m.v);
+            }
         }
     }
 
-    fn one(&mut self, mesh: &mut SculptMesh, dab: Dab, heading: Vec3, dirty: &mut Dirty) {
+    /// What one copy of a dab asks of the mesh as it stands, in vertex order.
+    fn moves(&self, mesh: &SculptMesh, dab: Dab, heading: Vec3) -> Vec<Move> {
         // The square tip and the carving lines need to know which way the stroke goes, so they wait
         // for the first bit of travel (buildup's tip reaches back past it, so nothing is left bare).
         if self.tool.follows_heading() && heading == Vec3::ZERO {
-            return;
+            return Vec::new();
         }
         // The square tip reaches past the radius at its corners.
         let search = if self.tool == Tool::ClayBuildup { dab.radius * SQUARE_REACH } else { dab.radius };
         let pages = mesh.pages_near(dab.centre, search);
         if pages.is_empty() {
-            return;
+            return Vec::new();
         }
         let r = dab.radius;
         let sign = if dab.invert { -1.0 } else { 1.0 };
         if self.tool == Tool::Mask {
-            self.paint_mask(mesh, &pages, dab, dirty);
-            return;
+            return self.mask_moves(mesh, &pages, dab);
         }
 
         // With backface masking the surface under the brush is only the clay that faces the way the
@@ -452,7 +609,7 @@ impl Stroke {
         .into_iter()
         .fold((Vec3::ZERO, Vec3::ZERO, 0.0), |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2));
         if wsum <= 1e-6 {
-            return;
+            return Vec::new();
         }
         let normal = nsum.normalize_or(Vec3::Y);
         let plane = psum / wsum;
@@ -467,9 +624,8 @@ impl Stroke {
         // buildup lays this much under the middle of its tip.
         let layer = reach * if tool == Tool::Clay { 3.0 } else { 4.0 };
         let (auto, size, cache) = (self.auto, self.size, &self.before.curve);
-        // Each is a vertex, where it goes (none when it stays), and its curvature when this is the first dab to reach it.
         let moves = par_collect(&pages, DAB_PAR, |&p| {
-            let mut out: Vec<(u32, Option<Vec3>, f32)> = Vec::new();
+            let mut out: Vec<Move> = Vec::new();
             for v in mesh.page_range(p) {
                 let pos = mesh.pos[v];
                 let d = pos.distance(dab.centre);
@@ -499,7 +655,7 @@ impl Stroke {
                 };
                 if free <= 0.0 {
                     if !fresh.is_nan() {
-                        out.push((v as u32, None, fresh));
+                        out.push(Move { v: v as u32, d: Vec3::ZERO, w_sum: 0.0, w_max: 0.0, fresh });
                     }
                     continue;
                 }
@@ -547,29 +703,19 @@ impl Stroke {
                     Tool::Smooth => smooth_target(mesh, v as u32, pos, w * dab.strength.max(0.05)),
                     Tool::Grab | Tool::Mask => continue,
                 };
-                out.push((v as u32, Some(new), fresh));
+                out.push(Move { v: v as u32, d: new - pos, w_sum: w, w_max: w, fresh });
             }
             out
         });
-        for (v, to, fresh) in moves.into_iter().flatten() {
-            if !fresh.is_nan() {
-                self.before.curve[v as usize] = fresh;
-            }
-            if let Some(p) = to {
-                self.before.keep(v, mesh.pos[v as usize]);
-                mesh.pos[v as usize] = p;
-                dirty.note(v);
-            }
-        }
+        joined(moves)
     }
 
     /// Adds to the mask under the brush, or (inverted) rubs it out. Like the other brushes it
-    /// works out the new values first, a page per core, then writes them.
-    fn paint_mask(&mut self, mesh: &mut SculptMesh, pages: &[usize], dab: Dab, dirty: &mut Dirty) {
-        mesh.mask.ensure(mesh.pos.len());
+    /// works out the changes first, a page per core; each is the mask's change in `d.x`.
+    fn mask_moves(&self, mesh: &SculptMesh, pages: &[usize], dab: Dab) -> Vec<Move> {
         let sign = if dab.invert { -1.0 } else { 1.0 };
         let amount = dab.strength * crate::mask::RATE * sign;
-        let changes = par_collect(pages, DAB_PAR, |&p| {
+        joined(par_collect(pages, DAB_PAR, |&p| {
             let mut out = Vec::new();
             for v in mesh.page_range(p) {
                 let d = mesh.pos[v].distance(dab.centre);
@@ -577,18 +723,14 @@ impl Stroke {
                     continue;
                 }
                 let old = mesh.mask.get(v);
-                let new = (old + amount * falloff(d, dab.radius)).clamp(0.0, 1.0);
+                let w = falloff(d, dab.radius);
+                let new = (old + amount * w).clamp(0.0, 1.0);
                 if new != old {
-                    out.push((v as u32, new));
+                    out.push(Move { v: v as u32, d: Vec3::new(new - old, 0.0, 0.0), w_sum: w, w_max: w, fresh: f32::NAN });
                 }
             }
             out
-        });
-        for (v, m) in changes.into_iter().flatten() {
-            self.before.keep_mask(v, mesh.mask.get(v as usize));
-            mesh.mask.set(v as usize, m);
-            dirty.note_mask(v);
-        }
+        }))
     }
 }
 
@@ -601,11 +743,6 @@ fn smooth_target(mesh: &SculptMesh, v: u32, pos: Vec3, amount: f32) -> Vec3 {
     }
     let avg = ns.iter().map(|&n| mesh.pos[n as usize]).sum::<Vec3>() / ns.len() as f32;
     pos.lerp(avg, amount.min(1.0))
-}
-
-fn mirrored(c: Vec3, mirror: bool) -> impl Iterator<Item = Vec3> {
-    let far_enough = c.x.abs() > 1e-5;
-    std::iter::once(c).chain((mirror && far_enough).then(|| Vec3::new(-c.x, c.y, c.z)))
 }
 
 /// One undo step: positions to put back, or for a mask stroke the mask values.
@@ -651,7 +788,7 @@ mod tests {
         let mut s = Stroke::begin(tool, mesh, Before::default());
         let mut dirty = Dirty::default();
         dirty.begin(mesh.pos.len());
-        s.dab(mesh, Dab { centre: Vec3::new(0.0, 0.0, 1.0), radius: 0.3, strength: 1.0, invert }, false, &mut dirty);
+        s.dab(mesh, Dab { centre: Vec3::new(0.0, 0.0, 1.0), radius: 0.3, strength: 1.0, invert }, &mut dirty);
         dirty.finish(mesh);
         (Step { verts: s.before.verts, pos: s.before.pos, mask: s.before.mask }, dirty)
     }
@@ -775,7 +912,7 @@ mod tests {
             for i in 0..n {
                 let x = -0.3 + 0.6 * i as f32 / (n - 1) as f32;
                 let centre = Vec3::new(x, 0.0, (1.0 - x * x).sqrt());
-                s.dab(mesh, Dab { centre, radius: 0.25, strength: 1.0, invert: false }, false, &mut dirty);
+                s.dab(mesh, Dab { centre, radius: 0.25, strength: 1.0, invert: false }, &mut dirty);
                 dirty.finish(mesh);
                 dirty.begin(mesh.pos.len());
             }
@@ -845,12 +982,13 @@ mod tests {
                 let mut s = Stroke::begin(Tool::Mask, &m, Before::default());
                 let mut d = Dirty::default();
                 d.begin(m.pos.len());
-                s.dab(&mut m, Dab { centre, radius: 0.15, strength: 1.0, invert: false }, false, &mut d);
+                s.dab(&mut m, Dab { centre, radius: 0.15, strength: 1.0, invert: false }, &mut d);
             }
         }
         let start = m.pos.clone();
         let mut s = Stroke::begin(Tool::Grab, &m, Before::default());
-        s.grab(&m, Dab { centre, radius: 0.3, strength: 1.0, invert: false }, mirror);
+        s.symmetry(Symmetry { mirror: [mirror, false, false], ..Symmetry::default() }.copies(Affine3A::IDENTITY));
+        s.grab(&m, Dab { centre, radius: 0.3, strength: 1.0, invert: false });
         let mut d = Dirty::default();
         d.begin(m.pos.len());
         s.drag(&mut m, offset, &mut d);
@@ -921,7 +1059,7 @@ mod tests {
         dirty.begin(inv.pos.len());
         for i in 0..10 {
             let x = -0.3 + 0.6 * i as f32 / 9.0;
-            s.dab(&mut inv, Dab { centre: Vec3::new(x, 0.0, (1.0 - x * x).sqrt()), radius: 0.25, strength: 1.0, invert: true }, false, &mut dirty);
+            s.dab(&mut inv, Dab { centre: Vec3::new(x, 0.0, (1.0 - x * x).sqrt()), radius: 0.25, strength: 1.0, invert: true }, &mut dirty);
             dirty.finish(&mut inv);
             dirty.begin(inv.pos.len());
         }
@@ -993,7 +1131,7 @@ mod tests {
         s.auto_mask(auto, m);
         let mut dirty = Dirty::default();
         dirty.begin(m.pos.len());
-        s.dab(m, Dab { centre, radius, strength: 1.0, invert: false }, false, &mut dirty);
+        s.dab(m, Dab { centre, radius, strength: 1.0, invert: false }, &mut dirty);
         dirty.finish(m);
     }
 
@@ -1088,12 +1226,146 @@ mod tests {
                 d.begin(m.pos.len());
                 let at = Vec3::new(0.0, 0.0, 1.0);
                 let started = std::time::Instant::now();
-                s.dab(&mut m, Dab { centre: at, radius: 0.25, strength: 0.0, invert: false }, false, &mut d);
+                s.dab(&mut m, Dab { centre: at, radius: 0.25, strength: 0.0, invert: false }, &mut d);
                 times.push(started.elapsed().as_secs_f32() * 1000.0);
                 moved = d.moved.len();
             }
             times.sort_by(f32::total_cmp);
             eprintln!("{name:>16}: dab median {:.2} ms, {moved} vertices passed", times[times.len() / 2]);
         }
+    }
+
+    // Symmetry: every brush lands the same in each copy, and copies that overlap at a plane aren't done twice.
+
+    use crate::symmetry::{Axis, Symmetry};
+    use std::collections::HashMap;
+
+    fn key(p: Vec3) -> [i32; 3] {
+        [(p.x * 1000.0).round() as i32, (p.y * 1000.0).round() as i32, (p.z * 1000.0).round() as i32]
+    }
+
+    /// Checks that the mesh is carried onto itself by `t`: where a vertex began is `t` of where its partner began, and where it ended is `t` of where its partner ended.
+    fn assert_carried(start: &[Vec3], m: &SculptMesh, t: Affine3A, what: &str) {
+        let at: HashMap<[i32; 3], usize> = start.iter().enumerate().map(|(i, p)| (key(*p), i)).collect();
+        let mut worst = 0.0f32;
+        for (i, p) in start.iter().enumerate() {
+            let want = t.transform_point3(*p);
+            // A neighbouring cell counts too, for a point that sits on a rounding edge.
+            let k = key(want);
+            let j = (-1..=1).flat_map(|a| (-1..=1).flat_map(move |b| (-1..=1).map(move |c| [k[0] + a, k[1] + b, k[2] + c]))).filter_map(|c| at.get(&c).copied()).find(|&j| start[j].distance(want) < 1e-3).unwrap_or_else(|| panic!("{what}: no partner for {p}"));
+            worst = worst.max(m.pos[j].distance(t.transform_point3(m.pos[i])));
+            let (a, b) = (m.mask.get(i), m.mask.get(j));
+            worst = worst.max((a - b).abs());
+        }
+        assert!(worst < 2e-4, "{what}: {worst} out of step");
+    }
+
+    /// A stroke of dabs along a line across the sphere, from `from` to `to` on its surface, with the copies `sym` gives.
+    fn sym_stroke(tool: Tool, m: &mut SculptMesh, sym: &Symmetry, from: Vec3, to: Vec3, n: usize) -> Step {
+        let mut s = Stroke::begin(tool, m, Before::default());
+        s.symmetry(sym.copies(Affine3A::IDENTITY));
+        let mut dirty = Dirty::default();
+        dirty.begin(m.pos.len());
+        for i in 0..n {
+            let centre = from.lerp(to, i as f32 / (n - 1) as f32).normalize();
+            s.dab(m, Dab { centre, radius: 0.3, strength: 1.0, invert: false }, &mut dirty);
+            dirty.finish(m);
+            dirty.begin(m.pos.len());
+        }
+        Step { verts: s.before.verts, pos: s.before.pos, mask: s.before.mask }
+    }
+
+    fn mirror_x() -> Affine3A {
+        Affine3A::from_scale(Vec3::new(-1.0, 1.0, 1.0))
+    }
+
+    #[test]
+    fn every_brush_comes_out_the_same_on_both_sides_of_a_plane() {
+        let sym = Symmetry { mirror: [true, false, false], ..Symmetry::default() };
+        // Down the right side and across the plane's edge, so dabs near it overlap their mirrors.
+        let (from, to) = (Vec3::new(0.08, 0.5, 1.0), Vec3::new(0.4, -0.5, 1.0));
+        for tool in [Tool::Draw, Tool::Inflate, Tool::Clay, Tool::ClayBuildup, Tool::Flatten, Tool::Pinch, Tool::Smooth, Tool::Mask] {
+            let mut m = SculptMesh::icosphere(6, 1.0);
+            let start = m.pos.clone();
+            let step = sym_stroke(tool, &mut m, &sym, from, to, 9);
+            assert!(!step.verts.is_empty(), "{tool:?} did nothing");
+            assert_carried(&start, &m, mirror_x(), tool.name());
+            // Both sides were worked, not just the one the stroke is on.
+            let left = if tool == Tool::Mask { step.verts.iter().filter(|&&v| start[v as usize].x < -0.01).count() } else { step.verts.iter().filter(|&&v| start[v as usize].x < -0.01 && m.pos[v as usize] != start[v as usize]).count() };
+            assert!(left > 0 || tool == Tool::Smooth, "{tool:?} left the far side alone");
+        }
+    }
+
+    #[test]
+    fn a_dab_at_the_plane_is_not_done_twice() {
+        let at = Vec3::new(0.06, 0.0, 1.0).normalize();
+        let run = |sym: Symmetry| {
+            let mut m = SculptMesh::icosphere(6, 1.0);
+            let start = m.pos.clone();
+            let mut s = Stroke::begin(Tool::Draw, &m, Before::default());
+            s.symmetry(sym.copies(Affine3A::IDENTITY));
+            let mut d = Dirty::default();
+            d.begin(m.pos.len());
+            s.dab(&mut m, Dab { centre: at, radius: 0.3, strength: 1.0, invert: false }, &mut d);
+            m.pos.iter().zip(&start).map(|(a, b)| a.distance(*b)).fold(0.0, f32::max)
+        };
+        let (plain, mirrored) = (run(Symmetry::default()), run(Symmetry { mirror: [true, false, false], ..Symmetry::default() }));
+        assert!(plain > 0.01);
+        // Two stamps added would be twice the height; merged, the seam is as high as one.
+        assert!(mirrored < plain * 1.15, "{mirrored} against {plain}");
+        assert!(mirrored > plain * 0.9, "{mirrored} against {plain}");
+    }
+
+    #[test]
+    fn three_planes_and_radial_carry_the_model_onto_itself() {
+        let from = Vec3::new(0.2, 0.3, 1.0);
+        let to = Vec3::new(0.6, 0.5, 0.8);
+        let all = Symmetry { mirror: [true, true, true], ..Symmetry::default() };
+        let mut m = SculptMesh::icosphere(6, 1.0);
+        let start = m.pos.clone();
+        sym_stroke(Tool::Clay, &mut m, &all, from, to, 7);
+        for (name, t) in [("x", Vec3::new(-1.0, 1.0, 1.0)), ("y", Vec3::new(1.0, -1.0, 1.0)), ("z", Vec3::new(1.0, 1.0, -1.0))] {
+            assert_carried(&start, &m, Affine3A::from_scale(t), name);
+        }
+        let half = Symmetry { radial: true, count: 2, axis: Axis::Y, ..Symmetry::default() };
+        let mut m = SculptMesh::icosphere(6, 1.0);
+        sym_stroke(Tool::ClayBuildup, &mut m, &half, from, to, 7);
+        assert_carried(&start, &m, Affine3A::from_rotation_y(std::f32::consts::PI), "a half turn");
+    }
+
+    #[test]
+    fn radial_lands_a_dab_at_each_turn() {
+        // A sphere of this make isn't the same after a quarter turn, so look at the bumps instead: one Draw dab, four copies.
+        let radial = Symmetry { radial: true, count: 4, axis: Axis::Y, ..Symmetry::default() };
+        let mut m = SculptMesh::icosphere(7, 1.0);
+        let start = m.pos.clone();
+        sym_stroke(Tool::Draw, &mut m, &radial, Vec3::new(0.0, 0.3, 1.0), Vec3::new(0.0, 0.3, 1.0), 2);
+        let bump = |centre: Vec3| m.pos.iter().zip(&start).filter(|(_, s)| s.distance(centre) < 0.04).map(|(p, s)| p.distance(*s)).fold(0.0, f32::max);
+        let first = bump(Vec3::new(0.0, 0.3, 1.0).normalize());
+        assert!(first > 0.01);
+        for k in 1..4 {
+            let turned = Affine3A::from_rotation_y(std::f32::consts::FRAC_PI_2 * k as f32).transform_point3(Vec3::new(0.0, 0.3, 1.0).normalize());
+            let b = bump(turned);
+            assert!((b - first).abs() < first * 0.1, "copy {k}: {b} against {first}");
+        }
+        // Nowhere else: the opposite pole is untouched.
+        assert!(bump(Vec3::new(0.0, -1.0, 0.0)) < 1e-6);
+    }
+
+    #[test]
+    fn grab_drags_each_copy_its_own_way() {
+        let mut m = SculptMesh::icosphere(6, 1.0);
+        let start = m.pos.clone();
+        let sym = Symmetry { mirror: [true, false, false], ..Symmetry::default() };
+        let mut s = Stroke::begin(Tool::Grab, &m, Before::default());
+        s.symmetry(sym.copies(Affine3A::IDENTITY));
+        s.grab(&m, Dab { centre: Vec3::new(0.5, 0.2, 0.8).normalize(), radius: 0.4, strength: 1.0, invert: false });
+        let mut d = Dirty::default();
+        d.begin(m.pos.len());
+        s.drag(&mut m, Vec3::new(0.12, 0.05, -0.03), &mut d);
+        assert_carried(&start, &m, mirror_x(), "grab");
+        // The right side moved right and the left moved left.
+        let (right, left) = (start.iter().zip(&m.pos).filter(|(a, b)| a.x > 0.3 && b.x - a.x > 0.01).count(), start.iter().zip(&m.pos).filter(|(a, b)| a.x < -0.3 && b.x - a.x < -0.01).count());
+        assert!(right > 0 && left == right, "{right} and {left}");
     }
 }

@@ -1,7 +1,7 @@
 //! The brush panel: every brush in a rounded panel floating at the top left of the view, in Umber's
 //! rail style, grouped by what it does to the clay. The brush in hand is always lit, and the panel
 //! folds down to just its name when you want the room. The top bar keeps only what you reach for
-//! mid-stroke (size, strength, mirror), so adding a brush never widens it.
+//! mid-stroke (size, strength, symmetry), so adding a brush never widens it.
 
 use egui::{Align2, Area, Id, Order, Rect, Sense, Slider, Stroke, Vec2};
 
