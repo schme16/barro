@@ -27,6 +27,13 @@ rayon = "1"
 resvg = { version = "0.48", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# The updater: asks GitHub for a newer release over TLS on a worker thread, checks the download's
+# sha256, and unpacks the build for this platform (a zip on Windows and macOS, a tarball on Linux).
+ureq = { version = "3", default-features = false, features = ["rustls", "json"] }
+sha2 = "0.10"
+flate2 = "1"
+tar = { version = "0.4", default-features = false }
+zip = { version = "9.9", default-features = false, features = ["deflate-flate2"] }
 
 # Pen pressure and tilt: X11's input extension, and on Wayland, where that isn't there to listen to, the tablet protocol.
 # Windows and macOS send a pen as touches with a force, so neither is built there.

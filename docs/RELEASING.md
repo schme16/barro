@@ -26,7 +26,7 @@ reading a changelog.
 
 ## File names
 
-The updater (task 55) looks for exactly these names, so don't rename them without changing it too.
+The updater (`src/update.rs`) looks for exactly these names, so don't rename them without changing it too.
 `<version>` is the number from `Cargo.toml`, without the `v`.
 
 | File | What it is |
@@ -55,3 +55,32 @@ The updater (task 55) looks for exactly these names, so don't rename them withou
 - The workflows use only the built-in `GITHUB_TOKEN`, and only the last job (**Draft release**) may
   write. Actions are pinned to a full commit, with the version beside it; move them on purpose.
 - A pull request from a fork builds but makes no draft, since its token can't write.
+
+## How Barro updates itself
+
+Barro asks GitHub for the newest **published** release (`releases/latest`, so a draft never shows
+and nobody is offered a build you're still trying) a few seconds after it starts, on a worker
+thread, at most once a day. Offline, rate limited or nothing newer, it says nothing. If the release
+is newer than `Cargo.toml`'s version it asks **Update now**, **Not now** or **Skip this version**,
+and remembers the answer, so each version is asked about once. **File > Check for updates now**
+asks again by hand, and **File > Check for updates by itself** turns the daily check off. The
+settings live in `update.json` in Barro's config folder (`~/.config/barro`, `%APPDATA%\Barro`,
+`~/Library/Application Support/Barro`).
+
+On yes it downloads the file for this system, checks its size against GitHub's and its sha256
+against `barro-<version>-SHA256SUMS.txt`, and only then swaps it in:
+
+- **AppImage** (the file named by `$APPIMAGE`) and **tarball** (the `barro` binary): renamed over the
+  old one, which the running Barro keeps using until it closes.
+- **Windows**: the running `barro.exe` is renamed to `barro.exe.old`, the new one takes its name, and
+  the next start deletes the `.old`.
+- **macOS**: the new `Barro.app` is unpacked beside the old one, the old one renamed away and
+  deleted.
+
+It then offers **Restart now**. That goes through the same unsaved-changes question as closing, so
+work is saved first or kept in the recovery folder, never lost. If Barro isn't somewhere it can
+write beside itself (an install owned by someone else), there's no checksums file, or no build for
+this system, it only offers the release page.
+
+The checksum catches a damaged or cut-short download, not a release tampered with by someone who can
+write to the repository (the checksums sit beside the files). Builds aren't signed yet.

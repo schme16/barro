@@ -54,6 +54,11 @@ stack, its look and its lessons (`docs/LESSONS.md`).
   triangles, not 45)
 - `src/app/files.rs`: the window's side of it: the **File** menu, Ctrl+O, Ctrl+S and
   Ctrl+Shift+S, the worker jobs, autosave, the unsaved-changes and recovery windows
+- `src/update.rs` and `src/app/updater.rs`: the updater. `update.rs` is the work (versions, picking the
+  build for this machine from a release's files, the sha256 check, unpacking, swapping in, the once-a-day
+  settings in `update.json` in the config folder), all of it off the window's thread; `updater.rs` is the
+  question, the progress bar and the bottom of the **File** menu. Restarting goes through `After::Restart` in
+  `files.rs`, so unsaved work is asked about first. `docs/RELEASING.md` says how it works for people
 - `src/camera.rs`, `src/pen.rs`, `src/theme.rs`: from Umber, unchanged but for names
 - `src/icon.rs`: the window icon, rendered from `assets/icon/barro.svg` (the bolder `barro-small.svg` at 32 px and under);
   `scripts/render-icons.sh <dir>` writes the .ico, .icns and PNGs for the release, `scripts/install-linux.sh <binary>`

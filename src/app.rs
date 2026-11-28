@@ -15,6 +15,7 @@ use crate::theme::{self, pal};
 use crate::view::{Look, SILHOUETTE_GROUND, View};
 
 mod files;
+mod updater;
 
 /// Undo keeps at most this much; the oldest strokes go first.
 const UNDO_BUDGET: usize = 512 << 20;
@@ -79,6 +80,7 @@ pub struct BarroApp {
     drawn: Option<([u32; 2], Vec<u8>)>,
     bench: Option<crate::bench::Bench>,
     files: files::Files,
+    updater: updater::Updater,
 }
 
 impl BarroApp {
@@ -105,7 +107,8 @@ impl BarroApp {
         }
         let mut dirty = Dirty::default();
         dirty.begin(mesh.pos.len());
-        let files = files::Files::new(bench.is_none());
+        let on = bench.is_none();
+        let files = files::Files::new(on);
         let mut app = BarroApp {
             mesh,
             level,
@@ -135,8 +138,10 @@ impl BarroApp {
             drawn: None,
             bench,
             files,
+            updater: updater::Updater::new(on),
         };
         app.files_start(&cc.egui_ctx);
+        app.update_start(&cc.egui_ctx);
         app
     }
 
@@ -629,6 +634,7 @@ impl eframe::App for BarroApp {
         self.pen.feed_touches(&ctx);
         self.shortcuts(&ctx);
         self.files_frame(&ctx);
+        self.update_frame(&ctx);
 
         egui::Panel::top("top_bar")
             .exact_size(52.0)

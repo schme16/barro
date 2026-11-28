@@ -10,7 +10,9 @@ The mesh (closed, paged, tight pages, picking, normals), the brushes (Draw build
 puts it back, inverted Draw digs, Smooth takes out a spike), the camera and the pen curve, the file formats (a `.barro` round trip, a cut-short or flipped
 file refused, a newer version named, OBJ, STL and glTF in and out, welding, atomic writes,
 the autosave timing and the recovery list). `cargo test --release timing -- --ignored
---nocapture` times saving and opening at 330 thousand, 1.3 and 5.2 million triangles. None
+--nocapture` times saving and opening at 330 thousand, 1.3 and 5.2 million triangles. the updater (versions, picking the file for each system, checksums, unpacking and swapping a
+tarball, a zip and a Mac app, and a whole check, download and install against a server on this
+machine, including a wrong checksum, a wrong size and a cancel). None
 of these need a GPU, so they run anywhere. When GPU tests arrive, run them with
 `--test-threads=1`: in parallel on a busy GPU they fail in dozens (Umber's experience).
 
@@ -57,3 +59,10 @@ pointer.
 `scripts/captures/mask.sh` shows the mask: Ctrl+drag paints it, then a Draw stroke crosses it.
 `cargo test --release timing -- --ignored --nocapture` times each mask operation on a 5.2 million
 triangle sphere (`BARRO_BENCH=8` for a smaller one).
+
+`scripts/mock-release.py` pretends to be GitHub with one release (`--rate` MB a second so the
+progress bar stays up, `--bad-sum` for a wrong checksum). `scripts/captures/update.sh` and
+`update-restart.sh` run against it; their first lines say how. `BARRO_UPDATE_URL` points the
+check at it and `BARRO_UPDATE_TARGET` names a file to replace instead of the running program,
+so a capture never swaps in the real one. `BARRO_CONFIG_DIR` (capture.sh sets it) keeps the
+once-a-day stamp and your answer away from the real settings.

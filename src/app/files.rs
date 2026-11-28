@@ -27,6 +27,8 @@ pub enum After {
     NewSphere(u32),
     Open,
     Quit,
+    /// Close, and start the new build that an update put in place.
+    Restart,
 }
 
 enum Purpose {
@@ -144,6 +146,11 @@ impl Files {
         if self.on {
             self.edits.changed(Instant::now());
         }
+    }
+
+    /// A question or a problem is on screen, so other windows wait their turn.
+    pub fn modal(&self) -> bool {
+        self.ask.is_some() || !self.offer.is_empty() || self.problem.is_some()
     }
 
     fn busy(&self) -> bool {
@@ -380,6 +387,13 @@ impl BarroApp {
                 f.edits.reset();
             }
             After::Open => self.pick(ctx, Purpose::Open),
+            After::Restart => {
+                if self.update_restart() {
+                    self.files.drop_recovery();
+                    self.files.quit = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
             After::Quit => {
                 self.files.drop_recovery();
                 self.files.quit = true;
@@ -597,6 +611,7 @@ impl BarroApp {
         if let Some(what) = self.files.ask.clone() {
             let verb = match what {
                 After::Quit => "closing",
+                After::Restart => "restarting",
                 After::NewSphere(_) => "starting a new sphere",
                 After::Open => "opening another file",
             };
@@ -703,6 +718,7 @@ impl BarroApp {
                     }
                 });
             });
+            self.update_menu(ui);
         });
     }
 }
