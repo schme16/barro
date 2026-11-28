@@ -40,6 +40,13 @@ stack, its look and its lessons (`docs/LESSONS.md`).
   silhouette and the wireframe; M, S and W, and the top bar's look picker
 - `src/app.rs`: the window, input, top bar, the cost overlay
 - `src/bench.rs`: `BARRO_BENCH=<level>`, scripted strokes through the real input path
+- `src/io/`: opening and saving, none of it on the UI thread. `barro.rs` is the project file
+  (format written out at the top of it), `atomic.rs` writes through a temporary file and a
+  rename, `obj.rs`, `stl.rs` and `glb.rs` are the exchange formats, `weld.rs` joins the
+  repeated points an STL or glTF brings, `session.rs` knows where recovery copies live and
+  when the next is due
+- `src/app/files.rs`: the window's side of it: the **File** menu, Ctrl+O, Ctrl+S and
+  Ctrl+Shift+S, the worker jobs, autosave, the unsaved-changes and recovery windows
 - `src/camera.rs`, `src/pen.rs`, `src/theme.rs`: from Umber, unchanged but for names
 - `scripts/capture.sh`: screenshots and video on a hidden display (see `docs/TESTING.md`)
 
@@ -65,6 +72,31 @@ window, so turn that off there.
 First numbers (RTX 4080 SUPER, hidden display, median per frame while sculpting): 1.3 million
 triangles, 0.6 ms brush and 1 ms normals; 5.2 million, 1.1 ms brush and 2.9 ms normals. Spikes
 to 40 to 50 ms at the start of some strokes are the first thing to chase.
+
+## Files
+
+A `.barro` is a list of checksummed chunks (header with the camera and brush settings, points,
+triangles, one chunk per per-vertex layer such as the mask), each packed with lz4 after its
+bytes are split by position in the value, which takes floats and indices to a third or a
+quarter of their size. It carries a version from the first save: an older file always opens, a
+newer one is refused by name. A chunk tag starting with a capital is one the work depends on (an
+older Barro refuses the file rather than lose it); a small letter is skippable.
+
+- **Saving:** the window copies the mesh (7 ms at 1.3 million triangles, 37 ms at 5.2 million),
+  a worker packs and writes a temporary file beside the target, flushes it and renames it into
+  place. The file it replaces stays as `name.barro~`.
+- **Autosave:** 30 seconds after a change, once the pen is resting (four times that at the
+  latest), the same writer keeps a copy in `$XDG_STATE_HOME/barro/recovery`. A clean save or a
+  close you chose removes it; after a crash the next start offers it back.
+- **Open and import:** `.barro`, OBJ, STL (binary and text) and glTF/GLB. Imports weld points at
+  the same place, drop broken triangles and say so. Everything goes through the same paging as
+  the sphere (`SculptMesh::new`; a `.barro` is already in page order, so it skips the sort).
+- **Export:** OBJ (with normals), binary STL and GLB.
+- **For other tasks:** call `self.files.changed()` wherever the work changes outside a stroke,
+  undo or redo (a remesh, a mask fill), and add per-vertex layers in `BarroApp::snapshot` and
+  `apply_loaded` (`src/app/files.rs`).
+- **Scripts:** `barro <file>` opens a file on start; `BARRO_AUTOSAVE_SECS` shortens the wait for
+  captures; `BARRO_RECOVERY_DIR` moves the recovery folder.
 
 ## Research
 

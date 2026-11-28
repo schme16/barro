@@ -13,6 +13,8 @@ use crate::renderer::{Globals, Renderer};
 use crate::theme::{self, pal};
 use crate::view::{Look, SILHOUETTE_GROUND, View};
 
+mod files;
+
 /// Undo keeps at most this much; the oldest strokes go first.
 const UNDO_BUDGET: usize = 512 << 20;
 
@@ -76,6 +78,7 @@ pub struct BarroApp {
     /// The last view drawn, so a frame where nothing moved doesn't draw it again.
     drawn: Option<([u32; 2], Vec<u8>)>,
     bench: Option<crate::bench::Bench>,
+    files: files::Files,
 }
 
 impl BarroApp {
@@ -102,7 +105,8 @@ impl BarroApp {
         }
         let mut dirty = Dirty::default();
         dirty.begin(mesh.pos.len());
-        BarroApp {
+        let files = files::Files::new(bench.is_none());
+        let mut app = BarroApp {
             mesh,
             level,
             renderer,
@@ -130,7 +134,10 @@ impl BarroApp {
             show_stats: true,
             drawn: None,
             bench,
-        }
+            files,
+        };
+        app.files_start(&cc.egui_ctx);
+        app
     }
 
     fn new_sphere(&mut self, level: u32) {
@@ -252,6 +259,7 @@ impl BarroApp {
         if !before.verts.is_empty() {
             self.undo.push(Step { verts: std::mem::take(&mut before.verts), pos: std::mem::take(&mut before.pos), mask: std::mem::take(&mut before.mask) });
             self.redo.clear();
+            self.files.changed();
             let mut total: usize = self.undo.iter().map(Step::bytes).sum();
             while total > UNDO_BUDGET && self.undo.len() > 1 {
                 total -= self.undo.remove(0).bytes();
@@ -265,6 +273,7 @@ impl BarroApp {
         if let Some(mut step) = from.pop() {
             step.swap(&mut self.mesh, &mut self.dirty);
             to.push(step);
+            self.files.changed();
         }
     }
 
@@ -319,6 +328,7 @@ impl BarroApp {
     fn top_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_centered(|ui| {
             ui.label(egui::RichText::new("Barro").font(theme::semibold(16.0)).color(pal().text));
+            self.file_menu(ui);
             ui.add_space(16.0);
             for t in Tool::ALL {
                 let on = self.tool == t;
@@ -358,7 +368,7 @@ impl BarroApp {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let label = LEVELS.iter().find(|l| l.0 == self.level).map_or("?", |l| l.1);
                 let mut pick = None;
-                egui::ComboBox::from_id_salt("new sphere").selected_text(format!("New sphere: {label}")).show_ui(ui, |ui| {
+                egui::ComboBox::from_id_salt("new sphere").selected_text(if self.level == 0 { "New sphere".to_string() } else { format!("New sphere: {label}") }).show_ui(ui, |ui| {
                     for (level, name) in LEVELS {
                         if ui.selectable_label(level == self.level, format!("{name} triangles")).clicked() {
                             pick = Some(level);
@@ -366,7 +376,7 @@ impl BarroApp {
                     }
                 });
                 if let Some(level) = pick {
-                    self.new_sphere(level);
+                    self.replace_with(ui.ctx(), files::After::NewSphere(level));
                 }
             });
         });
@@ -555,6 +565,7 @@ impl eframe::App for BarroApp {
         let ctx = ui.ctx().clone();
         self.pen.feed_touches(&ctx);
         self.shortcuts(&ctx);
+        self.files_frame(&ctx);
 
         egui::Panel::top("top_bar")
             .exact_size(52.0)

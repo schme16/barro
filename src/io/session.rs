@@ -10,10 +10,17 @@ use std::time::{Duration, Instant};
 
 use super::barro;
 
-/// How long after a change before the work is copied to the recovery folder (if the hand is idle).
-pub const AUTOSAVE_AFTER: Duration = Duration::from_secs(30);
-/// If you never stop long enough, it saves anyway after this.
-pub const AUTOSAVE_NO_LATER_THAN: Duration = Duration::from_secs(120);
+/// How long after a change before the work is copied to the recovery folder (if the hand is
+/// idle): 30 seconds, or `$BARRO_AUTOSAVE_SECS` for a scripted capture that can't wait.
+pub fn autosave_after() -> Duration {
+    static AFTER: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *AFTER.get_or_init(|| Duration::from_secs_f32(std::env::var("BARRO_AUTOSAVE_SECS").ok().and_then(|s| s.parse().ok()).filter(|s: &f32| *s > 0.0).unwrap_or(30.0)))
+}
+
+/// If you never stop long enough, it saves anyway after four times that.
+pub fn autosave_no_later_than() -> Duration {
+    autosave_after() * 4
+}
 
 /// Where unsaved work is kept: `$XDG_STATE_HOME/barro/recovery`, or `$BARRO_RECOVERY_DIR`.
 pub fn recovery_dir() -> Option<PathBuf> {
@@ -150,6 +157,11 @@ impl Edits {
         self.since = (self.edits != self.recovered).then_some(now);
     }
 
+    /// A recovery copy failed to write: try again after the usual wait, not in a tight loop.
+    pub fn postpone(&mut self, now: Instant) {
+        self.since = Some(now);
+    }
+
     /// How long until the recovery copy is due, if it needs one: zero or nothing to wait for when
     /// due now. `idle` is whether the pen is off the surface.
     pub fn next_autosave(&self, now: Instant, idle: bool) -> Option<Duration> {
@@ -158,10 +170,10 @@ impl Edits {
         }
         let since = self.since?;
         let age = now.saturating_duration_since(since);
-        Some(if age >= AUTOSAVE_NO_LATER_THAN || idle && age >= AUTOSAVE_AFTER {
+        Some(if age >= autosave_no_later_than() || idle && age >= autosave_after() {
             Duration::ZERO
         } else if idle {
-            AUTOSAVE_AFTER - age
+            autosave_after() - age
         } else {
             Duration::from_secs(2)
         })
@@ -180,21 +192,21 @@ mod tests {
         assert_eq!(e.next_autosave(t0, true), None, "nothing changed");
         e.changed(t0);
         assert!(e.unsaved());
-        assert_eq!(e.next_autosave(t0, true), Some(AUTOSAVE_AFTER));
-        assert_eq!(e.next_autosave(t0 + AUTOSAVE_AFTER, true), Some(Duration::ZERO));
-        assert!(e.next_autosave(t0 + AUTOSAVE_AFTER, false).unwrap() > Duration::ZERO, "mid-stroke it waits");
-        assert_eq!(e.next_autosave(t0 + AUTOSAVE_NO_LATER_THAN, false), Some(Duration::ZERO));
+        assert_eq!(e.next_autosave(t0, true), Some(autosave_after()));
+        assert_eq!(e.next_autosave(t0 + autosave_after(), true), Some(Duration::ZERO));
+        assert!(e.next_autosave(t0 + autosave_after(), false).unwrap() > Duration::ZERO, "mid-stroke it waits");
+        assert_eq!(e.next_autosave(t0 + autosave_no_later_than(), false), Some(Duration::ZERO));
         // Saved: the recovery copy isn't needed any more.
         let n = e.count();
-        e.mark_recovered(n, t0 + AUTOSAVE_AFTER);
-        assert_eq!(e.next_autosave(t0 + AUTOSAVE_AFTER * 5, true), None);
+        e.mark_recovered(n, t0 + autosave_after());
+        assert_eq!(e.next_autosave(t0 + autosave_after() * 5, true), None);
         assert!(e.unsaved(), "recovered is not saved");
-        e.changed(t0 + AUTOSAVE_AFTER * 6);
-        assert!(e.next_autosave(t0 + AUTOSAVE_AFTER * 6, true).is_some());
+        e.changed(t0 + autosave_after() * 6);
+        assert!(e.next_autosave(t0 + autosave_after() * 6, true).is_some());
         let n = e.count();
         e.mark_saved(n);
         assert!(!e.unsaved());
-        assert_eq!(e.next_autosave(t0 + AUTOSAVE_AFTER * 9, true), None);
+        assert_eq!(e.next_autosave(t0 + autosave_after() * 9, true), None);
     }
 
     #[test]

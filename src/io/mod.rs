@@ -88,15 +88,6 @@ impl Format {
             _ => None,
         }
     }
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Format::Barro => "Barro project",
-            Format::Obj => "OBJ",
-            Format::Stl => "STL",
-            Format::Gltf => "glTF",
-        }
-    }
 }
 
 /// What came in, and what was tidied on the way (so the app can say so).
@@ -198,6 +189,48 @@ pub(crate) mod tests {
             settings: serde_json::json!({ "tool": "Clay", "radius": 80.0, "mirror": false }),
             origin: None,
         }
+    }
+
+    /// An imported model gets the same paging as the sphere: tight pages, normals, picking.
+    #[test]
+    fn an_imported_obj_is_paged_like_the_sphere() {
+        let dir = temp_dir("open-obj");
+        let path = dir.join("ball.obj");
+        let m = crate::mesh::SculptMesh::icosphere(5, 1.5);
+        let ball = Scene { name: "ball".into(), pos: m.pos.clone(), tris: m.tris.clone(), ..Scene::default() };
+        let mut obj = Vec::new();
+        obj::write(&mut obj, &ball, &Progress::default()).unwrap();
+        std::fs::write(&path, obj).unwrap();
+        let opened = open(&path, &Progress::default()).unwrap();
+        assert_eq!((opened.format, opened.scene.name.as_str()), (Format::Obj, "ball"));
+        let mesh = crate::mesh::SculptMesh::new(opened.scene.pos, opened.scene.tris);
+        assert_eq!(mesh.tris.len(), ball.tris.len());
+        assert!(mesh.pages.len() > 1);
+        for p in 0..mesh.pages.len() {
+            for v in mesh.page_range(p) {
+                assert!(mesh.pages[p].touches_sphere(mesh.pos[v], 0.0));
+            }
+        }
+        let hit = mesh.raycast(Vec3::new(0.0, 0.0, 10.0), Vec3::NEG_Z).expect("a ray at the ball hits it");
+        assert!(hit.0 > 8.0 && hit.0 < 8.6, "{hit:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A saved sculpt comes back with its vertices in the same places and order, so layers still line up.
+    #[test]
+    fn a_saved_mesh_keeps_its_vertex_order() {
+        let dir = temp_dir("keep-order");
+        let path = dir.join("a.barro");
+        let scene = sample();
+        save(&path, &scene, true, &Progress::default()).unwrap();
+        save(&path, &scene, true, &Progress::default()).unwrap();
+        assert!(atomic::backup_path(&path).exists(), "the previous save is kept");
+        let opened = open(&path, &Progress::default()).unwrap();
+        assert_eq!(opened.format, Format::Barro);
+        let mesh = crate::mesh::SculptMesh::from_paged(opened.scene.pos, opened.scene.tris);
+        assert_eq!(mesh.pos, scene.pos);
+        assert_eq!(opened.scene.layers[0].values, scene.layers[0].values);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     pub fn temp_dir(name: &str) -> std::path::PathBuf {

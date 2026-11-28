@@ -7,7 +7,10 @@ cargo test --release
 ```
 
 The mesh (closed, paged, tight pages, picking, normals), the brushes (Draw builds out and undo
-puts it back, inverted Draw digs, Smooth takes out a spike), the camera and the pen curve. None
+puts it back, inverted Draw digs, Smooth takes out a spike), the camera and the pen curve, the file formats (a `.barro` round trip, a cut-short or flipped
+file refused, a newer version named, OBJ, STL and glTF in and out, welding, atomic writes,
+the autosave timing and the recovery list). `cargo test --release timing -- --ignored
+--nocapture` times saving and opening at 330 thousand, 1.3 and 5.2 million triangles. None
 of these need a GPU, so they run anywhere. When GPU tests arrive, run them with
 `--test-threads=1`: in parallel on a busy GPU they fail in dozens (Umber's experience).
 

@@ -1,0 +1,661 @@
+//! Open, save, export and recovery, on the window's side.
+//!
+//! Every job that touches the disk (reading a file, writing one, building the mesh from it) runs
+//! on a worker thread, so the view keeps turning while a big model opens or saves. The window
+//! only copies the mesh when a save starts (a few milliseconds even at five million triangles),
+//! hands the copy over, and shows how far along the worker is.
+
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, channel};
+use std::time::{Duration, Instant};
+
+use egui::{Align2, Context, RichText};
+use glam::{Quat, Vec3};
+
+use super::BarroApp;
+use crate::brush::Tool;
+use crate::io::session::{self, Edits, Recoverable};
+use crate::io::{self, Format, Layer, Progress, Scene, View};
+use crate::mesh::SculptMesh;
+use crate::theme::{self, pal};
+
+/// What to do once the unsaved work is dealt with.
+#[derive(Clone)]
+pub enum After {
+    NewSphere(u32),
+    Open,
+    Quit,
+}
+
+enum Purpose {
+    Open,
+    SaveAs(Option<After>),
+    Export(Format),
+}
+
+enum Kind {
+    Open { path: PathBuf, recovered: bool },
+    Save { path: PathBuf, after: Option<After>, count: u64 },
+    Export { path: PathBuf },
+    Autosave { count: u64 },
+}
+
+/// A mesh read from a file, built on the worker so the window only has to swap it in.
+struct Loaded {
+    mesh: SculptMesh,
+    name: String,
+    layers: Vec<Layer>,
+    view: Option<View>,
+    settings: serde_json::Value,
+    origin: Option<String>,
+    format: Format,
+    notes: Vec<String>,
+}
+
+enum Output {
+    Opened(Box<Loaded>),
+    Wrote,
+}
+
+struct Job {
+    kind: Kind,
+    progress: Progress,
+    rx: Receiver<Result<Output, String>>,
+    started: Instant,
+}
+
+pub struct Files {
+    /// The project's file, once it has one.
+    path: Option<PathBuf>,
+    name: String,
+    pub edits: Edits,
+    job: Option<Job>,
+    picking: Option<(Purpose, Receiver<Option<PathBuf>>)>,
+    /// This session's copy in the recovery folder, while there's unsaved work.
+    recovery: Option<PathBuf>,
+    /// Work a crashed Barro left behind, offered at the start.
+    offer: Vec<Recoverable>,
+    /// Unsaved work stands between you and this.
+    ask: Option<After>,
+    toast: Option<(String, Instant)>,
+    problem: Option<String>,
+    /// The folder the last file dialog was in.
+    dir: Option<PathBuf>,
+    title: String,
+    quit: bool,
+    quit_when_idle: bool,
+    /// Off for the bench, which closes itself and shouldn't write to your recovery folder.
+    on: bool,
+}
+
+impl Files {
+    pub fn new(on: bool) -> Files {
+        Files {
+            path: None,
+            name: "Untitled".into(),
+            edits: Edits::new(),
+            job: None,
+            picking: None,
+            recovery: None,
+            offer: Vec::new(),
+            ask: None,
+            toast: None,
+            problem: None,
+            dir: None,
+            title: String::new(),
+            quit: false,
+            quit_when_idle: false,
+            on,
+        }
+    }
+
+    /// The work changed (a stroke ended, an undo, a redo): a copy will be kept for recovery.
+    pub fn changed(&mut self) {
+        if self.on {
+            self.edits.changed(Instant::now());
+        }
+    }
+
+    fn busy(&self) -> bool {
+        self.job.is_some() || self.picking.is_some()
+    }
+
+    fn drop_recovery(&mut self) {
+        if let Some(p) = self.recovery.take() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    fn say(&mut self, text: impl Into<String>) {
+        self.toast = Some((text.into(), Instant::now()));
+    }
+}
+
+fn stem(path: &Path) -> String {
+    path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "Untitled".into())
+}
+
+fn with_extension(path: PathBuf, ext: &str) -> PathBuf {
+    if path.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext)) { path } else { path.with_extension(ext) }
+}
+
+fn short(path: &Path) -> String {
+    path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+impl BarroApp {
+    /// Called once the window exists: offers back crashed work, and opens a file given on the command line.
+    pub fn files_start(&mut self, ctx: &Context) {
+        if !self.files.on {
+            return;
+        }
+        session::sweep();
+        self.files.offer = session::recoverable();
+        if let Some(arg) = std::env::args_os().nth(1).map(PathBuf::from).filter(|p| p.is_file()) {
+            // Said on the command line, so it's what you want; the offer waits behind it.
+            self.start_open(ctx, arg, false);
+        }
+    }
+
+    /// The scene as it stands, copied, for a worker to write.
+    fn snapshot(&self) -> Scene {
+        let c = &self.cam;
+        Scene {
+            name: self.files.name.clone(),
+            pos: self.mesh.pos.clone(),
+            tris: self.mesh.tris.clone(),
+            // Per-vertex layers (the mask, later paint) go here, in the mesh's vertex order.
+            layers: Vec::new(),
+            view: Some(View { target: c.target.to_array(), distance: c.distance, rot: c.rot.to_array(), fov_y: c.fov_y, ortho: c.ortho }),
+            settings: serde_json::json!({
+                "tool": self.tool.name(),
+                "radius": self.radius,
+                "strength": self.strength,
+                "mirror": self.mirror,
+            }),
+            origin: self.files.path.as_ref().map(|p| p.to_string_lossy().into_owned()),
+        }
+    }
+
+    fn apply_loaded(&mut self, l: Loaded, path: Option<PathBuf>, recovered: bool) {
+        self.mesh = l.mesh;
+        self.level = 0;
+        self.mesh_new = true;
+        self.dirty.begin(self.mesh.pos.len());
+        self.undo.clear();
+        self.redo.clear();
+        self.active = None;
+        // Layers (the mask, later paint) are applied here, once something holds them.
+        let _ = &l.layers;
+        let b = self.mesh.bounds();
+        match &l.view {
+            Some(v) => {
+                self.cam.target = Vec3::from_array(v.target);
+                self.cam.distance = v.distance.max(1e-4);
+                self.cam.rot = Quat::from_array(v.rot).normalize();
+                self.cam.fov_y = v.fov_y.clamp(0.05, 2.5);
+                self.cam.ortho = v.ortho;
+            }
+            None => self.cam.frame(b.centre(), b.radius()),
+        }
+        let s = &l.settings;
+        if let Some(t) = s["tool"].as_str().and_then(|n| Tool::ALL.into_iter().find(|t| t.name() == n)) {
+            self.tool = t;
+        }
+        if let Some(r) = s["radius"].as_f64() {
+            self.radius = (r as f32).clamp(4.0, 400.0);
+        }
+        if let Some(r) = s["strength"].as_f64() {
+            self.strength = (r as f32).clamp(0.0, 1.0);
+        }
+        if let Some(m) = s["mirror"].as_bool() {
+            self.mirror = m;
+        }
+        let f = &mut self.files;
+        f.drop_recovery();
+        f.name = l.name;
+        f.path = path;
+        f.edits.reset();
+        if recovered {
+            // Work back from a crash is unsaved work until you save it.
+            f.changed();
+        }
+    }
+
+    fn start_job(&mut self, ctx: &Context, kind: Kind, work: impl FnOnce(&Progress) -> anyhow::Result<Output> + Send + 'static) {
+        let progress = Progress::default();
+        let (tx, rx) = channel();
+        let (p, ctx2) = (progress.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&p)));
+            let done = match done {
+                Ok(Ok(o)) => Ok(o),
+                Ok(Err(e)) => Err(format!("{e:#}")),
+                Err(_) => Err("something went wrong inside Barro while doing this; the work in the window is untouched".to_string()),
+            };
+            let _ = tx.send(done);
+            ctx2.request_repaint();
+        });
+        self.files.job = Some(Job { kind, progress, rx, started: Instant::now() });
+    }
+
+    fn start_open(&mut self, ctx: &Context, path: PathBuf, recovered: bool) {
+        let p = path.clone();
+        self.start_job(ctx, Kind::Open { path, recovered }, move |progress| {
+            let opened = io::open(&p, progress)?;
+            let io::Opened { scene, format, notes } = opened;
+            let Scene { name, pos, tris, layers, view, settings, origin } = scene;
+            let mesh = if format == Format::Barro { SculptMesh::from_paged(pos, tris) } else { SculptMesh::new(pos, tris) };
+            Ok(Output::Opened(Box::new(Loaded { mesh, name, layers, view, settings, origin, format, notes })))
+        });
+    }
+
+    fn start_save(&mut self, ctx: &Context, path: PathBuf, after: Option<After>) {
+        let t = Instant::now();
+        let mut scene = self.snapshot();
+        scene.name = stem(&path);
+        log::info!("copied the mesh for saving in {:.1} ms", t.elapsed().as_secs_f32() * 1000.0);
+        let count = self.files.edits.count();
+        let p = path.clone();
+        self.start_job(ctx, Kind::Save { path, after, count }, move |progress| {
+            io::save(&p, &scene, true, progress)?;
+            Ok(Output::Wrote)
+        });
+    }
+
+    fn start_export(&mut self, ctx: &Context, path: PathBuf) {
+        let scene = self.snapshot();
+        let p = path.clone();
+        self.start_job(ctx, Kind::Export { path }, move |progress| {
+            io::export(&p, &scene, progress)?;
+            Ok(Output::Wrote)
+        });
+    }
+
+    fn start_autosave(&mut self, ctx: &Context) {
+        let Some(path) = self.files.recovery.clone().or_else(|| session::new_recovery_path(&self.files.name)) else { return };
+        self.files.recovery = Some(path.clone());
+        let t = Instant::now();
+        let scene = self.snapshot();
+        log::info!("copied the mesh for the recovery file in {:.1} ms", t.elapsed().as_secs_f32() * 1000.0);
+        let count = self.files.edits.count();
+        self.start_job(ctx, Kind::Autosave { count }, move |progress| {
+            io::save(&path, &scene, false, progress)?;
+            Ok(Output::Wrote)
+        });
+    }
+
+    fn pick(&mut self, ctx: &Context, purpose: Purpose) {
+        let (tx, rx) = channel();
+        let ctx2 = ctx.clone();
+        let dir = self.files.dir.clone();
+        let name = self.files.name.clone();
+        let (open, save_as) = (matches!(purpose, Purpose::Open), matches!(purpose, Purpose::SaveAs(_)));
+        let export = if let Purpose::Export(f) = &purpose { Some(*f) } else { None };
+        std::thread::spawn(move || {
+            let mut d = rfd::FileDialog::new();
+            if let Some(dir) = dir {
+                d = d.set_directory(dir);
+            }
+            let picked = if open {
+                d.set_title("Open").add_filter("Barro projects and 3D models", &["barro", "obj", "stl", "glb", "gltf"]).add_filter("Barro project", &["barro"]).add_filter("OBJ", &["obj"]).add_filter("STL", &["stl"]).add_filter("glTF", &["glb", "gltf"]).pick_file()
+            } else if save_as {
+                d.set_title("Save as").add_filter("Barro project", &["barro"]).set_file_name(format!("{name}.barro")).save_file().map(|p| with_extension(p, "barro"))
+            } else {
+                let (title, label, ext) = match export {
+                    Some(Format::Obj) => ("Export as OBJ", "OBJ", "obj"),
+                    Some(Format::Stl) => ("Export as STL", "STL", "stl"),
+                    _ => ("Export as glTF", "glTF", "glb"),
+                };
+                d.set_title(title).add_filter(label, &[ext]).set_file_name(format!("{name}.{ext}")).save_file().map(|p| with_extension(p, ext))
+            };
+            let _ = tx.send(picked);
+            ctx2.request_repaint();
+        });
+        self.files.picking = Some((purpose, rx));
+    }
+
+    /// Does what was asked, now that nothing unsaved is in the way.
+    fn proceed(&mut self, ctx: &Context, what: After) {
+        match what {
+            After::NewSphere(level) => {
+                self.new_sphere(level);
+                let f = &mut self.files;
+                f.drop_recovery();
+                f.path = None;
+                f.name = "Untitled".into();
+                f.edits.reset();
+            }
+            After::Open => self.pick(ctx, Purpose::Open),
+            After::Quit => {
+                self.files.drop_recovery();
+                self.files.quit = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
+    }
+
+    /// Asks first if closing over this would lose work.
+    pub fn replace_with(&mut self, ctx: &Context, what: After) {
+        if !self.files.on {
+            if let After::NewSphere(level) = what {
+                self.new_sphere(level);
+            }
+            return;
+        }
+        if self.files.edits.unsaved() {
+            self.files.ask = Some(what);
+        } else {
+            self.proceed(ctx, what);
+        }
+    }
+
+    fn save(&mut self, ctx: &Context, after: Option<After>) {
+        match self.files.path.clone() {
+            Some(p) => self.start_save(ctx, p, after),
+            None => self.pick(ctx, Purpose::SaveAs(after)),
+        }
+    }
+
+    fn poll_files(&mut self, ctx: &Context) {
+        if let Some((_, rx)) = &self.files.picking {
+            if let Ok(picked) = rx.try_recv() {
+                let (purpose, _) = self.files.picking.take().unwrap();
+                // Backing out of a dialog leaves things as they were.
+                if let Some(path) = picked {
+                    self.files.dir = path.parent().map(Path::to_path_buf);
+                    match purpose {
+                        Purpose::Open => self.start_open(ctx, path, false),
+                        Purpose::SaveAs(after) => self.start_save(ctx, path, after),
+                        Purpose::Export(_) => self.start_export(ctx, path),
+                    }
+                }
+            }
+        }
+        let Some(job) = &self.files.job else { return };
+        let Ok(done) = job.rx.try_recv() else {
+            ctx.request_repaint_after(Duration::from_millis(100));
+            return;
+        };
+        let Job { kind, started, .. } = self.files.job.take().unwrap();
+        let took = started.elapsed().as_secs_f32();
+        match (kind, done) {
+            (Kind::Open { path, recovered }, Ok(Output::Opened(mut l))) => {
+                let notes = std::mem::take(&mut l.notes);
+                let tris = l.mesh.tris.len();
+                let project = if recovered {
+                    // The project it was work on, if that was ever saved and its folder is still there.
+                    l.origin.as_deref().map(PathBuf::from).filter(|p| p.parent().is_some_and(|d| d.is_dir()))
+                } else {
+                    l.name = stem(&path);
+                    (l.format == Format::Barro).then(|| path.clone())
+                };
+                self.apply_loaded(*l, project, recovered);
+                // A recovery file stays this session's copy, so the next autosave updates it.
+                self.files.recovery = recovered.then(|| path.clone());
+                let mut text = if recovered { format!("Got back {}: {} triangles", self.files.name, io::group_digits(tris)) } else { format!("Opened {}: {} triangles in {took:.1} s", short(&path), io::group_digits(tris)) };
+                if !notes.is_empty() {
+                    text.push_str(&format!(" ({})", notes.join(", ")));
+                }
+                self.files.say(text);
+            }
+            (Kind::Save { path, after, count }, Ok(_)) => {
+                self.files.edits.mark_saved(count);
+                self.files.name = stem(&path);
+                self.files.path = Some(path.clone());
+                self.files.dir = path.parent().map(Path::to_path_buf);
+                if !self.files.edits.unsaved() {
+                    self.files.drop_recovery();
+                }
+                self.files.say(format!("Saved {} in {took:.1} s", short(&path)));
+                if let Some(a) = after {
+                    self.proceed(ctx, a);
+                } else if self.files.quit_when_idle {
+                    self.files.quit_when_idle = false;
+                    self.replace_with(ctx, After::Quit);
+                }
+            }
+            (Kind::Export { path }, Ok(_)) => {
+                self.files.say(format!("Exported {} in {took:.1} s", short(&path)));
+            }
+            (Kind::Autosave { count }, Ok(_)) => {
+                self.files.edits.mark_recovered(count, Instant::now());
+                if self.files.quit_when_idle {
+                    self.files.quit_when_idle = false;
+                    self.replace_with(ctx, After::Quit);
+                }
+            }
+            (Kind::Autosave { .. }, Err(e)) => {
+                log::warn!("couldn't keep a recovery copy: {e}");
+                self.files.edits.postpone(Instant::now());
+                self.files.say(format!("Couldn't keep a recovery copy: {e}"));
+            }
+            (Kind::Open { path, .. }, Err(e)) => self.files.problem = Some(format!("Couldn't open {}: {e}", short(&path))),
+            (Kind::Save { path, .. }, Err(e)) => {
+                self.files.quit_when_idle = false;
+                self.files.problem = Some(format!("Couldn't save {}: {e}\n\nYour work is still open here and nothing was lost. Try saving somewhere else with Save as.", short(&path)));
+            }
+            (Kind::Export { path }, Err(e)) => self.files.problem = Some(format!("Couldn't export {}: {e}", short(&path))),
+            (_, Ok(_)) => {}
+        }
+        ctx.request_repaint();
+    }
+
+    /// Called every frame from `ui`: shortcuts, finished jobs, autosave, the window title, the close button and the little windows.
+    pub fn files_frame(&mut self, ctx: &Context) {
+        if !self.files.on {
+            return;
+        }
+        self.poll_files(ctx);
+
+        if !ctx.egui_wants_keyboard_input() && self.files.ask.is_none() && self.files.offer.is_empty() {
+            let (open, save, save_as) = ctx.input_mut(|i| {
+                let save_as = i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::S);
+                (i.consume_key(egui::Modifiers::COMMAND, egui::Key::O), i.consume_key(egui::Modifiers::COMMAND, egui::Key::S), save_as)
+            });
+            if !self.files.busy() {
+                if open {
+                    self.replace_with(ctx, After::Open);
+                } else if save_as {
+                    self.pick(ctx, Purpose::SaveAs(None));
+                } else if save {
+                    self.save(ctx, None);
+                }
+            }
+        }
+
+        // The close button: asks first if there's unsaved work, and waits for a save in flight.
+        if ctx.input(|i| i.viewport().close_requested()) && !self.files.quit {
+            if self.files.job.is_some() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.files.quit_when_idle = true;
+            } else if self.files.edits.unsaved() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.files.ask = Some(After::Quit);
+            } else {
+                self.files.drop_recovery();
+            }
+        }
+
+        // Keep the work safe while you sculpt: a copy in the recovery folder once the pen rests.
+        let idle = self.active.is_none() && !ctx.input(|i| i.pointer.any_down());
+        if self.files.job.is_none() && self.files.picking.is_none() {
+            match self.files.edits.next_autosave(Instant::now(), idle) {
+                Some(d) if d.is_zero() => self.start_autosave(ctx),
+                Some(d) => ctx.request_repaint_after(d),
+                None => {}
+            }
+        }
+
+        let title = format!("{}{} - Barro", self.files.name, if self.files.edits.unsaved() { " *" } else { "" });
+        if title != self.files.title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.files.title = title;
+        }
+        self.files_windows(ctx);
+    }
+
+    fn files_windows(&mut self, ctx: &Context) {
+        let p = pal();
+        // Crashed work, offered back.
+        if !self.files.offer.is_empty() && self.files.ask.is_none() {
+            let mut restore = None;
+            let mut discard = None;
+            let mut later = false;
+            egui::Window::new("Barro found work that wasn't saved").collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+                ui.label("Barro closed before this was saved. You can get it back now.");
+                ui.add_space(8.0);
+                for r in &self.files.offer {
+                    ui.horizontal(|ui| {
+                        let age = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()).saturating_sub(r.saved);
+                        ui.label(RichText::new(&r.name).color(p.text));
+                        let of = r.origin.as_deref().map(|o| format!(", work on {}", short(Path::new(o)))).unwrap_or_default();
+                        ui.label(RichText::new(format!("{} triangles, {}{of}", io::group_digits(r.tris as usize), ago(age))).color(p.text_2));
+                        if ui.button("Get it back").clicked() {
+                            restore = Some(r.path.clone());
+                        }
+                        if ui.button("Delete").clicked() {
+                            discard = Some(r.path.clone());
+                        }
+                    });
+                }
+                ui.add_space(8.0);
+                if ui.button("Not now").on_hover_text("It stays here, and Barro asks again next time").clicked() {
+                    later = true;
+                }
+            });
+            if let Some(path) = restore {
+                self.files.offer.clear();
+                self.start_open(ctx, path, true);
+            } else if let Some(path) = discard {
+                let _ = std::fs::remove_file(&path);
+                self.files.offer.retain(|r| r.path != path);
+            } else if later {
+                self.files.offer.clear();
+            }
+        }
+
+        // Unsaved work in the way of something.
+        if let Some(what) = self.files.ask.clone() {
+            let verb = match what {
+                After::Quit => "closing",
+                After::NewSphere(_) => "starting a new sphere",
+                After::Open => "opening another file",
+            };
+            let mut choice = None;
+            egui::Window::new(format!("Save {} first?", self.files.name)).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+                ui.label(format!("You have changes that aren't saved. Save them before {verb}, or they're gone."));
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(!self.files.busy(), egui::Button::new(RichText::new("Save").color(p.on_accent)).fill(p.accent)).clicked() {
+                        choice = Some(0);
+                    }
+                    if ui.button("Don't save").clicked() {
+                        choice = Some(1);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        choice = Some(2);
+                    }
+                });
+            });
+            match choice {
+                Some(0) => {
+                    self.files.ask = None;
+                    self.save(ctx, Some(what));
+                }
+                Some(1) => {
+                    self.files.ask = None;
+                    self.proceed(ctx, what);
+                }
+                Some(2) => self.files.ask = None,
+                _ => {}
+            }
+        }
+
+        // Something went wrong: said plainly, and stays until you've read it.
+        if let Some(text) = self.files.problem.clone() {
+            let mut ok = false;
+            egui::Window::new("That didn't work").collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+                ui.set_max_width(460.0);
+                ui.label(text);
+                ui.add_space(8.0);
+                ok = ui.button("OK").clicked();
+            });
+            if ok {
+                self.files.problem = None;
+            }
+        }
+
+        // The line at the bottom: a job's progress, or what just happened.
+        let line = if let Some(j) = &self.files.job {
+            let what = match &j.kind {
+                Kind::Open { path, .. } => format!("Opening {}", short(path)),
+                Kind::Save { path, .. } => format!("Saving {}", short(path)),
+                Kind::Export { path } => format!("Exporting {}", short(path)),
+                Kind::Autosave { .. } => String::new(),
+            };
+            (!what.is_empty()).then(|| format!("{what}: {:.0}%", j.progress.get() * 100.0))
+        } else {
+            match &self.files.toast {
+                Some((t, at)) if at.elapsed() < Duration::from_secs(6) => {
+                    ctx.request_repaint_after(Duration::from_secs(6).saturating_sub(at.elapsed()) + Duration::from_millis(50));
+                    Some(t.clone())
+                }
+                _ => None,
+            }
+        };
+        if let Some(text) = line {
+            egui::Area::new(egui::Id::unique("files line")).anchor(Align2::LEFT_BOTTOM, [16.0, -44.0]).interactable(false).show(ctx, |ui| {
+                egui::Frame::new().fill(p.panel).stroke(egui::Stroke::new(1.0, p.panel_line)).corner_radius(8).inner_margin(egui::Margin::symmetric(12, 8)).show(ui, |ui| {
+                    ui.add(egui::Label::new(RichText::new(text).font(theme::medium(13.0)).color(p.text)).extend());
+                });
+            });
+        }
+    }
+
+    /// The **File** menu in the top bar.
+    pub fn file_menu(&mut self, ui: &mut egui::Ui) {
+        if !self.files.on {
+            return;
+        }
+        let ctx = ui.ctx().clone();
+        let idle = !self.files.busy();
+        ui.menu_button("File", |ui| {
+            ui.set_min_width(190.0);
+            if ui.add_enabled(idle, egui::Button::new("Open...").shortcut_text("Ctrl+O")).clicked() {
+                self.replace_with(&ctx, After::Open);
+                ui.close();
+            }
+            if ui.add_enabled(idle, egui::Button::new("Save").shortcut_text("Ctrl+S")).clicked() {
+                self.save(&ctx, None);
+                ui.close();
+            }
+            if ui.add_enabled(idle, egui::Button::new("Save as...").shortcut_text("Ctrl+Shift+S")).clicked() {
+                self.pick(&ctx, Purpose::SaveAs(None));
+                ui.close();
+            }
+            ui.separator();
+            ui.add_enabled_ui(idle, |ui| {
+                ui.menu_button("Export", |ui| {
+                    for (f, label) in [(Format::Gltf, "glTF (.glb)"), (Format::Obj, "OBJ"), (Format::Stl, "STL")] {
+                        if ui.button(label).clicked() {
+                            self.pick(&ctx, Purpose::Export(f));
+                            ui.close();
+                        }
+                    }
+                });
+            });
+        });
+    }
+}
+
+/// "3 minutes ago".
+fn ago(secs: u64) -> String {
+    let (n, unit) = match secs {
+        0..=59 => return "just now".into(),
+        60..=3599 => (secs / 60, "minute"),
+        3600..=86399 => (secs / 3600, "hour"),
+        _ => (secs / 86400, "day"),
+    };
+    format!("{n} {unit}{} ago", if n == 1 { "" } else { "s" })
+}

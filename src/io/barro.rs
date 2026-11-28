@@ -63,6 +63,7 @@ struct Head {
     origin: Option<String>,
 }
 
+#[allow(dead_code)]
 /// What a project is, read without loading its mesh (for the recovery list).
 pub struct Summary {
     pub name: String,
@@ -367,5 +368,47 @@ mod tests {
         let s = summary(&path).unwrap();
         assert_eq!((s.name.as_str(), s.verts, s.origin.as_deref()), ("ball", scene.pos.len() as u64, Some("/home/x/ball.barro")));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod timing {
+    use super::*;
+
+    /// `cargo test --release timing -- --ignored --nocapture`: what saving and opening cost at the sizes the mesh goes to.
+    #[test]
+    #[ignore]
+    fn save_and_open_at_size() {
+        for level in [7u32, 8, 9] {
+            let mesh = crate::mesh::SculptMesh::icosphere(level, 1.0);
+            let clock = std::time::Instant::now();
+            let scene = Scene { name: "t".into(), pos: mesh.pos.clone(), tris: mesh.tris.clone(), layers: vec![Layer { name: "mask".into(), values: vec![0.0; mesh.pos.len()] }], ..Scene::default() };
+            let copy = clock.elapsed();
+            let path = std::env::temp_dir().join(format!("barro-timing-{level}.barro"));
+            let clock = std::time::Instant::now();
+            crate::io::save(&path, &scene, false, &Progress::default()).unwrap();
+            let save = clock.elapsed();
+            let size = std::fs::metadata(&path).unwrap().len();
+            let clock = std::time::Instant::now();
+            let back = read(&path, &Progress::default()).unwrap();
+            let read_t = clock.elapsed();
+            let clock = std::time::Instant::now();
+            let _m = crate::mesh::SculptMesh::from_paged(back.pos, back.tris);
+            let build = clock.elapsed();
+            println!("level {level}: {} tris; copy {copy:?}, save {save:?}, {} MB (raw {} MB), read {read_t:?}, build {build:?}", mesh.tris.len(), size >> 20, (mesh.pos.len() * 12 * 2 + mesh.tris.len() * 12) >> 20);
+            let _ = std::fs::remove_file(&path);
+            if level == 8 {
+                for ext in ["obj", "stl", "glb"] {
+                    let path = std::env::temp_dir().join(format!("barro-timing.{ext}"));
+                    let clock = std::time::Instant::now();
+                    crate::io::export(&path, &scene, &Progress::default()).unwrap();
+                    let out = clock.elapsed();
+                    let clock = std::time::Instant::now();
+                    let opened = crate::io::open(&path, &Progress::default()).unwrap();
+                    println!("  {ext}: export {out:?}, {} MB, open {:?}, {} points", std::fs::metadata(&path).unwrap().len() >> 20, clock.elapsed(), opened.scene.pos.len());
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+        }
     }
 }
