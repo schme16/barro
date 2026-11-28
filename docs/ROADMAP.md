@@ -26,6 +26,7 @@ stack, its look and its lessons (`docs/LESSONS.md`).
 | UI | egui 0.37 via eframe | Same as Umber, its theme and widgets come across |
 | Pen | `src/pen.rs` from Umber | XInput2 raw events on X11, octotablet on Wayland |
 | Threads | rayon | Brushes, normals and picking a page per core |
+| Icon | resvg, from `assets/icon/*.svg` | One vector source; the window icon is drawn at start, never a committed raster |
 
 ## Code map
 
@@ -51,6 +52,9 @@ stack, its look and its lessons (`docs/LESSONS.md`).
 - `src/app/files.rs`: the window's side of it: the **File** menu, Ctrl+O, Ctrl+S and
   Ctrl+Shift+S, the worker jobs, autosave, the unsaved-changes and recovery windows
 - `src/camera.rs`, `src/pen.rs`, `src/theme.rs`: from Umber, unchanged but for names
+- `src/icon.rs`: the window icon, rendered from `assets/icon/barro.svg` (the bolder `barro-small.svg` at 32 px and under);
+  `scripts/render-icons.sh <dir>` writes the .ico, .icns and PNGs for the release, `scripts/install-linux.sh <binary>`
+  installs the .desktop entry and the scalable SVG into hicolor
 - `scripts/capture.sh`: screenshots and video on a hidden display (see `docs/TESTING.md`)
 
 ## Brush chords
