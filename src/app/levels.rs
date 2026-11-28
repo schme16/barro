@@ -120,7 +120,7 @@ pub(super) fn short_count(n: usize) -> String {
 impl BarroApp {
     /// What stops a step starting or sculpting going on: one under way, or the card still being sent the last.
     pub(super) fn swapping(&self) -> bool {
-        self.levels.busy() || self.remesh.busy() || self.renderer.as_ref().is_some_and(|r| r.streaming())
+        self.levels.busy() || self.remesh.busy() || self.sets.busy() || self.renderer.as_ref().is_some_and(|r| r.streaming())
     }
 
     /// Swaps in a mesh a worker built (a level, a remesh) and keeps both sides for undo; the card gets it a slice a frame.
@@ -201,15 +201,15 @@ impl BarroApp {
                     let t = Instant::now();
                     let scene = snap.into_scene();
                     let mask: Vec<f32> = scene.layers.iter().find(|l| l.name == crate::mask::LAYER).map(|l| l.values.clone()).unwrap_or_default();
-                    let before = MeshData { pos: scene.pos.clone(), tris: scene.tris.clone(), mask: mask.clone(), hidden: scene.hidden.clone(), multi: multi.clone() };
+                    let before = MeshData { pos: scene.pos.clone(), tris: scene.tris.clone(), mask: mask.clone(), hidden: scene.hidden.clone(), sets: scene.sets.clone(), multi: multi.clone() };
                     if op.deletes() {
                         // Not a point moves: the same mesh, with the levels it remembers cut down.
                         let m = multi.as_ref().ok_or("this model has no levels")?;
                         let cut = if op == Op::DeleteAbove { m.without_above() } else { m.without_below() }.map(Arc::new);
-                        let after = MeshData { pos: scene.pos, tris: scene.tris.clone(), mask, hidden: scene.hidden.clone(), multi: cut.clone() };
+                        let after = MeshData { pos: scene.pos, tris: scene.tris.clone(), mask, hidden: scene.hidden.clone(), sets: scene.sets.clone(), multi: cut.clone() };
                         return Ok(Done { made: Made::Levels(cut), before, after, worker_ms: t.elapsed().as_secs_f32() * 1000.0 });
                     }
-                    let src = Source { pos: &scene.pos, tris: &scene.tris, adj: &adj, mask: &mask, hidden: &scene.hidden, multi: multi.as_ref() };
+                    let src = Source { pos: &scene.pos, tris: &scene.tris, adj: &adj, mask: &mask, hidden: &scene.hidden, sets: &scene.sets, multi: multi.as_ref() };
                     let say = |f: f32| {
                         p.set(f);
                         ctx2.request_repaint();

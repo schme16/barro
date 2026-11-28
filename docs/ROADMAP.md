@@ -40,11 +40,14 @@ stack, its look and its lessons (`docs/LESSONS.md`).
 - `src/winding.rs`: the winding number of a mesh at a point, from a tree of dipoles; the remesh signs its field with it
   next to a hole
 - `src/remesh.rs`: the voxel remesh: signed distance in a narrow band of blocks, surface nets, each new point's
-  place on the old surface kept so the mask (and later colour and face sets) can go across; GPU-free, on a worker
+  place on the old surface kept so the mask, the face sets (`faceset::carry_remesh`) and later colour can go across; GPU-free, on a worker
 - `src/mask.rs`: the per-vertex mask (0 free, 1 protected), allocated on the first mask stroke; brushes
   skip masked clay, and the vertex's fourth normal slot carries it to the shader
 - `src/hide.rs`: hidden triangles (a bit each, and a bit a point when all its triangles are), the hide operations as chunked
   jobs, the xor change undo keeps, and how the bits cross subdivision levels; `SculptMesh::free` is what brushes ask
+- `src/faceset.rs`: face sets (a `u16` a triangle, 0 for none), the point each patch is drawn by, the brush's reach, hide, isolate,
+  mask, grow, shrink, new set from the mask or the hidden, the xor change undo keeps, how the numbers cross levels and a remesh,
+  and the split that doubles a set's border points (`app/sets.rs` is the window's side: the menus and the split's worker)
 - `src/seen.rs`: what the camera sees of the model for a box or lasso (a depth grid laid from the triangles; used by the mask's box and hiding)
 - `src/maskops.rs`: whole-mask operations (invert, blur, sharpen, grow, shrink, by cavity or peaks,
   box and lasso) as jobs that work a pass at a time on a copy, so a dense mesh never holds a frame
@@ -112,7 +115,7 @@ quarters of its width. The pills sit to the right of the panel.
 most, in the panel's order: Draw 1, Clay 2, Clay buildup 3, Inflate 4, Smooth 5, Flatten 6, Pinch 7,
 Grab 8, Dam standard 9, Mask 0. Every other brush takes a letter that says its name (Crease is **C**, Scrape **R**, Polish **P**).
 A new brush takes the nearest free letter; the letters already spoken for are **X** (the X mirror plane), **M**,
-**S**, **W** (look, silhouette, wireframe), **F** (frame), **D** (levels), **H** (hide, held for a box), **I** (invert, with Ctrl),
+**S**, **W** (look, silhouette, wireframe), **F** (frame), **G** (face sets), **D** (levels), **H** (hide, held for a box), **I** (invert, with Ctrl),
 **N**, **O**, **Z**, **Y**, **V** (voxel size), **Q** (size and strength) and **A** (align the turn to the nearest side). A test in `toolpanel.rs` fails when two brushes share a key or one takes a
 reserved letter. The key editor (task 48) is where people change them.
 
@@ -158,7 +161,40 @@ camera can see, not what's behind it.
 Every operation is one undo step. Each runs as a job (`maskops::Job`) on its own copy of the mask,
 a pass or a ring at a time within about 6 ms a frame, and the mask on screen changes once, when
 it's done; only the vertices that changed go to the GPU and into undo. While one runs, the mask
-can't be painted. Not done yet: hiding parts of the model.
+can't be painted. Hiding parts of the model is in `hide.rs` (see the code map).
+
+## Face sets
+
+A number on every triangle (`faceset.rs`; 0 is no set, painted ones start at 1), for dividing a model into parts you
+can work on one at a time. The **Face set** brush (**G**) paints the current set onto the triangles whose middle is
+under the brush (and under each symmetry copy of it), never into hidden clay; Alt takes them out of any set. A right
+click on the model picks the set under the pointer and opens its menu, and the **Masking** menu has the same for the set
+in hand: **Hide**, **Isolate** (hide the rest), **Mask** (the set and its border), **Mask the rest** (every point that
+touches none of it), **Grow** and **Shrink** a ring, **Split off**, and a new set from the mask or from what's hidden.
+Each is one undo step and takes a few milliseconds even at 5 million triangles, so none runs as a job.
+
+- **Storage.** `FaceSets` holds the numbers in an `Arc<Vec<u16>>`, empty until the first paint (one comparison for a
+  model that has none), and a number a point, the set most of its triangles are in (ties to the bigger number), which is
+  what the view draws. `Change` is the triangles that differ and the xor of their numbers: undo keeps it, and applying
+  it again goes the other way. A stroke keeps each triangle's old number once (`Before::sets_tris`), a whole operation
+  is `SculptMesh::set_face_sets`, and both end in `History::push` or `push_sets`.
+- **The view.** The card gets nothing new: the fourth number of a point's normal, once the mask alone, now holds the mask
+  in its low byte and the set's palette slot (1 to 255, going round) in its high byte, so the vertex is still 20 bytes and
+  the draw reads no more than it did. The vertex stage turns the slot into a colour (golden-angle hues, the same maths as
+  `faceset::colour_of`) and the pixel blends the points' tints across the triangle, so a patch fades out over the
+  triangles at its edge. The tint is on in the studio and matcap looks (not zebra or the silhouette) and shows in the
+  wireframe; **View > Face sets** turns it off, and the brush shows it anyway. Hiding, masking and splitting read the
+  triangles' own numbers, not the points', so they're exact whatever the tint shows.
+- **Levels.** A triangle's children are `4t` to `4t + 3` and inherit its number. (Hidden triangles relied on the same
+  order, but `subdivide` used to sort the new triangles by their lowest point, which broke it; the children now stay
+  where they were made.) Stepping down takes the first child's number and keeps the xor of the rest in the level's `sets`,
+  so stepping up puts back exactly what was painted. Saved as `FSET` (and `MSET` per level), file version 5.
+- **Remesh.** Each new triangle takes the number most of its three corners' nearest old triangles have
+  (`faceset::carry_remesh`). Hiding isn't carried, as before.
+- **Split.** `faceset::split` doubles the points a set shares with the rest, gives the set's triangles the copies, puts
+  everything in page order again and carries the mask, the hidden bits and the numbers along. It changes the topology, so it
+  runs on a worker like a remesh, drops levels (asking first) and undoes as a whole-mesh step. Until the multiple-objects task
+  it is a disconnected part of the one mesh: the **Isolate** and **Mask the rest** entries are how you work on it alone.
 
 ## Auto-masking and the pills
 
@@ -363,7 +399,7 @@ Start a ball, sculpt it with a pen, add detail, save, open again, export to Blen
 - Detail: multiresolution subdivision (done, Loop levels you can step between, see **Levels**), then dynamic
   topology (local subdivide and collapse under the brush, Nomad and Sculptris style).
 - Voxel remesh, for an even mesh after heavy pulling (done, see **Remesh**).
-- Masking and hiding: paint a mask, invert, hide parts.
+- Masking and hiding: paint a mask, invert, hide parts (done), face sets to work on one part at a time (done, see **Face sets**).
 - Symmetry on any axis, radial symmetry (done: see below).
 - Matcaps and a studio light, cavity, a wireframe view.
 - Open and save: own project format (versioned from the first save, atomic writes, recovery),

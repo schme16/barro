@@ -18,7 +18,8 @@ const SAMPLES: u32 = 4;
 const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
-/// 20 bytes: position, and the normal as four snorm16 (the fourth is the mask, 0 to 1).
+/// 20 bytes: position, and the normal as three snorm16 with a fourth number that holds two bytes: the mask (0 to 255 in the
+/// low one) and the face set's palette slot (the high one, 0 for none; see `faceset.rs`).
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct GpuVertex {
@@ -26,9 +27,10 @@ struct GpuVertex {
     nrm: [i16; 4],
 }
 
-fn gpu_vertex(p: glam::Vec3, n: glam::Vec3, mask: f32) -> GpuVertex {
+fn gpu_vertex(p: glam::Vec3, n: glam::Vec3, mask: f32, slot: u8) -> GpuVertex {
     let q = |x: f32| (x.clamp(-1.0, 1.0) * 32767.0).round() as i16;
-    GpuVertex { pos: p.to_array(), nrm: [q(n.x), q(n.y), q(n.z), q(mask)] }
+    let meta = (slot as u16) << 8 | (mask.clamp(0.0, 1.0) * 255.0).round() as u16;
+    GpuVertex { pos: p.to_array(), nrm: [q(n.x), q(n.y), q(n.z), meta as i16] }
 }
 
 #[repr(C)]
@@ -42,11 +44,19 @@ pub struct Globals {
     pub show: [f32; 4],
     /// The voxel grid drawn on the clay while a remesh's size is being set: x is the voxel size (0 is off), y how strongly it shows.
     pub grid: [f32; 4],
+    /// x: how strongly the face sets are tinted (0 is off).
+    pub sets: [f32; 4],
 }
 
 impl Globals {
     pub fn new(view_proj: Mat4, view: Mat4, clay: [f32; 3], cavity: f32, shown: &View) -> Globals {
-        Globals { view_proj: view_proj.to_cols_array_2d(), view: view.to_cols_array_2d(), clay: [clay[0], clay[1], clay[2], 1.0], look: [cavity, 0.6, 0.0, 0.0], show: shown.shader_numbers(), grid: [0.0; 4] }
+        Globals { view_proj: view_proj.to_cols_array_2d(), view: view.to_cols_array_2d(), clay: [clay[0], clay[1], clay[2], 1.0], look: [cavity, 0.6, 0.0, 0.0], show: shown.shader_numbers(), grid: [0.0; 4], sets: [0.0; 4] }
+    }
+
+    /// The same, with the face sets tinted (or not).
+    pub fn with_sets(mut self, on: bool) -> Globals {
+        self.sets = [if on { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0];
+        self
     }
 
     /// The same, with the voxel grid of this size drawn on the surface.
@@ -230,7 +240,12 @@ impl Renderer {
                 buffers: &[Some(wgpu::VertexBufferLayout {
                     array_stride: std::mem::size_of::<GpuVertex>() as u64,
                     step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Snorm16x4],
+                    // The last two read the same bytes: the normal as it is, and the fourth number again as the mask and the set (see `GpuVertex`).
+                    attributes: &[
+                        wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x3, offset: 0, shader_location: 0 },
+                        wgpu::VertexAttribute { format: wgpu::VertexFormat::Snorm16x4, offset: 12, shader_location: 1 },
+                        wgpu::VertexAttribute { format: wgpu::VertexFormat::Uint16x2, offset: 16, shader_location: 2 },
+                    ],
                 })],
             },
             fragment: Some(wgpu::FragmentState {
@@ -387,7 +402,7 @@ impl Renderer {
             let start = s.pages_done * PAGE;
             let end = ((s.pages_done + pages) * PAGE).min(mesh.pos.len());
             self.scratch.clear();
-            self.scratch.extend((start..end).map(|v| gpu_vertex(mesh.pos[v], mesh.nrm[v], mesh.mask.get(v))));
+            self.scratch.extend((start..end).map(|v| gpu_vertex(mesh.pos[v], mesh.nrm[v], mesh.mask.get(v), mesh.sets.slot(v))));
             let bytes: &[u8] = bytemuck::cast_slice(&self.scratch);
             queue.write_buffer(&s.vbuf, (start * std::mem::size_of::<GpuVertex>()) as u64, bytes);
             s.pages_done += pages;
@@ -418,7 +433,7 @@ impl Renderer {
             let start = pages[i] * PAGE;
             let end = ((pages[j - 1] + 1) * PAGE).min(mesh.pos.len());
             self.scratch.clear();
-            self.scratch.extend((start..end).map(|v| gpu_vertex(mesh.pos[v], mesh.nrm[v], mesh.mask.get(v))));
+            self.scratch.extend((start..end).map(|v| gpu_vertex(mesh.pos[v], mesh.nrm[v], mesh.mask.get(v), mesh.sets.slot(v))));
             let bytes: &[u8] = bytemuck::cast_slice(&self.scratch);
             queue.write_buffer(vbuf, (start * std::mem::size_of::<GpuVertex>()) as u64, bytes);
             self.last_upload += bytes.len();

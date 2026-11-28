@@ -38,10 +38,12 @@ pub enum Tool {
     Grab,
     /// Paints the mask (inverted, rubs it out); masked clay doesn't move.
     Mask,
+    /// Puts the triangles under the brush in the current face set (inverted, takes them out of any); nothing moves.
+    FaceSet,
 }
 
 impl Tool {
-    pub const ALL: [Tool; 13] = [Tool::Draw, Tool::Clay, Tool::ClayBuildup, Tool::Inflate, Tool::Smooth, Tool::Flatten, Tool::Scrape, Tool::Polish, Tool::Pinch, Tool::DamStandard, Tool::Crease, Tool::Grab, Tool::Mask];
+    pub const ALL: [Tool; 14] = [Tool::Draw, Tool::Clay, Tool::ClayBuildup, Tool::Inflate, Tool::Smooth, Tool::Flatten, Tool::Scrape, Tool::Polish, Tool::Pinch, Tool::DamStandard, Tool::Crease, Tool::Grab, Tool::Mask, Tool::FaceSet];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -58,6 +60,7 @@ impl Tool {
             Tool::Crease => "Crease",
             Tool::Grab => "Grab",
             Tool::Mask => "Mask",
+            Tool::FaceSet => "Face set",
         }
     }
 
@@ -85,6 +88,7 @@ impl Tool {
             Tool::Crease => C,
             Tool::Scrape => R,
             Tool::Polish => P,
+            Tool::FaceSet => G,
         })
     }
 
@@ -146,6 +150,11 @@ impl Dirty {
         self.hide_changed = true;
     }
 
+    /// Vertex `v` is drawn in another face set now: its page needs sending, nothing else (the same as a mask change).
+    pub fn note_set(&mut self, v: u32) {
+        self.note_mask(v);
+    }
+
     /// Vertex `v`'s mask changed. Vertices of a page tend to arrive together, so a repeat of the
     /// last page isn't listed again.
     pub fn note_mask(&mut self, v: u32) {
@@ -203,6 +212,10 @@ pub struct Before {
     /// A mask stroke keeps the old mask values here instead of positions (a stroke is one or the
     /// other, so the two share `seen`).
     pub mask: Vec<f32>,
+    /// A face set stroke keeps the triangles it changed and the numbers they had (a stroke is one kind or another, so
+    /// the vertices' lists above stay empty).
+    pub sets_tris: Vec<u32>,
+    pub sets_old: Vec<u16>,
     /// For the brushes that cap a vertex's rise against where it began: each vertex's place in
     /// `verts` and `pos`, good while `seen` says it was kept this stroke. Only sized (4 bytes a
     /// vertex) for strokes that ask for it.
@@ -227,6 +240,8 @@ impl Before {
         self.verts.clear();
         self.pos.clear();
         self.mask.clear();
+        self.sets_tris.clear();
+        self.sets_old.clear();
     }
 
     fn keep(&mut self, v: u32, p: Vec3) {
@@ -273,6 +288,8 @@ pub struct Stroke {
     /// measuring one under every dab, and the plane held so far. Each copy of a dab gets it carried
     /// through that copy's own symmetry.
     pub lock_plane: bool,
+    /// Face set: the set the stroke paints.
+    pub set_id: u16,
     locked: Option<(Vec3, Vec3)>,
     /// What this stroke protects for itself, and the model's size the curvature is measured against.
     auto: Auto,
@@ -518,7 +535,7 @@ impl Stroke {
     pub fn begin(tool: Tool, mesh: &SculptMesh, before: Before) -> Stroke {
         let mut before = before;
         before.begin(mesh.pos.len(), matches!(tool, Tool::Clay | Tool::ClayBuildup | Tool::Scrape));
-        Stroke { tool, before, grabbed: Vec::new(), grab_origin: Vec3::ZERO, heading: Vec3::ZERO, last_centre: None, lean: None, lock_plane: false, locked: None, auto: Auto::default(), size: 1.0, copies: vec![Affine3A::IDENTITY] }
+        Stroke { tool, before, grabbed: Vec::new(), grab_origin: Vec3::ZERO, heading: Vec3::ZERO, last_centre: None, lean: None, lock_plane: false, set_id: 0, locked: None, auto: Auto::default(), size: 1.0, copies: vec![Affine3A::IDENTITY] }
     }
 
     /// Sets where each dab of the stroke lands (see `Symmetry::copies`). Set once, as the stroke begins.
@@ -622,6 +639,10 @@ impl Stroke {
             }
         } else {
             self.last_centre = Some(dab.centre);
+        }
+        if self.tool == Tool::FaceSet {
+            self.set_dab(mesh, dab, dirty);
+            return;
         }
         if self.tool == Tool::Mask {
             mesh.mask.ensure(mesh.pos.len());
@@ -797,7 +818,7 @@ impl Stroke {
                         pos + along * (w * dab.strength * 0.25 * sign)
                     }
                     Tool::Smooth => smooth_target(mesh, v as u32, pos, w * dab.strength.max(0.05)),
-                    Tool::Grab | Tool::Mask => continue,
+                    Tool::Grab | Tool::Mask | Tool::FaceSet => continue,
                 };
                 out.push(Move { v: v as u32, d: new - pos, w_sum: w, w_max: w, fresh });
             }
@@ -835,6 +856,37 @@ impl Stroke {
         .into_iter()
         .fold((Vec3::ZERO, Vec3::ZERO, 0.0), |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2));
         (wsum > 1e-6).then(|| (nsum.normalize_or(Vec3::Y), psum / wsum))
+    }
+
+    /// Puts the triangles under the brush (and under each symmetry copy of it) in the stroke's face set, or, inverted, in none.
+    /// Each change is kept with the number it had, which is all undo needs.
+    fn set_dab(&mut self, mesh: &mut SculptMesh, dab: Dab, dirty: &mut Dirty) {
+        let id = if dab.invert { 0 } else { self.set_id };
+        mesh.sets.ensure(mesh.tris.len(), mesh.pos.len());
+        let mut found: Vec<u32> = Vec::new();
+        for (_, centre) in self.landings(dab.centre, dab.radius) {
+            found.extend(crate::faceset::reach(mesh, centre, dab.radius, id));
+        }
+        let (tris, adj) = (mesh.tris.clone(), mesh.adj.clone());
+        let mut corners: Vec<u32> = Vec::new();
+        for t in found {
+            let old = mesh.sets.id(t as usize);
+            // A triangle two copies reach is changed once.
+            if old == id {
+                continue;
+            }
+            self.before.sets_tris.push(t);
+            self.before.sets_old.push(old);
+            mesh.sets.put(t as usize, id);
+            corners.extend_from_slice(&tris[t as usize]);
+        }
+        corners.sort_unstable();
+        corners.dedup();
+        for v in corners {
+            if mesh.sets.refresh(v as usize, &adj) {
+                dirty.note_set(v);
+            }
+        }
     }
 
     /// Adds to the mask under the brush, or (inverted) rubs it out. Like the other brushes it
@@ -881,6 +933,9 @@ pub struct Step {
     pub verts: Vec<u32>,
     pub pos: Vec<Vec3>,
     pub mask: Vec<f32>,
+    /// A face set stroke: the triangles it changed and the numbers they had.
+    pub sets_tris: Vec<u32>,
+    pub sets_old: Vec<u16>,
 }
 
 impl Step {
@@ -920,7 +975,7 @@ mod tests {
         dirty.begin(mesh.pos.len());
         s.dab(mesh, Dab { centre: Vec3::new(0.0, 0.0, 1.0), radius: 0.3, strength: 1.0, invert }, &mut dirty);
         dirty.finish(mesh);
-        (Step { verts: s.before.verts, pos: s.before.pos, mask: s.before.mask }, dirty)
+        (Step { verts: s.before.verts, pos: s.before.pos, mask: s.before.mask, ..Step::default() }, dirty)
     }
 
     #[test]
@@ -993,6 +1048,55 @@ mod tests {
     }
 
     #[test]
+    fn face_set_paints_the_triangles_under_the_brush_and_inverted_takes_them_out() {
+        let mut m = SculptMesh::icosphere(6, 1.0);
+        let start = m.pos.clone();
+        let mut s = Stroke::begin(Tool::FaceSet, &m, Before::default());
+        s.set_id = 4;
+        let mut dirty = Dirty::default();
+        dirty.begin(m.pos.len());
+        s.dab(&mut m, Dab { centre: Vec3::new(0.0, 0.0, 1.0), radius: 0.3, strength: 1.0, invert: false }, &mut dirty);
+        dirty.finish(&mut m);
+        assert_eq!(m.pos, start, "nothing moves");
+        let painted: Vec<usize> = (0..m.tris.len()).filter(|&t| m.sets.id(t) == 4).collect();
+        assert!(painted.len() > 100, "{}", painted.len());
+        assert_eq!(painted.len(), s.before.sets_tris.len());
+        assert!(painted.iter().all(|&t| m.tris[t].iter().map(|&v| m.pos[v as usize]).sum::<Vec3>().z / 3.0 > 0.9), "only the cap");
+        assert!(!dirty.pages.is_empty() && dirty.pages.len() < m.pages.len() / 2, "only the pages the patch is on are sent");
+        // A second dab over the same place changes nothing more, so undo has each triangle once.
+        s.dab(&mut m, Dab { centre: Vec3::new(0.0, 0.0, 1.0), radius: 0.3, strength: 1.0, invert: false }, &mut dirty);
+        assert_eq!(painted.len(), s.before.sets_tris.len());
+        // The eraser end, Alt: out of every set.
+        let mut e = Stroke::begin(Tool::FaceSet, &m, Before::default());
+        e.set_id = 4;
+        e.dab(&mut m, Dab { centre: Vec3::new(0.0, 0.0, 1.0), radius: 0.3, strength: 1.0, invert: true }, &mut dirty);
+        assert!(!m.sets.any());
+        assert!(e.before.sets_old.iter().all(|&i| i == 4));
+    }
+
+    #[test]
+    fn face_set_follows_symmetry_and_stays_out_of_hidden_clay() {
+        let mut m = SculptMesh::icosphere(6, 1.0);
+        let mut s = Stroke::begin(Tool::FaceSet, &m, Before::default());
+        s.set_id = 2;
+        s.symmetry(vec![Affine3A::IDENTITY, Affine3A::from_scale(Vec3::new(-1.0, 1.0, 1.0))]);
+        let mut dirty = Dirty::default();
+        dirty.begin(m.pos.len());
+        s.dab(&mut m, Dab { centre: Vec3::new(0.8, 0.0, 0.6), radius: 0.2, strength: 1.0, invert: false }, &mut dirty);
+        let mid = |m: &SculptMesh, t: usize| m.tris[t].iter().map(|&v| m.pos[v as usize]).sum::<Vec3>() / 3.0;
+        let (left, right) = ((0..m.tris.len()).filter(|&t| m.sets.id(t) == 2 && mid(&m, t).x < 0.0).count(), (0..m.tris.len()).filter(|&t| m.sets.id(t) == 2 && mid(&m, t).x > 0.0).count());
+        assert!(left > 50 && left.abs_diff(right) <= 2, "{left} and {right}");
+        // Hidden triangles aren't painted.
+        let mut m = SculptMesh::icosphere(6, 1.0);
+        let bits: Vec<u64> = (0..crate::hide::words_for(m.tris.len())).map(|_| u64::MAX).collect();
+        m.set_hidden(bits);
+        let mut s = Stroke::begin(Tool::FaceSet, &m, Before::default());
+        s.set_id = 2;
+        s.dab(&mut m, Dab { centre: Vec3::new(0.0, 0.0, 1.0), radius: 0.3, strength: 1.0, invert: false }, &mut dirty);
+        assert!(!m.sets.any());
+    }
+
+    #[test]
     fn inverted_mask_rubs_it_out() {
         let mut m = SculptMesh::icosphere(6, 1.0);
         stroke(Tool::Mask, &mut m, false);
@@ -1047,7 +1151,7 @@ mod tests {
                 dirty.begin(mesh.pos.len());
             }
         }
-        Step { verts: s.before.verts, pos: s.before.pos, mask: s.before.mask }
+        Step { verts: s.before.verts, pos: s.before.pos, mask: s.before.mask, ..Step::default() }
     }
 
     fn highest_rise(m: &SculptMesh, step: &Step) -> f32 {
@@ -1239,7 +1343,7 @@ mod tests {
         dirty.begin(m.pos.len());
         s.dab(&mut m, Dab { centre: Vec3::new(0.0, 0.0, 1.0), radius: 0.3, strength: 1.0, invert: false }, &mut dirty);
         dirty.finish(&mut m);
-        (m, Step { verts: s.before.verts, pos: s.before.pos, mask: s.before.mask })
+        (m, Step { verts: s.before.verts, pos: s.before.pos, mask: s.before.mask, ..Step::default() })
     }
 
     #[test]
@@ -1330,7 +1434,7 @@ mod tests {
             dirty.finish(m);
             dirty.begin(m.pos.len());
         }
-        Step { verts: s.before.verts, pos: s.before.pos, mask: s.before.mask }
+        Step { verts: s.before.verts, pos: s.before.pos, mask: s.before.mask, ..Step::default() }
     }
 
     fn top() -> Vec<Vec3> {
@@ -1600,7 +1704,7 @@ mod tests {
             dirty.finish(m);
             dirty.begin(m.pos.len());
         }
-        Step { verts: s.before.verts, pos: s.before.pos, mask: s.before.mask }
+        Step { verts: s.before.verts, pos: s.before.pos, mask: s.before.mask, ..Step::default() }
     }
 
     fn mirror_x() -> Affine3A {

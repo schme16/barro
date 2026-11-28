@@ -32,8 +32,11 @@ mod levels_bench;
 mod open_bench;
 mod remesh;
 mod remesh_bench;
+mod sets;
 mod undo;
 mod updater;
+
+pub use sets::swatch;
 
 /// How long a frame's dabs may take before they're spaced wider (the rest of the frame needs time too).
 const DAB_BUDGET_MS: f32 = 6.0;
@@ -159,6 +162,8 @@ pub struct BarroApp {
     /// Which look, silhouette and wireframe are on.
     view: View,
     mask_tools: MaskTools,
+    /// Face sets: the one in hand, the menus and a split under way (`app/sets.rs`).
+    sets: sets::Sets,
     active: Option<Active>,
     nav: Option<Nav>,
     dirty: Dirty,
@@ -199,6 +204,7 @@ impl BarroApp {
         let mut mesh = SculptMesh::icosphere(level, 1.0);
         if bench.is_some() {
             crate::hide::hide_half_for_bench(&mut mesh);
+            crate::faceset::paint_for_bench(&mut mesh);
         }
         let mut cam = OrbitCamera::default();
         let b = mesh.bounds();
@@ -265,6 +271,7 @@ impl BarroApp {
             auto: Auto::from_env(),
             view: View::from_env(),
             mask_tools: MaskTools::default(),
+            sets: Default::default(),
             active: None,
             nav: None,
             dirty,
@@ -295,6 +302,7 @@ impl BarroApp {
         self.mesh = SculptMesh::icosphere(level, 1.0);
         if self.bench.is_some() {
             crate::hide::hide_half_for_bench(&mut self.mesh);
+            crate::faceset::paint_for_bench(&mut self.mesh);
         }
         self.files.pos_cache = crate::io::snapshot::PageCache::build(&self.mesh.pos);
         self.files.mask_cache = Default::default();
@@ -308,6 +316,7 @@ impl BarroApp {
         self.history.clear();
         self.active = None;
         self.mask_tools.reset();
+        self.sets.reset();
     }
 
     /// A ray through a point of the view.
@@ -468,6 +477,13 @@ impl BarroApp {
         stroke.auto_mask(self.auto, &self.mesh);
         stroke.symmetry(self.sym.copies(self.object));
         stroke.lock_plane = self.lock_plane;
+        if tool == Tool::FaceSet {
+            // Painting with no set in hand is painting a new one.
+            if self.sets.current == 0 {
+                self.sets.current = self.next_set();
+            }
+            stroke.set_id = self.sets.current;
+        }
         let mut grab_depth = 0.0;
         if tool == Tool::Grab
             && let Some(centre) = self.hit(rect, p)
@@ -578,8 +594,8 @@ impl BarroApp {
     fn end_stroke(&mut self) {
         let Some(a) = self.active.take() else { return };
         let mut before = a.stroke.before;
-        if !before.verts.is_empty() {
-            self.keep_step(Step { verts: std::mem::take(&mut before.verts), pos: std::mem::take(&mut before.pos), mask: std::mem::take(&mut before.mask) });
+        if !before.verts.is_empty() || !before.sets_tris.is_empty() {
+            self.keep_step(Step { verts: std::mem::take(&mut before.verts), pos: std::mem::take(&mut before.pos), mask: std::mem::take(&mut before.mask), sets_tris: std::mem::take(&mut before.sets_tris), sets_old: std::mem::take(&mut before.sets_old) });
         }
         self.spare = before;
     }
@@ -698,13 +714,14 @@ impl BarroApp {
             self.file_menu(ui);
             let masked = !self.mesh.mask.is_empty();
             let hidden = self.mesh.hide.any();
-            let menu = ui.menu_button(if masked || hidden || self.mask_tools.busy() { "Masking \u{2022}" } else { "Masking" }, |ui| {
+            let menu = ui.menu_button(if masked || hidden || self.mesh.sets.any() || self.mask_tools.busy() { "Masking \u{2022}" } else { "Masking" }, |ui| {
                 if let Some(ask) = self.mask_tools.menu(ui, !masked, hidden) {
                     self.mask_ask(ask);
                     ui.close();
                 }
+                self.sets_menu(ui);
             });
-            menu.response.on_hover_text("Protect parts of the model from the brushes (invert, grow, blur, box and lasso), or hide parts of it");
+            menu.response.on_hover_text("Protect parts of the model from the brushes (invert, grow, blur, box and lasso), hide parts of it, or divide it into face sets to work on one part at a time");
             let auto = ui.menu_button(if self.auto.is_on() { "Auto-mask \u{2022}" } else { "Auto-mask" }, |ui| self.auto_menu(ui));
             auto.response.on_hover_text("Let each stroke protect what it shouldn't touch, without painting the mask");
             self.levels_menu(ui);
@@ -805,6 +822,10 @@ impl BarroApp {
             ui.separator();
             ui.add(egui::Checkbox::new(&mut self.view.silhouette, "Silhouette")).on_hover_text("The model pure black against a light ground (S)");
             ui.add(egui::Checkbox::new(&mut self.view.wire, "Wireframe")).on_hover_text("Triangle edges over the model; they fade out where triangles get tiny (W)");
+            let mut tinted = !self.sets.off;
+            if ui.add(egui::Checkbox::new(&mut tinted, "Face sets")).on_hover_text("Tint each face set a colour of its own, softly, in every lit look (the Face set brush shows them whatever this says)").changed() {
+                self.sets.off = !tinted;
+            }
             self.camera_menu(ui);
         });
         menu.response.on_hover_text("How the model looks: its lighting, silhouette and wireframe");
@@ -843,6 +864,14 @@ impl BarroApp {
         let resp = ui.allocate_rect(rect, Sense::click_and_drag());
         let ctx = ui.ctx().clone();
         let hover = ctx.input(|i| i.pointer.hover_pos()).filter(|p| rect.contains(*p));
+        // A right click on the model picks the set it's on and opens what can be done with it; a right drag still turns the view.
+        if resp.secondary_clicked() && !self.brushes.over {
+            self.sets.target = hover.and_then(|p| self.set_under(rect, p));
+            if let Some(t) = self.sets.target {
+                self.sets.current = t;
+            }
+        }
+        resp.context_menu(|ui| self.sets_context(ui));
 
         // Start: sculpt on the model, move the view off it (so a pen alone can do both).
         let (pressed, down, space) = ctx.input(|i| (i.pointer.button_pressed(egui::PointerButton::Primary), i.pointer.button_down(egui::PointerButton::Primary), i.key_down(egui::Key::Space)));
@@ -967,6 +996,8 @@ impl BarroApp {
 
         let ppp = ctx.pixels_per_point();
         let size = [(rect.width() * ppp).round() as u32, (rect.height() * ppp).round() as u32];
+        // With no triangle in a set the shader is told there's nothing to tint, so it skips the work.
+        let tint = self.tint_sets() && self.mesh.sets.any();
         if let (Some(rs), Some(r)) = (frame.wgpu_render_state(), self.renderer.as_mut()) {
             if std::mem::take(&mut self.mesh_new) {
                 if std::mem::take(&mut self.stream_new) && r.has_mesh() {
@@ -1009,7 +1040,7 @@ impl BarroApp {
             self.dirty.begin(self.mesh.pos.len());
             let aspect = rect.width() / rect.height().max(1.0);
             let view = self.cam.view();
-            let mut globals = Globals::new(self.cam.projection(aspect) * view, view, [0.50, 0.40, 0.33], 0.8, &self.view);
+            let mut globals = Globals::new(self.cam.projection(aspect) * view, view, [0.50, 0.40, 0.33], 0.8, &self.view).with_sets(tint);
             if let Some(size) = self.remesh.grid() {
                 globals = globals.with_grid(size);
             }
@@ -1041,6 +1072,10 @@ impl BarroApp {
             let col = match self.stroke_tool(&ctx) {
                 Tool::Smooth => pal().text_2,
                 Tool::Mask => pal().text,
+                Tool::FaceSet => {
+                    let [r, g, b] = crate::faceset::colour_of(self.sets.current);
+                    if self.sets.current == 0 { pal().accent } else { Color32::from_rgb(r, g, b) }
+                }
                 _ => pal().accent,
             };
             let ring = self.ring_px(rect, p);
@@ -1086,7 +1121,11 @@ impl BarroApp {
         }
 
         // The brushes, over the view at the left; the pills above sit clear of them (from last frame's width).
-        self.brushes.show(&ctx, rect, &mut self.tool, &mut self.strengths[Tool::Smooth as usize], &mut self.lock_plane);
+        let mut in_hand = crate::toolpanel::SetInHand { current: self.sets.current, new: false };
+        self.brushes.show(&ctx, rect, &mut self.tool, &mut self.strengths[Tool::Smooth as usize], &mut self.lock_plane, &mut in_hand);
+        if in_hand.new {
+            self.sets.current = self.next_set();
+        }
 
         // The pen popover, hung from the top bar's Pen button.
         if self.pen_open {
@@ -1170,6 +1209,7 @@ impl eframe::App for BarroApp {
         self.levels_frame(&ctx);
         self.levels_ui(&ctx);
         self.remesh_frame(&ctx);
+        self.sets_frame(&ctx);
         let saving = Instant::now();
         self.files_frame(&ctx);
         self.stats.save_ms = saving.elapsed().as_secs_f32() * 1000.0;

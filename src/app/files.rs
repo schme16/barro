@@ -256,6 +256,7 @@ impl BarroApp {
             origin: self.files.path.as_ref().map(|p| p.to_string_lossy().into_owned()),
             multires: self.mesh.multi.clone(),
             hidden: self.mesh.hide.bits().clone(),
+            sets: self.mesh.sets.ids().clone(),
         };
         Snapshot { scene, pos, mask }
     }
@@ -275,6 +276,7 @@ impl BarroApp {
         // Layers (the mask, later paint) are applied here, in the mesh's vertex order.
         self.mesh.mask = crate::mask::Mask::from_layers(l.layers, self.mesh.pos.len());
         self.mask_tools.reset();
+        self.sets.reset();
         let b = self.mesh.bounds();
         match &l.view {
             Some(v) => {
@@ -346,13 +348,16 @@ impl BarroApp {
         self.start_job(ctx, Kind::Open { path, recovered }, move |progress| {
             let opened = io::open(&p, progress)?;
             let io::Opened { scene, format, notes } = opened;
-            let Scene { name, pos, tris, layers, view, settings, origin, multires, hidden } = scene;
+            let Scene { name, pos, tris, layers, view, settings, origin, multires, hidden, sets } = scene;
             // Read fresh, so nothing else holds the triangles yet.
             let tris = Arc::try_unwrap(tris).unwrap_or_else(|shared| (*shared).clone());
             let mut mesh = if format == Format::Barro { SculptMesh::from_paged(pos, tris) } else { SculptMesh::new(pos, tris) };
             mesh.multi = multires;
             if !hidden.is_empty() {
                 mesh.hide.install((*hidden).clone(), &mesh.tris, &mesh.adj, mesh.pos.len());
+            }
+            if !sets.is_empty() {
+                mesh.sets.install((*sets).clone(), &mesh.tris, &mesh.adj, mesh.pos.len());
             }
             let pos_cache = PageCache::build(&mesh.pos);
             Ok(Output::Opened(Box::new(Loaded { mesh, pos_cache, name, layers, view, settings, origin, format, notes })))

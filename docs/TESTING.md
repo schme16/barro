@@ -124,6 +124,7 @@ changes the lowest, and steps back up, with a shot at each stop and a video of t
 `scripts/captures/camera.sh` (give it an OBJ; `BARRO_SYM=off` keeps the mirror plane out) shows one model through each lens and the axis gizmo after each click; `scripts/captures/camera-video.sh` records a gizmo swing, a saved view recalled and holding A while turning. Their menu and gizmo positions are for 1600 x 1000.
 `scripts/captures/mask.sh` shows the mask: Ctrl+drag paints it, then a Draw stroke crosses it.
 `scripts/captures/hide.sh` shows hiding: a box and a lasso with H held, hide masked and unmasked, show all. `BARRO_BENCH_HIDE=1` (with `BARRO_BENCH`) hides the +X half of the model first, so the card's draw time (`draw ms (card)`) can be set beside the same run with nothing hidden; run both back to back, since the card is shared.
+`scripts/captures/facesets.sh` paints face sets with the Face set brush (`BARRO_TOOL="face set"`), then isolates one, masks by one and splits one off, with a shot of each; `BARRO_BENCH_SETS=1` (with `BARRO_BENCH`) puts the model in eight sets first, so the draw and brush times can be set beside the same run with none (the sets cost the card nothing extra: they ride in a spare byte of each point). `cargo test --release set_timing -- --ignored --nocapture` times each whole-model set operation on 5.2 million triangles.
 `cargo test --release timing -- --ignored --nocapture` times each mask operation on a 5.2 million
 triangle sphere (`BARRO_BENCH=8` for a smaller one).
 

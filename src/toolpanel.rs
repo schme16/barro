@@ -37,7 +37,7 @@ impl Tool {
             Tool::Draw | Tool::Clay | Tool::ClayBuildup | Tool::Inflate => Group::Build,
             Tool::Smooth | Tool::Flatten | Tool::Scrape | Tool::Polish | Tool::Pinch => Group::Shape,
             Tool::DamStandard | Tool::Crease => Group::Carve,
-            Tool::Grab | Tool::Mask => Group::Move,
+            Tool::Grab | Tool::Mask | Tool::FaceSet => Group::Move,
         }
     }
 
@@ -53,12 +53,20 @@ impl Tool {
             Tool::DamStandard => "Cuts a channel along the stroke with a lip either side; hold Alt for a ridge",
             Tool::Crease => "A sharp line cut along the stroke; hold Alt to raise it",
             Tool::Grab => "Drags what was under the brush when the stroke began",
+            Tool::FaceSet => "Paints the current face set onto the triangles under the brush, to hide, mask or split them off as a part; hold Alt to take them out of any set. Right click a patch to pick its set",
             Tool::Scrape => "Planes off what stands above the plane under the brush and leaves hollows alone, for rock, armour and hair; hold Alt to fill hollows instead. Lock plane (at the panel's foot) holds the plane from where the stroke began",
             Tool::Polish => "Smooths without rounding creases or corners and without shrinking the shape",
             _ => "Hold Alt to work the other way",
         };
         format!("{name}. {what}")
     }
+}
+
+/// The face set the brush paints with, shown in the panel while the Face set brush is in hand.
+pub struct SetInHand {
+    pub current: u16,
+    /// "New set" was clicked.
+    pub new: bool,
 }
 
 /// What the panel remembers between frames.
@@ -84,9 +92,9 @@ impl Panel {
     /// Draws the panel at the top left of `vp`. `smooth` is Smooth's strength, which the panel
     /// keeps handy because Shift uses it with every brush; `lock_plane` is Scrape's, shown beside it
     /// while Scrape is in hand.
-    pub fn show(&mut self, ctx: &egui::Context, vp: Rect, tool: &mut Tool, smooth: &mut f32, lock_plane: &mut bool) {
+    pub fn show(&mut self, ctx: &egui::Context, vp: Rect, tool: &mut Tool, smooth: &mut f32, lock_plane: &mut bool, set: &mut SetInHand) {
         // On a short window the group names go, and the panel is just the brushes.
-        let tall = 4.0 + 28.0 + Tool::ALL.len() as f32 * ROW + Group::ALL.len() as f32 * 20.0 + 56.0 + if *tool == Tool::Scrape { 30.0 } else { 0.0 };
+        let tall = 4.0 + 28.0 + Tool::ALL.len() as f32 * ROW + Group::ALL.len() as f32 * 20.0 + 56.0 + if *tool == Tool::Scrape || *tool == Tool::FaceSet { 30.0 } else { 0.0 };
         let labels = vp.height() - 32.0 >= tall;
         let folded = self.folded;
         let resp = Area::new(Id::unique("brush panel")).order(Order::Foreground).fixed_pos(vp.min + Vec2::splat(16.0)).show(ctx, |ui| {
@@ -141,6 +149,18 @@ impl Panel {
                     ui.horizontal(|ui| {
                         ui.add_space(6.0);
                         ui.toggle_value(lock_plane, "Lock plane").on_hover_text("Hold the plane from where the stroke began, so a drag cuts one flat facet; off, the plane follows the surface under the brush");
+                    });
+                    ui.add_space(4.0);
+                }
+                if *tool == Tool::FaceSet {
+                    ui.horizontal(|ui| {
+                        ui.add_space(6.0);
+                        crate::app::swatch(ui, set.current, 18.0);
+                        let name = if set.current == 0 { "No set yet".to_string() } else { format!("Set {}", set.current) };
+                        ui.label(egui::RichText::new(name).font(theme::medium(12.0)).color(pal().text));
+                        if ui.small_button("New set").on_hover_text("Paint with a number nothing uses yet. Right click a patch to paint with its set instead").clicked() {
+                            set.new = true;
+                        }
                     });
                     ui.add_space(4.0);
                 }
@@ -206,7 +226,7 @@ mod tests {
             let Some(k) = t.key() else { continue };
             assert!(numbers.contains(&k) || k.name().len() == 1 && k.name().chars().all(|c| c.is_ascii_uppercase()), "{} has an odd key {k:?}", t.name());
             // The keys the view and the file already use are not a brush's.
-            assert!(!matches!(k, X | M | S | W | F | D | F3 | Z | Y | I | O | N | Q | H | A), "{} takes {k:?}", t.name());
+            assert!(!matches!(k, X | M | S | W | F | D | F3 | Z | Y | I | O | N | Q | H | A | V), "{} takes {k:?}", t.name());
         }
     }
 

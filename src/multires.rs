@@ -43,7 +43,7 @@ use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
 use rayon::prelude::*;
 
-use crate::mesh::{Adjacency, SculptMesh, paged_order, renumbered};
+use crate::mesh::{Adjacency, SculptMesh, paged_order};
 
 /// No such point (an absent opposite vertex, or the marker of a point that came from the level below as itself).
 pub const NONE: u32 = u32::MAX;
@@ -113,6 +113,9 @@ pub struct Level {
     /// Above the one on screen: which triangles differ in hiding from the level below's, split in four (`hide.rs`).
     /// `None` is none (the same as the level below's).
     pub hide: Option<Arc<Vec<u64>>>,
+    /// Above the one on screen: which triangles' face sets differ from the level below's, split in four, as the xor of the two
+    /// numbers (`faceset.rs`). `None` is none.
+    pub sets: Option<Arc<Vec<u16>>>,
 }
 
 /// The whole stack, with the level on the screen marked. Cheap to clone: everything is shared.
@@ -172,6 +175,9 @@ impl Multires {
             if let Some(h) = &l.hide {
                 out.push((Arc::as_ptr(h) as usize, h.len() * 8));
             }
+            if let Some(s) = &l.sets {
+                out.push((Arc::as_ptr(s) as usize, s.len() * 2));
+            }
         }
         out
     }
@@ -196,7 +202,7 @@ impl Multires {
                 }
             }
             if j == self.current {
-                ensure!(l.tris.is_none() && l.detail.is_none() && l.mask.is_none() && l.hide.is_none(), "the levels are damaged");
+                ensure!(l.tris.is_none() && l.detail.is_none() && l.mask.is_none() && l.hide.is_none() && l.sets.is_none(), "the levels are damaged");
                 continue;
             }
             let t = l.tris.as_ref();
@@ -208,8 +214,9 @@ impl Multires {
                 ensure!(l.detail.as_ref().is_some_and(|d| d.len() == l.verts), "the levels are damaged");
                 ensure!(l.mask.as_ref().is_none_or(|m| m.len() == l.verts), "the levels are damaged");
                 ensure!(l.hide.as_ref().is_none_or(|h| h.len() == crate::hide::words_for(t.len())), "the levels are damaged");
+                ensure!(l.sets.as_ref().is_none_or(|s| s.len() == t.len()), "the levels are damaged");
             } else {
-                ensure!(l.detail.is_none() && l.mask.is_none() && l.hide.is_none(), "the levels are damaged");
+                ensure!(l.detail.is_none() && l.mask.is_none() && l.hide.is_none() && l.sets.is_none(), "the levels are damaged");
             }
         }
         for j in 1..self.levels.len() {
@@ -228,6 +235,8 @@ pub struct Source<'a> {
     pub mask: &'a [f32],
     /// The hidden triangles' bits, or empty when none are.
     pub hidden: &'a [u64],
+    /// The face sets' numbers, a triangle each, or empty when nothing is in a set.
+    pub sets: &'a [u16],
     pub multi: Option<&'a Arc<Multires>>,
 }
 
@@ -398,7 +407,7 @@ pub fn subdivide_with(src: &Source, rule: Rule, say: Say) -> Result<SculptMesh> 
             ensure!(!m.can_raise(), "step up to the top level before subdividing again");
             (**m).clone()
         }
-        None => Multires { current: 0, levels: vec![Level { verts: n, rule: Rule::Loop, parent: Arc::new(Vec::new()), tris: None, detail: None, mask: None, hide: None }] },
+        None => Multires { current: 0, levels: vec![Level { verts: n, rule: Rule::Loop, parent: Arc::new(Vec::new()), tris: None, detail: None, mask: None, hide: None, sets: None }] },
     };
     ensure!(src.tris.len() * 4 <= MAX_TRIS, "that would be over {} million triangles, more than Barro holds", MAX_TRIS / 1_000_000);
     let nat = split_topology(src.tris, n)?;
@@ -414,7 +423,10 @@ pub fn subdivide_with(src: &Source, rule: Rule, say: Say) -> Result<SculptMesh> 
     let pos: Vec<Vec3> = order.par_iter().map(|&o| smooth_nat[o as usize]).collect();
     let parents: Vec<Parent> = order.par_iter().map(|&o| nat.parents[o as usize]).collect();
     drop((smooth_nat, order));
-    let tris = renumbered(nat.tris, &remap);
+    // The children stay where they were made, `4t` to `4t + 3` for triangle `t` (what the hidden triangles and the face sets
+    // rely on to go up and down a level), so they aren't sorted by their lowest corner as a plain mesh's are: they're
+    // already in runs, since the level below is.
+    let tris: Vec<[u32; 3]> = nat.tris.into_par_iter().map(|t| t.map(|v| remap[v as usize])).collect();
     say(0.55);
     let mask = prolong(src.mask, &parents);
     let tris = Arc::new(tris);
@@ -425,9 +437,13 @@ pub fn subdivide_with(src: &Source, rule: Rule, say: Say) -> Result<SculptMesh> 
         let bits = crate::hide::raise_bits(src.hidden, None, mesh.tris.len());
         mesh.hide.install(bits, &mesh.tris, &mesh.adj, mesh.pos.len());
     }
+    if !src.sets.is_empty() {
+        let ids = crate::faceset::raise_ids(src.sets, None, mesh.tris.len());
+        mesh.sets.install(ids, &mesh.tris, &mesh.adj, mesh.pos.len());
+    }
     let current = multi.current;
     multi.levels[current].tris = Some(src.tris.clone());
-    multi.levels.push(Level { verts: mesh.pos.len(), rule, parent: Arc::new(parents), tris: None, detail: None, mask: None, hide: None });
+    multi.levels.push(Level { verts: mesh.pos.len(), rule, parent: Arc::new(parents), tris: None, detail: None, mask: None, hide: None, sets: None });
     multi.current += 1;
     mesh.multi = Some(Arc::new(multi));
     Ok(mesh)
@@ -463,10 +479,12 @@ pub fn raise(src: &Source, say: Say) -> Result<SculptMesh> {
     mesh.mask.install(mask);
     let bits = crate::hide::raise_bits(src.hidden, up.hide.as_deref().map(|h| h.as_slice()), mesh.tris.len());
     mesh.hide.install(bits, &mesh.tris, &mesh.adj, mesh.pos.len());
+    let ids = crate::faceset::raise_ids(src.sets, up.sets.as_deref().map(|s| s.as_slice()), mesh.tris.len());
+    mesh.sets.install(ids, &mesh.tris, &mesh.adj, mesh.pos.len());
     let mut m = (**multi).clone();
     m.levels[m.current].tris = Some(src.tris.clone());
     let up = &mut m.levels[m.current + 1];
-    (up.tris, up.detail, up.mask, up.hide) = (None, None, None, None);
+    (up.tris, up.detail, up.mask, up.hide, up.sets) = (None, None, None, None, None);
     m.current += 1;
     mesh.multi = Some(Arc::new(m));
     Ok(mesh)
@@ -541,6 +559,10 @@ pub fn lower(src: &Source, say: Say) -> Result<SculptMesh> {
     let coarse = if src.hidden.is_empty() { Vec::new() } else { crate::hide::contract(src.hidden, below.tris.len()) };
     m.levels[c].hide = crate::hide::detail_between(src.hidden, &coarse, src.tris.len()).map(Arc::new);
     below.hide.install(coarse, &below.tris, &below.adj, below.pos.len());
+    // The face sets come down the same way: a triangle takes its first child's number, and the rest is kept to put back.
+    let coarse_sets = if src.sets.is_empty() { Vec::new() } else { crate::faceset::contract(src.sets, below.tris.len()) };
+    m.levels[c].sets = crate::faceset::detail_between(src.sets, &coarse_sets, src.tris.len()).map(Arc::new);
+    below.sets.install(coarse_sets, &below.tris, &below.adj, below.pos.len());
     m.levels[c - 1].tris = None;
     m.current -= 1;
     below.multi = Some(Arc::new(m));
@@ -552,7 +574,7 @@ mod tests {
     use super::*;
 
     fn source<'a>(m: &'a SculptMesh, mask: &'a [f32]) -> Source<'a> {
-        Source { pos: &m.pos, tris: &m.tris, adj: &m.adj, mask, hidden: m.hide.bits(), multi: m.multi.as_ref() }
+        Source { pos: &m.pos, tris: &m.tris, adj: &m.adj, mask, hidden: m.hide.bits(), sets: m.sets.ids(), multi: m.multi.as_ref() }
     }
 
     fn quiet() -> impl Fn(f32) + Sync {
@@ -573,6 +595,34 @@ mod tests {
 
     fn worst_gap(a: &[Vec3], b: &[Vec3]) -> f32 {
         a.iter().zip(b).map(|(a, b)| a.distance(*b)).fold(0.0, f32::max)
+    }
+
+    #[test]
+    fn the_four_children_of_a_triangle_sit_where_it_was() {
+        // What the hidden triangles and the face sets go up and down a level by: triangle `t`'s children are `4t` to `4t + 3`.
+        let m = lumpy(3);
+        let up = subdivide(&source(&m, &[]), &quiet()).unwrap();
+        let mid = |mm: &SculptMesh, t: usize| mm.tris[t].iter().map(|&v| mm.pos[v as usize]).sum::<Vec3>() / 3.0;
+        for t in 0..m.tris.len() {
+            let kids = (0..4).map(|k| mid(&up, t * 4 + k)).sum::<Vec3>() / 4.0;
+            assert!(mid(&m, t).distance(kids) < 0.06, "triangle {t}");
+        }
+        // Nothing hidden or in a set goes to the wrong place when the level is made.
+        let mut sets = lumpy(3);
+        let ids: Vec<u16> = (0..m.tris.len()).map(|t| u16::from(mid(&m, t).z > 0.3)).collect();
+        sets.set_face_sets(ids.clone());
+        let up = subdivide(&Source { sets: sets.sets.ids(), ..source(&sets, &[]) }, &quiet()).unwrap();
+        for t in 0..up.tris.len() {
+            assert_eq!(up.sets.id(t), ids[t / 4]);
+        }
+        // The same for what's hidden.
+        let mut hid = lumpy(3);
+        let bits = crate::faceset::hide_bits(&ids, hid.tris.len(), &[], 1, false);
+        hid.set_hidden(bits);
+        let up = subdivide(&Source { hidden: hid.hide.bits(), ..source(&hid, &[]) }, &quiet()).unwrap();
+        for t in 0..up.tris.len() {
+            assert_eq!(up.hide.tri(t), hid.hide.tri(t / 4));
+        }
     }
 
     #[test]
@@ -881,3 +931,4 @@ mod tests {
         }
     }
 }
+

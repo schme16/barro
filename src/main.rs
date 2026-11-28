@@ -11,6 +11,7 @@ mod brush;
 mod io;
 #[allow(dead_code)]
 mod camera;
+mod faceset;
 mod hide;
 mod camviews;
 mod history;

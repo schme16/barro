@@ -44,6 +44,8 @@ pub struct Scene {
     pub multires: Option<Arc<crate::multires::Multires>>,
     /// Which triangles are hidden (`hide.rs`): a bit each, or empty when none are. Shared with the mesh.
     pub hidden: Arc<Vec<u64>>,
+    /// Which face set each triangle is in (`faceset.rs`), or empty when none are. Shared with the mesh.
+    pub sets: Arc<Vec<u16>>,
 }
 
 #[derive(Clone)]
@@ -196,6 +198,7 @@ pub(crate) mod tests {
             origin: None,
             multires: None,
             hidden: Default::default(),
+            sets: Default::default(),
         }
     }
 

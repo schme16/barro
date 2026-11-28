@@ -237,7 +237,7 @@ impl MaskTools {
         for &v in &verts {
             dirty.note_mask(v);
         }
-        (!verts.is_empty()).then(|| Step { verts, pos: Vec::new(), mask })
+        (!verts.is_empty()).then(|| Step { verts, pos: Vec::new(), mask, ..Step::default() })
     }
 
     /// Shows everything again at once: the change comes back for undo.
@@ -279,7 +279,7 @@ impl MaskTools {
         for &v in &verts {
             dirty.note_mask(v);
         }
-        (false, (!verts.is_empty()).then(|| Step { verts, pos: Vec::new(), mask: old }))
+        (false, (!verts.is_empty()).then(|| Step { verts, pos: Vec::new(), mask: old, ..Step::default() }))
     }
 
     /// A box or lasso starts at `p`.

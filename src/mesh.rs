@@ -147,6 +147,8 @@ pub struct SculptMesh {
     pub mask: crate::mask::Mask,
     /// Which triangles are hidden: out of the view, picking and the brushes' reach (see `hide.rs`).
     pub hide: crate::hide::Hidden,
+    /// Which set each triangle is in, for painting, hiding and masking by parts (see `faceset.rs`).
+    pub sets: crate::faceset::FaceSets,
     /// The subdivision levels this mesh is one of, with the detail of the ones above it (see
     /// `multires.rs`). Nothing until the model is first subdivided; a remesh leaves it empty.
     pub multi: Option<Arc<crate::multires::Multires>>,
@@ -221,6 +223,7 @@ impl SculptMesh {
             tri_pages: Vec::new(),
             mask: Default::default(),
             hide: Default::default(),
+            sets: Default::default(),
             multi: None,
         };
         let (pages, tri_pages) = {
