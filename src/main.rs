@@ -38,6 +38,7 @@ mod theme;
 mod toolpanel;
 mod update;
 mod view;
+mod winding;
 
 /// eframe's GPU setup, with Umber's memory and benchmark settings.
 fn wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {

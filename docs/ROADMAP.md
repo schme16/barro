@@ -35,8 +35,10 @@ stack, its look and its lessons (`docs/LESSONS.md`).
 - `src/brush.rs`: the brushes, strokes, the dirty set and the plain before picture of a stroke
 - `src/history.rs`: undo and redo (see **Undo** below): packed steps on a worker, a memory budget, and
   whole-mesh steps for topology changes
-- `src/multires.rs`: subdivision levels: Loop subdivision of the whole model, and stepping between levels with the
-  detail kept as offsets in each point's own frame (see **Levels**); GPU-free, run on a worker
+- `src/multires.rs`: subdivision levels: Loop or simple subdivision of the whole model, stepping between levels with the
+  detail kept as offsets in each point's own frame, and cutting the stack down (see **Levels**); GPU-free, run on a worker
+- `src/winding.rs`: the winding number of a mesh at a point, from a tree of dipoles; the remesh signs its field with it
+  next to a hole
 - `src/remesh.rs`: the voxel remesh: signed distance in a narrow band of blocks, surface nets, each new point's
   place on the old surface kept so the mask (and later colour and face sets) can go across; GPU-free, on a worker
 - `src/mask.rs`: the per-vertex mask (0 free, 1 protected), allocated on the first mask stroke; brushes
@@ -75,8 +77,9 @@ stack, its look and its lessons (`docs/LESSONS.md`).
   triangles are one shared `Arc`; the points are kept in pages and only the pages a brush
   touched are copied again, so a save costs the window well under a millisecond at 5.2 million
   triangles, not 45)
-- `src/app/levels.rs`: the **Levels** menu, D, Shift+D and Ctrl+D, the worker, the swap into the window;
-  `levels_bench.rs` is its bench (`BARRO_BENCH_LEVELS`)
+- `src/app/levels.rs`: the **Levels** menu, D, Shift+D, Ctrl+D and Ctrl+Shift+D, the worker, the swap into the window;
+  `levels_bench.rs` is its bench (`BARRO_BENCH_LEVELS`); `open_bench.rs` benches opening a file and a new sphere
+  (`BARRO_BENCH_OPEN`, `BARRO_BENCH_NEW`)
 - `src/app/remesh.rs`: the **Remesh** menu, V held and dragged, Ctrl+R, the worker, the progress pill with Cancel and
   the question about dropping levels; `remesh_bench.rs` is its bench (`BARRO_BENCH_REMESH`)
 - `src/app/files.rs`: the window's side of it: the **File** menu, Ctrl+O, Ctrl+S and
@@ -246,8 +249,8 @@ older Barro refuses the file rather than lose it); a small letter is skippable.
 
 ## Levels
 
-**Levels** in the top bar subdivides the whole model (Ctrl+D) and steps between the levels (D up, Shift+D
-down). Work big at a low level and fine at a high one: what you did high up rides along when you step up
+**Levels** in the top bar subdivides the whole model (Ctrl+D, or Ctrl+Shift+D to keep the shape) and steps between the
+levels (D up, Shift+D down), and can delete the levels above or below the one you're on. Work big at a low level and fine at a high one: what you did high up rides along when you step up
 again, turned and stretched with the surface, so a change made below never spikes the detail above.
 
 - **Loop, not Catmull-Clark.** Every brush, the pages, picking and the files are triangles, and Loop keeps
@@ -255,6 +258,11 @@ again, turned and stretched with the surface, so a change made below never spike
   triangles makes quads that would have to be split back. Loop gives the same smooth limit surface where the
   mesh is regular and has an open-edge rule, so an imported mesh with holes subdivides too. A mesh with an
   edge shared by three triangles, or a point where the surface pinches, is refused with that reason.
+- **Simple, for keeping the shape.** Loop softens (a corner rounds, a thin shape shrinks a little each time). A level made
+  with **Simple subdivide** (`Rule::Simple`) leaves every point of the level below exactly where it is and puts each
+  new point halfway along its edge, so the surface is the same surface cut finer. Each level remembers its rule, since
+  stepping up and down has to use the one that made it; a level made the simple way steps down to the very points it
+  came from (no reduce rounds, nothing averaged) and up again exactly. Loop and simple levels stack in any order.
 - **What's kept.** The window always holds one level as an ordinary mesh, so the brushes, the pages and the GPU
   path are as before. The levels above it are kept as detail: each point's offset from where the smoothed
   level below puts it, in the point's own frame (a direction along the surface, one across it, the normal),
@@ -278,11 +286,20 @@ again, turned and stretched with the surface, so a change made below never spike
 - **Getting it to the card.** A topology swap used to upload the whole mesh in the frame that swapped it in.
   `Renderer::begin_stream` and `pump_stream` make the new buffers up front and fill them 8 MB a frame while the
   old level stays on screen, then swap them in together. Sculpting and undo wait for the worker and for the
-  stream (`BarroApp::swapping`). Undoing or redoing a remesh uses the same path.
+  stream (`BarroApp::swapping`). Undoing or redoing a remesh uses the same path, and so do **File > Open** and
+  **New sphere**; since those are a different model, the old one isn't left on screen while the new one comes
+  (`Renderer::hide`). `BARRO_NO_STREAM=1` sends the lot in one frame, as they used to.
+- **Deleting levels.** **Delete higher levels** drops the levels above the one on screen and the detail in them;
+  **Delete lower levels** drops the ones below, and the level on screen becomes the lowest (the levels above it still
+  step up, since each remembers where its points came from in the level before, which stays). Either one that leaves a
+  single level leaves no stack (`multi` is `None`). No point moves, so there is no mesh to swap or send to the card:
+  the worker (`app/levels.rs`) only makes the two sides for `History::push_topology` (chunks the same on both sides are
+  stored once) and the window takes the shorter stack. It undoes, and undo keeps the dropped levels until it needs
+  the room, so the memory comes back when the step is let go or the file is saved and opened again.
 - **Saved.** Levels are in the `.barro` (`MRES`, `MPAR`, `MTRI`, `MDET`, `MMSK`, see `io/barro.rs`); a file with
-  levels is version 2, a plain one is still version 1. Exports are the level on screen.
-- **Not done yet:** deleting the levels above (or below), a crease-keeping or simple (shape-keeping) subdivide,
-  and a quad pipeline. The reduce of a lower level from a higher one is the same fixed matrix throughout, so a
+  levels is version 2, one with a simple level is version 4 (`simple` in `MRES`; 3 is for hidden triangles), a plain one is still version 1.
+  Exports are the level on screen.
+- **Not done yet:** a crease-keeping subdivide and a quad pipeline. The reduce of a lower level from a higher one is the same fixed matrix throughout, so a
   sharp crease sculpted high softens a little when you step down, then comes back from the detail.
 
 ## Remesh
@@ -306,14 +323,24 @@ It is for after heavy pulling has stretched the triangles, or to make the mesh e
   right way round (by its signed volume). Then surface nets: a point in each cell the surface goes through, a quad for
   each lattice edge it crosses, cut along the shorter diagonal.
 - **What goes across.** Every new point keeps the old triangle nearest it and the weights of its corners (`Carry`).
-  `remesh::carry` blends a per-point value over that (the mask), `Carry::nearest_vertex` picks the old point for what
-  can't be blended (a face set id). Colour is another `carry` per channel; the window's worker builds the mask now
-  (`app/remesh.rs`), and another layer is one more line there plus its `MeshData` field.
+  Three calls cover any per-point layer: `remesh::carry` (the mask: blended and kept between 0 and 1), `carry_blend`
+  (any layer of numbers that blends, `stride` numbers a point, so colour is stride 3 or 4, unclamped) and `carry_nearest`
+  (anything that can't blend, a face set id or a flag, of any type: each new point takes the nearest old point's value,
+  so an id is never made up from two). A test carries a dummy colour, weight and id layer through a remesh. The window's
+  worker builds the mask now (`app/remesh.rs`); face sets and colour, once they exist, are one more call there plus
+  their `MeshData` field.
 - **Levels.** A remesh makes a new mesh, so the subdivision levels go (`multi` is `None`). The menu says so, and Ctrl+R on
   a model with levels asks first. Undo brings them back, since `MeshData` carries them.
-- **Holes.** The sign is local, so a hole in the old mesh leaves a seam of wrong-signed voxels near it rather than flipping
-  a whole column, but it isn't closed the way a winding number would close it. A model made in Barro has none; an
-  imported one with holes should be repaired first. Not done: a winding number for open meshes.
+- **Holes.** The sign is local, so on its own a hole in the old mesh leaves the remesh open there (and a wrong-signed seam
+  on a flat face, where the nearest normal says nothing). So next to a hole the sign comes from the **winding number**
+  (`winding.rs`: the sum of the solid angles of every triangle over 4 pi, which is 1 inside, 0 outside and fades through
+  a hole instead of jumping, so "over a half" still says inside across it). The triangles that touch a hole (a point whose
+  neighbours outnumber its triangles) are found first; they reach 4 voxels instead of 1.8, so the field crosses a hole
+  up to about seven voxels wide and the cap forms where the number crosses a half; a point whose nearest triangle is one of
+  them takes the winding sign, every other point the local one. The winding is a tree over the triangles (Morton order,
+  leaves of 4) where a branch twice its radius away stands in as one dipole, so a query is a few hundred node tests, not a
+  million-triangle sum. A closed mesh has no such triangle, builds no tree and costs what it did. A hole wider than about
+  seven voxels stays open (a bigger voxel closes it). `BARRO_REMESH_SIGN=local` turns it off, for comparing.
 - **Where it runs.** `app/remesh.rs` takes the model the way a save does, runs `remesh::remesh` on the levels pool (half the
   cores), reports progress and watches a cancel flag between blocks, builds the finished `SculptMesh` there, and hands it
   and both sides to `adopt_mesh` (shared with a level step), which swaps it in, pushes the topology step and starts the

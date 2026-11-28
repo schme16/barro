@@ -29,6 +29,7 @@ mod cameraview;
 mod files;
 mod levels;
 mod levels_bench;
+mod open_bench;
 mod remesh;
 mod remesh_bench;
 mod undo;
@@ -103,12 +104,15 @@ pub struct BarroApp {
     mesh_new: bool,
     /// The new mesh replaces one on the card, so it's sent a slice a frame instead of at once.
     stream_new: bool,
+    /// And it's a different model (a new sphere, a file opened), so the old one isn't left on screen while it comes.
+    stream_blank: bool,
     /// Subdivision levels: a step under way on a worker (`app/levels.rs`).
     levels: levels::Levels,
     levels_bench: Option<levels_bench::LevelsBench>,
     /// The voxel remesh: the size, and one under way on a worker (`app/remesh.rs`).
     remesh: remesh::Remesh,
     remesh_bench: Option<remesh_bench::RemeshBench>,
+    open_bench: Option<open_bench::OpenBench>,
     cam: OrbitCamera,
     /// The axis gizmo, the saved views and the snap-while-turning aim (`app/cameraview.rs`).
     camui: cameraview::CameraUi,
@@ -214,7 +218,7 @@ impl BarroApp {
         let mut dirty = Dirty::default();
         dirty.begin(mesh.pos.len());
         let on = bench.is_none();
-        let files = files::Files::new(on || bench.as_ref().is_some_and(|b| b.save));
+        let files = files::Files::new(on || bench.as_ref().is_some_and(|b| b.save || std::env::var_os("BARRO_BENCH_OPEN").is_some()));
         let undo_settings = history::Settings::load();
         let mut app = BarroApp {
             mesh,
@@ -222,10 +226,12 @@ impl BarroApp {
             renderer,
             mesh_new: true,
             stream_new: false,
+            stream_blank: false,
             levels: Default::default(),
             levels_bench: None,
             remesh: Default::default(),
             remesh_bench: None,
+            open_bench: None,
             cam,
             camui: Default::default(),
             pen: PenInput::start(cc.egui_ctx.clone()),
@@ -278,12 +284,14 @@ impl BarroApp {
         };
         app.levels_bench = app.bench.as_ref().and_then(|_| levels_bench::LevelsBench::from_env());
         app.remesh_bench = app.bench.as_ref().and_then(|_| remesh_bench::RemeshBench::from_env());
+        app.open_bench = app.bench.as_ref().and_then(|_| open_bench::OpenBench::from_env());
         app.files_start(&cc.egui_ctx);
         app.update_start(&cc.egui_ctx);
         app
     }
 
-    fn new_sphere(&mut self, level: u32) {
+    /// A new sphere. `stream`: the card gets it a slice a frame (the menus do; the bench's own restarts don't, so they never wait on it).
+    fn new_sphere(&mut self, level: u32, stream: bool) {
         self.mesh = SculptMesh::icosphere(level, 1.0);
         if self.bench.is_some() {
             crate::hide::hide_half_for_bench(&mut self.mesh);
@@ -292,6 +300,8 @@ impl BarroApp {
         self.files.mask_cache = Default::default();
         self.level = level;
         self.mesh_new = true;
+        self.stream_new = stream && std::env::var_os("BARRO_NO_STREAM").is_none();
+        self.stream_blank = self.stream_new;
         self.levels.cancel();
         self.remesh.cancel();
         self.dirty.begin(self.mesh.pos.len());
@@ -961,8 +971,12 @@ impl BarroApp {
             if std::mem::take(&mut self.mesh_new) {
                 if std::mem::take(&mut self.stream_new) && r.has_mesh() {
                     r.begin_stream(&rs.device, &self.mesh);
+                    if std::mem::take(&mut self.stream_blank) {
+                        r.hide();
+                    }
                 } else {
                     r.set_mesh(&rs.device, &rs.queue, &self.mesh);
+                    self.stream_blank = false;
                 }
                 self.dirty = Dirty::default();
                 self.drawn = None;

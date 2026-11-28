@@ -14,7 +14,7 @@ const SETTLE: Duration = Duration::from_secs(60);
 
 impl BarroApp {
     pub(super) fn bench_step(&mut self, ctx: &Context, rect: Rect) {
-        if self.bench.is_some() && (self.levels_bench_step(ctx) || self.remesh_bench_step(ctx)) {
+        if self.bench.is_some() && (self.open_bench_step(ctx) || self.levels_bench_step(ctx) || self.remesh_bench_step(ctx)) {
             return;
         }
         let Some(mut bench) = self.bench.take() else { return };
@@ -39,7 +39,7 @@ impl BarroApp {
         };
         self.bench_wait = None;
         if bench.end_run(check) {
-            self.new_sphere(bench.level);
+            self.new_sphere(bench.level, false);
             self.bench = Some(bench);
             ctx.request_repaint();
             return;

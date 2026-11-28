@@ -19,7 +19,8 @@
 //!   the lowest). Then, each with a `u32` level number first: `MPAR` the parents of a level's
 //!   points (four `u32` each, from the level below), `MTRI` the triangles of every level but the
 //!   current, and for the levels above the current `MDET` the detail (three `f32` a point) and
-//!   `MMSK` what the mask adds to the level below's.
+//!   `MMSK` what the mask adds to the level below's. `simple` in the JSON lists, per level, whether it was
+//!   made by the shape-keeping split instead of Loop (absent: all Loop).
 //! - `HIDE` (something is hidden, see `hide.rs`): one bit per triangle, 64 to a `u64`, set when the
 //!   triangle is hidden. In a model with levels each level above the current one also has `MHID`:
 //!   the same for the triangles whose hiding differs from the level below's, split in four.
@@ -30,7 +31,8 @@
 //! newer one by name instead of guessing. A file with subdivision levels is version 2 (the plain
 //! mesh in it would open in version 1, but the levels would be lost on the next save, so the version
 //! says so); a file with hidden triangles is version 3 (an older Barro would show them all and lose
-//! what was hidden on the next save); a file with neither is still written as version 1. New kinds of data arrive as new chunks. A tag that starts with a capital letter is one the work
+//! what was hidden on the next save); one with a level made the simple way is version 4 (an older Barro would step
+//! through it with Loop and bend the model); a file with none of these is still written as version 1. New kinds of data arrive as new chunks. A tag that starts with a capital letter is one the work
 //! depends on, so a Barro that doesn't know it refuses the file rather than quietly lose it; a
 //! tag that starts with a small letter (a thumbnail, say) is skipped. New fields in `HEAD` are
 //! ignored by older Barros.
@@ -46,14 +48,14 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use super::{Layer, Progress, Scene, View};
-use crate::multires::{Level, Multires, Parent};
+use crate::multires::{Level, Multires, Parent, Rule};
 
 const _: () = assert!(cfg!(target_endian = "little"), "the .barro format is little-endian and Barro writes it by copying memory");
 
 pub const EXTENSION: &str = "barro";
 pub const MAGIC: [u8; 8] = *b"\x89BARRO\r\n";
 /// The newest version this Barro writes and the newest it reads.
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 
 const RAW: u8 = 0;
 const LZ4: u8 = 1;
@@ -134,7 +136,8 @@ pub fn write(w: &mut impl Write, scene: &Scene, progress: &Progress) -> Result<(
     w.write_all(&MAGIC)?;
     // Only a file that needs version 2 says so, so a plain one still opens in an older Barro.
     let hidden = scene.hidden.iter().any(|&w| w != 0);
-    w.write_all(&(if hidden { 3u32 } else if scene.multires.is_some() { 2 } else { 1 }).to_le_bytes())?;
+    let simple = scene.multires.as_ref().is_some_and(|m| m.levels.iter().any(|l| l.rule == Rule::Simple));
+    w.write_all(&(if simple { 4u32 } else if hidden { 3 } else if scene.multires.is_some() { 2 } else { 1 }).to_le_bytes())?;
     let head = Head {
         app: format!("Barro {}", env!("CARGO_PKG_VERSION")),
         saved: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()),
@@ -192,10 +195,12 @@ fn put_level(w: &mut impl Write, tag: &[u8; 4], level: usize, bytes: &[u8]) -> R
 struct Levels {
     current: usize,
     verts: Vec<usize>,
+    #[serde(default)]
+    simple: Vec<bool>,
 }
 
 fn write_levels(w: &mut impl Write, m: &Multires, step: &mut impl FnMut(usize)) -> Result<()> {
-    let head = Levels { current: m.current, verts: m.levels.iter().map(|l| l.verts).collect() };
+    let head = Levels { current: m.current, verts: m.levels.iter().map(|l| l.verts).collect(), simple: m.levels.iter().map(|l| l.rule == Rule::Simple).collect() };
     put(w, b"MRES", &serde_json::to_vec(&head)?, false)?;
     for (j, l) in m.levels.iter().enumerate() {
         if j > 0 {
@@ -236,7 +241,7 @@ struct LevelsRead {
 impl LevelsRead {
     fn head(&mut self, c: &Chunk) -> Result<()> {
         let head: Levels = serde_json::from_slice(&c.data).context("the subdivision levels are damaged")?;
-        ensure!(!head.verts.is_empty() && head.verts.len() <= 32 && head.current < head.verts.len(), "the subdivision levels are damaged");
+        ensure!(!head.verts.is_empty() && head.verts.len() <= 32 && head.current < head.verts.len() && (head.simple.is_empty() || head.simple.len() == head.verts.len()), "the subdivision levels are damaged");
         let n = head.verts.len();
         self.parent = (0..n).map(|_| None).collect();
         self.tris = (0..n).map(|_| None).collect();
@@ -265,6 +270,7 @@ impl LevelsRead {
         for (j, (((parent, t), (d, k)), h)) in self.parent.into_iter().zip(self.tris).zip(self.detail.into_iter().zip(self.mask)).zip(self.hide).enumerate() {
             levels.push(Level {
                 verts: head.verts[j],
+                rule: if head.simple.get(j) == Some(&true) && j > 0 { Rule::Simple } else { Rule::Loop },
                 parent: Arc::new(parent.unwrap_or_default()),
                 tris: if j == head.current { None } else { t.map(Arc::new) },
                 detail: d.map(Arc::new),
@@ -536,6 +542,31 @@ mod tests {
     }
 
     #[test]
+    fn a_simple_level_is_remembered_as_simple_in_a_version_four_file() {
+        use crate::multires::{Source, subdivide, subdivide_with};
+        fn src(m: &crate::mesh::SculptMesh) -> Source<'_> {
+            Source { pos: &m.pos, tris: &m.tris, adj: &m.adj, mask: m.mask.values(), hidden: m.hide.bits(), multi: m.multi.as_ref() }
+        }
+        let base = crate::mesh::SculptMesh::icosphere(2, 1.0);
+        let one = subdivide_with(&src(&base), Rule::Simple, &|_| {}).unwrap();
+        let two = subdivide(&src(&one), &|_| {}).unwrap();
+        let scene = Scene { name: "simple".into(), pos: two.pos.clone(), tris: two.tris.clone(), multires: two.multi.clone(), ..Scene::default() };
+        let mut bytes = Vec::new();
+        write(&mut bytes, &scene, &Progress::default()).unwrap();
+        assert_eq!(&bytes[8..12], &4u32.to_le_bytes());
+        let dir = temp_dir("barro-simple-levels");
+        let path = dir.join("s.barro");
+        crate::io::save(&path, &scene, false, &Progress::default()).unwrap();
+        let back = read(&path, &Progress::default()).unwrap();
+        let rules: Vec<Rule> = back.multires.as_ref().unwrap().levels.iter().map(|l| l.rule).collect();
+        assert_eq!(rules, vec![Rule::Loop, Rule::Simple, Rule::Loop]);
+        // A file from before the rules were written says nothing about them, and every level is Loop.
+        let old: Levels = serde_json::from_str(r#"{"current":0,"verts":[3,9]}"#).unwrap();
+        assert!(old.simple.is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn levels_that_do_not_fit_the_mesh_are_refused() {
         let (mut scene, _) = levelled();
         // The levels say one number of points and the mesh another.
@@ -628,6 +659,18 @@ mod tests {
 #[cfg(test)]
 mod timing {
     use super::*;
+
+    /// `BARRO_WRITE_PROJECT=<file> BARRO_BENCH=9 cargo test --release write_a_sphere_project -- --ignored`: a project to open in
+    /// the bench (`BARRO_BENCH_OPEN`), a sphere at that level (9 is 5.2 million triangles).
+    #[test]
+    #[ignore]
+    fn write_a_sphere_project() {
+        let path = std::env::var("BARRO_WRITE_PROJECT").expect("BARRO_WRITE_PROJECT names the file to write");
+        let level: u32 = std::env::var("BARRO_BENCH").ok().and_then(|v| v.parse().ok()).unwrap_or(9);
+        let mesh = crate::mesh::SculptMesh::icosphere(level, 1.0);
+        let scene = Scene { name: "sphere".into(), pos: mesh.pos.clone(), tris: mesh.tris.clone(), ..Scene::default() };
+        crate::io::save(Path::new(&path), &scene, false, &Progress::default()).unwrap();
+    }
 
     /// `cargo test --release timing -- --ignored --nocapture`: what saving and opening cost at the sizes the mesh goes to.
     #[test]

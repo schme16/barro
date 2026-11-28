@@ -12,7 +12,9 @@
 //!    the blocks split across cores with no sharing.
 //! 3. The sign comes from the nearest feature's own normal (the triangle's, or the angle-weighted
 //!    normal of the vertex or edge it landed on), which stays local: a flaw in the old mesh spoils the
-//!    voxels beside it and nowhere else.
+//!    voxels beside it and nowhere else. A mesh with holes in it (an import that isn't watertight) gets its
+//!    sign from the winding number instead (`winding.rs`), which fades through a hole and so gives no
+//!    seam there, and the field reaches further from the surface on such a mesh so a hole up to about seven voxels across closes; a wider one stays open.
 //! 4. Surface nets: one point in each cell the surface passes through (the mean of where it crosses the
 //!    cell's edges), one quad for each lattice edge it crosses.
 //!
@@ -25,6 +27,7 @@ use glam::{IVec3, Vec3};
 use rayon::prelude::*;
 
 use crate::mesh::{Adjacency, paged_order, renumbered};
+use crate::winding::Winding;
 
 /// Lattice points along each side of a block.
 const B: usize = 8;
@@ -32,6 +35,9 @@ const B3: usize = B * B * B;
 /// How far from the surface (in voxels) a point is worked out: every corner of a cell the surface goes through
 /// is within the cell's diagonal of it, which is 1.73.
 const BAND: f32 = 1.8;
+/// The same for a mesh with holes, where the field has to reach across them to close them: a cell the hole's cap passes
+/// through has all its corners within this of the rim, so a hole closes up to about seven voxels across.
+const BAND_OPEN: f32 = 4.0;
 /// How far (in voxels) a new point may move towards the old surface after it's placed.
 const SNAP: f32 = 0.5;
 /// The most blocks the dense table may hold (4 bytes each).
@@ -71,7 +77,7 @@ pub struct Carry {
 
 impl Carry {
     /// The old point nearest, for what can't be blended (face sets, an id).
-    #[allow(dead_code)]
+    #[allow(dead_code)] // face sets arrive with `carry_nearest`, which is built and tested ahead of them
     pub fn nearest_vertex(&self, tris: &[[u32; 3]]) -> u32 {
         let k = (0..3).max_by(|&a, &b| self.bary[a].total_cmp(&self.bary[b])).unwrap_or(0);
         tris[self.tri as usize][k]
@@ -85,15 +91,32 @@ pub struct Remeshed {
     pub source: Vec<Carry>,
 }
 
-/// A per-point value (the mask, one channel of colour) across to the new points, blended over the old triangle each sits on.
+/// The mask across to the new points, blended over the old triangle each sits on and kept between 0 and 1.
 pub fn carry(values: &[f32], tris: &[[u32; 3]], source: &[Carry]) -> Vec<f32> {
-    source
-        .par_iter()
-        .map(|c| {
-            let t = tris[c.tri as usize];
-            (0..3).map(|k| values[t[k] as usize] * c.bary[k]).sum::<f32>().clamp(0.0, 1.0)
-        })
-        .collect()
+    let mut out = carry_blend(values, 1, tris, source);
+    out.par_iter_mut().for_each(|v| *v = v.clamp(0.0, 1.0));
+    out
+}
+
+/// Any per-point layer of numbers that blends (colour is `stride` 3 or 4, a mask or a weight 1) across to the new points: each
+/// takes the old triangle's three corners weighted by where it sits. Not clamped, so the caller keeps it to whatever range it has.
+pub fn carry_blend(values: &[f32], stride: usize, tris: &[[u32; 3]], source: &[Carry]) -> Vec<f32> {
+    assert!(stride > 0 && values.len() % stride == 0, "a layer of {} numbers doesn't split into points of {stride}", values.len());
+    let mut out = vec![0.0f32; source.len() * stride];
+    out.par_chunks_mut(stride).zip(source.par_iter()).for_each(|(o, c)| {
+        let t = tris[c.tri as usize];
+        for (j, o) in o.iter_mut().enumerate() {
+            *o = (0..3).map(|k| values[t[k] as usize * stride + j] * c.bary[k]).sum::<f32>();
+        }
+    });
+    out
+}
+
+/// Any per-point layer that can't blend (face sets, an id, a flag) across to the new points: each takes the value of the old
+/// point nearest where it sits, so an id is never made up from two.
+#[allow(dead_code)] // no face-set layer to carry yet; built and tested ahead of it
+pub fn carry_nearest<T: Copy + Send + Sync>(values: &[T], tris: &[[u32; 3]], source: &[Carry]) -> Vec<T> {
+    source.par_iter().map(|c| values[c.nearest_vertex(tris) as usize]).collect()
 }
 
 /// About how many triangles a remesh at this voxel size makes.
@@ -254,8 +277,44 @@ struct Cells {
 
 const NONE: u16 = u16::MAX;
 
-/// Remeshes the model at a voxel size. `adj` is the adjacency of `tris`. Order of everything it returns is the paged one.
+/// How inside is told from outside at a lattice point.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sign {
+    /// The nearest feature's normal everywhere (what a watertight mesh needs, and all of it).
+    Local,
+    /// The nearest feature's normal, except next to a hole, where the winding number says (and the field reaches
+    /// further, so the hole closes). A mesh with no hole never builds the winding tree, so it costs nothing extra.
+    Winding,
+}
+
+impl Sign {
+    /// `BARRO_REMESH_SIGN=local` forces the nearest-normal sign everywhere, for the bench and the captures that compare.
+    pub fn from_env() -> Sign {
+        match std::env::var("BARRO_REMESH_SIGN").as_deref() {
+            Ok("local") => Sign::Local,
+            _ => Sign::Winding,
+        }
+    }
+}
+
+/// Which triangles touch a hole: the ones with a point that has an edge only one triangle uses (the rim of a hole, or a
+/// loose flap) or more than two do. A point of a watertight surface has as many neighbours as triangles.
+pub fn rim_triangles(adj: &Adjacency, tris: &[[u32; 3]], n: usize) -> Vec<bool> {
+    let open: Vec<bool> = (0..n as u32).into_par_iter().map(|v| adj.neighbours(v).len() != adj.tris_of(v).len()).collect();
+    if !open.par_iter().any(|&o| o) {
+        return Vec::new();
+    }
+    tris.par_iter().map(|t| t.iter().any(|&v| open[v as usize])).collect()
+}
+
+/// Remeshes the model at a voxel size, closing holes (`Sign::Winding`). `adj` is the adjacency of `tris`.
+#[cfg(test)]
 pub fn remesh(pos: &[Vec3], tris: &[[u32; 3]], adj: &Adjacency, size: f32, ctl: &Ctl) -> Result<Remeshed, Stop> {
+    remesh_with(pos, tris, adj, size, Sign::Winding, ctl)
+}
+
+/// Remeshes the model at a voxel size. `adj` is the adjacency of `tris`. Order of everything it returns is the paged one.
+pub fn remesh_with(pos: &[Vec3], tris: &[[u32; 3]], adj: &Adjacency, size: f32, sign: Sign, ctl: &Ctl) -> Result<Remeshed, Stop> {
     let fail = |s: &str| Err(Stop::Failed(s.to_string()));
     if !(size > 0.0) || !size.is_finite() {
         return fail("the voxel size has to be above zero");
@@ -272,8 +331,13 @@ pub fn remesh(pos: &[Vec3], tris: &[[u32; 3]], adj: &Adjacency, size: f32, ctl: 
     if ext.max_element() > 30_000.0 {
         return fail("the voxels are too small for a model this size");
     }
-    let lo = (bmin / size).floor().as_ivec3() - IVec3::splat(3);
-    let hi = (bmax / size).ceil().as_ivec3() + IVec3::splat(3);
+    // The triangles round a hole reach further, so the field crosses it; the rest are as ever.
+    let rim = if sign == Sign::Winding { rim_triangles(adj, tris, pos.len()) } else { Vec::new() };
+    let winding = (!rim.is_empty()).then(|| Winding::new(pos, tris));
+    let band_of = |ti: u32| if rim.is_empty() || !rim[ti as usize] { BAND } else { BAND_OPEN };
+    let pad = IVec3::splat(if winding.is_some() { BAND_OPEN } else { BAND }.ceil() as i32 + 1);
+    let lo = (bmin / size).floor().as_ivec3() - pad;
+    let hi = (bmax / size).ceil().as_ivec3() + pad;
     let dims = hi - lo + IVec3::ONE;
     let blocks = (dims + IVec3::splat(B as i32 - 1)) / B as i32;
     let table_len = blocks.x as u64 * blocks.y as u64 * blocks.z as u64;
@@ -297,8 +361,9 @@ pub fn remesh(pos: &[Vec3], tris: &[[u32; 3]], adj: &Adjacency, size: f32, ctl: 
             }
             for (k, t) in chunk.iter().enumerate() {
                 let ti = (ci * 4096 + k) as u32;
+                let band = band_of(ti);
                 let [a, b, c] = t.map(lat);
-                let (mn, mx) = (a.min(b).min(c) - Vec3::splat(BAND), a.max(b).max(c) + Vec3::splat(BAND));
+                let (mn, mx) = (a.min(b).min(c) - Vec3::splat(band), a.max(b).max(c) + Vec3::splat(band));
                 let i0 = IVec3::new(mn.x.ceil() as i32, mn.y.ceil() as i32, mn.z.ceil() as i32).max(IVec3::ZERO);
                 let i1 = IVec3::new(mx.x.floor() as i32, mx.y.floor() as i32, mx.z.floor() as i32).min(dims - IVec3::ONE);
                 if i0.cmpgt(i1).any() {
@@ -306,13 +371,13 @@ pub fn remesh(pos: &[Vec3], tris: &[[u32; 3]], adj: &Adjacency, size: f32, ctl: 
                 }
                 let (b0, b1) = (i0 / B as i32, i1 / B as i32);
                 // A big triangle reaches a box much bigger than itself: keep only the blocks it is truly near.
-                let big = (mx - mn).max_element() > 2.0 * BAND + 3.0;
+                let big = (mx - mn).max_element() > 2.0 * band + 3.0;
                 for bz in b0.z..=b1.z {
                     for by in b0.y..=b1.y {
                         for bx in b0.x..=b1.x {
                             if big {
                                 let centre = IVec3::new(bx, by, bz).as_vec3() * B as f32 + Vec3::splat((B - 1) as f32 / 2.0);
-                                let reach = BAND + 0.866 * (B - 1) as f32;
+                                let reach = band + 0.866 * (B - 1) as f32;
                                 if closest(centre, a, b, c).2 > reach * reach {
                                     continue;
                                 }
@@ -368,8 +433,9 @@ pub fn remesh(pos: &[Vec3], tris: &[[u32; 3]], adj: &Adjacency, size: f32, ctl: 
         let o = grid.block_coords(g.0 as usize) * B as i32;
         for &key in &keys[g.1..g.2] {
             let ti = (key & 0xffff_ffff) as u32;
+            let band = band_of(ti);
             let [a, b, c] = tris[ti as usize].map(lat);
-            let (mn, mx) = (a.min(b).min(c) - Vec3::splat(BAND), a.max(b).max(c) + Vec3::splat(BAND));
+            let (mn, mx) = (a.min(b).min(c) - Vec3::splat(band), a.max(b).max(c) + Vec3::splat(band));
             let s = IVec3::new(mn.x.ceil() as i32, mn.y.ceil() as i32, mn.z.ceil() as i32).max(o);
             let e = IVec3::new(mx.x.floor() as i32, mx.y.floor() as i32, mx.z.floor() as i32).min(o + IVec3::splat(B as i32 - 1));
             for z in s.z..=e.z {
@@ -377,7 +443,7 @@ pub fn remesh(pos: &[Vec3], tris: &[[u32; 3]], adj: &Adjacency, size: f32, ctl: 
                     for x in s.x..=e.x {
                         let d2 = closest(Vec3::new(x as f32, y as f32, z as f32), a, b, c).2;
                         let i = ((z - o.z) as usize * B + (y - o.y) as usize) * B + (x - o.x) as usize;
-                        if d2 <= BAND * BAND && d2 < d[i] {
+                        if d2 <= band * band && d2 < d[i] {
                             d[i] = d2;
                             w[i] = ti;
                         }
@@ -407,6 +473,12 @@ pub fn remesh(pos: &[Vec3], tris: &[[u32; 3]], adj: &Adjacency, size: f32, ctl: 
                 continue;
             }
             let p = (o + IVec3::new((i % B) as i32, ((i / B) % B) as i32, (i / (B * B)) as i32)).as_vec3();
+            if let Some(wn) = winding.as_ref().filter(|_| rim[w[i] as usize]) {
+                // Next to a hole: more than half wrapped round it, either way up, is inside.
+                let at = (p + grid.lo.as_vec3()) * size;
+                d[i] = d[i].sqrt() * if wn.at(at).abs() > 0.5 { -1.0 } else { 1.0 };
+                continue;
+            }
             let t = tris[w[i] as usize];
             let tri = t.map(lat);
             d[i] = d[i].sqrt() * side(p, tri, t.map(|v| vn[v as usize]), flip);
@@ -506,8 +578,9 @@ pub fn remesh(pos: &[Vec3], tris: &[[u32; 3]], adj: &Adjacency, size: f32, ctl: 
                                 best = (d2, ti, q, w);
                             }
                         }
-                        let (_, ti, q, w) = best;
-                        let step = (q - lat_p).clamp_length_max(SNAP);
+                        let (d2, ti, q, w) = best;
+                        // A point more than a voxel and a half from any old triangle is the cap of a hole: it stays where the field put it.
+                        let step = if d2 > 2.25 { Vec3::ZERO } else { (q - lat_p).clamp_length_max(SNAP) };
                         out.at[(cz * B + cy) * B + cx] = out.pos.len() as u16;
                         out.pos.push((lat_p + step + grid.lo.as_vec3()) * size);
                         out.carry.push(Carry { tri: ti, bary: w });
@@ -772,6 +845,155 @@ mod tests {
         assert!((near as usize) < m.pos.len());
     }
 
+    /// A sphere with a few round holes punched in it, the way an import that isn't watertight comes.
+    fn holed(level: u32, radius: f32) -> SculptMesh {
+        let m = SculptMesh::icosphere(level, 1.0);
+        let at = [Vec3::Y, Vec3::new(0.8, -0.3, 0.5).normalize(), Vec3::new(-0.6, -0.2, -0.77).normalize()];
+        let kept: Vec<[u32; 3]> = m
+            .tris
+            .iter()
+            .copied()
+            .filter(|t| {
+                let c = t.iter().map(|&v| m.pos[v as usize]).sum::<Vec3>() / 3.0;
+                at.iter().all(|a| (c - *a).length() > radius)
+            })
+            .collect();
+        assert!(kept.len() < m.tris.len());
+        SculptMesh::new(m.pos.clone(), kept)
+    }
+
+    /// A box from -1 to 1 with each face a grid of `n` by `n` squares (two triangles each), the squares near `holes` left out.
+    fn box_with_holes(n: usize, holes: &[Vec3], radius: f32) -> SculptMesh {
+        let mut pos: Vec<Vec3> = Vec::new();
+        let mut tris: Vec<[u32; 3]> = Vec::new();
+        let mut index: HashMap<(i32, i32, i32), u32> = HashMap::new();
+        let mut vert = |p: Vec3, pos: &mut Vec<Vec3>| -> u32 {
+            let key = ((p.x * 1000.0).round() as i32, (p.y * 1000.0).round() as i32, (p.z * 1000.0).round() as i32);
+            *index.entry(key).or_insert_with(|| {
+                pos.push(p);
+                pos.len() as u32 - 1
+            })
+        };
+        for axis in 0..3 {
+            for sign in [-1.0f32, 1.0] {
+                for i in 0..n {
+                    for j in 0..n {
+                        let at = |a: usize, b: usize| {
+                            let (u, v) = (-1.0 + 2.0 * a as f32 / n as f32, -1.0 + 2.0 * b as f32 / n as f32);
+                            match axis {
+                                0 => Vec3::new(sign, u, v),
+                                1 => Vec3::new(v, sign, u),
+                                _ => Vec3::new(u, v, sign),
+                            }
+                        };
+                        let centre = (at(i, j) + at(i + 1, j + 1)) * 0.5;
+                        if holes.iter().any(|h| (centre - *h).length() < radius) {
+                            continue;
+                        }
+                        let q = [at(i, j), at(i + 1, j), at(i + 1, j + 1), at(i, j + 1)].map(|p| vert(p, &mut pos));
+                        // Wound so the normal faces out.
+                        let corners = [at(i, j), at(i + 1, j), at(i + 1, j + 1)];
+                        let flip = (corners[1] - corners[0]).cross(corners[2] - corners[0]).dot(centre) > 0.0;
+                        let (a, b, c, d) = if flip { (q[0], q[1], q[2], q[3]) } else { (q[0], q[3], q[2], q[1]) };
+                        tris.push([a, b, c]);
+                        tris.push([a, c, d]);
+                    }
+                }
+            }
+        }
+        let pos = pos.into_iter().map(|p| p + Vec3::new(0.0131, 0.0277, -0.0191)).collect();
+        SculptMesh::new(pos, tris)
+    }
+
+    #[test]
+    fn holes_a_few_voxels_wide_in_flat_faces_close_with_the_winding_sign_and_not_without_it() {
+        let cancel = AtomicBool::new(false);
+        let say = |_: f32| {};
+        let m = box_with_holes(20, &[Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, -1.0, 0.2), Vec3::new(0.3, 0.2, 1.0)], 0.3);
+        // Holes of about six voxels across.
+        let size = 0.103;
+        assert!(!rim_triangles(&m.adj, &m.tris, m.pos.len()).is_empty());
+        let local = remesh_with(&m.pos, &m.tris, &m.adj, size, Sign::Local, &Ctl { say: &say, cancel: &cancel }).unwrap();
+        assert!(edge_problems(&local.tris).0 > 0, "the nearest-normal sign was expected to leave the holes open");
+        let wound = remesh_with(&m.pos, &m.tris, &m.adj, size, Sign::Winding, &Ctl { say: &say, cancel: &cancel }).unwrap();
+        assert_eq!(edge_problems(&wound.tris), (0, 0));
+        assert_eq!(euler(&wound), 2);
+        let vol = signed_volume(&wound.pos, &wound.tris);
+        assert!((vol - 8.0).abs() < 0.8, "{vol}");
+        // The plain call does it too.
+        let auto = remesh(&m.pos, &m.tris, &m.adj, size, &Ctl { say: &say, cancel: &cancel }).unwrap();
+        assert_eq!((auto.pos.len(), auto.tris.len()), (wound.pos.len(), wound.tris.len()));
+    }
+
+    #[test]
+    fn a_closed_mesh_is_not_open_and_a_holed_one_is() {
+        let m = SculptMesh::icosphere(4, 1.0);
+        assert!(rim_triangles(&m.adj, &m.tris, m.pos.len()).is_empty());
+        let h = holed(4, 0.12);
+        let rim = rim_triangles(&h.adj, &h.tris, h.pos.len());
+        assert!(rim.iter().any(|&r| r) && rim.iter().any(|&r| !r));
+    }
+
+    #[test]
+    fn round_holes_in_a_sphere_close_with_the_winding_sign_and_leave_no_seam() {
+        let m = holed(5, 0.15);
+        let size = 0.05;
+        let cancel = AtomicBool::new(false);
+        let say = |_: f32| {};
+        let r = remesh_with(&m.pos, &m.tris, &m.adj, size, Sign::Winding, &Ctl { say: &say, cancel: &cancel }).unwrap();
+        assert_eq!(edge_problems(&r.tris), (0, 0));
+        assert_eq!(euler(&r), 2);
+        let vol = signed_volume(&r.pos, &r.tris);
+        assert!((vol - 4.0 / 3.0 * std::f64::consts::PI).abs() / vol < 0.03, "{vol}");
+        for p in &r.pos {
+            assert!((p.length() - 1.0).abs() < size * 0.6, "{}", p.length());
+        }
+        // The plain call sees the holes and does the same.
+        let a = remesh(&m.pos, &m.tris, &m.adj, size, &Ctl { say: &say, cancel: &cancel }).unwrap();
+        assert_eq!((a.pos.len(), a.tris.len()), (r.pos.len(), r.tris.len()));
+    }
+
+    #[test]
+    fn a_closed_mesh_remeshes_the_same_either_way() {
+        let m = SculptMesh::icosphere(5, 1.0);
+        let cancel = AtomicBool::new(false);
+        let say = |_: f32| {};
+        let local = remesh_with(&m.pos, &m.tris, &m.adj, 0.06, Sign::Local, &Ctl { say: &say, cancel: &cancel }).unwrap();
+        let wound = remesh_with(&m.pos, &m.tris, &m.adj, 0.06, Sign::Winding, &Ctl { say: &say, cancel: &cancel }).unwrap();
+        assert_eq!((local.pos.len(), local.tris.len()), (wound.pos.len(), wound.tris.len()));
+        assert_eq!(edge_problems(&wound.tris), (0, 0));
+    }
+
+    /// A dummy layer for each kind: a colour (three numbers a point), a weight (one) and an id that can't blend.
+    #[test]
+    fn any_layer_goes_across_blended_or_by_the_nearest_point() {
+        let m = SculptMesh::icosphere(5, 1.0);
+        let r = run(&m, 0.06);
+        let colour: Vec<f32> = m.pos.iter().flat_map(|p| [p.x * 0.5 + 0.5, p.y * 0.5 + 0.5, p.z * 0.5 + 0.5]).collect();
+        let c = carry_blend(&colour, 3, &m.tris, &r.source);
+        assert_eq!(c.len(), r.pos.len() * 3);
+        for (p, c) in r.pos.iter().zip(c.chunks(3)) {
+            // A smooth ramp stays one: each new point's colour is the old surface's at about where it is.
+            let want = p.normalize() * 0.5 + Vec3::splat(0.5);
+            assert!((Vec3::new(c[0], c[1], c[2]) - want).length() < 0.05, "{c:?} vs {want:?}");
+        }
+        // One number a point is the same call, and one more point of the mask's own (clamped) path agrees.
+        let weight: Vec<f32> = m.pos.iter().map(|p| p.x * 0.5 + 0.5).collect();
+        let one = carry_blend(&weight, 1, &m.tris, &r.source);
+        assert!(carry(&weight, &m.tris, &r.source).iter().zip(&one).all(|(a, b)| (a - b.clamp(0.0, 1.0)).abs() < 1e-6));
+        // Ids are the nearest old point's, so only ids that were there come out, whole.
+        let ids: Vec<u32> = m.pos.iter().map(|p| (p.x > 0.0) as u32 * 7 + (p.y > 0.0) as u32 * 100).collect();
+        let carried = carry_nearest(&ids, &m.tris, &r.source);
+        assert_eq!(carried.len(), r.pos.len());
+        assert!(carried.iter().all(|id| [0, 7, 100, 107].contains(id)));
+        for (p, id) in r.pos.iter().zip(&carried) {
+            if p.x.abs() > 0.1 && p.y.abs() > 0.1 {
+                assert_eq!(*id, (p.x > 0.0) as u32 * 7 + (p.y > 0.0) as u32 * 100);
+            }
+        }
+        assert!(carried.contains(&0) && carried.contains(&107));
+    }
+
     #[test]
     fn it_stops_when_told_and_says_when_it_cannot() {
         let m = SculptMesh::icosphere(4, 1.0);
@@ -784,8 +1006,9 @@ mod tests {
         assert!(matches!(remesh(&m.pos, &m.tris, &m.adj, 1e-6, &Ctl { say: &say, cancel: &cancel }), Err(Stop::Failed(_))));
     }
 
-    /// A sphere with bumps, the way a sculpt leaves it: `cargo test --release remesh_timing -- --ignored --nocapture`
-    /// (`BARRO_BENCH=8` is level 8, 9 is 5.2 million triangles).
+    /// A sphere with bumps, the way a sculpt leaves it, and the same with a few holes in it: `cargo test --release
+    /// remesh_timing -- --ignored --nocapture` (`BARRO_BENCH=8` is level 8, 9 is 5.2 million triangles). The holed one times
+    /// the nearest-normal sign (which leaves the holes open) beside the winding number's (which closes them).
     #[test]
     #[ignore]
     fn remesh_timing() {
@@ -793,6 +1016,12 @@ mod tests {
         let mut m = SculptMesh::icosphere(level, 1.0);
         let bumped: Vec<Vec3> = m.pos.iter().map(|p| *p * (1.0 + 0.04 * (p.x * 9.0).sin() * (p.y * 7.0).cos() + 0.02 * (p.z * 23.0).sin())).collect();
         m.set_positions(bumped);
+        let holes = [Vec3::Y, Vec3::new(0.8, -0.3, 0.5).normalize(), Vec3::new(-0.6, -0.2, -0.77).normalize(), Vec3::X, -Vec3::Z];
+        let kept: Vec<[u32; 3]> = m.tris.iter().copied().filter(|t| {
+            let c = t.iter().map(|&v| m.pos[v as usize]).sum::<Vec3>() / 3.0;
+            holes.iter().all(|h| (c - *h).length() > 0.015)
+        }).collect();
+        let holed = SculptMesh::new(m.pos.clone(), kept);
         let area = area_estimate(&m.pos, &m.tris);
         println!("level {level}: {} triangles, area {area:.2}", m.tris.len());
         let pool = rayon::ThreadPoolBuilder::new().num_threads((std::thread::available_parallelism().map_or(4, |n| n.get()) / 2).max(2)).build().unwrap();
@@ -800,12 +1029,14 @@ mod tests {
         let say = |_: f32| {};
         for size in [0.02f32, 0.01, 0.005, 0.0025] {
             let est = estimate_tris(area, size);
-            if est > 8_000_000 {
+            if est > 3_000_000 {
                 continue;
             }
-            let t = std::time::Instant::now();
-            let r = pool.install(|| remesh(&m.pos, &m.tris, &m.adj, size, &Ctl { say: &say, cancel: &cancel }).unwrap());
-            println!("voxel {size}: {} triangles (estimated {est}) in {:.0} ms", r.tris.len(), t.elapsed().as_secs_f32() * 1000.0);
+            for (name, mesh, sign) in [("closed, nearest normal", &m, Sign::Local), ("closed, winding", &m, Sign::Winding), ("holed, nearest normal", &holed, Sign::Local), ("holed, winding", &holed, Sign::Winding)] {
+                let t = std::time::Instant::now();
+                let r = pool.install(|| remesh_with(&mesh.pos, &mesh.tris, &mesh.adj, size, sign, &Ctl { say: &say, cancel: &cancel }).unwrap());
+                println!("voxel {size}, {name}: {} triangles (estimated {est}), {} open edges, in {:.0} ms", r.tris.len(), edge_problems(&r.tris).0, t.elapsed().as_secs_f32() * 1000.0);
+            }
         }
     }
 }

@@ -1262,6 +1262,39 @@ mod tests {
     }
 
     #[test]
+    fn undoing_a_delete_of_levels_brings_the_levels_back_on_the_same_points() {
+        use crate::multires::{Source, lower, subdivide};
+        fn src(m: &SculptMesh) -> Source<'_> {
+            Source { pos: &m.pos, tris: &m.tris, adj: &m.adj, mask: m.mask.values(), hidden: m.hide.bits(), multi: m.multi.as_ref() }
+        }
+        fn after_multi(m: &SculptMesh) -> Option<Arc<Multires>> {
+            m.multi.as_ref().unwrap().without_above().map(Arc::new)
+        }
+        let say = |_: f32| {};
+        let base = SculptMesh::icosphere(2, 1.0);
+        let one = subdivide(&src(&base), &say).unwrap();
+        let two = subdivide(&src(&one), &say).unwrap();
+        let mid = lower(&src(&two), &say).unwrap();
+        let cut = mid.multi.as_ref().unwrap().without_above().map(Arc::new);
+        assert!(cut.is_some());
+        let before = MeshData::of(&mid);
+        let after = MeshData { pos: mid.pos.clone(), tris: mid.tris.clone(), mask: Vec::new(), hidden: mid.hide.bits().clone(), multi: cut };
+        let mut h = history(1 << 30);
+        h.push_topology(before, after);
+        let mut mesh = SculptMesh::from_shared(mid.pos.clone(), mid.tris.clone());
+        mesh.multi = after_multi(&mid);
+        let mut dirty = Dirty::default();
+        dirty.begin(mesh.pos.len());
+        h.request(false);
+        let seen = settle(&mut h, &mut mesh, &mut dirty);
+        let back = seen.into_iter().find_map(|u| u.rebuilt).expect("the model comes back with its levels").mesh;
+        assert_eq!(back.pos, mid.pos);
+        let m = back.multi.as_ref().expect("the levels are back");
+        assert_eq!((m.current, m.top()), (1, 2));
+        m.check(back.pos.len(), back.tris.len()).unwrap();
+    }
+
+    #[test]
     fn clearing_forgets_everything_even_a_build_on_its_way() {
         let a = SculptMesh::icosphere(3, 1.0);
         let b = SculptMesh::icosphere(4, 1.0);

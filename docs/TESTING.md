@@ -50,11 +50,19 @@ sends the whole new level in the swap frame, as a topology swap used to. `cargo 
 --ignored --nocapture` times the three steps without a window. Run it as `BARRO_BENCH=7 BARRO_BENCH_LEVELS=2` for
 level 7 to 9, beside `BARRO_BENCH=9` for the same sphere with no levels.
 
+`BARRO_BENCH_OPEN=<file>,<file>...` and `BARRO_BENCH_NEW=<level>,<level>...` (with `BARRO_BENCH`) first open each project and make
+each new sphere, and print what the window's thread spent on the frames while a file was read, on the frame that swapped the
+model in, and on the frames until the card had all of it (a slice a frame). `BARRO_NO_STREAM=1` sends it all in the swap
+frame, as opening used to. `BARRO_WRITE_PROJECT=<file> BARRO_BENCH=9 cargo test --release write_a_sphere_project --
+--ignored` writes a 5.2 million triangle project to open.
+
 `BARRO_BENCH_REMESH=<size>,<size>,...` (with `BARRO_BENCH`) first remeshes the sphere at each voxel size, undoing each so every
 one starts from the same model, and prints for each what the worker took, the triangles it made, what the window spent
 swapping the mesh in, and the window's frame cost while the worker ran and while the card was sent the new mesh. `cargo test
 --release remesh_timing -- --ignored --nocapture` times the remesh alone (no window) on a bumpy sphere at `BARRO_BENCH`'s
-level at four voxel sizes. `scripts/captures/remesh.sh` shows the size grid on the clay, a remesh at two sizes and the mask
+level at four voxel sizes, on a closed bumpy sphere and on the same with five holes in it, with the nearest-normal sign
+beside the winding number's (`BARRO_REMESH_SIGN=local` does the first in the app, for captures that compare). `scripts/captures/remesh-holes.sh`
+opens an OBJ with holes and remeshes it `scripts/captures/remesh.sh` shows the size grid on the clay, a remesh at two sizes and the mask
 carried.
 
 The machine is shared, so one run is a guess. `BARRO_BENCH_RUNS=5` sculpts a fresh sphere five

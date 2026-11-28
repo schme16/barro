@@ -8,6 +8,12 @@
 //! surface is regular (the same limit surface Catmull-Clark gives on quads) and has boundary rules,
 //! so an open mesh subdivides too.
 //!
+//! **Simple, for when the shape is the point.** Loop softens: a sharp corner rounds off and a thin
+//! shape shrinks a little at each level. A level made the **simple** way keeps every point of the level
+//! below exactly where it was and puts each new point halfway along its edge, so the surface is the
+//! same surface cut finer, and the detail you sculpt on it comes from nothing but your brush. Each
+//! level remembers which rule made it, since stepping up and down has to use the same one.
+//!
 //! **What is kept.** The mesh in the window is always one level, with all the brush paths as they
 //! were. The levels above it are kept as *detail*: for each point of a level, how far it sits from
 //! where the level below puts it, written in that point's own frame (the surface normal and two
@@ -77,11 +83,23 @@ impl Parent {
     }
 }
 
+/// How a level's points are placed from the level below, before the detail.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Rule {
+    /// Loop: a smoother surface (kept points move towards their neighbours' average, new points sit over their edge).
+    #[default]
+    Loop,
+    /// Every kept point stays where it was and every new point is the middle of its edge: the same shape, cut finer.
+    Simple,
+}
+
 /// One level of the stack.
 #[derive(Clone)]
 pub struct Level {
     /// Points in the level.
     pub verts: usize,
+    /// How this level's points were placed from the level below's (meaningless for the lowest level).
+    pub rule: Rule,
     /// Where each point came from in the level below (empty for the lowest level).
     pub parent: Arc<Vec<Parent>>,
     /// The triangles, unless this is the level on the screen (then the mesh holds them).
@@ -116,6 +134,23 @@ impl Multires {
 
     pub fn can_raise(&self) -> bool {
         self.current < self.top()
+    }
+
+    /// The same model without the levels above the one on screen (and the detail they hold); `None` when that leaves one level, which is no stack at all.
+    pub fn without_above(&self) -> Option<Multires> {
+        let mut m = self.clone();
+        m.levels.truncate(m.current + 1);
+        (m.levels.len() > 1).then_some(m)
+    }
+
+    /// The same model without the levels below the one on screen, which becomes the lowest; `None` when that leaves one level.
+    pub fn without_below(&self) -> Option<Multires> {
+        let mut m = self.clone();
+        m.levels.drain(..m.current);
+        m.current = 0;
+        m.levels[0].parent = Arc::new(Vec::new());
+        m.levels[0].rule = Rule::Loop;
+        (m.levels.len() > 1).then_some(m)
     }
 
     /// Every allocation this holds, with its size, so a caller sums what several stacks share only once.
@@ -227,9 +262,12 @@ fn new_point(pos: &[Vec3], p: &Parent) -> Vec3 {
     if p.c == NONE { (a + b) * 0.5 } else { (a + b) * 0.375 + (pos[p.c as usize] + pos[p.d as usize]) * 0.125 }
 }
 
-/// The smoothed level above `pos` (the level below): every point of the upper level, in the upper level's order.
-fn smooth(pos: &[Vec3], adj: &Adjacency, parents: &[Parent]) -> Vec<Vec3> {
-    parents.par_iter().map(|p| if p.is_kept() { kept_point(pos, adj, p) } else { new_point(pos, p) }).collect()
+/// The level above `pos` (the level below) as its rule puts it, before any detail: every point of the upper level, in the upper level's order.
+fn smooth(pos: &[Vec3], adj: &Adjacency, parents: &[Parent], rule: Rule) -> Vec<Vec3> {
+    match rule {
+        Rule::Loop => parents.par_iter().map(|p| if p.is_kept() { kept_point(pos, adj, p) } else { new_point(pos, p) }).collect(),
+        Rule::Simple => parents.par_iter().map(|p| if p.is_kept() { pos[p.a as usize] } else { (pos[p.a as usize] + pos[p.b as usize]) * 0.5 }).collect(),
+    }
 }
 
 /// A point's own frame on a surface: two directions along it and the normal. Made from the surface
@@ -347,20 +385,25 @@ fn split_topology(tris: &[[u32; 3]], n: usize) -> Result<Natural> {
     Ok(Natural { tris: child, parents })
 }
 
-/// A new level on top of the one on screen, which has to be the top: every point's smoothed place, in a fresh page order.
+/// A new smooth (Loop) level on top of the one on screen, which has to be the top.
 pub fn subdivide(src: &Source, say: Say) -> Result<SculptMesh> {
+    subdivide_with(src, Rule::Loop, say)
+}
+
+/// A new level on top of the one on screen, which has to be the top: every point's place by `rule`, in a fresh page order.
+pub fn subdivide_with(src: &Source, rule: Rule, say: Say) -> Result<SculptMesh> {
     let n = src.pos.len();
     let mut multi = match src.multi {
         Some(m) => {
             ensure!(!m.can_raise(), "step up to the top level before subdividing again");
             (**m).clone()
         }
-        None => Multires { current: 0, levels: vec![Level { verts: n, parent: Arc::new(Vec::new()), tris: None, detail: None, mask: None, hide: None }] },
+        None => Multires { current: 0, levels: vec![Level { verts: n, rule: Rule::Loop, parent: Arc::new(Vec::new()), tris: None, detail: None, mask: None, hide: None }] },
     };
     ensure!(src.tris.len() * 4 <= MAX_TRIS, "that would be over {} million triangles, more than Barro holds", MAX_TRIS / 1_000_000);
     let nat = split_topology(src.tris, n)?;
     say(0.12);
-    let smooth_nat = smooth(src.pos, src.adj, &nat.parents);
+    let smooth_nat = smooth(src.pos, src.adj, &nat.parents, rule);
     say(0.2);
     let order = paged_order(&smooth_nat);
     say(0.4);
@@ -384,7 +427,7 @@ pub fn subdivide(src: &Source, say: Say) -> Result<SculptMesh> {
     }
     let current = multi.current;
     multi.levels[current].tris = Some(src.tris.clone());
-    multi.levels.push(Level { verts: mesh.pos.len(), parent: Arc::new(parents), tris: None, detail: None, mask: None, hide: None });
+    multi.levels.push(Level { verts: mesh.pos.len(), rule, parent: Arc::new(parents), tris: None, detail: None, mask: None, hide: None });
     multi.current += 1;
     mesh.multi = Some(Arc::new(multi));
     Ok(mesh)
@@ -399,7 +442,7 @@ pub fn raise(src: &Source, say: Say) -> Result<SculptMesh> {
     ensure!(multi.can_raise(), "this is already the top level");
     let up = &multi.levels[multi.current + 1];
     let (Some(tris), Some(detail)) = (up.tris.clone(), up.detail.clone()) else { bail!("the levels are damaged") };
-    let base = smooth(src.pos, src.adj, &up.parent);
+    let base = smooth(src.pos, src.adj, &up.parent, up.rule);
     say(0.2);
     let mut mesh = SculptMesh::from_shared(base.clone(), tris);
     say(0.6);
@@ -435,6 +478,7 @@ pub fn lower(src: &Source, say: Say) -> Result<SculptMesh> {
     ensure!(multi.can_lower(), "this is already the lowest level");
     let c = multi.current;
     let parents = &multi.levels[c].parent;
+    let rule = multi.levels[c].rule;
     let Some(tris_below) = multi.levels[c - 1].tris.clone() else { bail!("the levels are damaged") };
     let n_below = multi.levels[c - 1].verts;
     // Which point of this level each point below stayed as.
@@ -452,6 +496,10 @@ pub fn lower(src: &Source, say: Say) -> Result<SculptMesh> {
     let target: Vec<Vec3> = kept
         .par_iter()
         .map(|&v| {
+            if rule == Rule::Simple {
+                // Kept points are the level below exactly: nothing to alias, nothing to correct.
+                return src.pos[v as usize];
+            }
             let ring = src.adj.neighbours(v);
             if ring.is_empty() {
                 return src.pos[v as usize];
@@ -463,12 +511,12 @@ pub fn lower(src: &Source, say: Say) -> Result<SculptMesh> {
     let mut q = target.clone();
     let mut below = SculptMesh::from_shared(q.clone(), tris_below);
     say(0.2);
-    for round in 0..REDUCE_ROUNDS {
+    for round in 0..if rule == Rule::Simple { 0 } else { REDUCE_ROUNDS } {
         let smoothed: Vec<Vec3> = kept.par_iter().map(|&v| kept_point(&q, &below.adj, &parents[v as usize])).collect();
         q.par_iter_mut().zip(smoothed.par_iter()).zip(target.par_iter()).for_each(|((q, s), t)| *q += *t - *s);
         say(0.2 + 0.2 * (round + 1) as f32 / REDUCE_ROUNDS as f32);
     }
-    let base = smooth(&q, &below.adj, parents);
+    let base = smooth(&q, &below.adj, parents, rule);
     say(0.5);
     let detail: Vec<[f32; 3]> = (0..base.len()).into_par_iter().map(|v| {
         let [t, b, n] = frame(&base, src.tris, src.adj, v as u32);
@@ -624,7 +672,7 @@ mod tests {
         }).collect();
         down.set_positions(moved);
         // What the changed lower level gives with no detail at all, and with it.
-        let plain = smooth(&down.pos, &down.adj, &down.multi.as_ref().unwrap().levels[1].parent);
+        let plain = smooth(&down.pos, &down.adj, &down.multi.as_ref().unwrap().levels[1].parent, Rule::Loop);
         let carried = raise(&source(&down, &[]), &quiet()).unwrap();
         // The ripples ride along: the carried surface sits near the plain one, ripple deep, nowhere further. A spike would be many times the ripple.
         let biggest = plain.iter().zip(&carried.pos).map(|(a, b)| a.distance(*b)).fold(0.0, f32::max);
@@ -687,6 +735,126 @@ mod tests {
         let d0 = lower(&source(&d1, &[]), &quiet()).unwrap();
         let gap = worst_gap(&d0.pos, &m.pos);
         assert!(gap < 1.5e-3, "{gap}");
+    }
+
+    #[test]
+    fn a_simple_level_keeps_every_point_and_puts_the_new_ones_halfway() {
+        let m = lumpy(3);
+        let up = subdivide_with(&source(&m, &[]), Rule::Simple, &quiet()).unwrap();
+        let multi = up.multi.as_ref().unwrap();
+        multi.check(up.pos.len(), up.tris.len()).unwrap();
+        assert_eq!(multi.levels[1].rule, Rule::Simple);
+        assert_eq!(up.tris.len(), m.tris.len() * 4);
+        for (v, p) in multi.levels[1].parent.iter().enumerate() {
+            let want = if p.is_kept() { m.pos[p.a as usize] } else { (m.pos[p.a as usize] + m.pos[p.b as usize]) * 0.5 };
+            assert_eq!(up.pos[v], want);
+        }
+        // Loop on the same model moves the points the simple level leaves alone, and shrinks it.
+        let smooth_up = subdivide(&source(&m, &[]), &quiet()).unwrap();
+        assert!(volume(&smooth_up) < volume(&m) * 0.995);
+        assert!((volume(&up) - volume(&m)).abs() < volume(&m) * 0.03);
+        let moved = (0..m.pos.len()).filter(|&v| smooth_up.pos.iter().all(|p| *p != m.pos[v])).count();
+        assert!(moved > m.pos.len() / 2);
+    }
+
+    #[test]
+    fn a_simple_level_steps_down_to_the_very_points_it_came_from_and_back_up() {
+        let m = lumpy(4);
+        let up = subdivide_with(&source(&m, &[]), Rule::Simple, &quiet()).unwrap();
+        // Sculpt on it: push some points about, as a brush would.
+        let mut sculpted = up.pos.clone();
+        for (v, p) in sculpted.iter_mut().enumerate() {
+            *p += Vec3::new(0.01, -0.005, 0.02) * ((v % 7) as f32 / 7.0);
+        }
+        let mut up = up;
+        up.set_positions(sculpted.clone());
+        let down = lower(&source(&up, &[]), &quiet()).unwrap();
+        // The lowest level is the sculpted level's kept points, nothing averaged.
+        let multi = up.multi.as_ref().unwrap();
+        for (v, p) in multi.levels[1].parent.iter().enumerate() {
+            if p.is_kept() {
+                assert_eq!(down.pos[p.a as usize], sculpted[v]);
+            }
+        }
+        let back = raise(&source(&down, &[]), &quiet()).unwrap();
+        let gap = worst_gap(&back.pos, &sculpted);
+        assert!(gap < 1e-5, "{gap}");
+        // A change made below carries up with it: a point lifted down there is lifted by as much up here.
+        let mut low = down.pos.clone();
+        low[10] += Vec3::new(0.0, 0.0, 0.1);
+        let mut down = down;
+        down.set_positions(low);
+        let lifted = raise(&source(&down, &[]), &quiet()).unwrap();
+        let kept_at = multi.levels[1].parent.iter().position(|p| p.is_kept() && p.a == 10).unwrap();
+        assert!((lifted.pos[kept_at] - (sculpted[kept_at] + Vec3::new(0.0, 0.0, 0.1))).length() < 1e-5);
+    }
+
+    #[test]
+    fn simple_and_smooth_levels_stack_and_each_steps_by_its_own_rule() {
+        let m = lumpy(3);
+        let one = subdivide_with(&source(&m, &[]), Rule::Simple, &quiet()).unwrap();
+        let two = subdivide_with(&source(&one, &[]), Rule::Loop, &quiet()).unwrap();
+        let three = subdivide_with(&source(&two, &[]), Rule::Simple, &quiet()).unwrap();
+        let multi = three.multi.as_ref().unwrap();
+        multi.check(three.pos.len(), three.tris.len()).unwrap();
+        assert_eq!(multi.levels.iter().map(|l| l.rule).collect::<Vec<_>>(), vec![Rule::Loop, Rule::Simple, Rule::Loop, Rule::Simple]);
+        let d2 = lower(&source(&three, &[]), &quiet()).unwrap();
+        let d1 = lower(&source(&d2, &[]), &quiet()).unwrap();
+        let d0 = lower(&source(&d1, &[]), &quiet()).unwrap();
+        let u3 = raise(&source(&raise(&source(&raise(&source(&d0, &[]), &quiet()).unwrap(), &[]), &quiet()).unwrap(), &[]), &quiet()).unwrap();
+        let gap = worst_gap(&u3.pos, &three.pos);
+        assert!(gap < 2e-5, "{gap}");
+    }
+
+    /// Three levels (0, 1 and 2), stepped down to the middle one.
+    fn three_levels_on_the_middle() -> SculptMesh {
+        let m = lumpy(2);
+        let one = subdivide(&source(&m, &[]), &quiet()).unwrap();
+        let two = subdivide_with(&source(&one, &[]), Rule::Simple, &quiet()).unwrap();
+        lower(&source(&two, &[]), &quiet()).unwrap()
+    }
+
+    #[test]
+    fn deleting_the_levels_above_leaves_the_model_and_lets_it_subdivide_again() {
+        let mid = three_levels_on_the_middle();
+        let multi = mid.multi.as_ref().unwrap();
+        assert_eq!((multi.current, multi.top()), (1, 2));
+        let cut = multi.without_above().expect("two levels are left");
+        cut.check(mid.pos.len(), mid.tris.len()).unwrap();
+        assert_eq!((cut.current, cut.top()), (1, 1));
+        assert!(cut.bytes() < multi.bytes());
+        let mut shorter = SculptMesh::from_shared(mid.pos.clone(), mid.tris.clone());
+        shorter.multi = Some(Arc::new(cut));
+        // It is the top now, so it subdivides, and the levels below still step.
+        let up = subdivide(&source(&shorter, &[]), &quiet()).unwrap();
+        up.multi.as_ref().unwrap().check(up.pos.len(), up.tris.len()).unwrap();
+        assert_eq!(up.multi.as_ref().unwrap().top(), 2);
+        assert!(lower(&source(&shorter, &[]), &quiet()).is_ok());
+        // From the lowest level, deleting what's above leaves one level, which is no stack at all; so does deleting everything below the top.
+        let lowest = lower(&source(&mid, &[]), &quiet()).unwrap();
+        assert!(lowest.multi.as_ref().unwrap().without_above().is_none());
+        let top = raise(&source(&mid, &[]), &quiet()).unwrap();
+        assert!(top.multi.as_ref().unwrap().without_below().is_none());
+    }
+
+    #[test]
+    fn deleting_the_levels_below_makes_this_one_the_lowest_and_the_ones_above_still_step_up() {
+        let mid = three_levels_on_the_middle();
+        let multi = mid.multi.as_ref().unwrap();
+        let before_up = raise(&source(&mid, &[]), &quiet()).unwrap();
+        let cut = multi.without_below().expect("two levels are left");
+        cut.check(mid.pos.len(), mid.tris.len()).unwrap();
+        assert_eq!((cut.current, cut.top()), (0, 1));
+        assert!(cut.levels[0].parent.is_empty());
+        assert!(cut.bytes() < multi.bytes());
+        let mut shorter = SculptMesh::from_shared(mid.pos.clone(), mid.tris.clone());
+        shorter.multi = Some(Arc::new(cut));
+        assert!(lower(&source(&shorter, &[]), &quiet()).is_err());
+        let up = raise(&source(&shorter, &[]), &quiet()).unwrap();
+        assert_eq!(up.pos, before_up.pos, "the detail above is untouched");
+        // Taken to the top and below the top both go: nothing is left of a stack of one.
+        let top = up.multi.as_ref().unwrap();
+        assert!(top.without_below().is_none());
     }
 
     /// `cargo test --release multires_timing -- --ignored --nocapture`

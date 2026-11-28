@@ -356,6 +356,11 @@ impl Renderer {
         true
     }
 
+    /// Draws nothing until the model that is being streamed is whole (a different model is coming, so the old one would be wrong to keep showing).
+    pub fn hide(&mut self) {
+        self.index_count = 0;
+    }
+
     pub fn streaming(&self) -> bool {
         self.stream.is_some()
     }

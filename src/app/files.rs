@@ -161,6 +161,11 @@ impl Files {
         self.job.is_some() || self.picking.is_some()
     }
 
+    /// Whether a file is being read, written or exported on a worker.
+    pub fn working(&self) -> bool {
+        self.job.is_some()
+    }
+
     /// For the bench: no job in flight and nothing left for an autosave to catch up on, so the
     /// recovery file is the work as it stands.
     pub fn quiet(&self) -> bool {
@@ -261,6 +266,8 @@ impl BarroApp {
         self.files.mask_cache = PageCache::default();
         self.level = 0;
         self.mesh_new = true;
+        self.stream_new = std::env::var_os("BARRO_NO_STREAM").is_none();
+        self.stream_blank = self.stream_new;
         self.levels.cancel();
         self.dirty.begin(self.mesh.pos.len());
         self.history.clear();
@@ -334,7 +341,7 @@ impl BarroApp {
         self.files.job = Some(Job { kind, progress, rx, started: Instant::now() });
     }
 
-    fn start_open(&mut self, ctx: &Context, path: PathBuf, recovered: bool) {
+    pub(super) fn start_open(&mut self, ctx: &Context, path: PathBuf, recovered: bool) {
         let p = path.clone();
         self.start_job(ctx, Kind::Open { path, recovered }, move |progress| {
             let opened = io::open(&p, progress)?;
@@ -422,7 +429,7 @@ impl BarroApp {
     fn proceed(&mut self, ctx: &Context, what: After) {
         match what {
             After::NewSphere(level) => {
-                self.new_sphere(level);
+                self.new_sphere(level, true);
                 let f = &mut self.files;
                 f.drop_recovery();
                 f.path = None;
@@ -449,7 +456,7 @@ impl BarroApp {
     pub fn replace_with(&mut self, ctx: &Context, what: After) {
         if !self.files.on {
             if let After::NewSphere(level) = what {
-                self.new_sphere(level);
+                self.new_sphere(level, true);
             }
             return;
         }

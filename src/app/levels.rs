@@ -6,33 +6,61 @@
 //! and hands back the mesh plus both sides for `History::push_topology`, so it undoes. The window
 //! swaps the mesh in, and the card gets it a slice a frame (`Renderer::pump_stream`) while the old
 //! level stays on screen. Sculpting waits for both.
+//!
+//! Deleting the levels above or below the one on screen changes no point, only what the model
+//! remembers, so there is no mesh to swap or send: the worker makes the two sides for undo and the
+//! window just takes the shorter stack.
 
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use egui::{Align2, Context, RichText};
 use glam::Vec3;
 
 use super::BarroApp;
-use crate::history::MeshData;
+use crate::history::{self, MeshData};
 use crate::io::Progress;
 use crate::io::snapshot::PageCache;
 use crate::mesh::SculptMesh;
-use crate::multires::{self, Source};
+use crate::multires::{self, Multires, Rule, Source};
 use crate::theme::{self, pal};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Op {
+    /// A smoother level above (Loop).
     Subdivide,
+    /// A level above that keeps every point where it is.
+    SubdivideSimple,
     Raise,
     Lower,
+    /// Drop the levels above this one, and the detail in them.
+    DeleteAbove,
+    /// Drop the levels below this one, which becomes the lowest.
+    DeleteBelow,
+}
+
+impl Op {
+    fn deletes(self) -> bool {
+        matches!(self, Op::DeleteAbove | Op::DeleteBelow)
+    }
+
+    fn subdivides(self) -> bool {
+        matches!(self, Op::Subdivide | Op::SubdivideSimple)
+    }
+}
+
+/// What a step made of the model.
+enum Made {
+    /// A new mesh to swap in and send to the card.
+    Mesh(SculptMesh, PageCache<Vec3>),
+    /// The same mesh with a different stack of levels (`None`: no levels left).
+    Levels(Option<Arc<Multires>>),
 }
 
 /// What a finished step brings back.
 struct Done {
-    mesh: SculptMesh,
-    pos_cache: PageCache<Vec3>,
+    made: Made,
     before: MeshData,
     after: MeshData,
     /// How long the worker took, for the bench.
@@ -111,6 +139,18 @@ impl BarroApp {
         self.files.changed();
     }
 
+    /// How many levels there are above and below the one on screen.
+    fn multi_counts(&self) -> (usize, usize) {
+        self.mesh.multi.as_ref().map_or((0, 0), |m| (m.top() - m.current, m.current))
+    }
+
+    /// What deleting levels would let go of, in bytes (the points of the level on screen stay).
+    fn levels_freed(&self, op: Op) -> usize {
+        let Some(m) = &self.mesh.multi else { return 0 };
+        let cut = if op == Op::DeleteAbove { m.without_above() } else { m.without_below() };
+        m.bytes().saturating_sub(cut.map_or(0, |c| c.bytes()))
+    }
+
     /// Where the model stands: the level on screen and the top one, counting from 1.
     fn level_now(&self) -> (usize, usize) {
         self.mesh.multi.as_ref().map_or((1, 1), |m| (m.current + 1, m.top() + 1))
@@ -122,7 +162,7 @@ impl BarroApp {
         }
         let multi = self.mesh.multi.as_ref();
         match op {
-            Op::Subdivide => {
+            Op::Subdivide | Op::SubdivideSimple => {
                 if multi.is_some_and(|m| m.can_raise()) {
                     return Err("Step up to the top level to subdivide further");
                 }
@@ -133,6 +173,8 @@ impl BarroApp {
             }
             Op::Raise => if multi.is_some_and(|m| m.can_raise()) { Ok(()) } else { Err("This is the top level") },
             Op::Lower => if multi.is_some_and(|m| m.can_lower()) { Ok(()) } else { Err("This is the lowest level") },
+            Op::DeleteAbove => if multi.is_some_and(|m| m.can_raise()) { Ok(()) } else { Err("There are no levels above this one") },
+            Op::DeleteBelow => if multi.is_some_and(|m| m.can_lower()) { Ok(()) } else { Err("There are no levels below this one") },
         }
     }
 
@@ -143,8 +185,9 @@ impl BarroApp {
         }
         let (now, _) = self.level_now();
         let to = match op {
-            Op::Subdivide | Op::Raise => now + 1,
+            Op::Subdivide | Op::SubdivideSimple | Op::Raise => now + 1,
             Op::Lower => now - 1,
+            Op::DeleteAbove | Op::DeleteBelow => now,
         };
         let snap = self.snapshot();
         let adj = self.mesh.adj.clone();
@@ -159,6 +202,13 @@ impl BarroApp {
                     let scene = snap.into_scene();
                     let mask: Vec<f32> = scene.layers.iter().find(|l| l.name == crate::mask::LAYER).map(|l| l.values.clone()).unwrap_or_default();
                     let before = MeshData { pos: scene.pos.clone(), tris: scene.tris.clone(), mask: mask.clone(), hidden: scene.hidden.clone(), multi: multi.clone() };
+                    if op.deletes() {
+                        // Not a point moves: the same mesh, with the levels it remembers cut down.
+                        let m = multi.as_ref().ok_or("this model has no levels")?;
+                        let cut = if op == Op::DeleteAbove { m.without_above() } else { m.without_below() }.map(Arc::new);
+                        let after = MeshData { pos: scene.pos, tris: scene.tris.clone(), mask, hidden: scene.hidden.clone(), multi: cut.clone() };
+                        return Ok(Done { made: Made::Levels(cut), before, after, worker_ms: t.elapsed().as_secs_f32() * 1000.0 });
+                    }
                     let src = Source { pos: &scene.pos, tris: &scene.tris, adj: &adj, mask: &mask, hidden: &scene.hidden, multi: multi.as_ref() };
                     let say = |f: f32| {
                         p.set(f);
@@ -166,13 +216,15 @@ impl BarroApp {
                     };
                     let mesh = match op {
                         Op::Subdivide => multires::subdivide(&src, &say),
+                        Op::SubdivideSimple => multires::subdivide_with(&src, Rule::Simple, &say),
                         Op::Raise => multires::raise(&src, &say),
                         Op::Lower => multires::lower(&src, &say),
+                        Op::DeleteAbove | Op::DeleteBelow => unreachable!("a delete returned above"),
                     }
                     .map_err(|e| format!("{e:#}"))?;
                     let after = MeshData::of(&mesh);
                     let pos_cache = PageCache::build(&mesh.pos);
-                    Ok(Done { mesh, pos_cache, before, after, worker_ms: t.elapsed().as_secs_f32() * 1000.0 })
+                    Ok(Done { made: Made::Mesh(mesh, pos_cache), before, after, worker_ms: t.elapsed().as_secs_f32() * 1000.0 })
                 })
             }));
             let done = done.unwrap_or_else(|_| Err("something went wrong inside Barro while doing this; the model in the window is as it was".to_string()));
@@ -192,11 +244,18 @@ impl BarroApp {
             Ok(result) => {
                 let job = self.levels.job.take().unwrap();
                 match result {
-                    Err(why) => self.files.problem = Some(format!("Couldn't {} this model: {why}.\n\nIt's as it was.", if job.op == Op::Subdivide { "subdivide" } else { "change the level of" })),
+                    Err(why) => self.files.problem = Some(format!("Couldn't {} this model: {why}.\n\nIt's as it was.", if job.op.subdivides() { "subdivide" } else if job.op.deletes() { "delete levels of" } else { "change the level of" })),
                     Ok(done) => {
                         let swap = Instant::now();
-                        let Done { mesh, pos_cache, before, after, worker_ms } = done;
-                        self.adopt_mesh(mesh, pos_cache, before, after);
+                        let Done { made, before, after, worker_ms } = done;
+                        match made {
+                            Made::Mesh(mesh, pos_cache) => self.adopt_mesh(mesh, pos_cache, before, after),
+                            Made::Levels(multi) => {
+                                self.mesh.multi = multi;
+                                self.history.push_topology(before, after);
+                                self.files.changed();
+                            }
+                        }
                         self.levels.last = Some(Timing { op: job.op, worker_ms, wall_ms: job.started.elapsed().as_secs_f32() * 1000.0, swap_ms: swap.elapsed().as_secs_f32() * 1000.0, tris: self.mesh.tris.len() });
                     }
                 }
@@ -204,16 +263,17 @@ impl BarroApp {
         }
     }
 
-    /// D steps up a level, Shift+D down, Ctrl+D subdivides (the same keys as ZBrush's).
+    /// D steps up a level, Shift+D down, Ctrl+D subdivides (the same keys as ZBrush's), Ctrl+Shift+D subdivides the simple way.
     pub(super) fn levels_keys(&mut self, ctx: &Context) {
-        let (divide, lower, raise) = ctx.input_mut(|i| {
+        let (simple, divide, lower, raise) = ctx.input_mut(|i| {
             (
+                i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::D),
                 i.consume_key(egui::Modifiers::COMMAND, egui::Key::D),
                 i.consume_key(egui::Modifiers::SHIFT, egui::Key::D),
                 i.consume_key(egui::Modifiers::NONE, egui::Key::D),
             )
         });
-        for (asked, op) in [(divide, Op::Subdivide), (lower, Op::Lower), (raise, Op::Raise)] {
+        for (asked, op) in [(simple, Op::SubdivideSimple), (divide, Op::Subdivide), (lower, Op::Lower), (raise, Op::Raise)] {
             if asked {
                 self.levels_start(ctx, op);
             }
@@ -231,9 +291,16 @@ impl BarroApp {
             let lower_tip = "Step down to a lower level to make big changes. The detail above comes back with you when you step up (Shift+D)";
             let raise_tip = "Step up a level, with the detail you made there carried onto whatever you changed below (D)";
             let sub_tip = format!("Make a smoother level with four times the triangles ({after}), and keep this one to step back to (Ctrl+D)");
+            let simple_tip = format!("Make a level with four times the triangles ({after}) that keeps the shape: every point stays where it is and the new ones sit halfway along the edges, so nothing softens or shrinks (Ctrl+Shift+D)");
+            let steps = [
+                (Op::Lower, "Lower level".to_string(), lower_tip.to_string()),
+                (Op::Raise, "Higher level".to_string(), raise_tip.to_string()),
+                (Op::Subdivide, format!("Subdivide to {after} triangles"), sub_tip),
+                (Op::SubdivideSimple, format!("Simple subdivide to {after} triangles"), simple_tip),
+            ];
             let mut asked = None;
-            for (op, name, tip) in [(Op::Lower, "Lower level".to_string(), lower_tip.to_string()), (Op::Raise, "Higher level".to_string(), raise_tip.to_string()), (Op::Subdivide, format!("Subdivide to {after} triangles"), sub_tip)] {
-                let can = self.can_step(op);
+            let mut one = |ui: &mut egui::Ui, this: &Self, op: Op, name: String, tip: String| {
+                let can = this.can_step(op);
                 let button = ui.add_enabled(can.is_ok(), egui::Button::new(name));
                 let button = match can {
                     Ok(()) => button.on_hover_text(tip),
@@ -242,6 +309,19 @@ impl BarroApp {
                 if button.clicked() {
                     asked = Some(op);
                 }
+            };
+            for (op, name, tip) in steps {
+                one(ui, self, op, name, tip);
+            }
+            ui.separator();
+            let (above, below) = self.multi_counts();
+            for (op, name, n, what) in [(Op::DeleteAbove, "Delete higher levels", above, "above"), (Op::DeleteBelow, "Delete lower levels", below, "below")] {
+                let (them, hold) = if n == 1 { ("it", "it holds") } else { ("them", "they hold") };
+                let which = if n == 1 { "level".to_string() } else { format!("{n} levels") };
+                let extra = if op == Op::DeleteAbove { format!(", with the detail in {them},") } else { String::new() };
+                let after = if op == Op::DeleteBelow { " This one becomes the lowest level." } else { "" };
+                let tip = format!("Throw away the {which} {what} this one{extra} to free the memory {hold} ({}).{after} Undo brings {them} back", history::size_text(self.levels_freed(op)));
+                one(ui, self, op, name.to_string(), tip);
             }
             if let Some(op) = asked {
                 self.levels_start(&ui.ctx().clone(), op);
@@ -256,10 +336,11 @@ impl BarroApp {
         let p = pal();
         if let Some(j) = &self.levels.job {
             let what = match j.op {
-                Op::Subdivide => "Subdividing to",
+                Op::Subdivide | Op::SubdivideSimple => "Subdividing to",
                 Op::Raise | Op::Lower => "Stepping to",
+                Op::DeleteAbove | Op::DeleteBelow => "Deleting levels",
             };
-            let text = format!("{what} level {}: {:.0}%", j.to, j.progress.get() * 100.0);
+            let text = if j.op.deletes() { format!("{what}...") } else { format!("{what} level {}: {:.0}%", j.to, j.progress.get() * 100.0) };
             egui::Area::new(egui::Id::unique("levels line")).anchor(Align2::LEFT_BOTTOM, [16.0, -84.0]).interactable(false).show(ctx, |ui| {
                 egui::Frame::new().fill(p.panel).stroke(egui::Stroke::new(1.0, p.panel_line)).corner_radius(8).inner_margin(egui::Margin::symmetric(12, 8)).show(ui, |ui| {
                     ui.add(egui::Label::new(RichText::new(text).font(theme::medium(13.0)).color(p.text)).extend());
