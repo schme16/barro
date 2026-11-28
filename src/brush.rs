@@ -7,6 +7,7 @@
 
 use glam::Vec3;
 
+use crate::automask::{Auto, Curve};
 use crate::mesh::{DAB_PAR, SculptMesh, par_collect};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -162,6 +163,9 @@ pub struct Before {
     /// vertex) for strokes that ask for it.
     slot: Vec<u32>,
     indexed: bool,
+    /// A stroke with cavity or peaks on keeps each vertex's curvature from the first dab that reached
+    /// it (NaN until then); it lives here so strokes reuse the room.
+    curve: Vec<f32>,
 }
 
 impl Before {
@@ -217,6 +221,9 @@ pub struct Stroke {
     /// square tip can turn with it.
     heading: Vec3,
     last_centre: Option<Vec3>,
+    /// What this stroke protects for itself, and the model's size the curvature is measured against.
+    auto: Auto,
+    size: f32,
 }
 
 /// How far past its radius the square tip's corners reach, so the search takes them in.
@@ -256,7 +263,17 @@ impl Stroke {
     pub fn begin(tool: Tool, mesh: &SculptMesh, before: Before) -> Stroke {
         let mut before = before;
         before.begin(mesh.pos.len(), matches!(tool, Tool::Clay | Tool::ClayBuildup));
-        Stroke { tool, before, grabbed: Vec::new(), grab_origin: Vec3::ZERO, heading: Vec3::ZERO, last_centre: None }
+        Stroke { tool, before, grabbed: Vec::new(), grab_origin: Vec3::ZERO, heading: Vec3::ZERO, last_centre: None, auto: Auto::default(), size: 1.0 }
+    }
+
+    /// Holds the stroke to what `auto` lets through. Set once, as the stroke begins.
+    pub fn auto_mask(&mut self, auto: Auto, mesh: &SculptMesh) {
+        self.auto = auto;
+        if auto.needs_size() {
+            self.size = crate::maskops::curvature_size(mesh);
+            self.before.curve.clear();
+            self.before.curve.resize(mesh.pos.len(), f32::NAN);
+        }
     }
 
     /// Grab takes hold of what's under its first dab.
@@ -324,6 +341,13 @@ impl Stroke {
             return;
         }
 
+        // With backface masking the surface under the brush is only the clay that faces the way the
+        // nearest vertex does, so the two faces of a thin plate don't cancel each other out.
+        let reference = self.auto.backface.then(|| {
+            let nearest = par_collect(&pages, DAB_PAR, |&p| mesh.page_range(p).map(|v| (mesh.pos[v].distance_squared(dab.centre), v)).fold((f32::MAX, 0), |a, b| if b.0 < a.0 { b } else { a }));
+            mesh.nrm[nearest.into_iter().fold((f32::MAX, 0), |a, b| if b.0 < a.0 { b } else { a }).1]
+        });
+
         // The surface under the brush: its average normal and point. Clay measures the point from
         // where its vertices began the stroke, so the plane it builds to holds still while dabs
         // overlap (the stroke's kept positions, looked up by vertex).
@@ -334,7 +358,7 @@ impl Stroke {
             for v in mesh.page_range(p) {
                 let d = mesh.pos[v].distance(dab.centre);
                 if d < r {
-                    let w = falloff(d, r);
+                    let w = falloff(d, r) * reference.map_or(1.0, |n| crate::automask::facing(mesh.nrm[v].dot(n)));
                     acc.0 += mesh.nrm[v] * w;
                     acc.1 += if from_start { before.start(v, mesh.pos[v]) } else { mesh.pos[v] } * w;
                     acc.2 += w;
@@ -359,8 +383,10 @@ impl Stroke {
         // How thick a layer is: Clay stops a vertex at this rise above where it began, and
         // buildup lays this much under the middle of its tip.
         let layer = reach * if tool == Tool::Clay { 3.0 } else { 4.0 };
+        let (auto, size, cache) = (self.auto, self.size, &self.before.curve);
+        // Each is a vertex, where it goes (none when it stays), and its curvature when this is the first dab to reach it.
         let moves = par_collect(&pages, DAB_PAR, |&p| {
-            let mut out = Vec::new();
+            let mut out: Vec<(u32, Option<Vec3>, f32)> = Vec::new();
             for v in mesh.page_range(p) {
                 let pos = mesh.pos[v];
                 let d = pos.distance(dab.centre);
@@ -369,6 +395,29 @@ impl Stroke {
                 }
                 let free = mesh.mask.free(v);
                 if free <= 0.0 {
+                    continue;
+                }
+                // The auto-masks work this out per dab and never touch the painted mask. Curvature is
+                // measured the first time a stroke reaches a vertex and kept, so a stroke that builds a
+                // ridge doesn't then find more ridge to build on.
+                let mut fresh = f32::NAN;
+                let free = if auto.is_on() {
+                    let mut curve = 1.0;
+                    if auto.curve != Curve::Off {
+                        curve = cache[v];
+                        if curve.is_nan() {
+                            curve = auto.curve_value(mesh, v, size);
+                            fresh = curve;
+                        }
+                    }
+                    free * auto.facing_weight(mesh, v, normal) * curve
+                } else {
+                    free
+                };
+                if free <= 0.0 {
+                    if !fresh.is_nan() {
+                        out.push((v as u32, None, fresh));
+                    }
                     continue;
                 }
                 let w = if tool == Tool::ClayBuildup { tip.weight(pos - dab.centre) } else if d < r { falloff(d, r) } else { 0.0 } * free;
@@ -411,14 +460,19 @@ impl Stroke {
                     Tool::Smooth => smooth_target(mesh, v as u32, pos, w * dab.strength.max(0.05)),
                     Tool::Grab | Tool::Mask => continue,
                 };
-                out.push((v as u32, new));
+                out.push((v as u32, Some(new), fresh));
             }
             out
         });
-        for (v, p) in moves.into_iter().flatten() {
-            self.before.keep(v, mesh.pos[v as usize]);
-            mesh.pos[v as usize] = p;
-            dirty.note(v);
+        for (v, to, fresh) in moves.into_iter().flatten() {
+            if !fresh.is_nan() {
+                self.before.curve[v as usize] = fresh;
+            }
+            if let Some(p) = to {
+                self.before.keep(v, mesh.pos[v as usize]);
+                mesh.pos[v as usize] = p;
+                dirty.note(v);
+            }
         }
     }
 
@@ -699,5 +753,115 @@ mod tests {
         assert_eq!(Tool::parse("clay buildup"), Some(Tool::ClayBuildup));
         assert_eq!(Tool::parse("Clay"), Some(Tool::Clay));
         assert_eq!(Tool::parse("nope"), None);
+    }
+
+    /// A stroke with `auto` on, at the top of the sphere.
+    fn auto_stroke(m: &mut SculptMesh, auto: Auto, centre: Vec3, radius: f32) {
+        let mut s = Stroke::begin(Tool::Draw, m, Before::default());
+        s.auto_mask(auto, m);
+        let mut dirty = Dirty::default();
+        dirty.begin(m.pos.len());
+        s.dab(m, Dab { centre, radius, strength: 1.0, invert: false }, false, &mut dirty);
+        dirty.finish(m);
+    }
+
+    /// Two layers of sphere back to back, like an ear: a plate with a front and a back face.
+    fn plate() -> SculptMesh {
+        let mut m = SculptMesh::icosphere(6, 1.0);
+        // Squash the ball flat so its two faces sit 0.1 apart.
+        for p in m.pos.iter_mut() {
+            p.z *= 0.05;
+        }
+        let all: Vec<u32> = (0..m.pos.len() as u32).collect();
+        m.refresh_normals(&all);
+        m.refit(&(0..m.pages.len()).collect::<Vec<_>>(), &all);
+        m
+    }
+
+    #[test]
+    fn backface_leaves_the_far_face_of_a_thin_plate_alone() {
+        let mut free = plate();
+        let mut held = plate();
+        let start = held.pos.clone();
+        let top = Vec3::new(0.0, 0.0, 0.05);
+        auto_stroke(&mut free, Auto::default(), top, 0.4);
+        auto_stroke(&mut held, Auto { backface: true, curve: Curve::Off }, top, 0.4);
+        let low = |m: &SculptMesh, s: &[Vec3]| (0..m.pos.len()).filter(|&v| s[v].z < -0.02).any(|v| m.pos[v] != s[v]);
+        assert!(low(&free, &start), "without it the stroke pulls the underside too");
+        assert!(!low(&held, &start), "with it the underside stays put");
+        assert!((0..held.pos.len()).any(|v| held.pos[v] != start[v]), "the top still builds");
+    }
+
+    #[test]
+    fn auto_masks_never_touch_the_painted_mask() {
+        let mut m = SculptMesh::icosphere(6, 1.0);
+        stroke(Tool::Mask, &mut m, false);
+        let painted = m.mask.values().to_vec();
+        auto_stroke(&mut m, Auto { backface: true, curve: Curve::Cavity }, Vec3::Z, 0.3);
+        assert_eq!(m.mask.values(), painted.as_slice());
+    }
+
+    #[test]
+    fn cavity_works_only_a_hollow_and_peaks_only_a_ridge() {
+        // A bump built on the sphere has a ridge round its top and a hollow where it meets the ball.
+        let mut build = SculptMesh::icosphere(7, 1.0);
+        for _ in 0..4 {
+            stroke(Tool::Draw, &mut build, false);
+        }
+        let moved = |auto: Auto| {
+            let mut m = SculptMesh::icosphere(7, 1.0);
+            m.pos.clone_from(&build.pos);
+            let all: Vec<u32> = (0..m.pos.len() as u32).collect();
+            m.refresh_normals(&all);
+            m.refit(&(0..m.pages.len()).collect::<Vec<_>>(), &all);
+            let before = m.pos.clone();
+            auto_stroke(&mut m, auto, Vec3::new(0.0, 0.0, 1.0), 0.6);
+            (0..m.pos.len()).filter(|&v| m.pos[v] != before[v]).count()
+        };
+        let all = moved(Auto::default());
+        let hollows = moved(Auto { backface: false, curve: Curve::Cavity });
+        let ridges = moved(Auto { backface: false, curve: Curve::Peaks });
+        assert!(all > 0 && hollows < all && ridges < all, "{all} {hollows} {ridges}");
+        assert!(hollows + ridges <= all, "no vertex is both: {all} {hollows} {ridges}");
+    }
+
+    /// `cargo test --release auto_mask_timing -- --ignored --nocapture`: what a dab costs with each
+    /// auto-mask on, on a mesh bumpy enough that hollows and ridges are everywhere (a plain ball
+    /// has none, so there the measure runs but nothing passes it). Level from `BARRO_BENCH`, default 9.
+    #[test]
+    #[ignore]
+    fn auto_mask_timing() {
+        let level = std::env::var("BARRO_BENCH").ok().and_then(|v| v.parse().ok()).unwrap_or(9);
+        let mut m = SculptMesh::icosphere(level, 1.0);
+        for p in m.pos.iter_mut() {
+            let q = *p * 9.0;
+            *p *= 1.0 + 0.03 * (q.x.sin() * q.y.cos() + q.z.sin());
+        }
+        let all: Vec<u32> = (0..m.pos.len() as u32).collect();
+        m.refresh_normals(&all);
+        m.refit(&(0..m.pages.len()).collect::<Vec<_>>(), &all);
+        for (name, auto) in [
+            ("off", Auto::default()),
+            ("backface", Auto { backface: true, curve: Curve::Off }),
+            ("cavity", Auto { backface: false, curve: Curve::Cavity }),
+            ("peaks", Auto { backface: false, curve: Curve::Peaks }),
+            ("backface+cavity", Auto { backface: true, curve: Curve::Cavity }),
+        ] {
+            let mut times = Vec::new();
+            let mut moved = 0;
+            for _ in 0..15 {
+                let mut s = Stroke::begin(Tool::Inflate, &m, Before::default());
+                s.auto_mask(auto, &m);
+                let mut d = Dirty::default();
+                d.begin(m.pos.len());
+                let at = Vec3::new(0.0, 0.0, 1.0);
+                let started = std::time::Instant::now();
+                s.dab(&mut m, Dab { centre: at, radius: 0.25, strength: 0.0, invert: false }, false, &mut d);
+                times.push(started.elapsed().as_secs_f32() * 1000.0);
+                moved = d.moved.len();
+            }
+            times.sort_by(f32::total_cmp);
+            eprintln!("{name:>16}: dab median {:.2} ms, {moved} vertices passed", times[times.len() / 2]);
+        }
     }
 }

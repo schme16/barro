@@ -244,6 +244,7 @@ impl BarroApp {
                 "radius": self.radius,
                 "strengths": Tool::ALL.iter().map(|t| (t.name().to_string(), serde_json::json!(self.strengths[*t as usize]))).collect::<serde_json::Map<_, _>>(),
                 "mirror": self.mirror,
+                "auto": serde_json::json!({ "backface": self.auto.backface, "curve": self.auto.curve_name() }),
             }),
             origin: self.files.path.as_ref().map(|p| p.to_string_lossy().into_owned()),
         };
@@ -288,6 +289,9 @@ impl BarroApp {
         }
         if let Some(m) = s["mirror"].as_bool() {
             self.mirror = m;
+        }
+        if let Some(a) = crate::automask::Auto::from_saved(&s["auto"]) {
+            self.auto = a;
         }
         let f = &mut self.files;
         f.drop_recovery();

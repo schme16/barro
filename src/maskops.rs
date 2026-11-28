@@ -272,20 +272,12 @@ impl Job {
     /// How far each vertex sits below (cavity) or above (peaks) the middle of its neighbours,
     /// against the model's size: a ball reads as -1 and a flat as 0, so a bowl reads positive.
     fn cavity(&mut self, mesh: &SculptMesh, peaks: bool) {
-        let size = mesh.bounds().radius().max(1e-6);
+        let size = curvature_size(mesh);
         let work = &mut self.work;
         work.par_iter_mut().enumerate().for_each(|(v, m)| {
-            let ns = mesh.neighbours(v as u32);
-            if ns.is_empty() {
-                return;
+            if !mesh.neighbours(v as u32).is_empty() {
+                *m = m.max(cavity_value(mesh, v as u32, size, peaks));
             }
-            let p = mesh.pos[v];
-            let avg = ns.iter().map(|&n| mesh.pos[n as usize]).sum::<Vec3>() / ns.len() as f32;
-            let reach = ns.iter().map(|&n| mesh.pos[n as usize].distance(p)).sum::<f32>() / ns.len() as f32;
-            let bend = 2.0 * (avg - p).dot(mesh.nrm[v]) / (reach * reach).max(1e-12) * size;
-            // A ball of the model's size is -1, so "peaks" means more curved than that.
-            let x = if peaks { -bend - 1.0 } else { bend };
-            *m = m.max(smoothstep(0.3, 1.8, x));
         });
     }
 
@@ -351,7 +343,32 @@ pub fn diff(before: &[f32], now: &[f32]) -> (Vec<u32>, Vec<f32>) {
     (verts, values)
 }
 
-fn smoothstep(lo: f32, hi: f32, x: f32) -> f32 {
+/// The size the curvature measure is against: half the longest side of the model's box, which is
+/// a ball's own radius (the box's half diagonal would read a plain ball as gently ridged).
+pub fn curvature_size(mesh: &SculptMesh) -> f32 {
+    let b = mesh.bounds();
+    ((b.max - b.min).max_element() * 0.5).max(1e-6)
+}
+
+/// How hollow (or, with `peaks`, how ridged) the surface is at vertex `v`, 0..1: how far it sits
+/// below (above) the middle of its neighbours, against the model's `size`. A ball of the model's
+/// size reads as -1 and a flat as 0, so a bowl reads positive and "peaks" means more curved than a
+/// ball. The Masking menu's by-cavity and by-peaks and the cavity and peaks auto-masks share it.
+#[inline]
+pub fn cavity_value(mesh: &SculptMesh, v: u32, size: f32, peaks: bool) -> f32 {
+    let ns = mesh.neighbours(v);
+    if ns.is_empty() {
+        return 0.0;
+    }
+    let p = mesh.pos[v as usize];
+    let avg = ns.iter().map(|&n| mesh.pos[n as usize]).sum::<Vec3>() / ns.len() as f32;
+    let reach = ns.iter().map(|&n| mesh.pos[n as usize].distance(p)).sum::<f32>() / ns.len() as f32;
+    let bend = 2.0 * (avg - p).dot(mesh.nrm[v as usize]) / (reach * reach).max(1e-12) * size.max(1e-6);
+    let x = if peaks { -bend - 1.0 } else { bend };
+    smoothstep(0.3, 1.8, x)
+}
+
+pub(crate) fn smoothstep(lo: f32, hi: f32, x: f32) -> f32 {
     let t = ((x - lo) / (hi - lo)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
 }

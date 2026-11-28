@@ -38,7 +38,9 @@ timestamp queries around the render pass, and stays put when the machine is busy
 for anything you add to the shader. Where the card or driver has no timestamp queries it says so
 and the waited line is all there is. `BARRO_LOOK=<look>[+wire]` opens in a look (`studio`,
 `terracotta`, `chavant`, `clay`, `ceramic`, `wax`, `zebra`, `silhouette`), so each can be benched
-and captured; `BARRO_TOOL=<brush>` opens with that brush picked (`clay`, `"clay buildup"`), so each can be benched; `BARRO_LEVEL=<n>` opens a plain window at that detail (the bench uses its own).
+and captured; `BARRO_TOOL=<brush>` opens with that brush picked (`clay`, `"clay buildup"`), so each can be benched; `BARRO_AUTO=backface+cavity` (or `peaks`) opens with those auto-masks on, so the bench and the captures
+cover them; `cargo test --release auto_mask_timing -- --ignored --nocapture` times a dab with each on a
+bumpy mesh at `BARRO_BENCH`'s level. `BARRO_LEVEL=<n>` opens a plain window at that detail (the bench uses its own).
 
 The machine is shared, so one run is a guess. `BARRO_BENCH_RUNS=5` sculpts a fresh sphere five
 times in one go; the usual lines then pool every frame, and a spread below them gives, for each

@@ -5,11 +5,13 @@ use std::time::Instant;
 use egui::{Color32, Margin, Pos2, Rect, Sense, Stroke as Line, Vec2};
 use glam::Vec3;
 
+use crate::automask::{Auto, Curve};
 use crate::brush::{Before, Dab, Dirty, Step, Stroke, Tool};
 use crate::camera::{OrbitCamera, Turning};
 use crate::mask_ui::{Ask, MaskTools, Pick};
 use crate::mesh::SculptMesh;
 use crate::pen::{PenInput, PressureCurve};
+use crate::pills::Pill;
 use crate::renderer::{Globals, Renderer};
 use crate::theme::{self, pal};
 use crate::view::{Look, SILHOUETTE_GROUND, View};
@@ -30,6 +32,14 @@ enum Nav {
     Orbit,
     Pan,
     Zoom,
+}
+
+/// What a pill turns off.
+#[derive(Clone, Copy)]
+enum Switch {
+    Mirror,
+    Backface,
+    Curve,
 }
 
 struct Active {
@@ -70,6 +80,8 @@ pub struct BarroApp {
     /// Each brush keeps its own strength, so Shift smooths at Smooth's and Ctrl masks at Mask's.
     strengths: [f32; Tool::ALL.len()],
     mirror: bool,
+    /// What a stroke protects for itself (backface, cavity, peaks), apart from the painted mask.
+    auto: Auto,
     /// Which look, silhouette and wireframe are on.
     view: View,
     mask_tools: MaskTools,
@@ -133,6 +145,7 @@ impl BarroApp {
                 s
             },
             mirror: true,
+            auto: Auto::from_env(),
             view: View::from_env(),
             mask_tools: MaskTools::default(),
             active: None,
@@ -217,6 +230,7 @@ impl BarroApp {
         let tool = self.stroke_tool(ctx);
         let before = std::mem::take(&mut self.spare);
         let mut stroke = Stroke::begin(tool, &self.mesh, before);
+        stroke.auto_mask(self.auto, &self.mesh);
         let mut grab_depth = 0.0;
         if tool == Tool::Grab
             && let Some(centre) = self.hit(rect, p)
@@ -403,6 +417,8 @@ impl BarroApp {
                 }
             });
             menu.response.on_hover_text("Protect parts of the model from the brushes: invert, grow, blur, box and lasso");
+            let auto = ui.menu_button(if self.auto.is_on() { "Auto-mask \u{2022}" } else { "Auto-mask" }, |ui| self.auto_menu(ui));
+            auto.response.on_hover_text("Let each stroke protect what it shouldn't touch, without painting the mask");
             ui.add_space(8.0);
             self.view_menu(ui);
             ui.add_space(8.0);
@@ -429,6 +445,51 @@ impl BarroApp {
                 }
             });
         });
+    }
+
+    /// The auto-masks: the back of a surface, or only hollows, or only ridges. Cavity and peaks
+    /// are one choice, since nothing is both.
+    fn auto_menu(&mut self, ui: &mut egui::Ui) {
+        ui.checkbox(&mut self.auto.backface, "Backface").on_hover_text("Keep the brush off clay that faces away from the surface under it: the back of an ear, the far side of cloth");
+        for (curve, name, tip) in [
+            (Curve::Cavity, "Cavity", "Work only in the hollows and creases"),
+            (Curve::Peaks, "Peaks", "Work only on the ridges and bumps"),
+        ] {
+            let on = self.auto.curve == curve;
+            if ui.selectable_label(on, name).on_hover_text(tip).clicked() {
+                self.auto.curve = if on { Curve::Off } else { curve };
+            }
+        }
+        ui.separator();
+        if ui.add_enabled(self.auto.is_on(), egui::Button::new("All off")).clicked() {
+            self.auto = Auto::default();
+            ui.close();
+        }
+    }
+
+    /// What's left on that changes how a stroke lands, as the pills over the view show it.
+    fn pill_list(&self) -> (Vec<Pill>, Vec<Switch>) {
+        let (mut pills, mut which) = (Vec::new(), Vec::new());
+        if self.mirror {
+            pills.push(Pill { label: "Mirror X", tip: "Every dab lands on both sides. Click to turn it off (X)" });
+            which.push(Switch::Mirror);
+        }
+        if self.auto.backface {
+            pills.push(Pill { label: "Backface", tip: "Strokes skip clay facing away from the brush. Click to turn it off" });
+            which.push(Switch::Backface);
+        }
+        match self.auto.curve {
+            Curve::Cavity => {
+                pills.push(Pill { label: "Cavity", tip: "Strokes only work the hollows. Click to turn it off" });
+                which.push(Switch::Curve);
+            }
+            Curve::Peaks => {
+                pills.push(Pill { label: "Peaks", tip: "Strokes only work the ridges. Click to turn it off" });
+                which.push(Switch::Curve);
+            }
+            Curve::Off => {}
+        }
+        (pills, which)
     }
 
     /// The look picker, with the silhouette and wireframe toggles beside it.
@@ -585,6 +646,16 @@ impl BarroApp {
         }
 
         self.mask_tools.paint(ui.painter(), mods.alt);
+
+        // The pills, over everything else in the view. A click on one lands on it and not on the model beneath, which egui settles from the last frame's layout.
+        let (pills, which) = self.pill_list();
+        let shown = crate::pills::show(ui, rect.left_top() + Vec2::new(14.0, 12.0), &pills);
+        match shown.clicked.map(|i| which[i]) {
+            Some(Switch::Mirror) => self.mirror = false,
+            Some(Switch::Backface) => self.auto.backface = false,
+            Some(Switch::Curve) => self.auto.curve = Curve::Off,
+            None => {}
+        }
 
         // The chords, always in view, the held ones lit.
         let held = ctx.input(|i| i.modifiers);

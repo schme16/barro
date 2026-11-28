@@ -37,6 +37,9 @@ stack, its look and its lessons (`docs/LESSONS.md`).
   skip masked clay, and the vertex's fourth normal slot carries it to the shader
 - `src/maskops.rs`: whole-mask operations (invert, blur, sharpen, grow, shrink, by cavity or peaks,
   box and lasso) as jobs that work a pass at a time on a copy, so a dense mesh never holds a frame
+- `src/automask.rs`: the auto-masks (backface, cavity, peaks) a stroke works out per dab without touching the
+  painted mask; `maskops::cavity_value` is the one curvature measure it shares with by-cavity and by-peaks
+- `src/pills.rs`: the pills on the view for what's left on that changes how a stroke lands
 - `src/mask_ui.rs`: the **Masking** menu, the box and lasso you drag, and the job that's running
 - `src/renderer.rs` + `src/shaders/clay.wgsl`: the offscreen MSAA view, page uploads, the clay
   look
@@ -88,6 +91,20 @@ Every operation is one undo step. Each runs as a job (`maskops::Job`) on its own
 a pass or a ring at a time within about 6 ms a frame, and the mask on screen changes once, when
 it's done; only the vertices that changed go to the GPU and into undo. While one runs, the mask
 can't be painted. Not done yet: hiding parts of the model.
+
+## Auto-masking and the pills
+
+The **Auto-mask** menu in the top bar protects clay for each stroke without painting the mask, so the
+mask you made stays as it was and turning an auto-mask off puts the clay back in play at once.
+**Backface** keeps a brush off clay that faces away from the surface under it (the back of an ear, the
+far side of cloth); **Cavity** keeps it to hollows and creases, **Peaks** to ridges (one or the other).
+They apply to the sculpting brushes, not to Mask or Grab. Cavity and peaks read the curvature the way the
+Masking menu's by-cavity and by-peaks do, averaged over two rings of neighbours and measured once per
+vertex per stroke, so a stroke that builds a ridge doesn't find more ridge to build on.
+
+A pill sits along the top left of the view for everything that's on and changes how a stroke lands
+(**Mirror X**, **Backface**, **Cavity**, **Peaks**); click one to turn it off. The settings are saved with
+the project. `BARRO_AUTO=backface+peaks` opens with them on (for benches and captures).
 
 ## How sculpting works now
 

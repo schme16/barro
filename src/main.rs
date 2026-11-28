@@ -4,6 +4,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod app;
+mod automask;
 mod bench;
 mod brush;
 mod io;
@@ -16,6 +17,7 @@ mod maskops;
 mod mesh;
 #[allow(dead_code)]
 mod pen;
+mod pills;
 mod renderer;
 #[allow(dead_code)]
 mod theme;
