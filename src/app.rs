@@ -3,7 +3,7 @@
 use std::time::Instant;
 
 use egui::{Color32, Margin, Pos2, Rect, Sense, Stroke as Line, Vec2};
-use glam::{Affine3A, Vec3};
+use glam::Vec3;
 
 use crate::automask::{Auto, Curve};
 use crate::history::{self, History};
@@ -11,12 +11,12 @@ use crate::brush::{Before, Dab, Dirty, Step, Stroke, Tool};
 use crate::camera::{OrbitCamera, Turning};
 use crate::mask_ui::{Ask, MaskTools, Pick};
 use crate::mesh::SculptMesh;
-use crate::pen::{PenInput, PressureCurve};
+use crate::pen::PenInput;
+use crate::penprefs::{self, Meter, PenPrefs};
+use crate::stabiliser::Lazy;
 use crate::pills::Pill;
-use crate::strokepath::{self, Spot, Walker};
+use crate::strokepath::{self, Reading, Spot, Walker};
 use crate::renderer::{Globals, Renderer};
-use crate::sym_ui::{self, Guides};
-use crate::symmetry::Symmetry;
 use crate::theme::{self, pal};
 use crate::view::{Look, SILHOUETTE_GROUND, View};
 
@@ -44,9 +44,10 @@ enum Nav {
 /// What a pill turns off.
 #[derive(Clone, Copy)]
 enum Switch {
-    Symmetry,
+    Mirror,
     Backface,
     Curve,
+    Stabiliser,
 }
 
 struct Active {
@@ -55,6 +56,12 @@ struct Active {
     walker: Walker,
     /// Grab: the depth of the plane it drags in.
     grab_depth: f32,
+    /// With the stabiliser on: where the brush is on its string.
+    lazy: Option<Lazy>,
+    /// Where the pen last was and how it pressed there, when the brush trails behind it.
+    pen_spot: Spot,
+    /// The pen's eraser end began this stroke.
+    eraser: bool,
 }
 
 /// What the last frames cost, for the overlay and the bench.
@@ -89,11 +96,20 @@ pub struct BarroApp {
     levels_bench: Option<levels_bench::LevelsBench>,
     cam: OrbitCamera,
     pen: PenInput,
-    /// What the pen reported since the frame before, as the strength each reading presses with.
-    readings: Vec<f32>,
+    /// What the pen reported since the frame before, through the curves.
+    readings: Vec<Reading>,
+    /// The pen settings (curves, tilt, stabiliser), and the pen check's last few seconds.
+    prefs: PenPrefs,
+    meter: Meter,
+    pen_open: bool,
+    /// Where the top bar's Pen button was last drawn, for the popover to hang from.
+    pen_button: Rect,
+    /// A pen setting changed and is waiting to be saved.
+    prefs_dirty: bool,
+    /// `BARRO_PEN_DEMO`: a pretend pen that sweeps its pressure and lean, for captures of the pen check.
+    pen_demo: bool,
     /// What a dab has been costing, in ms (smoothed), so a frame's dabs fit its budget.
     dab_ms: f32,
-    curve: PressureCurve,
     tool: Tool,
     /// The brush panel over the view (`toolpanel.rs`).
     brushes: crate::toolpanel::Panel,
@@ -101,15 +117,7 @@ pub struct BarroApp {
     radius: f32,
     /// Each brush keeps its own strength, so Shift smooths at Smooth's and Ctrl masks at Mask's.
     strengths: [f32; Tool::ALL.len()],
-    /// Which copies each dab lands as (mirror planes, radial), and the guides drawn for them.
-    sym: Symmetry,
-    guides: Guides,
-    /// The model's own transform, which local symmetry follows. An identity until the model can be moved and turned.
-    object: Affine3A,
-    /// Counts every change to the model's shape, so the guides know when to look again.
-    rev: u64,
-    /// Scrape: hold the plane from where the stroke began.
-    lock_plane: bool,
+    mirror: bool,
     /// What a stroke protects for itself (backface, cavity, peaks), apart from the painted mask.
     auto: Auto,
     /// Which look, silhouette and wireframe are on.
@@ -171,23 +179,23 @@ impl BarroApp {
             cam,
             pen: PenInput::start(cc.egui_ctx.clone()),
             readings: Vec::new(),
+            prefs: PenPrefs::from_env(bench.is_some()),
+            meter: Meter::default(),
+            pen_open: std::env::var_os("BARRO_PEN_OPEN").is_some(),
+            pen_button: Rect::from_min_size(Pos2::new(640.0, 8.0), Vec2::new(40.0, 32.0)),
+            prefs_dirty: false,
+            pen_demo: std::env::var_os("BARRO_PEN_DEMO").is_some(),
             dab_ms: 0.05,
-            curve: PressureCurve::default(),
             // BARRO_TOOL=clay opens with that brush picked (the bench and the captures use it).
             brushes: Default::default(),
             tool: std::env::var("BARRO_TOOL").ok().and_then(|n| Tool::parse(&n)).unwrap_or(Tool::Draw),
-            // BARRO_LOCK_PLANE=1 opens with Scrape's plane locked.
-            lock_plane: std::env::var("BARRO_LOCK_PLANE").is_ok(),
             radius: 60.0,
             strengths: {
                 let mut s = [0.5; Tool::ALL.len()];
                 s[Tool::Mask as usize] = 1.0;
                 s
             },
-            sym: Symmetry::from_env().unwrap_or_else(Symmetry::start),
-            guides: Guides::default(),
-            object: Affine3A::IDENTITY,
-            rev: 0,
+            mirror: true,
             auto: Auto::from_env(),
             view: View::from_env(),
             mask_tools: MaskTools::default(),
@@ -256,29 +264,77 @@ impl BarroApp {
         }
     }
 
-    fn pressure(&self) -> f32 {
+    /// What the pen is doing now, through the curves (a mouse, or a pen in the air, is plain).
+    fn current(&self) -> Reading {
         let pen = self.pen.status();
-        if pen.active && pen.sample.touching { self.curve.apply(pen.sample.pressure) } else { 1.0 }
+        if pen.active && pen.sample.touching { self.through_curves(pen.sample.pressure, pen.sample.tilt) } else { Reading::PLAIN }
     }
 
-    /// Takes what the pen reported since last frame, each reading as the strength it presses
-    /// with. Call once a frame, before anything reads `readings`.
+    fn through_curves(&self, pressure: f32, tilt: [f32; 2]) -> Reading {
+        Reading { strength: self.prefs.strength_at(pressure), size: self.prefs.size_at(pressure), tilt, at: None }
+    }
+
+    /// Takes what the pen reported since last frame, each reading through the curves, and gives
+    /// the pen check its look. Call once a frame, before anything reads `readings`.
     fn take_readings(&mut self) {
         let pen_on = self.pen.status().active;
-        let curve = self.curve;
-        self.readings = self.pen.take_readings().into_iter().map(|r| if pen_on && r.touching { curve.apply(r.pressure) } else { 1.0 }).collect();
+        let raw = self.pen.take_readings();
+        self.meter.feed(&raw, Instant::now());
+        self.readings = raw
+            .into_iter()
+            .map(|r| if pen_on && r.touching { Reading { at: r.at.map(|a| Pos2::new(a[0], a[1])), ..self.through_curves(r.pressure, r.tilt) } } else { Reading::PLAIN })
+            .collect();
     }
 
-    fn dab_at(&mut self, rect: Rect, p: Pos2, invert: bool, pressure: f32, boost: f32) {
+    /// The pretend pen: presses and eases off, leans round in a circle, and once in a while its
+    /// pressure drops to nothing for a moment while it is still down, as a failing pen does.
+    fn play_demo_pen(&self, ctx: &egui::Context) {
+        let t = ctx.input(|i| i.time) as f32;
+        self.pen.pretend("Huion Tablet Pen (demo)", 8192);
+        let n = 8;
+        for k in 0..n {
+            let t = t + k as f32 / (n as f32 * 60.0);
+            let hover = (t * 0.35).sin() > 0.8;
+            let mut pressure = (0.5 - 0.5 * (t * 2.2).cos()) * 0.95;
+            if (t % 3.4) > 3.2 {
+                pressure = 0.0;
+            }
+            self.pen.push_reading(crate::pen::PenSample { pressure: if hover { 0.0 } else { pressure }, tilt: [0.6 * t.cos(), 0.6 * t.sin()], touching: !hover, ..Default::default() });
+        }
+        ctx.request_repaint();
+    }
+
+    /// The lean the pen has now in the model's space (the way its top points over the surface),
+    /// when tilt steers the tip and the pen leans enough to tell.
+    fn lean(&self, tilt: [f32; 2]) -> Option<Vec3> {
+        let l = Vec2::new(tilt[0], tilt[1]);
+        if !self.prefs.tilt || l.length() < penprefs::LEAN_MIN {
+            return None;
+        }
+        let view = self.cam.view();
+        let (right, up) = (view.row(0).truncate(), view.row(1).truncate());
+        // Tilting right is right on the screen, towards you is down it.
+        Some((right * l.x - up * l.y).clamp_length_max(1.0))
+    }
+
+    fn dab_at(&mut self, rect: Rect, p: Pos2, invert: bool, spot: &Spot, boost: f32) {
         let Some(centre) = self.hit(rect, p) else { return };
         let depth = self.cam.depth_of(centre);
-        let radius = self.radius * self.cam.world_per_point(depth, rect.height());
+        let radius = self.radius * spot.size * self.cam.world_per_point(depth, rect.height());
+        let mirror = self.mirror;
+        let lean = self.lean(spot.tilt);
         if let Some(a) = &mut self.active {
-            let strength = self.strengths[a.stroke.tool as usize] * pressure;
+            let strength = self.strengths[a.stroke.tool as usize] * spot.pressure;
             // Dabs merged to keep the frame in budget press harder, so the stroke lays what it would have.
             let dab = Dab { centre, radius, strength: (strength * boost).min(1.0).max(strength), invert };
-            a.stroke.dab(&mut self.mesh, dab, &mut self.dirty);
+            a.stroke.set_lean(lean);
+            a.stroke.dab(&mut self.mesh, dab, mirror, &mut self.dirty);
         }
+    }
+
+    /// Whether dabs dig: Alt is held, or the pen's eraser end is on the clay and that is turned on.
+    fn inverting(&self, ctx: &egui::Context) -> bool {
+        ctx.input(|i| i.modifiers.alt) || (self.prefs.eraser_inverts && self.active.as_ref().is_some_and(|a| a.eraser))
     }
 
     fn begin_stroke(&mut self, ctx: &egui::Context, rect: Rect, p: Pos2) {
@@ -286,27 +342,28 @@ impl BarroApp {
         let before = std::mem::take(&mut self.spare);
         let mut stroke = Stroke::begin(tool, &self.mesh, before);
         stroke.auto_mask(self.auto, &self.mesh);
-        stroke.symmetry(self.sym.copies(self.object));
-        stroke.lock_plane = self.lock_plane;
         let mut grab_depth = 0.0;
         if tool == Tool::Grab
             && let Some(centre) = self.hit(rect, p)
         {
             grab_depth = self.cam.depth_of(centre);
             let radius = self.radius * self.cam.world_per_point(grab_depth, rect.height());
-            stroke.grab(&self.mesh, Dab { centre, radius, strength: 1.0, invert: false });
+            stroke.grab(&self.mesh, Dab { centre, radius, strength: 1.0, invert: false }, self.mirror);
         }
-        let pressure = self.pressure();
-        self.active = Some(Active { stroke, walker: Walker::new(Spot { at: p, pressure }), grab_depth });
+        let first = self.current();
+        let spot = Spot { at: p, pressure: first.strength, size: first.size, tilt: first.tilt };
+        let eraser = self.pen.status().sample.eraser && self.pen.status().active;
+        self.active = Some(Active { stroke, walker: Walker::new(spot), grab_depth, lazy: Some(Lazy::new(p)), pen_spot: spot, eraser });
         if tool != Tool::Grab {
-            let invert = ctx.input(|i| i.modifiers.alt);
-            self.dab_at(rect, p, invert, pressure, 1.0);
+            let invert = self.inverting(ctx);
+            self.dab_at(rect, p, invert, &spot, 1.0);
         }
     }
 
     /// Carries the stroke along every pointer position egui got this frame, not just the
     /// last, each with the pressure the pen reported for it, with dabs spaced a fraction of the
-    /// brush apart along the path the pen took (see `strokepath`).
+    /// brush apart along the path the pen took (see `strokepath`). With the stabiliser on, the
+    /// brush follows those on a string (see `stabiliser`).
     fn continue_stroke(&mut self, ctx: &egui::Context, rect: Rect) {
         let points: Vec<Pos2> = ctx.input(|i| {
             let mut v: Vec<Pos2> = i.events.iter().filter_map(|e| if let egui::Event::PointerMoved(p) = e { Some(*p) } else { None }).collect();
@@ -317,7 +374,7 @@ impl BarroApp {
             }
             v
         });
-        let invert = ctx.input(|i| i.modifiers.alt);
+        let invert = self.inverting(ctx);
         let Some(a) = &self.active else { return };
         if a.stroke.tool == Tool::Grab {
             let Some(&p) = points.last() else { return };
@@ -329,19 +386,64 @@ impl BarroApp {
             a.stroke.drag(&mut self.mesh, offset, &mut self.dirty);
             return;
         }
+        let spots = strokepath::spots(&points, &self.readings, self.current());
+        self.lay_along(rect, spots, invert);
+    }
+
+    /// Lays dabs along `spots` (the pen's path, steadied when the stabiliser is on).
+    fn lay_along(&mut self, rect: Rect, mut spots: Vec<Spot>, invert: bool) {
         let spacing = (self.radius * 0.15).max(1.0);
-        let pressures = strokepath::pair(points.len(), &self.readings, self.pressure());
-        let spots: Vec<Spot> = points.iter().zip(&pressures).map(|(&at, &pressure)| Spot { at, pressure }).collect();
+        if let Some(a) = self.active.as_mut() {
+            if let Some(last) = spots.last() {
+                a.pen_spot = *last;
+            }
+            // The string: the brush only moves once the pen pulls it tight.
+            if let (Some(reach), Some(lazy)) = (self.prefs.reach(), a.lazy.as_mut()) {
+                spots.retain_mut(|s| match lazy.follow(s.at, reach) {
+                    Some(at) => {
+                        s.at = at;
+                        true
+                    }
+                    None => false,
+                });
+            }
+        }
         let mut dabs = Vec::new();
         let max = strokepath::dabs_in(DAB_BUDGET_MS, self.dab_ms);
         self.active.as_mut().unwrap().walker.walk(&spots, spacing, self.radius, max, &mut dabs);
         let timed = Instant::now();
         for &(spot, boost) in &dabs {
-            self.dab_at(rect, spot.at, invert, spot.pressure, boost);
+            self.dab_at(rect, spot.at, invert, &spot, boost);
         }
         // What a dab costs here and now (this card, this brush size, this mesh), for next frame's budget.
         if dabs.len() >= 4 {
             self.dab_ms += (timed.elapsed().as_secs_f32() * 1000.0 / dabs.len() as f32 - self.dab_ms) * 0.3;
+        }
+    }
+
+    /// With the stabiliser's catch-up on, the brush finishes the stroke to where the pen lifted.
+    fn catch_up(&mut self, ctx: &egui::Context, rect: Rect) {
+        if !self.prefs.catch_up || self.prefs.reach().is_none() {
+            return;
+        }
+        let Some(a) = &self.active else { return };
+        let (Some(lazy), tool) = (a.lazy, a.stroke.tool) else { return };
+        if tool == Tool::Grab || lazy.brush == a.pen_spot.at {
+            return;
+        }
+        let spot = a.pen_spot;
+        let invert = self.inverting(ctx);
+        self.lay_along_to(rect, spot, invert);
+    }
+
+    /// One more spot straight to the pen, the string ignored.
+    fn lay_along_to(&mut self, rect: Rect, spot: Spot, invert: bool) {
+        let spacing = (self.radius * 0.15).max(1.0);
+        let mut dabs = Vec::new();
+        let max = strokepath::dabs_in(DAB_BUDGET_MS, self.dab_ms);
+        self.active.as_mut().unwrap().walker.walk(&[spot], spacing, self.radius, max, &mut dabs);
+        for &(s, boost) in &dabs {
+            self.dab_at(rect, s.at, invert, &s, boost);
         }
     }
 
@@ -411,7 +513,7 @@ impl BarroApp {
                 }
             }
             if i.key_pressed(egui::Key::X) && i.modifiers.is_none() {
-                self.sym.mirror[0] = !self.sym.mirror[0];
+                self.mirror = !self.mirror;
             }
             if i.key_pressed(egui::Key::M) && !i.modifiers.command {
                 self.view.look = self.view.look.step(i.modifiers.shift);
@@ -461,9 +563,13 @@ impl BarroApp {
             ui.label("Strength");
             let own = format!("How hard {} works. Every brush keeps its own strength.", self.tool.name());
             ui.add(egui::Slider::new(&mut self.strengths[self.tool as usize], 0.0..=1.0).show_value(false)).on_hover_text(own);
+            // Pen settings: pressure curves, tilt, the stabiliser, and a check that the pen works. The dot says something is set.
+            let set = self.prefs != PenPrefs::default();
+            let pen = ui.toggle_value(&mut self.pen_open, if set { "Pen \u{2022}" } else { "Pen" });
+            pen.clone().on_hover_text("Pen settings: pressure curves, tilt, the stabiliser, and a check that your pen is working");
+            self.pen_button = pen.rect;
             ui.add_space(8.0);
-            let sym = ui.menu_button(if self.sym.is_on() { "Symmetry \u{2022}" } else { "Symmetry" }, |ui| sym_ui::menu(ui, &mut self.sym));
-            sym.response.on_hover_text("Sculpt more than one place at once: mirror across X, Y or Z, or copy round an axis (X mirrors)");
+            ui.toggle_value(&mut self.mirror, "Mirror X").on_hover_text("Sculpt both sides at once (X)");
             ui.add_space(8.0);
             self.undo_buttons(ui);
         });
@@ -492,24 +598,28 @@ impl BarroApp {
     /// What's left on that changes how a stroke lands, as the pills over the view show it.
     fn pill_list(&self) -> (Vec<Pill>, Vec<Switch>) {
         let (mut pills, mut which) = (Vec::new(), Vec::new());
-        if self.sym.is_on() {
-            pills.push(Pill { label: self.sym.label(), tip: "Every dab lands in each of its copies. Click to turn symmetry off (X turns the X plane on or off)" });
-            which.push(Switch::Symmetry);
+        if self.mirror {
+            pills.push(Pill { label: "Mirror X", tip: "Every dab lands on both sides. Click to turn it off (X)" });
+            which.push(Switch::Mirror);
         }
         if self.auto.backface {
-            pills.push(Pill { label: "Backface".into(), tip: "Strokes skip clay facing away from the brush. Click to turn it off" });
+            pills.push(Pill { label: "Backface", tip: "Strokes skip clay facing away from the brush. Click to turn it off" });
             which.push(Switch::Backface);
         }
         match self.auto.curve {
             Curve::Cavity => {
-                pills.push(Pill { label: "Cavity".into(), tip: "Strokes only work the hollows. Click to turn it off" });
+                pills.push(Pill { label: "Cavity", tip: "Strokes only work the hollows. Click to turn it off" });
                 which.push(Switch::Curve);
             }
             Curve::Peaks => {
-                pills.push(Pill { label: "Peaks".into(), tip: "Strokes only work the ridges. Click to turn it off" });
+                pills.push(Pill { label: "Peaks", tip: "Strokes only work the ridges. Click to turn it off" });
                 which.push(Switch::Curve);
             }
             Curve::Off => {}
+        }
+        if self.prefs.reach().is_some() {
+            pills.push(Pill { label: "Stabiliser", tip: "The brush trails the pen on a string. Click to turn it off" });
+            which.push(Switch::Stabiliser);
         }
         (pills, which)
     }
@@ -528,6 +638,33 @@ impl BarroApp {
             ui.add(egui::Checkbox::new(&mut self.view.wire, "Wireframe")).on_hover_text("Triangle edges over the model; they fade out where triangles get tiny (W)");
         });
         menu.response.on_hover_text("How the model looks: its lighting, silhouette and wireframe");
+    }
+
+    /// The brush ring at the pointer. While the pen is down it shows what the pressure gives (a disc
+    /// the size it makes), leans into an ellipse when tilt steers, and with the stabiliser it sits
+    /// where the brush is, on its string to the pen.
+    fn brush_ring(&self, ui: &egui::Ui, pen: Pos2, col: Color32) {
+        let painter = ui.painter();
+        let pen_state = self.pen.status();
+        let down = pen_state.active && pen_state.sample.touching;
+        let tilt = if self.prefs.tilt && pen_state.active { pen_state.sample.tilt } else { [0.0, 0.0] };
+        let mut at = pen;
+        if let Some(a) = &self.active
+            && let (Some(reach), Some(lazy)) = (self.prefs.reach(), a.lazy)
+        {
+            if let Some([from, to]) = lazy.string(pen, reach) {
+                painter.line_segment([from, to], Line::new(3.0, Color32::from_black_alpha(90)));
+                painter.line_segment([from, to], Line::new(1.2, penprefs::string_colour()));
+                painter.circle(to, 3.0, penprefs::string_colour(), Line::new(1.0, Color32::from_black_alpha(120)));
+            }
+            at = lazy.brush;
+        }
+        if down {
+            let size = self.prefs.size_at(pen_state.sample.pressure);
+            let fill = col.gamma_multiply(0.15 + 0.35 * self.prefs.strength_at(pen_state.sample.pressure));
+            painter.add(egui::Shape::convex_polygon(penprefs::ring_points(at, self.radius * size, tilt), fill, Line::NONE));
+        }
+        painter.add(egui::Shape::closed_line(penprefs::ring_points(at, self.radius, tilt), Line::new(1.5, col)));
     }
 
     fn viewport(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) {
@@ -567,6 +704,7 @@ impl BarroApp {
             }
         }
         if !down {
+            self.catch_up(&ctx, rect);
             self.end_stroke();
             if self.nav.is_some() && !ctx.input(|i| i.pointer.any_down()) {
                 self.nav = None;
@@ -607,9 +745,6 @@ impl BarroApp {
             ctx.request_repaint();
         }
         let finish = Instant::now();
-        if !self.dirty.pages.is_empty() || self.mesh_new {
-            self.rev += 1;
-        }
         self.dirty.finish(&mut self.mesh);
         // The pages that moved are the ones the next save has to copy again.
         self.files.pos_cache.note(&self.dirty.pages);
@@ -673,13 +808,21 @@ impl BarroApp {
                 Tool::Mask => pal().text,
                 _ => pal().accent,
             };
-            ui.painter().circle_stroke(p, self.radius, Line::new(1.5, col));
+            self.brush_ring(ui, p, col);
+            if self.mirror {
+                // Where the mirrored dab lands, if the model is under it.
+                if let Some(h) = self.hit(rect, p) {
+                    let m = Vec3::new(-h.x, h.y, h.z);
+                    let aspect = rect.width() / rect.height().max(1.0);
+                    let clip = self.cam.projection(aspect) * self.cam.view() * m.extend(1.0);
+                    if clip.w > 0.0 {
+                        let ndc = clip.truncate() / clip.w;
+                        let s = Pos2::new(rect.min.x + (ndc.x + 1.0) * 0.5 * rect.width(), rect.min.y + (1.0 - ndc.y) * 0.5 * rect.height());
+                        ui.painter().circle_stroke(s, self.radius, Line::new(1.0, pal().accent.gamma_multiply(0.45)));
+                    }
+                }
+            }
         }
-
-        // The mirror planes, and a ghost ring where each copy of the brush lands.
-        let aiming = hover.filter(|_| self.sym.is_on() && self.nav.is_none() && !self.mask_tools.dragging());
-        let hit = aiming.and_then(|p| self.hit(rect, p)).map(|h| (h, self.radius * self.cam.world_per_point(self.cam.depth_of(h), rect.height())));
-        self.guides.paint(&ui.painter().with_clip_rect(rect), rect, &self.cam, &self.mesh, &self.sym, self.object, self.rev, self.active.is_some(), hit);
 
         self.mask_tools.paint(ui.painter(), mods.alt);
 
@@ -687,14 +830,29 @@ impl BarroApp {
         let (pills, which) = self.pill_list();
         let shown = crate::pills::show(ui, rect.left_top() + Vec2::new(self.brushes.right + 12.0, 12.0), &pills);
         match shown.clicked.map(|i| which[i]) {
-            Some(Switch::Symmetry) => self.sym.off(),
+            Some(Switch::Mirror) => self.mirror = false,
             Some(Switch::Backface) => self.auto.backface = false,
             Some(Switch::Curve) => self.auto.curve = Curve::Off,
+            Some(Switch::Stabiliser) => {
+                self.prefs.stabiliser = 0.0;
+                self.prefs.save();
+            }
             None => {}
         }
 
         // The brushes, over the view at the left; the pills above sit clear of them (from last frame's width).
-        self.brushes.show(&ctx, rect, &mut self.tool, &mut self.strengths[Tool::Smooth as usize], &mut self.lock_plane);
+        self.brushes.show(&ctx, rect, &mut self.tool, &mut self.strengths[Tool::Smooth as usize]);
+
+        // The pen popover, hung from the top bar's Pen button.
+        if self.pen_open {
+            let changes = penprefs::popover(&ctx, self.pen_button, &mut self.pen_open, &mut self.prefs, &self.pen.status(), &mut self.meter);
+            // Saved when the pointer lets go, so a drag along a curve writes the file once.
+            self.prefs_dirty |= changes.prefs;
+        }
+        if self.prefs_dirty && !ctx.input(|i| i.pointer.any_down()) {
+            self.prefs.save();
+            self.prefs_dirty = false;
+        }
 
         // The chords, always in view, the held ones lit.
         let held = ctx.input(|i| i.modifiers);
@@ -758,6 +916,9 @@ impl eframe::App for BarroApp {
         let ctx = ui.ctx().clone();
         self.pen.feed_touches(&ctx);
         self.stats.undo_ms = 0.0;
+        if self.pen_demo {
+            self.play_demo_pen(&ctx);
+        }
         self.take_readings();
         self.shortcuts(&ctx);
         self.history_frame(&ctx);

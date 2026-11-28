@@ -19,11 +19,12 @@ mod mesh;
 mod multires;
 #[allow(dead_code)]
 mod pen;
+mod pencurve;
+mod penprefs;
 mod pills;
 mod strokepath;
-mod sym_ui;
-mod symmetry;
 mod renderer;
+mod stabiliser;
 #[allow(dead_code)]
 mod theme;
 mod toolpanel;

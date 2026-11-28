@@ -806,7 +806,7 @@ mod tests {
     /// A step that moves some vertices, the way the brushes make them (and puts the mesh after it).
     fn nudge(mesh: &mut SculptMesh, dirty: &mut Dirty, tool: Tool, at: Vec3, radius: f32) -> Step {
         let mut s = Stroke::begin(tool, mesh, Before::default());
-        s.dab(mesh, Dab { centre: at, radius, strength: 1.0, invert: false }, dirty);
+        s.dab(mesh, Dab { centre: at, radius, strength: 1.0, invert: false }, false, dirty);
         dirty.finish(mesh);
         dirty.begin(mesh.pos.len());
         Step { verts: s.before.verts, pos: s.before.pos, mask: s.before.mask }

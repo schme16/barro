@@ -67,6 +67,8 @@ struct Samples {
     undo_frames: Vec<f32>,
     undo_swap: Vec<f32>,
     undo_finish: Vec<f32>,
+    /// The brush's share of those same frames, kept out of the overall `brush ms`.
+    undo_brush: Vec<f32>,
     /// The fast zigzags' own: brush and normals ms, and the frame.
     fast_brush: Vec<f32>,
     fast_finish: Vec<f32>,
@@ -179,7 +181,8 @@ impl Bench {
         self.frame += 1;
         // This frame's numbers belong to the input queued one tick ago.
         let fast_from = self.warm_up + self.strokes * STROKE_FRAMES;
-        let fast = f > fast_from && f <= fast_from + self.fast_strokes * FAST_FRAMES;
+        let undo_from = fast_from + self.fast_strokes * FAST_FRAMES;
+        let fast = f > fast_from && f <= undo_from;
         if fast {
             if let Some(last) = self.last {
                 self.now.fast_frames.push((now - last).as_secs_f32() * 1000.0);
@@ -193,7 +196,13 @@ impl Bench {
             if f <= fast_from && (f - self.warm_up) % STROKE_FRAMES == 1 {
                 self.now.starts.push(s.brush_ms + s.finish_ms);
             }
-            self.now.brush.push(s.brush_ms);
+            // The undo and redo frames (and the rests round them) are reported on their own, so the
+            // strokes' median isn't pulled down by a long tail of idle frames.
+            if f > undo_from {
+                self.now.undo_brush.push(s.brush_ms);
+            } else {
+                self.now.brush.push(s.brush_ms);
+            }
             self.now.finish.push(s.finish_ms);
             self.now.upload.push(s.upload_bytes);
             self.now.draw.push(s.draw_ms);
@@ -251,7 +260,7 @@ impl Bench {
             let u = (frame as f32 + i as f32 / FAST_SAMPLES as f32) / legs;
             let pressure = 0.1 + 0.9 * (u.fract() * std::f32::consts::PI).sin();
             self.events.push(Event::PointerMoved(p));
-            self.pen.push(PenSample { pressure, tilt: [0.0, 0.0], touching: true });
+            self.pen.push(PenSample { pressure, touching: true, ..Default::default() });
             if frame == 0 && i == 0 {
                 self.events.push(Event::PointerButton { pos: p, button: PointerButton::Primary, pressed: true, modifiers: mods });
             }
@@ -259,7 +268,7 @@ impl Bench {
         if frame == FAST_FRAMES - 1 {
             let p = point(frame, FAST_SAMPLES - 1);
             self.events.push(Event::PointerButton { pos: p, button: PointerButton::Primary, pressed: false, modifiers: mods });
-            self.pen.push(PenSample { pressure: 0.0, tilt: [0.0, 0.0], touching: false });
+            self.pen.push(PenSample::default());
         }
     }
 
@@ -359,6 +368,7 @@ impl Bench {
         swaps.truncate((UNDOS * 2 * self.runs) as usize);
         println!("    undo ms         {}", line(&swaps));
         println!("    normals ms      {}", line(&a.undo_finish));
+        println!("    brush ms        {} (not in the overall brush ms)", line(&a.undo_brush));
         println!("  sent              {:.1} MB over {} frames", sent as f64 / 1e6, a.upload.len());
         if self.save {
             if self.problems.is_empty() {
@@ -397,6 +407,7 @@ impl Samples {
         self.undo_frames.extend(o.undo_frames);
         self.undo_swap.extend(o.undo_swap);
         self.undo_finish.extend(o.undo_finish);
+        self.undo_brush.extend(o.undo_brush);
         self.fast_brush.extend(o.fast_brush);
         self.fast_finish.extend(o.fast_finish);
         self.fast_frames.extend(o.fast_frames);

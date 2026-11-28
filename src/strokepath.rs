@@ -9,11 +9,40 @@
 
 use egui::Pos2;
 
-/// Where a dab goes and how hard it presses, 0..1 and through the pressure curve already.
+/// Where a dab goes and what the pen was doing there: how hard it presses and how big, both
+/// through their pressure curves already, and how it leans.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Spot {
     pub at: Pos2,
     pub pressure: f32,
+    pub size: f32,
+    pub tilt: [f32; 2],
+}
+
+impl Spot {
+    fn between(a: &Spot, b: &Spot, t: f32) -> Spot {
+        let mix = |x: f32, y: f32| x + (y - x) * t;
+        Spot { at: a.at + (b.at - a.at) * t, pressure: mix(a.pressure, b.pressure), size: mix(a.size, b.size), tilt: [mix(a.tilt[0], b.tilt[0]), mix(a.tilt[1], b.tilt[1])] }
+    }
+}
+
+/// What the pen reported at one moment, through the curves: the strength and size it presses
+/// with, its lean, and where it says it is when the window system tells us that.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Reading {
+    pub strength: f32,
+    pub size: f32,
+    pub tilt: [f32; 2],
+    pub at: Option<Pos2>,
+}
+
+impl Reading {
+    /// A mouse, or a pen that isn't down: full strength and size, no lean.
+    pub const PLAIN: Reading = Reading { strength: 1.0, size: 1.0, tilt: [0.0, 0.0], at: None };
+
+    fn spot(&self, at: Pos2) -> Spot {
+        Spot { at, pressure: self.strength, size: self.size, tilt: self.tilt }
+    }
 }
 
 /// The most dabs one frame ever lays before it spaces them wider.
@@ -65,7 +94,7 @@ impl Walker {
                 used += step - self.owed;
                 self.owed = 0.0;
                 let t = used / len;
-                out.push((Spot { at: self.at.at + (s.at - self.at.at) * t, pressure: self.at.pressure + (s.pressure - self.at.pressure) * t }, boost));
+                out.push((Spot::between(&self.at, s, t), boost));
             }
             self.owed += len - used;
             self.at = *s;
@@ -73,21 +102,42 @@ impl Walker {
     }
 }
 
-/// The pressure each of `moves` pointer positions carries, given the pressures the pen reported
-/// since last frame (oldest first): the same count is matched one to one, otherwise the pen's
-/// readings are stretched along the positions, so a frame's last position always gets its last
-/// reading. No readings gives `fallback` throughout.
-pub fn pair(moves: usize, readings: &[f32], fallback: f32) -> Vec<f32> {
+/// How far the pen's own position may be from the pointer's latest and still be the same pen
+/// (in points). Past it the two don't agree about where the pen is, and the pointer wins.
+const AGREE: f32 = 24.0;
+
+/// The spots a frame's pen readings and pointer moves make along the path, oldest first.
+///
+/// When the pen reports its own position with each reading (Wayland's tablet protocol does, and
+/// stamps each with the compositor's time), the readings are the path, each at the place it was
+/// read: a reading and its position are one event, so there is nothing to match by order or by
+/// guess. The pointer only has to agree (its latest move is near the pen's last), which also
+/// catches a pen on another window scale. Otherwise, as on X11 where raw events carry pressure
+/// and not position, the same number of readings as moves go together one to one, and any other
+/// number are stretched along the moves, so a frame's last move always gets its last reading.
+/// No readings gives `fallback` throughout.
+pub fn spots(moves: &[Pos2], readings: &[Reading], fallback: Reading) -> Vec<Spot> {
+    let own: Vec<Spot> = readings.iter().filter_map(|r| r.at.map(|at| r.spot(at))).collect();
+    if own.len() == readings.len()
+        && let Some(last) = own.last()
+        && moves.last().is_none_or(|m| m.distance(last.at) <= AGREE)
+    {
+        return own;
+    }
     let m = readings.len();
-    (0..moves)
-        .map(|i| {
+    let n = moves.len();
+    moves
+        .iter()
+        .enumerate()
+        .map(|(i, &at)| {
             if m == 0 {
-                return fallback;
+                return fallback.spot(at);
             }
-            let f = (((i + 1) * m) as f32 / moves as f32 - 1.0).max(0.0);
+            let f = (((i + 1) * m) as f32 / n as f32 - 1.0).max(0.0);
             let lo = f.floor() as usize;
             let hi = (lo + 1).min(m - 1);
-            readings[lo] + (readings[hi] - readings[lo]) * (f - lo as f32)
+            let (a, b) = (readings[lo].spot(at), readings[hi].spot(at));
+            Spot::between(&a, &b, f - lo as f32)
         })
         .collect()
 }
@@ -97,7 +147,19 @@ mod tests {
     use super::*;
 
     fn spot(x: f32, y: f32, pressure: f32) -> Spot {
-        Spot { at: Pos2::new(x, y), pressure }
+        Spot { at: Pos2::new(x, y), pressure, size: 1.0, tilt: [0.0, 0.0] }
+    }
+
+    fn reading(strength: f32) -> Reading {
+        Reading { strength, ..Reading::PLAIN }
+    }
+
+    fn on(strength: f32, x: f32, y: f32) -> Reading {
+        Reading { strength, at: Some(Pos2::new(x, y)), ..Reading::PLAIN }
+    }
+
+    fn pressures(s: &[Spot]) -> Vec<f32> {
+        s.iter().map(|s| s.pressure).collect()
     }
 
     fn lay(w: &mut Walker, s: &[Spot], spacing: f32) -> Vec<(Spot, f32)> {
@@ -182,13 +244,57 @@ mod tests {
 
     #[test]
     fn readings_pair_with_positions() {
-        assert_eq!(pair(3, &[0.1, 0.2, 0.3], 1.0), vec![0.1, 0.2, 0.3]);
-        assert_eq!(pair(1, &[0.1, 0.2, 0.3], 1.0), vec![0.3]);
-        assert_eq!(pair(2, &[], 0.7), vec![0.7, 0.7]);
+        let at = |n: usize| (0..n).map(|i| Pos2::new(i as f32, 0.0)).collect::<Vec<_>>();
+        let three = [reading(0.1), reading(0.2), reading(0.3)];
+        assert_eq!(pressures(&spots(&at(3), &three, Reading::PLAIN)), vec![0.1, 0.2, 0.3]);
+        assert_eq!(pressures(&spots(&at(1), &three, Reading::PLAIN)), vec![0.3]);
+        assert_eq!(pressures(&spots(&at(2), &[], reading(0.7))), vec![0.7, 0.7]);
         // Twice as many readings as positions: each position takes the later of its two.
-        assert_eq!(pair(2, &[0.0, 0.25, 0.5, 1.0], 1.0), vec![0.25, 1.0]);
+        let four = [reading(0.0), reading(0.25), reading(0.5), reading(1.0)];
+        assert_eq!(pressures(&spots(&at(2), &four, Reading::PLAIN)), vec![0.25, 1.0]);
         // More positions than readings: pressure ramps between them.
-        let p = pair(4, &[0.0, 1.0], 1.0);
+        let p = pressures(&spots(&at(4), &[reading(0.0), reading(1.0)], Reading::PLAIN));
         assert!(p.windows(2).all(|w| w[0] <= w[1]) && p[3] == 1.0);
+    }
+
+    #[test]
+    fn a_pen_that_says_where_it_is_is_the_path() {
+        // Four poses and one pointer move: the poses make the path, each with its own pressure,
+        // whatever number of moves egui saw.
+        let poses = [on(0.1, 0.0, 0.0), on(0.4, 5.0, 0.0), on(0.7, 10.0, 0.0), on(0.9, 15.0, 0.0)];
+        let s = spots(&[Pos2::new(15.0, 1.0)], &poses, Reading::PLAIN);
+        assert_eq!(pressures(&s), vec![0.1, 0.4, 0.7, 0.9]);
+        assert_eq!(s[2].at, Pos2::new(10.0, 0.0));
+        // No pointer move this frame still follows the poses.
+        assert_eq!(spots(&[], &poses, Reading::PLAIN).len(), 4);
+    }
+
+    #[test]
+    fn a_pen_far_from_the_pointer_is_not_believed() {
+        // The pen's positions are on another scale or window; the pointer's moves lead and the
+        // readings are matched along them.
+        let poses = [on(0.2, 500.0, 500.0), on(0.8, 510.0, 500.0)];
+        let moves = [Pos2::new(10.0, 10.0), Pos2::new(20.0, 10.0)];
+        let s = spots(&moves, &poses, Reading::PLAIN);
+        assert_eq!(s.iter().map(|s| s.at).collect::<Vec<_>>(), moves);
+        assert_eq!(pressures(&s), vec![0.2, 0.8]);
+        // One reading without a position among those with them is treated the same.
+        let mixed = [on(0.2, 10.0, 10.0), reading(0.8)];
+        assert_eq!(spots(&moves, &mixed, Reading::PLAIN).iter().map(|s| s.at).collect::<Vec<_>>(), moves);
+    }
+
+    #[test]
+    fn size_and_lean_ramp_with_the_pressure() {
+        let a = Reading { size: 0.2, tilt: [0.0, 0.0], ..reading(0.0) };
+        let b = Reading { size: 1.0, tilt: [1.0, -1.0], ..reading(1.0) };
+        let moves = [Pos2::new(0.0, 0.0), Pos2::new(1.0, 0.0)];
+        let s = spots(&moves, &[a, b], Reading::PLAIN);
+        assert_eq!((s[0].size, s[0].tilt), (0.2, [0.0, 0.0]));
+        assert_eq!((s[1].size, s[1].tilt), (1.0, [1.0, -1.0]));
+        // Mid-way along the path the walker lands halfway between them.
+        let mut w = Walker::new(s[0]);
+        let mut out = Vec::new();
+        w.walk(&[s[1]], 0.5, 100.0, MAX_DABS_PER_FRAME, &mut out);
+        assert!((out[0].0.size - 0.6).abs() < 1e-4 && (out[0].0.tilt[1] + 0.5).abs() < 1e-4);
     }
 }

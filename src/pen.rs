@@ -18,6 +18,20 @@ pub struct PenSample {
     pub tilt: [f32; 2],
     /// The tip is on the surface.
     pub touching: bool,
+    /// The eraser end of the pen is the one in use.
+    pub eraser: bool,
+    /// When it was read, in seconds on the pen's own clock (set as it joins the queue). Only
+    /// differences mean anything: it gives the rate, and which readings belong to which moment.
+    pub t: f64,
+    /// Where the pen says it is, in window points, when the window system sends that with the
+    /// pressure (Wayland's tablet protocol does; X11's raw events don't).
+    pub at: Option<[f32; 2]>,
+}
+
+/// Seconds since the first reading anywhere, for `PenSample::t`.
+fn clock() -> f64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_secs_f64()
 }
 
 #[derive(Clone, Debug, Default)]
@@ -41,7 +55,10 @@ pub type Readings = Arc<Mutex<Vec<PenSample>>>;
 /// them); the oldest go.
 const QUEUE_MAX: usize = 4096;
 
-fn queue_push(queue: &Mutex<Vec<PenSample>>, sample: PenSample) {
+fn queue_push(queue: &Mutex<Vec<PenSample>>, mut sample: PenSample) {
+    if sample.t == 0.0 {
+        sample.t = clock();
+    }
     let mut q = queue.lock().unwrap();
     if q.len() >= QUEUE_MAX {
         q.drain(..QUEUE_MAX / 2);
@@ -93,6 +110,15 @@ impl PenInput {
         std::mem::take(&mut *self.queue.lock().unwrap())
     }
 
+    /// Names a pen that isn't there, so a capture can show the pen check with a pen in it
+    /// (`BARRO_PEN_DEMO`, with `push_reading` for what it sends).
+    pub fn pretend(&self, name: &str, levels: u32) {
+        let mut st = self.shared.lock().unwrap();
+        st.device = Some(name.to_owned());
+        st.levels = levels;
+        st.problem = None;
+    }
+
     /// Adds a reading as if the pen had sent it (the bench plays its fast strokes this way).
     pub fn push_reading(&self, sample: PenSample) {
         {
@@ -135,6 +161,9 @@ impl PenInput {
             let Some(manager) = wl.as_mut() else { return };
             let Ok(events) = manager.pump() else { return };
             let mut st = self.shared.lock().unwrap();
+            // The readings of the frame being read, which take the compositor's time for it when
+            // its closing event arrives (all the poses in a frame happened together).
+            let mut batch: Vec<PenSample> = Vec::new();
             for e in events {
                 let octotablet::events::Event::Tool { tool, event } = e else { continue };
                 use octotablet::events::ToolEvent;
@@ -145,11 +174,26 @@ impl PenInput {
                         st.active = true;
                         st.device = Some(tool.name.clone().unwrap_or_else(|| "Pen".to_owned()));
                         st.levels = st.levels.max(65536);
+                        st.sample.eraser = tool.tool_type == Some(octotablet::tool::Type::Eraser);
                     }
-                    ToolEvent::Out => st.active = false,
+                    ToolEvent::Out => {
+                        st.active = false;
+                        st.sample.at = None;
+                    }
                     ToolEvent::Down => st.sample.touching = true,
                     ToolEvent::Up => st.sample.touching = false,
+                    ToolEvent::Frame(stamp) => {
+                        let t = stamp.map(|s| (s - octotablet::events::FrameTimestamp::epoch()).as_secs_f64());
+                        for mut r in batch.drain(..) {
+                            if let Some(t) = t {
+                                // Never zero, which means "not stamped yet".
+                                r.t = t.max(1e-9);
+                            }
+                            queue_push(&self.queue, r);
+                        }
+                    }
                     ToolEvent::Pose(p) => {
+                        st.sample.at = Some(p.position);
                         if let Some(f) = p.pressure.get() {
                             st.sample.pressure = f.clamp(0.0, 1.0);
                         }
@@ -162,8 +206,14 @@ impl PenInput {
                     _ => {}
                 }
                 if reading {
-                    queue_push(&self.queue, st.sample);
+                    let mut r = st.sample;
+                    r.t = 0.0;
+                    batch.push(r);
                 }
+            }
+            // A frame the pump cut off in the middle is stamped as it arrives.
+            for r in batch {
+                queue_push(&self.queue, r);
             }
         }
     }
@@ -437,6 +487,8 @@ mod xinput2 {
         }
         s.active = true;
         s.sample.tilt = tilt;
+        // The eraser end of a Wacom-style pen shows up as a device of its own.
+        s.sample.eraser = pen.name.to_lowercase().contains("eraser");
         match tip {
             // Some drivers leave the last pressure in place after lift-off.
             Some(false) => {

@@ -38,7 +38,7 @@ timestamp queries around the render pass, and stays put when the machine is busy
 for anything you add to the shader. Where the card or driver has no timestamp queries it says so
 and the waited line is all there is. `BARRO_LOOK=<look>[+wire]` opens in a look (`studio`,
 `terracotta`, `chavant`, `clay`, `ceramic`, `wax`, `zebra`, `silhouette`), so each can be benched
-and captured; `BARRO_TOOL=<brush>` opens with that brush picked (`clay`, `"clay buildup"`), so each can be benched; `BARRO_SYM=<symmetry>` (`off`, `x`, `xyz`, `radial8`, `x+radial6z`, add `+local`) opens with that symmetry, so the bench and the captures cover it; `BARRO_AUTO=backface+cavity` (or `peaks`) opens with those auto-masks on, so the bench and the captures
+and captured; `BARRO_TOOL=<brush>` opens with that brush picked (`clay`, `"clay buildup"`), so each can be benched; `BARRO_AUTO=backface+cavity` (or `peaks`) opens with those auto-masks on, so the bench and the captures
 cover them; `cargo test --release auto_mask_timing -- --ignored --nocapture` times a dab with each on a
 bumpy mesh at `BARRO_BENCH`'s level. `BARRO_LEVEL=<n>` opens a plain window at that detail (the bench uses its own).
 
@@ -75,6 +75,12 @@ changes how many zigzags, `BARRO_BENCH_LEG_FRAMES=<n>` makes a leg take n frames
 leaves the window open at the end. `scripts/captures/pen-zigzag.sh` uses them to record the
 zigzag and take a still (its first lines say how to run it).
 
+The overall `brush ms` is the strokes' alone: the undo and redo frames (and the rests round them) report
+their own `brush ms` under **undo and redo**, so the median compares across runs. The pen settings start plain
+under a bench; `BARRO_STABILISER=<0..1>`, `BARRO_TILT=1` and `BARRO_PEN_STRENGTH=<soft|firm|...>`, `BARRO_PEN_SIZE=<soft|firm|...>` set the
+stabiliser, tilt and a pressure-size curve for a bench or a capture without saving them, and `BARRO_PEN_DEMO=1` (a pretend pen that sweeps its pressure and lean, for captures of the pen check) and `BARRO_PEN_OPEN=1`
+opens the **Pen** popover at start.
+
 Under Xvfb frames never come faster than about 32 ms (that's the hidden display's presenting),
 so read the brush and normals times there, not the frame rate.
 
@@ -98,8 +104,6 @@ pointer.
 
 `scripts/captures/levels.sh` (with `BARRO_LEVEL=5`) subdivides three times, scribbles on the top level, steps down level by level,
 changes the lowest, and steps back up, with a shot at each stop and a video of the walk.
-
-`scripts/captures/planar.sh` raises a field of lumps with Draw, then sweeps the brush named by `TOOLKEY` (`6` Flatten, `r` Scrape, `p` Polish, `5` Smooth; `PASSES=<n>` sweeps) across them; `scripts/captures/polish.sh` cuts a Crease line and sweeps Polish or Smooth along it. `BARRO_TOOL` and `BARRO_LOCK_PLANE=1` open with a brush picked and Scrape's plane locked.
 
 `scripts/captures/mask.sh` shows the mask: Ctrl+drag paints it, then a Draw stroke crosses it.
 `cargo test --release timing -- --ignored --nocapture` times each mask operation on a 5.2 million
