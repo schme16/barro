@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Barro
+GenericName=Digital sculpting
+Comment=Sculpt digital clay with a pen
+Exec=@EXEC@
+Icon=barro
+Terminal=false
+Categories=Graphics;3DGraphics;
+StartupWMClass=barro
