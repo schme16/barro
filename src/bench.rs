@@ -5,6 +5,10 @@
 //! `BARRO_BENCH_RUNS=<n>` does it n times in one go and shows how far the runs differ (the machine
 //! is shared, so one run is a guess). `BARRO_BENCH_SAVE=1` turns autosave on, reports what it costs
 //! the window each frame, and checks the saved file against the mesh at the end.
+//!
+//! After the five wavy strokes come a few fast zigzags, each frame a whole leg of the zigzag in
+//! `FAST_SAMPLES` pen samples with their own pressures (as a pen reports them between frames),
+//! so the brush's share is reported for strokes that cost more than one point a frame.
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -14,6 +18,7 @@ use egui::{Event, Key, Modifiers, PointerButton, Pos2, Rect};
 use glam::Vec3;
 
 use crate::io::Scene;
+use crate::pen::PenSample;
 
 pub struct FrameStats {
     pub brush_ms: f32,
@@ -62,6 +67,10 @@ struct Samples {
     undo_frames: Vec<f32>,
     undo_swap: Vec<f32>,
     undo_finish: Vec<f32>,
+    /// The fast zigzags' own: brush and normals ms, and the frame.
+    fast_brush: Vec<f32>,
+    fast_finish: Vec<f32>,
+    fast_frames: Vec<f32>,
 }
 
 /// One run's median, p95 and worst for each thing measured.
@@ -73,8 +82,20 @@ pub struct Bench {
     pub level: u32,
     /// Input for the next frame, handed to egui by the app's raw input hook.
     pub events: Vec<Event>,
+    /// What the pen reports for the next frame, handed to the pen queue by the app's raw input hook.
+    pub pen: Vec<PenSample>,
     /// Autosave is on, so the run reports it and checks the file.
     pub save: bool,
+    /// Leaves the window open when the strokes are over (for captures).
+    pub keep: bool,
+    /// Frames before the first stroke (`BARRO_BENCH_WARM_UP`; a capture asks for more, to start recording first).
+    warm_up: u32,
+    /// Fast zigzags (`BARRO_BENCH_FAST_STROKES`; a capture wants one).
+    fast_strokes: u32,
+    /// Wavy strokes before the fast zigzags (none with `BARRO_BENCH_FAST_ONLY`).
+    strokes: u32,
+    /// Frames a leg of the zigzag takes (`BARRO_BENCH_LEG_FRAMES`, 1 unless a capture wants it slower).
+    leg_frames: u32,
     runs: u32,
     run: u32,
     frame: u32,
@@ -96,6 +117,10 @@ const UNDO_GAP: u32 = 8;
 const UNDOS: u32 = 5;
 /// Quiet frames before the first undo and after the last redo.
 const UNDO_REST: u32 = 12;
+const FAST_STROKES: u32 = 3;
+const FAST_FRAMES: u32 = 40;
+/// Pen readings between two frames in a fast stroke (a 1000 Hz pen at about 60 frames a second).
+const FAST_SAMPLES: u32 = 16;
 
 /// Where the bench keeps its recovery file, when it made the folder itself.
 static SCRATCH: OnceLock<PathBuf> = OnceLock::new();
@@ -128,11 +153,20 @@ impl Bench {
     pub fn from_env() -> Option<Bench> {
         let level = std::env::var("BARRO_BENCH").ok()?.parse().unwrap_or(8);
         let runs = std::env::var("BARRO_BENCH_RUNS").ok().and_then(|r| r.parse().ok()).filter(|r| *r > 0).unwrap_or(1);
-        Some(Bench::new(level, runs, save_on()))
+        let on = |name: &str| std::env::var(name).is_ok_and(|v| !v.is_empty() && v != "0");
+        let mut b = Bench::new(level, runs, save_on());
+        b.keep = on("BARRO_BENCH_KEEP");
+        if on("BARRO_BENCH_FAST_ONLY") {
+            b.strokes = 0;
+        }
+        b.warm_up = std::env::var("BARRO_BENCH_WARM_UP").ok().and_then(|v| v.parse().ok()).unwrap_or(WARM_UP);
+        b.fast_strokes = std::env::var("BARRO_BENCH_FAST_STROKES").ok().and_then(|v| v.parse().ok()).unwrap_or(FAST_STROKES);
+        b.leg_frames = std::env::var("BARRO_BENCH_LEG_FRAMES").ok().and_then(|v| v.parse().ok()).filter(|v| *v > 0).unwrap_or(1);
+        Some(b)
     }
 
     fn new(level: u32, runs: u32, save: bool) -> Bench {
-        Bench { level, events: Vec::new(), save, runs, run: 0, frame: 0, over: false, last: None, last_undo: None, now: Samples::default(), all: Samples::default(), summaries: Vec::new(), saves: 0, problems: Vec::new() }
+        Bench { level, events: Vec::new(), pen: Vec::new(), save, keep: false, warm_up: WARM_UP, fast_strokes: FAST_STROKES, strokes: STROKES, leg_frames: 1, runs, run: 0, frame: 0, over: false, last: None, last_undo: None, now: Samples::default(), all: Samples::default(), summaries: Vec::new(), saves: 0, problems: Vec::new() }
     }
 
     /// Called once a frame with the view's rectangle.
@@ -143,11 +177,20 @@ impl Bench {
         let now = Instant::now();
         let f = self.frame;
         self.frame += 1;
-        if f > WARM_UP {
+        // This frame's numbers belong to the input queued one tick ago.
+        let fast_from = self.warm_up + self.strokes * STROKE_FRAMES;
+        let fast = f > fast_from && f <= fast_from + self.fast_strokes * FAST_FRAMES;
+        if fast {
+            if let Some(last) = self.last {
+                self.now.fast_frames.push((now - last).as_secs_f32() * 1000.0);
+            }
+            self.now.fast_brush.push(s.brush_ms);
+            self.now.fast_finish.push(s.finish_ms);
+        } else if f > self.warm_up {
             if let Some(last) = self.last {
                 self.now.frames.push((now - last).as_secs_f32() * 1000.0);
             }
-            if (f - WARM_UP) % STROKE_FRAMES == 1 {
+            if f <= fast_from && (f - self.warm_up) % STROKE_FRAMES == 1 {
                 self.now.starts.push(s.brush_ms + s.finish_ms);
             }
             self.now.brush.push(s.brush_ms);
@@ -158,13 +201,18 @@ impl Bench {
             self.now.save.push(s.save_ms);
         }
         self.last = Some(now);
-        if f < WARM_UP {
+        if f < self.warm_up {
             return Step::Go;
         }
-        let k = f - WARM_UP;
+        let k = f - self.warm_up;
         let stroke = k / STROKE_FRAMES;
-        if stroke >= STROKES {
-            return self.undo_phase(k - STROKES * STROKE_FRAMES, now, &s);
+        if k >= self.strokes * STROKE_FRAMES {
+            let k = k - self.strokes * STROKE_FRAMES;
+            if k < self.fast_strokes * FAST_FRAMES {
+                self.fast_zigzag(rect, k / FAST_FRAMES, k % FAST_FRAMES);
+                return Step::Go;
+            }
+            return self.undo_phase(k - self.fast_strokes * FAST_FRAMES, now, &s);
         }
         // Each stroke a wavy line across the middle of the sphere, a little lower each time.
         let t = (k % STROKE_FRAMES) as f32 / (STROKE_FRAMES - 1) as f32;
@@ -180,6 +228,39 @@ impl Bench {
             self.events.push(Event::PointerButton { pos: p, button: PointerButton::Primary, pressed: false, modifiers: mods });
         }
         Step::Go
+    }
+
+    /// One frame of a fast zigzag: a leg across the sphere in `FAST_SAMPLES` samples, each a
+    /// pointer move and a pen reading with a pressure that swells and eases along each leg.
+    fn fast_zigzag(&mut self, rect: Rect, stroke: u32, frame: u32) {
+        let c = rect.center();
+        let w = rect.height() * 0.17;
+        let mods = Modifiers::NONE;
+        let legs = self.leg_frames as f32;
+        let point = |frame: u32, i: u32| {
+            // Across and back in legs of `leg_frames` frames, the stroke drifting down as it goes.
+            let along = i as f32 / FAST_SAMPLES as f32;
+            let u = (frame as f32 + along) / legs % 2.0;
+            let leg = if u < 1.0 { -1.0 + 2.0 * u } else { 1.0 - 2.0 * (u - 1.0) };
+            let y = c.y - w * 0.8 + stroke as f32 * w * 0.45 + (frame as f32 + along) / FAST_FRAMES as f32 * w * 1.6;
+            Pos2::new(c.x + w * leg, y)
+        };
+        for i in 0..FAST_SAMPLES {
+            let p = point(frame, i);
+            // Pressing hardest mid-leg and easing off into each turn, as a hand does.
+            let u = (frame as f32 + i as f32 / FAST_SAMPLES as f32) / legs;
+            let pressure = 0.1 + 0.9 * (u.fract() * std::f32::consts::PI).sin();
+            self.events.push(Event::PointerMoved(p));
+            self.pen.push(PenSample { pressure, tilt: [0.0, 0.0], touching: true });
+            if frame == 0 && i == 0 {
+                self.events.push(Event::PointerButton { pos: p, button: PointerButton::Primary, pressed: true, modifiers: mods });
+            }
+        }
+        if frame == FAST_FRAMES - 1 {
+            let p = point(frame, FAST_SAMPLES - 1);
+            self.events.push(Event::PointerButton { pos: p, button: PointerButton::Primary, pressed: false, modifiers: mods });
+            self.pen.push(PenSample { pressure: 0.0, tilt: [0.0, 0.0], touching: false });
+        }
     }
 
     /// Closes the run that just ended (with what the saved file showed, when autosave was on).
@@ -229,6 +310,7 @@ impl Bench {
             self.last = None;
             self.last_undo = None;
             self.events.clear();
+            self.pen.clear();
             return true;
         }
         self.report();
@@ -264,6 +346,10 @@ impl Bench {
         if self.save {
             println!("  save ms (window)  {}", line(&a.save));
         }
+        println!("  fast zigzags      {} strokes of {} frames, {} pen samples a frame", self.fast_strokes, FAST_FRAMES, FAST_SAMPLES);
+        println!("    brush ms        {}", line(&a.fast_brush));
+        println!("    normals ms      {}", line(&a.fast_finish));
+        println!("    frame ms        {}", line(&a.fast_frames));
         println!("  stroke starts ms {}", a.starts.iter().map(|v| format!("{v:.1}")).collect::<Vec<_>>().join(" "));
         println!("  undo and redo     {UNDOS} each, {UNDO_GAP} frames apart:");
         println!("    frame ms        {}", line(&a.undo_frames));
@@ -311,6 +397,9 @@ impl Samples {
         self.undo_frames.extend(o.undo_frames);
         self.undo_swap.extend(o.undo_swap);
         self.undo_finish.extend(o.undo_finish);
+        self.fast_brush.extend(o.fast_brush);
+        self.fast_finish.extend(o.fast_finish);
+        self.fast_frames.extend(o.fast_frames);
     }
 }
 
@@ -323,6 +412,7 @@ impl Summary {
         if save {
             rows.push(("save ms (window)", row(&s.save)));
         }
+        rows.push(("fast brush ms", row(&s.fast_brush)));
         Summary { rows }
     }
 }
@@ -421,10 +511,18 @@ mod tests {
         let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
         let stats = || FrameStats { brush_ms: 1.0, finish_ms: 1.0, upload_bytes: 0, draw_ms: 1.0, draw_gpu_ms: None, save_ms: 0.0, undo_ms: 0.0 };
         let mut frames = 0;
+        let (mut moves, mut readings) = (0, 0);
         while b.tick(rect, stats()) == Step::Go {
             frames += 1;
+            moves += b.events.iter().filter(|e| matches!(e, Event::PointerMoved(_))).count();
+            readings += b.pen.len();
+            b.events.clear();
+            b.pen.clear();
         }
-        assert_eq!(frames, WARM_UP + STROKES * STROKE_FRAMES + UNDO_REST * 2 + UNDOS * 2 * UNDO_GAP, "the strokes, then the undos and redos");
+        let fast = (FAST_STROKES * FAST_FRAMES * FAST_SAMPLES) as usize;
+        assert_eq!(moves, STROKES as usize * STROKE_FRAMES as usize + fast, "a fast frame gives every sample a pointer move");
+        assert_eq!(readings, fast + FAST_STROKES as usize, "and a pen reading, plus one lift-off a stroke");
+        assert_eq!(frames, WARM_UP + STROKES * STROKE_FRAMES + FAST_STROKES * FAST_FRAMES + UNDO_REST * 2 + UNDOS * 2 * UNDO_GAP, "the strokes, the fast zigzags, then the undos and redos");
         assert_eq!(b.tick(rect, stats()), Step::Over, "stays over until the run is ended");
         assert!(b.end_run(None), "a second run follows");
         assert_eq!(b.tick(rect, stats()), Step::Go);

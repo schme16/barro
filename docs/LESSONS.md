@@ -138,9 +138,17 @@ every graph each frame.
 
 - winit gives no pressure on X11. `src/pen.rs` (from Umber) reads XInput2 raw events on a thread
   and, on Wayland, the tablet protocol through octotablet.
-- egui hands over one position a frame. The audit of Umber called out polygonal strokes from
-  this. Barro walks every `PointerMoved` event of the frame and spaces dabs along the path;
-  sub-frame pen samples with their own pressure are the next step.
+- egui hands over every pointer position of a frame, but pressure was one value a frame, and
+  the dabs were spaced from the last dab straight to each point, so a bend was cut. The audit of
+  Umber called out polygonal strokes from this. Now the pen thread queues every raw event with
+  its own pressure (`PenInput::take_readings`), the frame pairs them with the pointer positions
+  (`strokepath::pair`), and `strokepath::Walker` lays dabs along the lines between them, carrying
+  the gap since the last dab across samples and frames. A frame whose path would need more dabs than it can afford (6 ms of
+  dabs, by what a dab has been costing lately, between 12 and 48) spaces them wider (never past
+  0.4 of the radius) and presses the dabs it lays harder to match. On the bench's fast zigzag
+  (16 samples a frame, a leg across the sphere each frame, level 8, five runs) that took the
+  brush from 20.4 to 5.5 ms median and its p95 from 47.8 to 10.4 ms; the ordinary strokes stay
+  at 0.6 ms.
 - Strokes need a stabiliser (Umber's Steady: the brush trails the pen on a string) and a
   pressure curve.
 - Every action has a pen-only path: dragging off the model turns the view, so you never need a

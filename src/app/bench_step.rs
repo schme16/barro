@@ -46,7 +46,9 @@ impl BarroApp {
         if !bench.passed() {
             std::process::exit(1);
         }
-        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        if !bench.keep {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
     }
 
     /// Reads the recovery file back and compares it with the mesh.

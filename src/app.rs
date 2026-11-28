@@ -13,6 +13,7 @@ use crate::mask_ui::{Ask, MaskTools, Pick};
 use crate::mesh::SculptMesh;
 use crate::pen::{PenInput, PressureCurve};
 use crate::pills::Pill;
+use crate::strokepath::{self, Spot, Walker};
 use crate::renderer::{Globals, Renderer};
 use crate::theme::{self, pal};
 use crate::view::{Look, SILHOUETTE_GROUND, View};
@@ -21,6 +22,9 @@ mod bench_step;
 mod files;
 mod undo;
 mod updater;
+
+/// How long a frame's dabs may take before they're spaced wider (the rest of the frame needs time too).
+const DAB_BUDGET_MS: f32 = 6.0;
 
 /// The detail levels a new sphere can start at.
 const LEVELS: [(u32, &str); 5] = [(5, "20k"), (6, "80k"), (7, "330k"), (8, "1.3M"), (9, "5.2M")];
@@ -43,8 +47,8 @@ enum Switch {
 
 struct Active {
     stroke: Stroke,
-    /// Screen point of the last dab, for spacing.
-    last: Pos2,
+    /// Goes along the pen's path laying dabs, carrying the gap since the last one between frames.
+    walker: Walker,
     /// Grab: the depth of the plane it drags in.
     grab_depth: f32,
 }
@@ -74,6 +78,10 @@ pub struct BarroApp {
     mesh_new: bool,
     cam: OrbitCamera,
     pen: PenInput,
+    /// What the pen reported since the frame before, as the strength each reading presses with.
+    readings: Vec<f32>,
+    /// What a dab has been costing, in ms (smoothed), so a frame's dabs fit its budget.
+    dab_ms: f32,
     curve: PressureCurve,
     tool: Tool,
     /// Brush size on screen, in points, as sculpting apps keep it.
@@ -138,6 +146,8 @@ impl BarroApp {
             mesh_new: true,
             cam,
             pen: PenInput::start(cc.egui_ctx.clone()),
+            readings: Vec::new(),
+            dab_ms: 0.05,
             curve: PressureCurve::default(),
             // BARRO_TOOL=clay opens with that brush picked (the bench and the captures use it).
             tool: std::env::var("BARRO_TOOL").ok().and_then(|n| Tool::parse(&n)).unwrap_or(Tool::Draw),
@@ -219,14 +229,23 @@ impl BarroApp {
         if pen.active && pen.sample.touching { self.curve.apply(pen.sample.pressure) } else { 1.0 }
     }
 
-    fn dab_at(&mut self, rect: Rect, p: Pos2, invert: bool) {
+    /// Takes what the pen reported since last frame, each reading as the strength it presses
+    /// with. Call once a frame, before anything reads `readings`.
+    fn take_readings(&mut self) {
+        let pen_on = self.pen.status().active;
+        let curve = self.curve;
+        self.readings = self.pen.take_readings().into_iter().map(|r| if pen_on && r.touching { curve.apply(r.pressure) } else { 1.0 }).collect();
+    }
+
+    fn dab_at(&mut self, rect: Rect, p: Pos2, invert: bool, pressure: f32, boost: f32) {
         let Some(centre) = self.hit(rect, p) else { return };
         let depth = self.cam.depth_of(centre);
         let radius = self.radius * self.cam.world_per_point(depth, rect.height());
         let mirror = self.mirror;
-        let pressure = self.pressure();
         if let Some(a) = &mut self.active {
-            let dab = Dab { centre, radius, strength: self.strengths[a.stroke.tool as usize] * pressure, invert };
+            let strength = self.strengths[a.stroke.tool as usize] * pressure;
+            // Dabs merged to keep the frame in budget press harder, so the stroke lays what it would have.
+            let dab = Dab { centre, radius, strength: (strength * boost).min(1.0).max(strength), invert };
             a.stroke.dab(&mut self.mesh, dab, mirror, &mut self.dirty);
         }
     }
@@ -244,15 +263,17 @@ impl BarroApp {
             let radius = self.radius * self.cam.world_per_point(grab_depth, rect.height());
             stroke.grab(&self.mesh, Dab { centre, radius, strength: 1.0, invert: false }, self.mirror);
         }
-        self.active = Some(Active { stroke, last: p, grab_depth });
+        let pressure = self.pressure();
+        self.active = Some(Active { stroke, walker: Walker::new(Spot { at: p, pressure }), grab_depth });
         if tool != Tool::Grab {
             let invert = ctx.input(|i| i.modifiers.alt);
-            self.dab_at(rect, p, invert);
+            self.dab_at(rect, p, invert, pressure, 1.0);
         }
     }
 
     /// Carries the stroke along every pointer position egui got this frame, not just the
-    /// last, with dabs spaced a fraction of the brush apart.
+    /// last, each with the pressure the pen reported for it, with dabs spaced a fraction of the
+    /// brush apart along the path the pen took (see `strokepath`).
     fn continue_stroke(&mut self, ctx: &egui::Context, rect: Rect) {
         let points: Vec<Pos2> = ctx.input(|i| {
             let mut v: Vec<Pos2> = i.events.iter().filter_map(|e| if let egui::Event::PointerMoved(p) = e { Some(*p) } else { None }).collect();
@@ -276,15 +297,18 @@ impl BarroApp {
             return;
         }
         let spacing = (self.radius * 0.15).max(1.0);
-        for p in points {
-            let mut last = self.active.as_ref().unwrap().last;
-            let mut gap = p.distance(last);
-            while gap >= spacing {
-                last += (p - last) * (spacing / gap);
-                self.dab_at(rect, last, invert);
-                gap = p.distance(last);
-            }
-            self.active.as_mut().unwrap().last = last;
+        let pressures = strokepath::pair(points.len(), &self.readings, self.pressure());
+        let spots: Vec<Spot> = points.iter().zip(&pressures).map(|(&at, &pressure)| Spot { at, pressure }).collect();
+        let mut dabs = Vec::new();
+        let max = strokepath::dabs_in(DAB_BUDGET_MS, self.dab_ms);
+        self.active.as_mut().unwrap().walker.walk(&spots, spacing, self.radius, max, &mut dabs);
+        let timed = Instant::now();
+        for &(spot, boost) in &dabs {
+            self.dab_at(rect, spot.at, invert, spot.pressure, boost);
+        }
+        // What a dab costs here and now (this card, this brush size, this mesh), for next frame's budget.
+        if dabs.len() >= 4 {
+            self.dab_ms += (timed.elapsed().as_secs_f32() * 1000.0 / dabs.len() as f32 - self.dab_ms) * 0.3;
         }
     }
 
@@ -701,6 +725,9 @@ impl eframe::App for BarroApp {
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
         if let Some(bench) = &mut self.bench {
             raw.events.append(&mut bench.events);
+            for r in bench.pen.drain(..) {
+                self.pen.push_reading(r);
+            }
         }
     }
 
@@ -710,6 +737,7 @@ impl eframe::App for BarroApp {
         let ctx = ui.ctx().clone();
         self.pen.feed_touches(&ctx);
         self.stats.undo_ms = 0.0;
+        self.take_readings();
         self.shortcuts(&ctx);
         self.history_frame(&ctx);
         let saving = Instant::now();

@@ -57,6 +57,16 @@ with the mesh, run by run. A mismatch (or no autosave happening at all) prints `
 IS WRONG` and exits 1. That's what checks the dirty-page hook in `app.rs` (the `note` calls after
 `dirty.finish`) in the real frame loop: leave one out and it fails.
 
+After the five wavy strokes the bench plays **fast zigzags**: three strokes of 40 frames, each
+frame a whole leg across the sphere in 16 pen samples, every one a pointer move plus a pen reading
+with its own pressure (the readings go into the same queue the pen thread fills). They report
+their own `brush ms`, `normals ms` and `frame ms` under **fast zigzags**, and `fast brush ms` in
+the spread. `BARRO_BENCH_FAST_ONLY=1` skips the wavy strokes, `BARRO_BENCH_FAST_STROKES=<n>`
+changes how many zigzags, `BARRO_BENCH_LEG_FRAMES=<n>` makes a leg take n frames,
+`BARRO_BENCH_WARM_UP=<frames>` waits longer before the first stroke and `BARRO_BENCH_KEEP=1`
+leaves the window open at the end. `scripts/captures/pen-zigzag.sh` uses them to record the
+zigzag and take a still (its first lines say how to run it).
+
 Under Xvfb frames never come faster than about 32 ms (that's the hidden display's presenting),
 so read the brush and normals times there, not the frame rate.
 

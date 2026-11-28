@@ -19,6 +19,7 @@ mod mesh;
 #[allow(dead_code)]
 mod pen;
 mod pills;
+mod strokepath;
 mod renderer;
 #[allow(dead_code)]
 mod theme;

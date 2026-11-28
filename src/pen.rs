@@ -33,9 +33,26 @@ pub struct PenStatus {
     pub problem: Option<String>,
 }
 
+/// What the pen reported since the frame before, oldest first (one per raw event, each with its
+/// own pressure), so a stroke can follow all of them and not one reading a frame.
+pub type Readings = Arc<Mutex<Vec<PenSample>>>;
+
+/// The queue never holds more than this (a pen hovering for a long while, with no frame taking
+/// them); the oldest go.
+const QUEUE_MAX: usize = 4096;
+
+fn queue_push(queue: &Mutex<Vec<PenSample>>, sample: PenSample) {
+    let mut q = queue.lock().unwrap();
+    if q.len() >= QUEUE_MAX {
+        q.drain(..QUEUE_MAX / 2);
+    }
+    q.push(sample);
+}
+
 /// Handle to the pen thread. Cheap to read every frame.
 pub struct PenInput {
     shared: Arc<Mutex<PenStatus>>,
+    queue: Readings,
     /// On Wayland, the tablet protocol, read each frame on the window's thread.
     #[cfg(target_os = "linux")]
     wayland: std::cell::RefCell<Option<octotablet::Manager>>,
@@ -47,10 +64,13 @@ impl PenInput {
     pub fn start(ctx: egui::Context) -> Self {
         let shared = Arc::new(Mutex::new(PenStatus::default()));
         let thread_shared = shared.clone();
+        let queue = Readings::default();
+        #[cfg(target_os = "linux")]
+        let thread_queue = queue.clone();
         #[cfg(target_os = "linux")]
         {
             let spawned = std::thread::Builder::new().name("pen-xi2".into()).spawn(move || {
-                if let Err(e) = xinput2::run(&thread_shared, &ctx) {
+                if let Err(e) = xinput2::run(&thread_shared, &thread_queue, &ctx) {
                     log::warn!("pen input stopped: {e:#}");
                     thread_shared.lock().unwrap().problem = Some(format!("{e:#}"));
                 }
@@ -61,11 +81,26 @@ impl PenInput {
         }
         #[cfg(not(target_os = "linux"))]
         let _ = (thread_shared, ctx);
-        Self { shared, #[cfg(target_os = "linux")] wayland: Default::default(), window_seen: Default::default() }
+        Self { shared, queue, #[cfg(target_os = "linux")] wayland: Default::default(), window_seen: Default::default() }
     }
 
     pub fn status(&self) -> PenStatus {
         self.shared.lock().unwrap().clone()
+    }
+
+    /// Everything the pen reported since the last call, oldest first. Call once a frame.
+    pub fn take_readings(&self) -> Vec<PenSample> {
+        std::mem::take(&mut *self.queue.lock().unwrap())
+    }
+
+    /// Adds a reading as if the pen had sent it (the bench plays its fast strokes this way).
+    pub fn push_reading(&self, sample: PenSample) {
+        {
+            let mut st = self.shared.lock().unwrap();
+            st.active = true;
+            st.sample = sample;
+        }
+        queue_push(&self.queue, sample);
     }
 
     /// Once the window exists: on Wayland, listen to the tablet protocol, since there's no X11
@@ -103,6 +138,8 @@ impl PenInput {
             for e in events {
                 let octotablet::events::Event::Tool { tool, event } = e else { continue };
                 use octotablet::events::ToolEvent;
+                // Every pose, down and up is a reading, so the stroke gets each one's pressure.
+                let reading = matches!(event, ToolEvent::Pose(_) | ToolEvent::Down | ToolEvent::Up);
                 match event {
                     ToolEvent::In { .. } => {
                         st.active = true;
@@ -124,6 +161,9 @@ impl PenInput {
                     }
                     _ => {}
                 }
+                if reading {
+                    queue_push(&self.queue, st.sample);
+                }
             }
         }
     }
@@ -131,21 +171,28 @@ impl PenInput {
     /// Pressure from the window system's own pen events, where there's no X11 to listen to
     /// (Windows Ink and macOS send a pen as touches with a force). Call once a frame.
     pub fn feed_touches(&self, ctx: &egui::Context) {
-        let force = ctx.input(|i| {
-            i.events.iter().rev().find_map(|e| match e {
-                egui::Event::Touch { force: Some(f), phase, .. } if *phase != egui::TouchPhase::End && *phase != egui::TouchPhase::Cancel => Some(*f),
-                _ => None,
-            })
+        let forces: Vec<f32> = ctx.input(|i| {
+            i.events
+                .iter()
+                .filter_map(|e| match e {
+                    egui::Event::Touch { force: Some(f), phase, .. } if *phase != egui::TouchPhase::End && *phase != egui::TouchPhase::Cancel => Some(*f),
+                    _ => None,
+                })
+                .collect()
         });
-        if let Some(f) = force {
-            let mut st = self.shared.lock().unwrap();
-            // X11's own listener knows better when it's running.
-            if st.problem.is_some() || st.device.is_none() {
-                st.active = true;
+        if forces.is_empty() {
+            return;
+        }
+        let mut st = self.shared.lock().unwrap();
+        // X11's own listener knows better when it's running.
+        if st.problem.is_some() || st.device.is_none() {
+            st.active = true;
+            st.sample.touching = true;
+            st.device.get_or_insert_with(|| "Pen".to_owned());
+            st.levels = st.levels.max(1024);
+            for f in forces {
                 st.sample.pressure = f.clamp(0.0, 1.0);
-                st.sample.touching = true;
-                st.device.get_or_insert_with(|| "Pen".to_owned());
-                st.levels = st.levels.max(1024);
+                queue_push(&self.queue, st.sample);
             }
         }
     }
@@ -183,7 +230,7 @@ mod xinput2 {
     use std::collections::HashMap;
     use std::sync::Mutex;
 
-    use super::{PenSample, PenStatus};
+    use super::{PenSample, PenStatus, queue_push};
     use x11rb::connection::Connection;
     use x11rb::protocol::Event;
     use x11rb::protocol::xinput::{self, ConnectionExt as _, DeviceClassData, DeviceType, Fp3232, XIEventMask};
@@ -233,7 +280,7 @@ mod xinput2 {
         v.integral as f64 + v.frac as f64 / 4_294_967_296.0
     }
 
-    pub(super) fn run(shared: &Mutex<PenStatus>, ctx: &egui::Context) -> anyhow::Result<()> {
+    pub(super) fn run(shared: &Mutex<PenStatus>, queue: &Mutex<Vec<PenSample>>, ctx: &egui::Context) -> anyhow::Result<()> {
         if std::env::var_os("DISPLAY").is_none() {
             anyhow::bail!("no X11 display; pen pressure needs X11 for now");
         }
@@ -261,12 +308,12 @@ mod xinput2 {
         loop {
             let event = conn.wait_for_event()?;
             let changed = match event {
-                Event::XinputRawMotion(e) => on_raw(shared, &mut devices, e.sourceid, &e.valuator_mask, &e.axisvalues, None),
+                Event::XinputRawMotion(e) => on_raw(shared, queue, &mut devices, e.sourceid, &e.valuator_mask, &e.axisvalues, None),
                 Event::XinputRawButtonPress(e) if e.detail == 1 => {
-                    on_raw(shared, &mut devices, e.sourceid, &e.valuator_mask, &e.axisvalues, Some(true))
+                    on_raw(shared, queue, &mut devices, e.sourceid, &e.valuator_mask, &e.axisvalues, Some(true))
                 }
                 Event::XinputRawButtonRelease(e) if e.detail == 1 => {
-                    on_raw(shared, &mut devices, e.sourceid, &e.valuator_mask, &e.axisvalues, Some(false))
+                    on_raw(shared, queue, &mut devices, e.sourceid, &e.valuator_mask, &e.axisvalues, Some(false))
                 }
                 Event::XinputHierarchy(_) => {
                     devices = scan(&conn, &atoms)?;
@@ -343,6 +390,7 @@ mod xinput2 {
     /// Returns true when anything the UI shows changed.
     fn on_raw(
         shared: &Mutex<PenStatus>,
+        queue: &Mutex<Vec<PenSample>>,
         devices: &mut Devices,
         source: u16,
         mask: &[u32],
@@ -405,6 +453,8 @@ mod xinput2 {
                 s.sample.touching |= pressure > 0.0;
             }
         }
+        // Each raw event is a reading of its own, with the pressure it came with.
+        queue_push(queue, s.sample);
         true
     }
 
