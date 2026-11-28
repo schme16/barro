@@ -48,6 +48,18 @@ impl Op {
     fn subdivides(self) -> bool {
         matches!(self, Op::Subdivide | Op::SubdivideSimple)
     }
+
+    /// What the History panel calls the step this made.
+    fn step_name(self) -> &'static str {
+        match self {
+            Op::Subdivide => "Subdivide",
+            Op::SubdivideSimple => "Subdivide, keeping the shape",
+            Op::Raise => "Up a level",
+            Op::Lower => "Down a level",
+            Op::DeleteAbove => "Delete the levels above",
+            Op::DeleteBelow => "Delete the levels below",
+        }
+    }
 }
 
 /// What a step made of the model.
@@ -258,10 +270,14 @@ impl BarroApp {
                         let swap = Instant::now();
                         let Done { made, before, after, worker_ms } = done;
                         match made {
-                            Made::Mesh(mesh, pos_cache) => self.adopt_mesh(mesh, pos_cache, before, after),
+                            Made::Mesh(mesh, pos_cache) => {
+                                self.adopt_mesh(mesh, pos_cache, before, after);
+                                self.history.label(job.op.step_name());
+                            }
                             Made::Levels(multi) => {
                                 self.mesh.multi = multi;
                                 self.history.push_topology(before, after);
+                                self.history.label(job.op.step_name());
                                 self.files.changed();
                             }
                         }

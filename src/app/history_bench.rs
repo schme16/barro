@@ -18,6 +18,9 @@ pub struct HistoryBench {
     frames: Vec<f32>,
     undo: Vec<f32>,
     finish: Vec<f32>,
+    /// The window's thread without its wait for the card, and the bytes sent to the card, a frame.
+    cpu: Vec<f32>,
+    up: Vec<f32>,
     /// The place the scrub is going to, and whether to ask for it one undo or redo at a time (the way it was before the panel).
     goal: usize,
     singly: bool,
@@ -29,6 +32,8 @@ enum Phase {
     Settle(u32),
     Back,
     Forward,
+    /// Frames of the pen at rest, which top the pages of points up for the next save (and pin) a few at a time, as the window does.
+    Rest(u32),
     Pinning(Instant),
     Away,
     Brush,
@@ -45,7 +50,7 @@ fn pct(v: &mut [f32], p: f32) -> f32 {
 impl HistoryBench {
     pub fn from_env() -> Option<HistoryBench> {
         let strokes: usize = std::env::var("BARRO_BENCH_HISTORY").ok()?.parse().ok()?;
-        (strokes > 0).then(|| HistoryBench { strokes, phase: Phase::Make(0), frames: Vec::new(), undo: Vec::new(), finish: Vec::new(), goal: 0, singly: std::env::var_os("BARRO_BENCH_HISTORY_SINGLY").is_some(), started: Instant::now() })
+        (strokes > 0).then(|| HistoryBench { strokes, phase: Phase::Make(0), frames: Vec::new(), undo: Vec::new(), finish: Vec::new(), cpu: Vec::new(), up: Vec::new(), goal: 0, singly: std::env::var_os("BARRO_BENCH_HISTORY_SINGLY").is_some(), started: Instant::now() })
     }
 }
 
@@ -101,6 +106,8 @@ impl BarroApp {
                 b.frames.clear();
                 b.undo.clear();
                 b.finish.clear();
+                b.cpu.clear();
+                b.up.clear();
                 b.started = Instant::now();
                 b.phase = Phase::Back;
             }
@@ -109,12 +116,15 @@ impl BarroApp {
                 b.frames.push(dt);
                 b.undo.push(self.stats.undo_ms);
                 b.finish.push(self.stats.finish_ms);
+                b.cpu.push((dt - self.stats.draw_ms).max(0.0));
+                b.up.push(self.stats.upload_bytes as f32 / 1024.0);
                 if self.history.position() == b.goal && self.history.walking().is_none() && !self.history.busy() && !self.swapping() {
                     let back = matches!(b.phase, Phase::Back);
                     let wall = b.started.elapsed().as_secs_f32() * 1000.0;
                     let (mut f, mut u, mut n) = (b.frames.clone(), b.undo.clone(), b.finish.clone());
+                    let (mut c, mut k) = (b.cpu.clone(), b.up.clone());
                     println!(
-                        "history: scrub {} to step {}: {:.0} ms over {} frames; frame median {:.1}, p95 {:.1}, worst {:.1} ms; undo on the window median {:.2}, worst {:.2} ms; normals and bounds worst {:.1} ms",
+                        "history: scrub {} to step {}: {:.0} ms over {} frames; frame median {:.1}, p95 {:.1}, worst {:.1} ms; undo on the window median {:.2}, worst {:.2} ms; normals and bounds median {:.1}, worst {:.1} ms; without the card's wait median {:.1}, p95 {:.1}, worst {:.1} ms; sent to the card median {:.0}, worst {:.0} KB",
                         if back { "back" } else { "forward" },
                         self.history.position(),
                         wall,
@@ -124,8 +134,16 @@ impl BarroApp {
                         pct(&mut f, 1.0),
                         pct(&mut u, 0.5),
                         pct(&mut u, 1.0),
-                        pct(&mut n, 1.0)
+                        pct(&mut n, 0.5),
+                        pct(&mut n, 1.0),
+                        pct(&mut c, 0.5),
+                        pct(&mut c, 0.95),
+                        pct(&mut c, 1.0),
+                        pct(&mut k, 0.5),
+                        pct(&mut k, 1.0)
                     );
+                    b.cpu.clear();
+                    b.up.clear();
                     b.frames.clear();
                     b.undo.clear();
                     b.finish.clear();
@@ -134,18 +152,32 @@ impl BarroApp {
                         self.scrub_to(&mut b, self.history.len());
                         b.phase = Phase::Forward;
                     } else {
+                        // Straight off a scrub every page of points has moved, so this is the dearest a pin can be.
                         let t = Instant::now();
-                        match self.history.pin(&self.mesh) {
-                            Ok(()) => println!("history: pin copied the points in {:.1} ms on the window", t.elapsed().as_secs_f32() * 1000.0),
+                        match self.pin_now() {
+                            Ok(_) => println!("history: pin straight after the scrub copied the pages that moved in {:.1} ms on the window", t.elapsed().as_secs_f32() * 1000.0),
                             Err(e) => println!("history: pin refused: {e}"),
                         }
-                        b.phase = Phase::Pinning(Instant::now());
+                        self.history.unpin_all();
+                        b.phase = Phase::Rest(60);
                     }
                 }
             }
+            Phase::Rest(0) => {
+                let t = Instant::now();
+                match self.pin_now() {
+                    Ok(_) => println!("history: pin after the pen rested copied the points in {:.2} ms on the window", t.elapsed().as_secs_f32() * 1000.0),
+                    Err(e) => println!("history: pin refused: {e}"),
+                }
+                b.phase = Phase::Pinning(Instant::now());
+            }
+            Phase::Rest(n) => {
+                self.files.pos_cache.top_up(&self.mesh.pos, 64);
+                b.phase = Phase::Rest(n - 1);
+            }
             Phase::Pinning(t) => {
                 let raw = self.mesh.pos.len() * 12;
-                let Some((_, bytes, _)) = self.history.pin_info() else {
+                let Some(bytes) = self.history.pin_info().map(|p| p.bytes) else {
                     self.history_bench = None;
                     return false;
                 };
@@ -202,7 +234,7 @@ impl BarroApp {
                     pct(&mut smooth, 0.95),
                     pct(&mut smooth, 1.0)
                 );
-                self.history.unpin();
+                self.history.unpin_all();
                 println!("history: done");
                 return false;
             }

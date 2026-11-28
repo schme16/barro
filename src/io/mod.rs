@@ -9,8 +9,10 @@
 
 pub mod atomic;
 pub mod barro;
+pub mod deskthumb;
 pub mod glb;
 pub mod obj;
+pub mod png;
 pub mod session;
 pub mod snapshot;
 pub mod stl;
@@ -23,6 +25,9 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use anyhow::{Context, Result, bail};
 use glam::Vec3;
 use serde::{Deserialize, Serialize};
+
+/// How wide the picture saved with a project is, in pixels.
+pub const THUMB_WIDTH: u32 = 256;
 
 /// A mesh and what is saved beside it. Vertices are in the order the sculpt mesh holds them, so a
 /// per-vertex layer lines up with `pos` by index.
@@ -52,6 +57,8 @@ pub struct Scene {
     pub more: Vec<Scene>,
     /// Which object (0 is this one, then `more` in order) was in hand.
     pub active: usize,
+    /// A small PNG of the view as it was when this was saved (`png.rs`), kept in the file's `thmb` chunk for the recent-files list. Only a save from the window has one.
+    pub thumb: Option<Arc<Vec<u8>>>,
 }
 
 /// What an object keeps in the project besides its mesh. Solo is a way of looking, so it isn't kept.

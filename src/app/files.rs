@@ -7,7 +7,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
 use egui::{Align2, Context, RichText};
@@ -27,6 +27,8 @@ use crate::theme::{self, pal};
 pub enum After {
     NewSphere(u32),
     Open,
+    /// Open this file (from the recent list).
+    OpenPath(PathBuf),
     Quit,
     /// Close, and start the new build that an update put in place.
     Restart,
@@ -164,6 +166,12 @@ pub struct Files {
     on: bool,
     /// Autosaves started this session, which the bench counts.
     pub saves: u32,
+    /// The last ten files, for **File > Open recent**.
+    pub(super) recent: super::recent::RecentUi,
+    /// A save wants a picture of the view: the draw that comes next makes it, and the worker writing the project waits for it.
+    pub(super) thumb_ask: Option<Sender<Option<(u32, u32, Vec<u8>)>>>,
+    /// The picture has been asked of the card and is on its way back.
+    pub(super) thumb_wait: Option<Sender<Option<(u32, u32, Vec<u8>)>>>,
 }
 
 impl Files {
@@ -188,6 +196,9 @@ impl Files {
             mask_epoch: 0,
             on,
             saves: 0,
+            recent: super::recent::RecentUi::default(),
+            thumb_ask: None,
+            thumb_wait: None,
         }
     }
 
@@ -275,7 +286,7 @@ fn load(path: &Path, progress: &Progress) -> anyhow::Result<Loaded> {
     if format == Format::Barro {
         crate::tidy::tidy_scene(&mut scene);
     }
-    let Scene { name, pos, tris, layers, view, settings, origin, multires, hidden, sets, props, more, active } = scene;
+    let Scene { name, pos, tris, layers, view, settings, origin, multires, hidden, sets, props, more, active, thumb: _ } = scene;
     let first_name = if props.name.is_empty() { name.clone() } else { props.name.clone() };
     let mut parts = vec![(first_name, props, mesh_of(format, pos, tris, multires, &hidden, &sets, Vec::new()), layers)];
     for s in more {
@@ -307,6 +318,7 @@ impl BarroApp {
             return;
         }
         session::sweep();
+        self.files.recent = super::recent::RecentUi::new();
         self.files.offer = session::recoverable();
         if let Some(arg) = std::env::args_os().nth(1).map(PathBuf::from).filter(|p| p.is_file()) {
             // Said on the command line, so it's what you want; the offer waits behind it.
@@ -476,11 +488,28 @@ impl BarroApp {
         log::info!("took the mesh for saving in {:.2} ms", t.elapsed().as_secs_f32() * 1000.0);
         let count = self.files.edits.count();
         let p = path.clone();
+        // The next draw makes a small picture of the view as it is now (nothing waits for the card); the worker joins the points
+        // meanwhile, and takes the picture when it has them. With no window to draw it, or none within a few seconds, the project is
+        // saved without one.
+        let (tx, rx) = channel();
+        let drawing = self.renderer.is_some();
+        if drawing {
+            self.files.thumb_ask = Some(tx);
+            ctx.request_repaint();
+        }
         self.start_job(ctx, Kind::Save { path, after, count }, move |progress| {
             // A model worked with dynamic topology goes to the file with its empty slots closed up and its pages tight again (here, on the worker, not in the window).
             let mut scene = snap.into_scene();
             crate::tidy::tidy_scene(&mut scene);
+            let picture = if drawing { rx.recv_timeout(Duration::from_secs(5)).ok().flatten() } else { None };
+            if let Some((w, h, px)) = &picture {
+                scene.thumb = io::png::encode(*w, *h, px).ok().map(Arc::new);
+            }
             io::save(&p, &scene, true, progress)?;
+            // The same picture for the file manager, now that the file it belongs to is there.
+            if let Some((w, h, px)) = picture {
+                io::deskthumb::file(&p, w, h, &px);
+            }
             Ok(Output::Wrote)
         });
     }
@@ -568,6 +597,7 @@ impl BarroApp {
                 f.edits.reset();
             }
             After::Open => self.pick(ctx, Purpose::Open),
+            After::OpenPath(path) => self.start_open(ctx, path, false),
             After::Restart => {
                 if self.update_restart() {
                     self.files.drop_recovery();
@@ -640,6 +670,9 @@ impl BarroApp {
                     (l.format == Format::Barro).then(|| path.clone())
                 };
                 self.apply_loaded(*l, project, recovered);
+                if !recovered {
+                    self.files.recent.list.add(&path, crate::update::now_secs());
+                }
                 // A recovery file stays this session's copy, so the next autosave updates it.
                 self.files.recovery = recovered.then(|| path.clone());
                 let mut text = if recovered { format!("Got back {}: {} triangles", self.files.name, io::group_digits(tris)) } else { format!("Opened {}: {} triangles in {took:.1} s", short(&path), io::group_digits(tris)) };
@@ -663,6 +696,7 @@ impl BarroApp {
                 self.files.edits.mark_saved(count);
                 self.files.name = stem(&path);
                 self.files.path = Some(path.clone());
+                self.files.recent.list.add(&path, crate::update::now_secs());
                 self.files.dir = path.parent().map(Path::to_path_buf);
                 if !self.files.edits.unsaved() {
                     self.files.drop_recovery();
@@ -806,7 +840,7 @@ impl BarroApp {
                 After::Quit => "closing",
                 After::Restart => "restarting",
                 After::NewSphere(_) => "starting a new sphere",
-                After::Open => "opening another file",
+                After::Open | After::OpenPath(_) => "opening another file",
             };
             let mut choice = None;
             egui::Window::new(format!("Save {} first?", self.files.name)).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
@@ -893,6 +927,7 @@ impl BarroApp {
                 self.replace_with(&ctx, After::Open);
                 ui.close();
             }
+            self.recent_menu(ui, idle);
             if ui.add_enabled(idle, egui::Button::new("Save").shortcut_text("Ctrl+S")).clicked() {
                 self.save(&ctx, None);
                 ui.close();
@@ -931,7 +966,7 @@ impl BarroApp {
 }
 
 /// "3 minutes ago".
-fn ago(secs: u64) -> String {
+pub(super) fn ago(secs: u64) -> String {
     let (n, unit) = match secs {
         0..=59 => return "just now".into(),
         60..=3599 => (secs / 60, "minute"),

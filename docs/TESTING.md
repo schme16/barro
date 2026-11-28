@@ -83,7 +83,9 @@ model in, and on the frames until the card had all of it (a slice a frame). `BAR
 frame, as opening used to. `BARRO_WRITE_PROJECT=<file> BARRO_BENCH=9 cargo test --release write_a_sphere_project --
 --ignored` writes a 5.2 million triangle project to open.
 
-`BARRO_BENCH_HISTORY=<n>` (with `BARRO_BENCH`) first makes n Draw strokes through the stroke and history code, scrubs the History panel's way back to the start and forward to the end (frames while it walked, what undo cost the window), pins the model (the copy on the window, the packing and the unpacking on the worker, the packed size) and times a History dab beside a Smooth dab of the same size on the same clay. `BARRO_BENCH=9 BARRO_BENCH_HISTORY=50` is the 50 strokes at level 9.
+`BARRO_WALK_VERTS=<n>` fixes how many points a frame of a scrub may move (otherwise it is learned: about 2 ms of normals and bounds' worth), to compare sizes in the bench.
+
+`BARRO_BENCH_HISTORY=<n>` (with `BARRO_BENCH`) first makes n Draw strokes through the stroke and history code, scrubs the History panel's way back to the start and forward to the end (frames while it walked, with and without the wait for the card, what undo and the normals cost the window, what was sent to the card), pins the model twice (straight after the scrub, when every page of points has moved, and after a second of rest, when the pages are already copied a few at a time as in the app; then the packing and the unpacking on the worker and the packed size) and times a History dab beside a Smooth dab of the same size on the same clay. `BARRO_BENCH=9 BARRO_BENCH_HISTORY=50` is the 50 strokes at level 9.
 
 `BARRO_BENCH_OBJECTS=<n>` (with `BARRO_BENCH`) puts n objects in the scene, each a sphere at the bench's level, side by side, so `draw ms (card)` can be read with several (the strokes still sculpt the first). `BARRO_WRITE_SCENE=<file> BARRO_BENCH=<level> cargo test --release write_a_scene_project -- --ignored` writes a project of three objects to open in a capture; `scripts/captures/objects.sh` opens it and shows the Objects panel, ghosting, solo, lock and picking.
 
@@ -145,6 +147,8 @@ scripts/capture.sh scripts/captures/start.sh
 (or `$OUT`). The log's `GPU:` line should name the real card; llvmpipe or lavapipe means it
 didn't use the GPU. Use `BIN=target/release/barro` for anything that has to keep up with the
 pointer.
+
+`scripts/captures/files-save-thumb.sh` (`VARIANT=1|2|3`, give it a `.barro`) sculpts and saves from the File menu, so the project gets its picture; `scripts/captures/files-recent.sh` opens **File > Open recent** over a config folder holding a `recent.json` (set `BARRO_CONFIG_DIR`, and `XDG_CACHE_HOME` to a temporary folder so the save's desktop thumbnail stays out of the real cache). `cargo test --release gpu_a_thumbnail` draws one on the card.
 
 `scripts/captures/grab.sh` pulls horns with Grab (`BARRO_TOOL=grab`), several from near the mirror line, where Grab once tore. `scripts/captures/carve.sh` runs the same strokes through Dam standard or Crease (`BARRO_TOOL="dam standard"`, `BARRO_TOOL=crease`).
 

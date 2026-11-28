@@ -35,6 +35,9 @@
 //!   locked or ghosted, and its `transform`). Every chunk after it up to the next `OBJT` or `FEND` is that object's own `VERT`, `TRIS`, `VLYR`,
 //!   `HIDE`, `FSET` and `MRES` family. The chunks before the first `OBJT` are the first object's, whose `props` (with its own `name`, since `HEAD`'s
 //!   is the project's) and the `active` object's number are in `HEAD`; a file from before objects has none, and opens as one object.
+//! - `thmb` (a save from the window): a small PNG of the view as it was at the time (`png.rs`, 256 pixels wide), straight after
+//!   `HEAD` so the recent-files list can show it by reading only the start of the file ([`glance`]). A small-letter tag, so a
+//!   Barro from before it skips it and the file stays at the version its mesh needs.
 //! - `FEND`: empty. A file without it was cut short.
 //!
 //! **Compatibility.** The version is 1 and changes only when an old chunk changes meaning or a file
@@ -187,6 +190,9 @@ pub fn write(w: &mut impl Write, scene: &Scene, progress: &Progress) -> Result<(
         active: scene.active,
     };
     put(w, b"HEAD", &serde_json::to_vec(&head)?, false)?;
+    if let Some(png) = &scene.thumb {
+        put(w, b"thmb", png, false)?;
+    }
     let total = all.iter().map(|s| s.pos.len() * 12 + s.tris.len() * 12 + s.layers.iter().map(|l| l.values.len() * 4).sum::<usize>()).sum::<usize>().max(1) as f32;
     let mut done = 0usize;
     let mut step = |bytes: usize| {
@@ -363,6 +369,11 @@ struct Chunk {
 fn next_chunk(r: &mut impl Read, limit: u64) -> Result<Chunk> {
     let mut tag = [0u8; 4];
     r.read_exact(&mut tag).context("the file is cut short")?;
+    chunk_after_tag(r, tag, limit)
+}
+
+/// The rest of a chunk whose tag has been read.
+fn chunk_after_tag(r: &mut impl Read, tag: [u8; 4], limit: u64) -> Result<Chunk> {
     let mut h = [0u8; CHUNK_HEADER];
     r.read_exact(&mut h).context("the file is cut short")?;
     let codec = h[0];
@@ -485,6 +496,28 @@ impl ObjectRead {
     }
 }
 
+/// What the recent-files list shows of a project: its description, and the picture saved with it if it has one. Reads only the
+/// start of the file (the picture sits straight after the description), so it is quick however big the mesh is.
+pub struct Glance {
+    pub summary: Summary,
+    pub thumb: Option<Vec<u8>>,
+}
+
+pub fn glance(path: &Path) -> Result<Glance> {
+    let file = File::open(path)?;
+    let limit = file.metadata()?.len();
+    let mut r = BufReader::new(file);
+    start(&mut r)?;
+    let head = parse_head(&next_chunk(&mut r, limit)?)?;
+    let summary = Summary { name: head.name, saved: head.saved, verts: head.verts, tris: head.tris, origin: head.origin };
+    let mut tag = [0u8; 4];
+    let thumb = match r.read_exact(&mut tag) {
+        Ok(()) if &tag == b"thmb" => Some(chunk_after_tag(&mut r, tag, limit)?.data),
+        _ => None,
+    };
+    Ok(Glance { summary, thumb })
+}
+
 pub fn read(path: &Path, progress: &Progress) -> Result<Scene> {
     let file = File::open(path)?;
     let limit = file.metadata()?.len();
@@ -545,6 +578,33 @@ mod tests {
         let back = read(&path, &Progress::default()).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
         back
+    }
+
+    #[test]
+    fn a_picture_saved_with_a_project_is_read_from_the_start_of_the_file_and_an_older_reader_would_skip_it() {
+        let dir = std::env::temp_dir().join(format!("barro-thmb-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (w, h) = (64u32, 48u32);
+        let rgba: Vec<u8> = (0..w * h * 4).map(|i| (i / 3) as u8).collect();
+        let png = crate::io::png::encode(w, h, &rgba).unwrap();
+        let scene = Scene { thumb: Some(Arc::new(png.clone())), ..sample() };
+        let (with, without) = (dir.join("with.barro"), dir.join("without.barro"));
+        crate::io::save(&with, &scene, false, &Progress::default()).unwrap();
+        crate::io::save(&without, &Scene { thumb: None, ..scene.clone() }, false, &Progress::default()).unwrap();
+        let g = glance(&with).unwrap();
+        assert_eq!((g.summary.name.as_str(), g.summary.tris), ("ball", scene.tris.len() as u64));
+        assert_eq!(g.thumb.as_deref(), Some(&png[..]));
+        assert_eq!(crate::io::png::decode(&g.thumb.unwrap(), 512).unwrap(), (w, h, rgba));
+        assert!(glance(&without).unwrap().thumb.is_none());
+        // The mesh opens as before, with or without the picture, and the version is the one the mesh needs.
+        let (a, b) = (read(&with, &Progress::default()).unwrap(), read(&without, &Progress::default()).unwrap());
+        assert_eq!((a.pos, a.layers[0].values.clone()), (b.pos, b.layers[0].values.clone()));
+        assert_eq!(std::fs::read(&with).unwrap()[8..12], std::fs::read(&without).unwrap()[8..12]);
+        assert!(std::fs::metadata(&with).unwrap().len() > std::fs::metadata(&without).unwrap().len());
+        // A file that is not a project, or is cut short, is an error and not a panic.
+        std::fs::write(dir.join("junk.barro"), b"nothing").unwrap();
+        assert!(glance(&dir.join("junk.barro")).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

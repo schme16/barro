@@ -403,6 +403,7 @@ impl BarroApp {
                             let t = Instant::now();
                             let name = format!("{} part", self.objs.current().name);
                             self.adopt_mesh(mesh, pos_cache, before, after);
+                            self.history.label("Split off a set");
                             self.add_piece(&name, piece);
                             log::info!("swapped the split model in {:.1} ms", t.elapsed().as_secs_f32() * 1000.0);
                         }

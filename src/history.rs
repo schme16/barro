@@ -33,7 +33,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::brush::{Dirty, Step};
 use crate::hide::Change;
-use crate::io::snapshot::PageCache;
+use crate::io::snapshot::{PageCache, PageSnap};
 use crate::mesh::SculptMesh;
 use crate::multires::Multires;
 
@@ -205,13 +205,14 @@ impl Delta {
     /// Takes the mesh to the other side of the step, whole. The changes join this frame's `dirty`.
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn apply(&self, mesh: &mut SculptMesh, dirty: &mut Dirty) {
-        self.apply_until(mesh, dirty, &mut Cursor::default(), None);
+        self.apply_until(mesh, dirty, &mut Cursor::default(), None, usize::MAX);
     }
 
     /// The same, a slice at a time: carries on from `at` until `until` has passed (it's looked at after each slice of the triangles, and at least one goes in each call)
     /// and says whether the step is wholly applied. Between calls the mesh is sound (every triangle slot is
     /// whole and its points' lists follow it) but part way between the two sides, so the window finishes each frame's changes as usual.
-    pub fn apply_until(&self, mesh: &mut SculptMesh, dirty: &mut Dirty, at: &mut Cursor, until: Option<std::time::Instant>) -> bool {
+    /// A step with no triangles (an ordinary stroke) goes in `cap` points a call instead, since its cost is all in the points' normals and bounds.
+    pub fn apply_until(&self, mesh: &mut SculptMesh, dirty: &mut Dirty, at: &mut Cursor, until: Option<std::time::Instant>, cap: usize) -> bool {
         if !self.mask.is_empty() {
             mesh.mask.ensure(mesh.pos.len());
         }
@@ -219,7 +220,10 @@ impl Delta {
         loop {
             let sliced = until.is_some() && !self.tris.is_empty();
             let te = if sliced { (at.tris + SLICE_TRIS).min(self.tris.len()) } else { self.tris.len() };
-            let ve = if te == self.tris.len() { self.verts.len() } else { self.verts.len() * te / self.tris.len() };
+            let mut ve = if te == self.tris.len() { self.verts.len() } else { self.verts.len() * te / self.tris.len() };
+            if self.tris.is_empty() {
+                ve = ve.min(at.verts.saturating_add(cap.max(1)));
+            }
             for i in at.verts..ve {
                 let v = self.verts[i];
                 if let Some(d) = self.pos.get(i) {
@@ -238,6 +242,9 @@ impl Delta {
                 at.tris = te;
             }
             if at.tris >= self.tris.len() {
+                if at.verts < self.verts.len() {
+                    return false;
+                }
                 break;
             }
             if until.is_some_and(|t| std::time::Instant::now() >= t) {
@@ -254,6 +261,34 @@ impl Delta {
             }
         }
         true
+    }
+
+    /// Puts back what `apply_until` did so far (`at`): the same points and triangles again, which an xor undoes. Nothing else was
+    /// done yet, since what is hidden and the face sets go in last.
+    pub fn put_back(&self, mesh: &mut SculptMesh, dirty: &mut Dirty, at: Cursor) {
+        self.apply_range(mesh, dirty, 0..at.verts, 0..at.tris);
+    }
+
+    /// The points and triangles in these ranges, and nothing else.
+    fn apply_range(&self, mesh: &mut SculptMesh, dirty: &mut Dirty, verts: std::ops::Range<usize>, tris: std::ops::Range<usize>) {
+        if !self.mask.is_empty() {
+            mesh.mask.ensure(mesh.pos.len());
+        }
+        for i in verts {
+            let v = self.verts[i];
+            if let Some(d) = self.pos.get(i) {
+                let p = &mut mesh.pos[v as usize];
+                *p = Vec3::new(flip(p.x, d.x), flip(p.y, d.y), flip(p.z, d.z));
+                dirty.note(v);
+            }
+            if let Some(m) = self.mask.get(i) {
+                mesh.mask.set(v as usize, flip(mesh.mask.get(v as usize), *m));
+                dirty.note_mask(v);
+            }
+        }
+        if !tris.is_empty() {
+            mesh.flip_tris(&self.tris[tris.clone()], &self.tri[tris], dirty);
+        }
     }
 
     pub fn bytes(&self) -> usize {
@@ -541,8 +576,8 @@ enum Job {
     Unpack(u64, PackedStep),
     PackTopo(u64, MeshData, MeshData),
     Build(u64, Arc<PackedMesh>),
-    /// The points a pin keeps, to pack.
-    PackPin(u64, Arc<Vec<Vec3>>),
+    /// The points a pin keeps, as the pages the window shared, to join and pack.
+    PackPin(u64, PageSnap<Vec3>),
     UnpackPin(u64, Arc<Blob>),
 }
 
@@ -551,7 +586,7 @@ enum Done {
     Unpacked(u64, Option<Delta>),
     Topo(u64, TopoStep),
     Built(u64, Option<Box<Built>>),
-    Pinned(u64, Arc<Blob>),
+    Pinned(u64, Arc<Blob>, Arc<Vec<Vec3>>),
     PinHot(u64, Option<Arc<Vec<Vec3>>>),
 }
 
@@ -573,7 +608,10 @@ fn work(jobs: Receiver<Job>, done: Sender<Done>, wake: Box<dyn Fn() + Send>) {
                     Box::new(Built { mesh, pos_cache })
                 }),
             ),
-            Job::PackPin(id, pos) => Done::Pinned(id, Arc::new(Blob::pack(&vec3_words(&pos)))),
+            Job::PackPin(id, snap) => {
+                let points = snap.flatten();
+                Done::Pinned(id, Arc::new(Blob::pack(&vec3_words(&points))), Arc::new(points))
+            }
             Job::UnpackPin(id, blob) => Done::PinHot(id, blob.unpack().map(|w| Arc::new(words_vec3(&w)))),
         };
         if done.send(result).is_err() {
@@ -598,7 +636,7 @@ enum Body {
 struct Entry {
     id: u64,
     /// A few words for the timeline: the brush, or what the operation was.
-    name: &'static str,
+    name: String,
     /// Whether it changes the topology (a whole-mesh step, or a stroke dynamic topology reshaped), and if so the topology it replaced: the pin only paints on the topology it was taken on.
     flips: bool,
     topo_prev: u64,
@@ -611,13 +649,6 @@ struct Entry {
 struct Flight {
     entry: Entry,
     redo: bool,
-}
-
-/// A step of dynamic topology so big that it is going in over several frames.
-struct Slicing {
-    entry: Entry,
-    redo: bool,
-    at: Cursor,
 }
 
 /// What a frame's [`History::update`] did.
@@ -640,13 +671,15 @@ pub struct Stats {
     pub redo: usize,
     /// Steps let go for the budget since the last new mesh.
     pub dropped: usize,
-    /// What the pin weighs (0 with none).
+    /// What the pins weigh together (0 with none).
     pub pin: usize,
 }
 
 /// One packed copy of the model's points, kept to paint back later.
 struct Pin {
     id: u64,
+    /// Which pin it is, counting from 1 as they are made, for the panel.
+    number: usize,
     /// The newest step done when it was taken (0 for none): its place in the timeline.
     at: u64,
     /// Which topology the points belong to, and how many there are.
@@ -656,6 +689,24 @@ struct Pin {
     bytes: usize,
     blob: Option<Arc<Blob>>,
 }
+
+/// A pin as the panel shows it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PinInfo {
+    pub id: u64,
+    pub number: usize,
+    /// Steps done when it was taken (0 when those have gone).
+    pub place: usize,
+    pub bytes: usize,
+    pub verts: usize,
+    /// The one the History brush paints from.
+    pub selected: bool,
+    /// Whether the model still has the shape it had, so the brush can paint from it.
+    pub fits: bool,
+}
+
+/// How many pins are kept at once; making another lets the oldest go.
+pub const PIN_MAX: usize = 4;
 
 /// What the History brush can't paint from, and the words that say why.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -680,6 +731,15 @@ impl PinWhy {
     }
 }
 
+/// A step the walk is taking a slice of the points of a frame, so a big stroke never lands on one frame.
+#[derive(Clone, Copy)]
+struct Partial {
+    id: u64,
+    redo: bool,
+    /// How far the step has been applied.
+    at: Cursor,
+}
+
 pub struct History {
     undo: VecDeque<Entry>,
     redo: VecDeque<Entry>,
@@ -688,17 +748,25 @@ pub struct History {
     /// How long a frame gives a big step's triangles.
     slice: std::time::Duration,
     flight: Option<Flight>,
-    slicing: Option<Slicing>,
     built: Option<Box<Built>>,
     /// Where the timeline is being walked to, when it is (see [`History::goto`]).
     target: Option<usize>,
     /// Which topology the model on screen has: a number that changes with every remesh or level, undone or not.
     topo: u64,
-    pin: Option<Pin>,
-    /// The pin's points as plain floats, while the History brush is in hand.
+    pins: Vec<Pin>,
+    /// The pin the History brush paints from.
+    pin_sel: Option<u64>,
+    /// How many pins have been made since the last new model, for their numbers.
+    pin_made: usize,
+    /// The chosen pin's points as plain floats, while the History brush is in hand.
     pin_hot: Option<Arc<Vec<Vec3>>>,
     /// An unpack of the pin is with the worker.
     pin_loading: bool,
+    /// A step the walk has taken some of the points of and not the rest.
+    partial: Option<Partial>,
+    /// The points a frame of a walk may move, and what the window last found a moved point cost, in milliseconds.
+    walk_verts: usize,
+    walk_cost: Option<f32>,
     budget: usize,
     dropped: usize,
     next: u64,
@@ -715,9 +783,19 @@ const QUEUE_MAX: usize = 64;
 /// the milliseconds a frame may spend applying them.
 const WALK_AHEAD: usize = 4;
 const WALK_BEHIND: usize = 6;
-const WALK_MS: f32 = 3.0;
+const WALK_MS: f32 = 2.0;
 /// And the points they may have moved between them: the frame's normals, bounds and upload follow the moved points, so a walk takes steps only while the pile is smaller than this.
-const WALK_VERTS: usize = 80_000;
+const WALK_VERTS: usize = 20_000;
+/// A walk learns what a moved point costs the window (its normals, bounds and the rest of the frame that follow the move) and
+/// takes as many a frame as fit in this many milliseconds, between these two counts.
+const WALK_FINISH_MS: f32 = 2.0;
+const WALK_MIN_VERTS: usize = 4_000;
+const WALK_MAX_VERTS: usize = 160_000;
+
+/// The points a frame of a walk may move: `WALK_VERTS`, or what `BARRO_WALK_VERTS` says (for tuning against the bench).
+fn walk_verts() -> usize {
+    std::env::var("BARRO_WALK_VERTS").ok().and_then(|v| v.parse().ok()).unwrap_or(WALK_VERTS)
+}
 
 impl History {
     /// `wake` is called from the worker each time it finishes something, so the window draws a frame to collect it.
@@ -731,13 +809,17 @@ impl History {
             queue: VecDeque::new(),
             slice: std::time::Duration::from_millis(SLICE_MS),
             flight: None,
-            slicing: None,
             built: None,
             target: None,
             topo: 1,
-            pin: None,
+            pins: Vec::new(),
+            pin_sel: None,
+            pin_made: 0,
             pin_hot: None,
             pin_loading: false,
+            partial: None,
+            walk_verts: walk_verts(),
+            walk_cost: None,
             budget,
             dropped: 0,
             next: 1,
@@ -753,13 +835,26 @@ impl History {
         self.slice = slice;
     }
 
+    /// What the window spent on `verts` points a walk moved (applying them, then their normals and bounds): the next frames of the
+    /// walk take as many as fit in [`WALK_FINISH_MS`]. A machine that finds them cheap takes more a frame, a busy one fewer.
+    /// (`BARRO_WALK_VERTS` sets the count by hand, for the bench, and this leaves it alone.)
+    pub fn note_cost(&mut self, verts: usize, ms: f32) {
+        if verts < 2_000 || !ms.is_finite() || ms <= 0.0 || std::env::var_os("BARRO_WALK_VERTS").is_some() {
+            return;
+        }
+        let each = ms / verts as f32;
+        let cost = self.walk_cost.map_or(each, |c| c * 0.7 + each * 0.3);
+        self.walk_cost = Some(cost);
+        self.walk_verts = ((WALK_FINISH_MS / cost) as usize).clamp(WALK_MIN_VERTS, WALK_MAX_VERTS);
+    }
+
     pub fn set_budget(&mut self, bytes: usize) {
         self.budget = bytes;
         self.enforce();
     }
 
     pub fn stats(&self) -> Stats {
-        Stats { used: self.used(), budget: self.budget, undo: self.undo.len(), redo: self.redo.len(), dropped: self.dropped, pin: self.pin.as_ref().map_or(0, |p| p.bytes) }
+        Stats { used: self.used(), budget: self.budget, undo: self.undo.len(), redo: self.redo.len(), dropped: self.dropped, pin: self.pins.iter().map(|p| p.bytes).sum() }
     }
 
     pub fn can_undo(&self) -> bool {
@@ -770,15 +865,21 @@ impl History {
         !self.redo.is_empty()
     }
 
-    /// A topology step is being built, or a big one is going in a slice a frame: leave the model alone until it lands.
+    /// A topology step is being built, or the timeline is being walked: leave the model alone until it lands (a walk can stop
+    /// in the middle of a step, so a stroke begun then would go onto clay that is half one state and half another).
     pub fn busy(&self) -> bool {
-        self.flight.is_some() || self.slicing.is_some()
+        self.flight.is_some() || self.partial.is_some() || self.target.is_some()
+    }
+
+    /// A topology step is being rebuilt on the worker.
+    pub fn rebuilding(&self) -> bool {
+        self.flight.is_some()
     }
 
     /// Nothing is with the worker and nothing is waiting (the tests wait on it).
     #[allow(dead_code)]
     pub fn idle(&self) -> bool {
-        self.jobs == 0 && !self.busy() && self.queue.is_empty() && self.target.is_none()
+        self.jobs == 0 && !self.busy() && self.queue.is_empty()
     }
 
     /// Forgets everything (a new or opened model).
@@ -787,10 +888,12 @@ impl History {
         self.redo.clear();
         self.queue.clear();
         self.flight = None;
-        self.slicing = None;
         self.built = None;
         self.target = None;
-        self.pin = None;
+        self.partial = None;
+        self.pins.clear();
+        self.pin_sel = None;
+        self.pin_made = 0;
         self.pin_hot = None;
         self.pin_loading = false;
         self.dropped = 0;
@@ -798,7 +901,7 @@ impl History {
     }
 
     fn used(&self) -> usize {
-        self.undo.iter().chain(&self.redo).map(|e| e.bytes).sum::<usize>() + self.flight.as_ref().map_or(0, |f| f.entry.bytes) + self.slicing.as_ref().map_or(0, |s| s.entry.bytes) + self.pin.as_ref().map_or(0, |p| p.bytes)
+        self.undo.iter().chain(&self.redo).map(|e| e.bytes).sum::<usize>() + self.flight.as_ref().map_or(0, |f| f.entry.bytes) + self.pins.iter().map(|p| p.bytes).sum::<usize>()
     }
 
     fn send(&mut self, job: Job) {
@@ -821,7 +924,7 @@ impl History {
         let id = self.id();
         let flips = !step.tris.is_empty();
         let name = if !step.sets.is_empty() { "Face set" } else if step.pos.is_empty() { "Mask" } else { "Stroke" };
-        self.undo.push_back(Entry { id, name, flips, topo_prev: self.topo, body: Body::Hot(step), bytes });
+        self.undo.push_back(Entry { id, name: name.into(), flips, topo_prev: self.topo, body: Body::Hot(step), bytes });
         if flips {
             self.topo = id;
         }
@@ -838,7 +941,7 @@ impl History {
         let step = Delta { sets: change, ..Delta::default() };
         let bytes = step.bytes();
         let id = self.id();
-        self.undo.push_back(Entry { id, name: "Face sets", flips: false, topo_prev: 0, body: Body::Hot(step), bytes });
+        self.undo.push_back(Entry { id, name: "Face sets".into(), flips: false, topo_prev: 0, body: Body::Hot(step), bytes });
         self.tidy();
         self.enforce();
     }
@@ -851,7 +954,7 @@ impl History {
         let step = Delta { hide: change, ..Delta::default() };
         let bytes = step.bytes();
         let id = self.id();
-        self.undo.push_back(Entry { id, name: "Hide or show", flips: false, topo_prev: 0, body: Body::Hot(step), bytes });
+        self.undo.push_back(Entry { id, name: "Hide or show".into(), flips: false, topo_prev: 0, body: Body::Hot(step), bytes });
         self.tidy();
         self.enforce();
     }
@@ -862,7 +965,7 @@ impl History {
         self.new_work();
         let bytes = before.raw_bytes() + after.raw_bytes();
         let id = self.id();
-        self.undo.push_back(Entry { id, name: "New mesh", flips: true, topo_prev: self.topo, body: Body::Working, bytes });
+        self.undo.push_back(Entry { id, name: "New mesh".into(), flips: true, topo_prev: self.topo, body: Body::Working, bytes });
         self.topo = id;
         self.send(Job::PackTopo(id, before, after));
         self.tidy();
@@ -888,9 +991,9 @@ impl History {
     }
 
     /// Names the step just kept (the brush that made it), for the timeline.
-    pub fn label(&mut self, name: &'static str) {
+    pub fn label(&mut self, name: impl Into<String>) {
         if let Some(e) = self.undo.back_mut() {
-            e.name = name;
+            e.name = name.into();
         }
     }
 
@@ -911,8 +1014,8 @@ impl History {
     }
 
     /// The short name of step `i` (counting from 0, the oldest still kept).
-    pub fn name_at(&self, i: usize) -> &'static str {
-        self.timeline().nth(i).map_or("", |e| e.name)
+    pub fn name_at(&self, i: usize) -> &str {
+        self.timeline().nth(i).map_or("", |e| e.name.as_str())
     }
 
     /// Walks the model to `place` steps done, undoing or redoing step by step, a few a frame as they're ready. A newer
@@ -920,7 +1023,8 @@ impl History {
     pub fn goto(&mut self, place: usize) {
         self.queue.clear();
         let place = place.min(self.len());
-        self.target = (place != self.position()).then_some(place);
+        // A step part taken must be carried on or put back, so even a goal where it stands is a walk.
+        self.target = (place != self.position() || self.partial.is_some()).then_some(place);
     }
 
     /// Where it's walking to, if it is.
@@ -942,30 +1046,38 @@ impl History {
         }
     }
 
+    /// Which way the next step goes, if one is asked for: the oldest request, or one towards the goal (none at the goal).
+    fn heading(&self) -> Option<bool> {
+        self.queue.front().copied().or_else(|| self.target.filter(|&t| t != self.undo.len()).map(|t| t > self.undo.len()))
+    }
+
     /// Once a frame, before the view is drawn: collects what the worker finished and does what can be done now: the
-    /// oldest request, or the steps towards the goal, as many as are ready and fit in a few milliseconds.
+    /// oldest request, or the steps towards the goal, as many as are ready and fit in a few milliseconds and a few
+    /// thousand points (a bigger step is taken a slice a frame: by points for a plain stroke, by triangles and time for a
+    /// stroke of dynamic topology, and the model waits, see [`History::busy`]).
     pub fn update(&mut self, mesh: &mut SculptMesh, dirty: &mut Dirty) -> Update {
         self.collect();
         let mut out = Update { rebuilt: self.built.take(), ..Update::default() };
         let started = Instant::now();
-        // The rest of a big step that is going in over frames, as much as this frame has room for.
-        let mut carried = false;
-        if let Some(mut s) = self.slicing.take() {
-            carried = true;
-            if let Body::Hot(step) = &s.entry.body {
-                let done = step.apply_until(mesh, dirty, &mut s.at, Some(Instant::now() + self.slice));
-                out.moved = true;
-                if !done {
-                    self.slicing = Some(s);
-                    out.more = true;
-                    return out;
-                }
-            }
-            (if s.redo { &mut self.undo } else { &mut self.redo }).push_back(s.entry);
-        }
         // A mesh just landed takes the model's place first; what comes after is done on it, next frame.
         let landed = out.rebuilt.is_some();
-        while self.flight.is_none() && !landed && !carried {
+        // A step part taken goes on the way it was going, or is put back if the walk has turned round or stopped; the rest is
+        // done in the frame's own turn below.
+        let mut carried = false;
+        while self.flight.is_none() && !landed {
+            if let Some(p) = self.partial
+                && self.heading() != Some(p.redo)
+            {
+                self.partial = None;
+                let stack = if p.redo { &self.redo } else { &self.undo };
+                if let Some(Entry { id, body: Body::Hot(step), .. }) = stack.back()
+                    && *id == p.id
+                {
+                    step.put_back(mesh, dirty, p.at);
+                    out.moved = true;
+                }
+                continue;
+            }
             if self.queue.is_empty()
                 && let Some(t) = self.target
             {
@@ -974,35 +1086,47 @@ impl History {
                     way => self.queue.push_back(way == std::cmp::Ordering::Greater),
                 }
             }
-            let Some(&redo) = self.queue.front() else { break };
+            // A step carried on from the last frame goes on whatever is asked next, if it is the same way.
+            let redo = match (self.queue.front().copied(), self.partial) {
+                (Some(r), _) => r,
+                (None, Some(p)) => p.redo,
+                (None, None) => break,
+            };
+            let walking = self.target.is_some();
             let stack = if redo { &mut self.redo } else { &mut self.undo };
             match stack.back().map(|e| &e.body) {
                 None => {
                     self.queue.pop_front();
                     self.target = None;
                 }
-                Some(Body::Hot(_)) => {
+                Some(Body::Hot(step)) => {
+                    let id = stack.back().unwrap().id;
+                    let mut at = self.partial.filter(|p| p.id == id && p.redo == redo).map_or(Cursor::default(), |p| p.at);
+                    // A plain stroke's frame takes as many points as the walk has found fit; a held key does one whole step a frame.
+                    let cap = if walking { self.walk_verts.saturating_sub(dirty.moved.len()).max(1) } else { usize::MAX };
+                    // A step with triangles is given a few milliseconds a frame, however it is asked for.
+                    let until = (!step.tris.is_empty()).then(|| Instant::now() + self.slice);
+                    let done = step.apply_until(mesh, dirty, &mut at, until, cap);
+                    out.moved = true;
+                    if !done {
+                        // The rest goes in over the next frames (the walk asks again; a key's request is spent, as it'll be done).
+                        if walking {
+                            self.queue.pop_front();
+                        }
+                        self.partial = Some(Partial { id, redo, at });
+                        carried = true;
+                        break;
+                    }
+                    self.partial = None;
                     let e = stack.pop_back().unwrap();
                     if e.flips {
                         self.topo = if redo { e.id } else { e.topo_prev };
                     }
-                    self.queue.pop_front();
-                    out.moved = true;
-                    let mut at = Cursor::default();
-                    let done = match &e.body {
-                        Body::Hot(step) => step.apply_until(mesh, dirty, &mut at, Some(Instant::now() + self.slice)),
-                        _ => true,
-                    };
-                    if !done {
-                        // A very big stroke of dynamic topology: the rest goes in over the next frames, and the model waits.
-                        self.slicing = Some(Slicing { entry: e, redo, at });
-                        out.more = true;
-                        return out;
-                    }
                     (if redo { &mut self.undo } else { &mut self.redo }).push_back(e);
+                    self.queue.pop_front();
                     self.tidy();
                     // A held key does one a frame, as it always did; walking to a place takes what it can.
-                    if self.target.is_none() || dirty.moved.len() >= WALK_VERTS || started.elapsed().as_secs_f32() * 1000.0 > WALK_MS {
+                    if !walking || dirty.moved.len() >= self.walk_verts || started.elapsed().as_secs_f32() * 1000.0 > WALK_MS {
                         break;
                     }
                     continue;
@@ -1021,7 +1145,7 @@ impl History {
         }
         self.tidy();
         self.enforce();
-        out.more = self.flight.is_none() && self.way().is_some() && (landed || carried || self.queue_ready());
+        out.more = self.flight.is_none() && (self.way().is_some() || carried) && (landed || carried || self.queue_ready());
         out
     }
 
@@ -1031,45 +1155,89 @@ impl History {
         stack.back().is_none_or(|e| matches!(e.body, Body::Hot(_) | Body::Topo(_)))
     }
 
-    // The pin: one packed copy of the points to paint back.
+    // The pins: packed copies of the points, to paint back.
 
-    /// Keeps the model's points as they are now. The packing runs on the worker; the pin is painted from at once,
-    /// while the brush is in hand. Refused (with the reason) while a step is being rebuilt, or when the copy alone would
-    /// take more than half the undo memory.
-    pub fn pin(&mut self, mesh: &SculptMesh) -> Result<(), String> {
-        let raw = mesh.pos.len() * 12;
+    /// Whether a pin of a model of `verts` points can be taken now, or why not.
+    pub fn can_pin(&self, verts: usize) -> Result<(), String> {
+        let raw = verts * 12;
         if self.busy() {
-            return Err("A step is being rebuilt; pin again in a moment".into());
+            return Err("The history is on the move; pin again in a moment".into());
         }
         if raw > self.budget / 2 {
             return Err(format!("A pin of this model weighs {} and undo may only use {}; raise that first (right-click Undo)", size_text(raw), size_text(self.budget)));
         }
-        let id = self.id();
-        let at = self.undo.back().map_or(0, |e| e.id);
-        let points = Arc::new(mesh.pos.clone());
-        self.pin = Some(Pin { id, at, topo: self.topo, verts: points.len(), bytes: raw, blob: None });
-        self.pin_hot = Some(points.clone());
-        self.pin_loading = false;
-        self.send(Job::PackPin(id, points));
-        self.enforce();
         Ok(())
     }
 
-    pub fn unpin(&mut self) {
-        self.pin = None;
+    /// Keeps the points `snap` holds (the model's, as they are now). The window only shares pages with the worker; the worker
+    /// joins and packs them, and hands the plain points back for the brush (the next frame lets them go if it isn't in hand). Refused (with the reason) while a
+    /// step is being rebuilt or the walk is on the move, or when the copy alone would take more than half the undo memory. When
+    /// there are [`PIN_MAX`] already, or the pins together would take more than half, the oldest go: how many is what it gives back.
+    pub fn pin(&mut self, snap: PageSnap<Vec3>) -> Result<usize, String> {
+        let verts = snap.len();
+        self.can_pin(verts)?;
+        let raw = verts * 12;
+        let mut let_go = 0;
+        while !self.pins.is_empty() && (self.pins.len() >= PIN_MAX || self.pins.iter().map(|p| p.bytes).sum::<usize>() + raw > self.budget / 2) {
+            self.pins.remove(0);
+            let_go += 1;
+        }
+        let id = self.id();
+        let at = self.undo.back().map_or(0, |e| e.id);
+        self.pin_made += 1;
+        self.pins.push(Pin { id, number: self.pin_made, at, topo: self.topo, verts, bytes: raw, blob: None });
+        self.pin_sel = Some(id);
+        self.pin_hot = None;
+        self.pin_loading = true;
+        self.send(Job::PackPin(id, snap));
+        self.enforce();
+        Ok(let_go)
+    }
+
+    /// Lets go of the pin `id` and its memory.
+    pub fn unpin(&mut self, id: u64) {
+        self.pins.retain(|p| p.id != id);
+        if self.pin_sel == Some(id) {
+            self.pin_sel = self.pins.last().map(|p| p.id);
+            self.pin_hot = None;
+            self.pin_loading = false;
+        }
+    }
+
+    /// Lets go of every pin.
+    pub fn unpin_all(&mut self) {
+        self.pins.clear();
+        self.pin_sel = None;
         self.pin_hot = None;
         self.pin_loading = false;
     }
 
-    /// How the pin shows: where it sits in the timeline (steps done when it was taken, or 0 if those have gone), what
-    /// it weighs, how many points it holds.
-    pub fn pin_info(&self) -> Option<(usize, usize, usize)> {
-        let p = self.pin.as_ref()?;
-        let place = if p.at == 0 { 0 } else { self.timeline().position(|e| e.id == p.at).map_or(0, |i| i + 1) };
-        Some((place, p.bytes, p.verts))
+    /// The History brush paints from pin `id` from now on.
+    pub fn select_pin(&mut self, id: u64) {
+        if self.pin_sel != Some(id) && self.pins.iter().any(|p| p.id == id) {
+            self.pin_sel = Some(id);
+            self.pin_hot = None;
+            self.pin_loading = false;
+        }
     }
 
-    /// The pin's points for the History brush, which asks every frame it's in hand (`want`): the hot copy is dropped as
+    /// The pins, oldest first, as the panel shows them.
+    pub fn pins(&self) -> Vec<PinInfo> {
+        self.pins
+            .iter()
+            .map(|p| {
+                let place = if p.at == 0 { 0 } else { self.timeline().position(|e| e.id == p.at).map_or(0, |i| i + 1) };
+                PinInfo { id: p.id, number: p.number, place, bytes: p.bytes, verts: p.verts, selected: self.pin_sel == Some(p.id), fits: p.topo == self.topo }
+            })
+            .collect()
+    }
+
+    /// The chosen pin, if there is one.
+    pub fn pin_info(&self) -> Option<PinInfo> {
+        self.pins().into_iter().find(|p| p.selected)
+    }
+
+    /// The chosen pin's points for the History brush, which asks every frame it's in hand (`want`): the hot copy is dropped as
     /// soon as it isn't, and unpacked again when it is. Says why when it can't paint, and a pin of another topology or
     /// a different count of points never does.
     pub fn pin_points(&mut self, want: bool, mesh: &SculptMesh) -> Result<Arc<Vec<Vec3>>, PinWhy> {
@@ -1077,7 +1245,7 @@ impl History {
             self.pin_hot = None;
             return Err(PinWhy::Unwanted);
         }
-        let Some(p) = &self.pin else { return Err(PinWhy::NoPin) };
+        let Some(p) = self.pin_sel.and_then(|id| self.pins.iter().find(|p| p.id == id)) else { return Err(PinWhy::NoPin) };
         if p.topo != self.topo || p.verts != mesh.pos.len() {
             return Err(PinWhy::Changed);
         }
@@ -1130,14 +1298,18 @@ impl History {
                         e.body = Body::Topo(t);
                     }
                 }
-                Done::Pinned(id, blob) => {
-                    if let Some(p) = self.pin.as_mut().filter(|p| p.id == id) {
+                Done::Pinned(id, blob, points) => {
+                    if let Some(p) = self.pins.iter_mut().find(|p| p.id == id) {
                         p.bytes = blob.bytes();
                         p.blob = Some(blob);
+                        if self.pin_sel == Some(id) {
+                            self.pin_loading = false;
+                            self.pin_hot = Some(points);
+                        }
                     }
                 }
                 Done::PinHot(id, points) => {
-                    if self.pin.as_ref().is_some_and(|p| p.id == id) {
+                    if self.pin_sel == Some(id) {
                         self.pin_loading = false;
                         self.pin_hot = points;
                     }
@@ -1827,6 +1999,26 @@ mod tests {
         assert_eq!(size_text(3 << 29), "1.5 GB");
     }
 
+    /// The points of a mesh as the window shares them with the worker for a pin.
+    fn snap(mesh: &SculptMesh) -> PageSnap<Vec3> {
+        PageCache::build(&mesh.pos).snapshot(&mesh.pos)
+    }
+
+    /// The chosen pin's points once the worker has them (the window asks every frame the History brush is in hand).
+    fn ready_pin(h: &mut History, mesh: &mut SculptMesh, dirty: &mut Dirty) -> Arc<Vec<Vec3>> {
+        let end = Instant::now() + Duration::from_secs(30);
+        loop {
+            match h.pin_points(true, mesh) {
+                Ok(p) => return p,
+                Err(PinWhy::Loading) => {}
+                Err(other) => panic!("{other:?}"),
+            }
+            h.update(mesh, dirty);
+            assert!(Instant::now() < end);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     /// Walks to `place`, installing a mesh the worker rebuilds on the way, as the window does.
     fn walk(h: &mut History, mesh: &mut SculptMesh, dirty: &mut Dirty, place: usize) {
         h.goto(place);
@@ -1949,13 +2141,14 @@ mod tests {
         let mut h = history(1 << 30);
         some_strokes(&mut mesh, &mut dirty, &mut h, 3);
         assert_eq!(h.pin_points(true, &mesh).err(), Some(PinWhy::NoPin));
-        h.pin(&mesh).unwrap();
+        h.pin(snap(&mesh)).unwrap();
         let pinned = mesh.pos.clone();
         // It sits after the step just done, and weighs less than the plain points once packed.
-        assert_eq!(h.pin_info().map(|p| p.0), Some(3));
+        assert_eq!(h.pin_info().map(|p| p.place), Some(3));
         some_strokes(&mut mesh, &mut dirty, &mut h, 2);
         settle(&mut h, &mut mesh, &mut dirty);
-        let (place, bytes, verts) = h.pin_info().unwrap();
+        let info = h.pin_info().unwrap();
+        let (place, bytes, verts) = (info.place, info.bytes, info.verts);
         assert_eq!((place, verts), (3, pinned.len()));
         assert!(bytes < pinned.len() * 12, "packed to {bytes}");
         assert_eq!(h.stats().pin, bytes);
@@ -1977,7 +2170,7 @@ mod tests {
         assert_eq!(*back, pinned);
         // A pin the undo memory can't spare is refused, and says so.
         let mut tight = history(pinned.len() * 12 / 2 - 1);
-        assert!(tight.pin(&mesh).is_err());
+        assert!(tight.pin(snap(&mesh)).is_err());
         h.clear();
         assert_eq!(h.pin_info(), None);
         assert_eq!(h.stats().pin, 0);
@@ -1990,8 +2183,8 @@ mod tests {
         dirty.begin(mesh.pos.len());
         let mut h = history(1 << 30);
         some_strokes(&mut mesh, &mut dirty, &mut h, 2);
-        h.pin(&mesh).unwrap();
-        assert!(h.pin_points(true, &mesh).is_ok());
+        h.pin(snap(&mesh)).unwrap();
+        assert!(ready_pin(&mut h, &mut mesh, &mut dirty).len() == mesh.pos.len());
         let finer = SculptMesh::icosphere(4, 1.0);
         h.push_topology(MeshData::of(&mesh), MeshData::of(&finer));
         mesh = finer;
@@ -2052,6 +2245,163 @@ mod tests {
         let mut bare = Stroke::begin(Tool::History, &mesh, Before::default());
         bare.dab(&mut mesh, Dab { centre: at, radius: 0.5, strength: 1.0, invert: false }, &mut dirty);
         assert!(bare.before.verts.is_empty());
+    }
+
+    #[test]
+    fn several_pins_are_kept_each_counted_the_chosen_one_paints_and_the_oldest_goes_for_a_new_one() {
+        let mut mesh = SculptMesh::icosphere(4, 1.0);
+        let mut dirty = Dirty::default();
+        dirty.begin(mesh.pos.len());
+        let mut h = history(1 << 30);
+        let mut points = Vec::new();
+        for _ in 0..3 {
+            some_strokes(&mut mesh, &mut dirty, &mut h, 2);
+            points.push(mesh.pos.clone());
+            assert_eq!(h.pin(snap(&mesh)), Ok(0));
+        }
+        settle(&mut h, &mut mesh, &mut dirty);
+        let pins = h.pins();
+        assert_eq!(pins.iter().map(|p| (p.number, p.place)).collect::<Vec<_>>(), [(1, 2), (2, 4), (3, 6)]);
+        assert!(pins[2].selected && !pins[0].selected && pins.iter().all(|p| p.fits));
+        assert_eq!(h.stats().pin, pins.iter().map(|p| p.bytes).sum::<usize>());
+        assert!(h.stats().used >= h.stats().pin);
+        // Each paints its own points, and only the chosen one is held as floats.
+        for (i, want) in points.iter().enumerate() {
+            h.select_pin(pins[i].id);
+            assert_eq!(h.pin_info().map(|p| p.number), Some(i + 1));
+            assert_eq!(*ready_pin(&mut h, &mut mesh, &mut dirty), *want, "pin {}", i + 1);
+        }
+        // Unpinning the chosen one chooses the newest left; a fourth and a fifth make the oldest go.
+        h.unpin(pins[0].id);
+        assert_eq!(h.pins().len(), 2);
+        assert_eq!(h.pin_info().map(|p| p.number), Some(3));
+        assert_eq!((h.pin(snap(&mesh)), h.pin(snap(&mesh))), (Ok(0), Ok(0)));
+        assert_eq!(h.pins().len(), PIN_MAX);
+        assert_eq!(h.pin(snap(&mesh)), Ok(1));
+        assert_eq!(h.pins().iter().map(|p| p.number).collect::<Vec<_>>(), [3, 4, 5, 6]);
+        // Pins that don't fit the undo memory together go oldest first.
+        let raw = mesh.pos.len() * 12;
+        let mut tight = history(raw * 5 / 2 + 1);
+        assert_eq!(tight.pin(snap(&mesh)), Ok(0));
+        assert_eq!(tight.pin(snap(&mesh)), Ok(1), "two plain copies are more than half of this budget");
+        assert_eq!(tight.pins().len(), 1);
+        h.unpin_all();
+        assert!(h.pins().is_empty() && h.pin_info().is_none());
+    }
+
+    #[test]
+    fn a_walk_takes_a_big_step_a_slice_a_frame_and_turning_round_in_the_middle_puts_it_back() {
+        let mut mesh = SculptMesh::icosphere(5, 1.0);
+        let mut dirty = Dirty::default();
+        dirty.begin(mesh.pos.len());
+        let mut h = history(1 << 30);
+        // A few strokes that each move well over a slice's worth of points.
+        let mut states = vec![mesh.pos.clone()];
+        for i in 0..4 {
+            let at = Vec3::new((i as f32).sin(), 0.5, (i as f32).cos()).normalize();
+            let step = nudge(&mut mesh, &mut dirty, Tool::Draw, at, 1.2);
+            h.push(step, &mesh);
+            states.push(mesh.pos.clone());
+        }
+        h.walk_verts = 1000;
+        let moved = (0..mesh.pos.len()).filter(|&v| states[0][v] != states[1][v]).count();
+        assert!(moved > 2 * h.walk_verts, "a step has {moved} points to a slice of {}", h.walk_verts);
+        settle(&mut h, &mut mesh, &mut dirty);
+        h.goto(0);
+        let (mut frames, mut most, mut half) = (0, 0, false);
+        let end = Instant::now() + Duration::from_secs(30);
+        while !h.idle() {
+            let u = h.update(&mut mesh, &mut dirty);
+            most = most.max(dirty.moved.len());
+            half |= h.partial.is_some() && h.busy();
+            dirty.finish(&mut mesh);
+            dirty.begin(mesh.pos.len());
+            frames += 1;
+            let _ = u;
+            assert!(Instant::now() < end);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(mesh.pos, states[0]);
+        assert!(half && frames > 4, "a step went in slices over {frames} frames");
+        assert!(most <= h.walk_verts + 1, "a frame moved {most} points");
+        // Forward, and turning round in the middle of a step, and by the goal's own place, and by a key.
+        for turn in 0..3 {
+            h.goto(4);
+            let mut cut = false;
+            while !cut {
+                h.update(&mut mesh, &mut dirty);
+                dirty.finish(&mut mesh);
+                dirty.begin(mesh.pos.len());
+                cut = h.partial.is_some();
+                assert!(!h.idle());
+            }
+            assert_ne!(mesh.pos, states[h.position()], "half of a step is neither side of it");
+            let at = h.position();
+            match turn {
+                0 => h.goto(0),
+                1 => h.goto(at),
+                _ => h.request(false),
+            }
+            settle(&mut h, &mut mesh, &mut dirty);
+            let want = if turn == 2 { at.saturating_sub(1) } else { at };
+            assert_eq!(h.position(), want, "turn {turn}");
+            assert_eq!(mesh.pos, states[want], "turn {turn}");
+            walk(&mut h, &mut mesh, &mut dirty, 0);
+        }
+        // And a key asking the way it was going finishes the step.
+        h.goto(4);
+        while h.partial.is_none() {
+            h.update(&mut mesh, &mut dirty);
+            dirty.finish(&mut mesh);
+            dirty.begin(mesh.pos.len());
+        }
+        h.request(true);
+        settle(&mut h, &mut mesh, &mut dirty);
+        assert_eq!(mesh.pos, states[1]);
+        assert!(!h.busy());
+    }
+
+    #[test]
+    fn a_walk_takes_as_many_points_a_frame_as_the_window_has_shown_it_can_finish_in_a_few_milliseconds() {
+        if std::env::var_os("BARRO_WALK_VERTS").is_some() {
+            return;
+        }
+        let mut h = history(1 << 30);
+        let start = h.walk_verts;
+        // Too few points to learn from.
+        h.note_cost(500, 9.0);
+        assert_eq!(h.walk_verts, start);
+        // A cheap point lets more through, a dear one fewer, and a run of dear ones pulls the average down but not to nothing.
+        h.note_cost(30_000, 1.5);
+        assert_eq!(h.walk_verts, 40_000);
+        for _ in 0..40 {
+            h.note_cost(30_000, 9.0);
+        }
+        assert!((5_500..=7_500).contains(&h.walk_verts), "{}", h.walk_verts);
+        for _ in 0..40 {
+            h.note_cost(30_000, 3000.0);
+        }
+        assert_eq!(h.walk_verts, WALK_MIN_VERTS);
+        let mut quick = history(1 << 30);
+        quick.note_cost(100_000, 0.01);
+        assert_eq!(quick.walk_verts, WALK_MAX_VERTS);
+    }
+
+    #[test]
+    fn a_topology_step_is_named_for_what_made_it_and_keeps_its_name_through_the_walk() {
+        let mut mesh = SculptMesh::icosphere(3, 1.0);
+        let mut dirty = Dirty::default();
+        dirty.begin(mesh.pos.len());
+        let mut h = history(1 << 30);
+        some_strokes(&mut mesh, &mut dirty, &mut h, 1);
+        let finer = SculptMesh::icosphere(4, 1.0);
+        h.push_topology(MeshData::of(&mesh), MeshData::of(&finer));
+        assert_eq!(h.name_at(1), "New mesh", "until something names it");
+        h.label("Remesh");
+        h.label(format!("{} with dynamic topology", "Draw"));
+        assert_eq!(h.name_at(1), "Draw with dynamic topology");
+        h.label("Subdivide");
+        assert_eq!(h.name_at(1), "Subdivide");
     }
 
     /// `cargo test --release history_timing -- --ignored --nocapture`

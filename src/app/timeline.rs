@@ -2,8 +2,9 @@
 //!
 //! It sits at the foot of the view, folds down to one line, and lists the steps with a short name each. Dragging the
 //! scrubber (or clicking a step) walks the model to that place, undoing or redoing a few steps a frame as they're
-//! unpacked on the history worker, so the window shows whatever is ready and never waits (`History::goto`). A topology
-//! step on the way (a remesh, a level) is rebuilt on the worker and streamed to the card like a new level.
+//! unpacked on the history worker, so the window shows whatever is ready and never waits (`History::goto`); a big step is
+//! taken a slice of its points a frame. A topology step on the way (a remesh, a level) is rebuilt on the worker and streamed
+//! to the card like a new level. Pins (up to four) are kept from here, and the History brush paints from the chosen one.
 
 use std::time::{Duration, Instant};
 
@@ -11,7 +12,7 @@ use egui::{Align2, Area, Id, Order, Rect, Sense, Stroke, Vec2};
 
 use super::BarroApp;
 use crate::brush::Tool;
-use crate::history::size_text;
+use crate::history::{PIN_MAX, size_text};
 use crate::theme::{self, pal};
 
 const WIDTH: f32 = 380.0;
@@ -68,19 +69,21 @@ impl BarroApp {
     /// Once a frame: the panel at the foot of the view, and the words over it when there are some.
     pub(super) fn timeline_ui(&mut self, ctx: &egui::Context) {
         let free = self.timeline_free();
+        let busy = self.history.busy();
         let (len, at) = (self.history.len(), self.history.position());
         let goal = self.history.walking();
-        let pinned = self.history.pin_info();
+        let pins = self.history.pins();
         let folded = self.timeline.folded;
         let mut walk_to = None;
         let mut pin = false;
-        let mut unpin = false;
+        let mut unpin = None;
+        let mut choose = None;
         let mut fold = false;
         let mut dragging = self.timeline.dragging;
         let followed = self.timeline.followed;
-        let brush_says = (self.tool == Tool::History).then(|| match pinned {
-            None => crate::history::PinWhy::NoPin,
-            Some(_) => self.history.pin_points(true, &self.mesh).err().unwrap_or(crate::history::PinWhy::Unwanted),
+        let brush_says = (self.tool == Tool::History).then(|| match pins.is_empty() {
+            true => crate::history::PinWhy::NoPin,
+            false => self.history.pin_points(true, &self.mesh).err().unwrap_or(crate::history::PinWhy::Unwanted),
         });
         let resp = Area::new(Id::NULL.with("history panel")).order(Order::Foreground).anchor(Align2::CENTER_BOTTOM, [0.0, -34.0]).show(ctx, |ui| {
             theme::panel_frame().show(ui, |ui| {
@@ -125,10 +128,12 @@ impl BarroApp {
                         p.line_segment([egui::pos2(x, rail.center().y + 5.0), egui::pos2(x, rail.center().y + 8.0)], Stroke::new(1.0, pal().text_3.gamma_multiply(0.6)));
                     }
                 }
-                if let Some((place, _, _)) = pinned {
-                    let c = egui::pos2(x_of(place.min(len), rail, len), rail.center().y - 9.0);
+                // A diamond over each pin: solid for the one the History brush paints from, an outline for the others.
+                for pin in &pins {
+                    let c = egui::pos2(x_of(pin.place.min(len), rail, len), rail.center().y - 9.0);
                     let d = 4.0;
-                    p.add(egui::Shape::convex_polygon(vec![c + Vec2::new(0.0, d), c + Vec2::new(d, 0.0), c + Vec2::new(0.0, -d), c + Vec2::new(-d, 0.0)], pal().accent, Stroke::new(1.0, pal().panel)));
+                    let (fill, line) = if pin.selected { (pal().accent, Stroke::new(1.0, pal().panel)) } else { (pal().panel, Stroke::new(1.5, pal().accent)) };
+                    p.add(egui::Shape::convex_polygon(vec![c + Vec2::new(0.0, d), c + Vec2::new(d, 0.0), c + Vec2::new(0.0, -d), c + Vec2::new(-d, 0.0)], fill, line));
                 }
                 let thumb = egui::pos2(x_of(at, rail, len), rail.center().y);
                 p.circle_filled(thumb, 6.5, pal().accent);
@@ -172,8 +177,9 @@ impl BarroApp {
                         let name = if place == 0 { "Start" } else { self.history.name_at(place - 1) };
                         p.text(rect.left_center() + Vec2::new(10.0, 0.0), Align2::LEFT_CENTER, if place == 0 { String::new() } else { place.to_string() }, theme::mono(11.0), num);
                         p.text(rect.left_center() + Vec2::new(46.0, 0.0), Align2::LEFT_CENTER, name, theme::medium(12.5), ink);
-                        if pinned.is_some_and(|(pl, _, _)| pl == place) {
-                            p.text(rect.right_center() - Vec2::new(10.0, 0.0), Align2::RIGHT_CENTER, "pinned", theme::mono(10.5), if on { pal().on_accent } else { pal().accent });
+                        let here: Vec<String> = pins.iter().filter(|pin| pin.place == place).map(|pin| format!("pin {}", pin.number)).collect();
+                        if !here.is_empty() {
+                            p.text(rect.right_center() - Vec2::new(10.0, 0.0), Align2::RIGHT_CENTER, here.join(", "), theme::mono(10.5), if on { pal().on_accent } else { pal().accent });
                         }
                         if free && r.clicked() {
                             walk_to = Some(place);
@@ -184,21 +190,33 @@ impl BarroApp {
                 let (rule, _) = ui.allocate_exact_size(Vec2::new(WIDTH, 1.0), Sense::hover());
                 ui.painter().rect_filled(rule, 0.0, pal().panel_line);
                 ui.add_space(4.0);
-                // The pin.
+                // The pins: one button to take another, and a row for each kept.
                 ui.horizontal(|ui| {
                     ui.add_space(6.0);
-                    let label = if pinned.is_some() { "Pin this point again" } else { "Pin this point" };
-                    let b = ui.add_enabled(free, egui::Button::new(label)).on_hover_text("Keep the model's points as they are now, to paint back later with the History brush (T). One pin at a time, packed and counted in undo's memory, and not saved with the project");
+                    let b = ui.add_enabled(free && !busy, egui::Button::new("Pin this point")).on_hover_text(format!("Keep the model's points as they are now, to paint back later with the History brush (T). Up to {} are kept (the oldest goes for a new one), each packed and counted in undo's memory, and none saved with the project", PIN_MAX));
                     pin = b.clicked();
-                    if pinned.is_some() && ui.add_enabled(free, egui::Button::new("Unpin")).on_hover_text("Let go of the pin and its memory").clicked() {
-                        unpin = true;
-                    }
-                    let words = match pinned {
-                        Some((place, bytes, _)) => format!("after step {place}, {}", size_text(bytes)),
-                        None => "nothing pinned".to_string(),
-                    };
+                    let words = if pins.is_empty() { "nothing pinned".to_string() } else { format!("{} of {} pins, {}", pins.len(), PIN_MAX, size_text(pins.iter().map(|p| p.bytes).sum())) };
                     ui.label(egui::RichText::new(words).font(theme::mono(11.0)).color(pal().text_3));
                 });
+                for pin in &pins {
+                    ui.horizontal(|ui| {
+                        ui.add_space(6.0);
+                        let ink = if pin.fits { pal().text } else { pal().text_3 };
+                        ui.label(egui::RichText::new(format!("pin {}", pin.number)).font(theme::mono(11.0)).color(if pin.selected { pal().accent } else { ink }));
+                        let shape = if pin.fits { "" } else { ", another shape" };
+                        ui.label(egui::RichText::new(format!("after step {}, {}{shape}", pin.place, size_text(pin.bytes))).font(theme::mono(11.0)).color(pal().text_3));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.add_enabled(free, egui::Button::new("Unpin").small()).on_hover_text("Let go of this pin and its memory").clicked() {
+                                unpin = Some(pin.id);
+                            }
+                            if pin.selected {
+                                ui.label(egui::RichText::new("painting from").font(theme::mono(10.5)).color(pal().accent));
+                            } else if ui.add_enabled(pin.fits, egui::Button::new("Paint from").small()).on_hover_text("The History brush paints from this pin").clicked() {
+                                choose = Some(pin.id);
+                            }
+                        });
+                    });
+                }
                 if let Some(why) = brush_says.filter(|w| !w.words().is_empty()) {
                     ui.horizontal(|ui| {
                         ui.add_space(6.0);
@@ -224,14 +242,18 @@ impl BarroApp {
             self.history.goto(place);
             ctx.request_repaint();
         }
-        if unpin {
-            self.history.unpin();
+        if let Some(id) = unpin {
+            self.history.unpin(id);
+        }
+        if let Some(id) = choose {
+            self.history.select_pin(id);
         }
         if pin {
-            match self.history.pin(&self.mesh) {
-                Ok(()) => {
-                    let bytes = self.history.pin_info().map_or(0, |p| p.1);
-                    self.timeline.say(format!("Pinned this point ({}). Press T for the History brush to paint it back", size_text(bytes)));
+            match self.pin_now() {
+                Ok(let_go) => {
+                    let n = self.history.pin_info().map_or(0, |p| p.number);
+                    let gone = if let_go > 0 { format!(" The oldest of the {PIN_MAX} went to make room.") } else { String::new() };
+                    self.timeline.say(format!("Pinned this point as pin {n}. Press T for the History brush to paint it back.{gone}"));
                 }
                 Err(why) => self.timeline.say(why),
             }
@@ -256,6 +278,14 @@ impl BarroApp {
             });
         });
         ctx.request_repaint_after(left);
+    }
+
+    /// Pins the model as it is: the pages the last save left alone are shared, so the window copies only what moved since, and the
+    /// worker joins and packs them.
+    pub(super) fn pin_now(&mut self) -> Result<usize, String> {
+        self.history.can_pin(self.mesh.pos.len())?;
+        let snap = self.files.pos_cache.snapshot(&self.mesh.pos);
+        self.history.pin(snap)
     }
 
     /// The pin for a History stroke about to begin, or the words saying why there is none (shown, and the stroke not begun).

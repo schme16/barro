@@ -203,3 +203,38 @@ fn gpu_a_ghost_covers_the_same_pixels_but_shows_less_of_itself() {
     assert!(away(g) < away(s), "the ghost is nearer the ground than the solid ball: {g:?}, {s:?}, ground {ground:?}");
     assert!(away(g) > 0);
 }
+
+#[test]
+fn gpu_a_thumbnail_is_drawn_apart_from_the_view_and_comes_back_without_anyone_waiting() {
+    let _one_at_a_time = GPU.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(rs) = card() else { return };
+    let mesh = SculptMesh::icosphere(5, 1.0);
+    let mut r = Renderer::new(&rs.device, &rs.queue);
+    r.set_mesh(&rs.device, &rs.queue, &mesh);
+    let cam = framed(&mesh);
+    let view = cam.view();
+    let size = [crate::io::THUMB_WIDTH, 192];
+    let globals = Globals::new(cam.projection(size[0] as f32 / size[1] as f32) * view, view, [0.50, 0.40, 0.33], 0.8, &View::default());
+    assert!(r.thumb_take(&rs.device).is_none(), "nothing was asked for");
+    r.render_thumb(&rs, size, &globals, GROUND, &[Draw { id: None, ghost: false }]);
+    // Asking again and again never waits; the picture is there within a few polls (at most a couple of seconds).
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let (w, h, px) = loop {
+        if let Some(p) = r.thumb_take(&rs.device) {
+            break p;
+        }
+        assert!(std::time::Instant::now() < end, "the thumbnail never came back");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    };
+    assert_eq!((w, h, px.len()), (size[0], size[1], (size[0] * size[1] * 4) as usize));
+    let at = |x: u32, y: u32| [px[((y * w + x) * 4) as usize], px[((y * w + x) * 4 + 1) as usize], px[((y * w + x) * 4 + 2) as usize]];
+    let ground = at(0, 0);
+    assert!(ground[0] > 0 && ground[2] > ground[0], "the corner isn't the clear colour: {ground:?}");
+    assert_ne!(at(w / 2, h / 2), ground, "the sphere is in the middle");
+    assert!(r.thumb_take(&rs.device).is_none(), "a picture is taken once");
+    // The picture goes through the PNG the project keeps, and comes back the same.
+    let png = crate::io::png::encode(w, h, &px).unwrap();
+    assert_eq!(crate::io::png::decode(&png, 512).unwrap(), (w, h, px));
+    // The view itself wasn't drawn into by this: it has no picture yet.
+    assert!(r.texture_id().is_none());
+}

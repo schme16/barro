@@ -212,6 +212,7 @@ impl BarroApp {
                             let swap = Instant::now();
                             let Done { mesh, pos_cache, before, after, worker_ms } = done;
                             self.adopt_mesh(mesh, pos_cache, before, after);
+                            self.history.label("Remesh");
                             self.remesh.last = Some(Timing { size: job.size, worker_ms, wall_ms: job.started.elapsed().as_secs_f32() * 1000.0, swap_ms: swap.elapsed().as_secs_f32() * 1000.0, tris: self.mesh.tris.len() });
                         }
                     }

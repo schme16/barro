@@ -16,8 +16,15 @@ impl BarroApp {
         let started = Instant::now();
         // The History brush's pin is unpacked while the brush is in hand, and let go of when it isn't.
         let _ = self.history.pin_points(self.tool == crate::brush::Tool::History, &self.mesh);
+        // What the last frame's walk cost to finish, now that its normals and bounds are done, tells the walk how much to take.
+        if let Some((moved, ms)) = self.walked.take() {
+            self.history.note_cost(moved, ms + self.stats.finish_ms);
+        }
         let update = self.history.update(&mut self.mesh, &mut self.dirty);
         if update.moved {
+            if self.history.busy() {
+                self.walked = Some((self.dirty.moved.len(), started.elapsed().as_secs_f32() * 1000.0));
+            }
             // A step that wrote triangles leaves its free slots where the page lists can be mended; one that only moved points leaves them be.
             if !self.dirty.tri_slots.is_empty() {
                 self.dyntopo.topo.patch(&self.mesh, &self.dirty.tri_slots, &self.dirty.moved);
@@ -93,7 +100,7 @@ impl BarroApp {
     /// The line for the corner of the view.
     pub(super) fn undo_line(&self) -> String {
         let s = self.history.stats();
-        let busy = if self.history.busy() { " (rebuilding the model)" } else { "" };
+        let busy = if self.history.rebuilding() { " (rebuilding the model)" } else { "" };
         format!("undo {} of {}, {} steps{busy}", history::size_text(s.used), history::size_text(s.budget), s.undo)
     }
 }

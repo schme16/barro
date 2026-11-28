@@ -174,6 +174,17 @@ pub struct Renderer {
     corner_timer: Option<GpuTimer>,
     /// What the card says the last corner silhouette took, when `time_draws` is on and it has timestamp queries.
     pub last_corner_ms: Option<f32>,
+    /// The picture for a saved project's thumbnail on its way back from the card (see `render_thumb`).
+    thumb: Option<Thumb>,
+}
+
+/// A thumbnail drawn and copied into a buffer the card is mapping for us.
+struct Thumb {
+    targets: Targets,
+    buffer: wgpu::Buffer,
+    /// Bytes a row takes in the buffer (rows are padded to the copy alignment).
+    row: u32,
+    ready: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Two timestamps around the render pass, and the buffers that bring them back.
@@ -379,7 +390,7 @@ impl Renderer {
             multiview_mask: None,
             cache: None,
         });
-        Renderer { pipeline, ghost_pipeline, wire_pipeline, wire_layout, globals, bind_group, ghost_globals, ghost_bind, cur: Buffers::default(), parked: Vec::new(), targets: None, scratch: Vec::new(), gathered: Vec::new(), last_upload: 0, last_index_upload: 0, time_draws: false, last_draw_ms: 0.0, last_gpu_ms: None, timer: device.features().contains(wgpu::Features::TIMESTAMP_QUERY).then(|| GpuTimer::new(device, queue)), corner: None, corner_globals, corner_bind, corner_timer: device.features().contains(wgpu::Features::TIMESTAMP_QUERY).then(|| GpuTimer::new(device, queue)), last_corner_ms: None }
+        Renderer { pipeline, ghost_pipeline, wire_pipeline, wire_layout, globals, bind_group, ghost_globals, ghost_bind, cur: Buffers::default(), parked: Vec::new(), targets: None, scratch: Vec::new(), gathered: Vec::new(), last_upload: 0, last_index_upload: 0, time_draws: false, last_draw_ms: 0.0, last_gpu_ms: None, timer: device.features().contains(wgpu::Features::TIMESTAMP_QUERY).then(|| GpuTimer::new(device, queue)), corner: None, corner_globals, corner_bind, corner_timer: device.features().contains(wgpu::Features::TIMESTAMP_QUERY).then(|| GpuTimer::new(device, queue)), last_corner_ms: None, thumb: None }
     }
 
     /// Fresh buffers for a mesh, and the bind group the wireframe reads them through. Nothing is sent yet.
@@ -820,6 +831,72 @@ impl Renderer {
             self.last_corner_ms = timer.and_then(|t| t.read_ms(&rs.device));
         }
         t.egui_id
+    }
+
+    /// Draws the model into a small picture of its own, as the view shows it from `globals`, and starts bringing it back: nothing
+    /// waits for the card, so the frame costs one more pass over the model and a copy of a few hundred kilobytes. Take the pixels
+    /// with [`Renderer::thumb_take`], a frame or two later. A picture already on its way is dropped for the new one.
+    pub fn render_thumb(&mut self, rs: &RenderState, size: [u32; 2], globals: &Globals, background: [f64; 3], draws: &[Draw]) {
+        let size = [size[0].max(1), size[1].max(1)];
+        // Drawn through the corner's globals (it draws in the same frame, but queue writes keep their order).
+        let targets = make_targets(rs, size, None);
+        rs.queue.write_buffer(&self.corner_globals, 0, bytemuck::bytes_of(globals));
+        let mut enc = rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("thumbnail") });
+        {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("thumbnail"),
+                timestamp_writes: None,
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &targets.msaa,
+                    depth_slice: None,
+                    resolve_target: Some(&targets.resolve),
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color { r: background[0], g: background[1], b: background[2], a: 1.0 }), store: wgpu::StoreOp::Discard },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: &targets.depth, depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Discard }), stencil_ops: None }),
+                ..Default::default()
+            });
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &self.corner_bind, &[]);
+            // The objects that show, solid (a ghost is a way of looking, left out of the picture).
+            for d in draws.iter().filter(|d| !d.ghost) {
+                let Some(b) = self.buffers(d.id) else { continue };
+                let (Some(v), Some(i)) = (&b.vbuf, &b.ibuf) else { continue };
+                pass.set_vertex_buffer(0, v.slice(..));
+                pass.set_index_buffer(i.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..b.index_count, 0, 0..1);
+            }
+        }
+        let row = (size[0] * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let buffer = rs.device.create_buffer(&wgpu::BufferDescriptor { label: Some("thumbnail"), size: (row * size[1]) as u64, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
+        enc.copy_texture_to_buffer(
+            targets.resolve_tex.as_image_copy(),
+            wgpu::TexelCopyBufferInfo { buffer: &buffer, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(size[1]) } },
+            wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
+        );
+        rs.queue.submit([enc.finish()]);
+        let ready = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = ready.clone();
+        buffer.slice(..).map_async(wgpu::MapMode::Read, move |r| flag.store(r.is_ok(), std::sync::atomic::Ordering::Release));
+        self.thumb = Some(Thumb { targets, buffer, row, ready });
+    }
+
+    /// The thumbnail's width, height and RGBA bytes once the card has brought them (asking the driver, without waiting, to get on with it), or none yet.
+    pub fn thumb_take(&mut self, device: &wgpu::Device) -> Option<(u32, u32, Vec<u8>)> {
+        let t = self.thumb.as_ref()?;
+        let _ = device.poll(wgpu::PollType::Poll);
+        if !t.ready.load(std::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
+        let t = self.thumb.take()?;
+        let [w, h] = t.targets.size;
+        let data = t.buffer.slice(..).get_mapped_range().ok()?;
+        let mut out = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            out.extend_from_slice(&data[(y * t.row) as usize..(y * t.row + w * 4) as usize]);
+        }
+        drop(data);
+        t.buffer.unmap();
+        Some((w, h, out))
     }
 
     /// The texture the corner silhouette was last drawn into.

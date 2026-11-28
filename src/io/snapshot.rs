@@ -82,6 +82,11 @@ impl<T: Copy + Send + Sync> PageCache<T> {
 }
 
 impl<T: Copy + Send + Sync> PageSnap<T> {
+    /// How many values it holds.
+    pub fn len(&self) -> usize {
+        self.pages.iter().map(|p| p.len()).sum()
+    }
+
     /// One list of the points, for a worker to write.
     pub fn flatten(&self) -> Vec<T> {
         let mut all = Vec::with_capacity(self.pages.iter().map(|p| p.len()).sum());

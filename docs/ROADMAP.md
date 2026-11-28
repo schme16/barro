@@ -40,7 +40,9 @@ stack, its look and its lessons (`docs/LESSONS.md`).
 - `src/brush.rs`: the brushes, strokes, the dirty set and the plain before picture of a stroke
 - `src/history.rs`: undo and redo (see **Undo** below): packed steps on a worker, a memory budget, and
   whole-mesh steps for topology changes, the timeline you scrub and the pin the History brush paints from
-- `src/app/timeline.rs`: the History panel (steps, scrubber, Pin this point) and the words it says over the view
+- `src/app/timeline.rs`: the History panel (steps, scrubber, the pins and which one the brush paints from) and the words it says over the view
+- `src/recent.rs` + `src/app/recent.rs`: **File > Open recent** (see **Files** below): the list kept in `recent.json`, what a row shows read on a worker (`recent::peek`), the menu with its thumbnails, greyed rows and crosses
+- `src/io/png.rs`, `src/io/deskthumb.rs`: a small PNG writer and reader (8-bit RGB and RGBA) for the project's picture, and the freedesktop thumbnail cache a save files a copy in
 - `src/multires.rs`: subdivision levels: Loop or simple subdivision of the whole model, stepping between levels with the
   detail kept as offsets in each point's own frame, and cutting the stack down (see **Levels**); GPU-free, run on a worker
 - `src/winding.rs`: the winding number of a mesh at a point, from a tree of dipoles; the remesh signs its field with it
@@ -106,7 +108,7 @@ stack, its look and its lessons (`docs/LESSONS.md`).
 - `src/app/dyntopo.rs`: the **Dynamic topology** switch and its detail in the **Remesh** menu, the pill, the question about
   levels, and the hook that starts a stroke with it
 - `src/app/files.rs`: the window's side of it: the **File** menu, Ctrl+O, Ctrl+S and
-  Ctrl+Shift+S, the worker jobs, autosave, the unsaved-changes and recovery windows
+  Ctrl+Shift+S, the worker jobs, autosave, the unsaved-changes and recovery windows, and the save's picture of the view
 - `src/update.rs` and `src/app/updater.rs`: the updater. `update.rs` is the work (versions, picking the
   build for this machine from a release's files, the sha256 check, unpacking, swapping in, the once-a-day
   settings in `update.json` in the config folder), all of it off the window's thread; `updater.rs` is the
@@ -311,6 +313,18 @@ older Barro refuses the file rather than lose it); a small letter is skippable.
   the same place, drop broken triangles and say so. Everything goes through the same paging as
   the sphere (`SculptMesh::new`; a `.barro` is already in page order, so it skips the sort).
 - **Export:** OBJ (with normals), binary STL and GLB.
+- **The picture in a project:** a save from the window asks the next draw for a small picture of the view
+  (`Renderer::render_thumb`, 256 pixels wide, the view's own aspect, drawn through the corner's globals into targets of its own and
+  copied into a buffer the card maps; `thumb_take` polls without waiting, so nothing stalls). The worker joining the points waits
+  for it (up to five seconds, then saves without), encodes it as a PNG (`io/png.rs`, `flate2`) and writes it as the small-letter
+  `thmb` chunk straight after `HEAD`. A Barro from before it skips the chunk, so the file stays at the version its mesh needs
+  (no bump: version 5 is still the newest, and a plain project is still version 1). `barro::glance` reads `HEAD` and the picture only.
+  On Linux the same picture is filed in the desktop's thumbnail cache (`io/deskthumb.rs`, `thumbnails/large`, named by the MD5 of
+  the file's address) once the file is written.
+- **Recent files:** `recent::Recent` keeps the last ten paths in `recent.json` (config folder), moving a repeat to the top; opening
+  (not a recovered file) and saving add to it. **File > Open recent** (`app/recent.rs`) has a worker look at each file when the menu
+  opens (`recent::peek`: is it there, triangles, the picture), so a sleeping drive never holds a frame; rows for missing files are
+  greyed with "not found" and kept, a cross takes one off, **Clear the list** all. Opening goes through `After::OpenPath`, so unsaved work is asked about first.
 - **For other tasks:** call `self.files.changed()` wherever the work changes outside a stroke,
   undo or redo (a remesh, a mask fill), and add per-vertex layers in `BarroApp::snapshot` and
   `apply_loaded` (`src/app/files.rs`).
@@ -363,14 +377,22 @@ untouched and one object costs what it always did. Switching waits for a stroke,
 
 - **The timeline:** every step carries a short name (`History::label`, the brush for a stroke) and the stacks read oldest
   first as one timeline, `position()` steps done of `len()`. `History::goto(place)` sets a goal and `update` walks to it,
-  undoing or redoing as many steps a frame as are ready and fit in 3 ms (`WALK_MS`), so a drag on the scrubber never
+  undoing or redoing as many steps a frame as are ready and fit in 2 ms (`WALK_MS`) and a few thousand points, so a drag on the scrubber never
   holds the frame. While walking, the top few steps of each stack are kept as floats (4 ahead, 6 behind), so the worker
   unpacks ahead of the window and turning round costs nothing; when the walk ends they pack again. A new goal replaces the
   old one, so dragging back and forth builds no queue; a topology step on the way is built on the worker and swapped in
   (the next frame takes the steps after it, never the same one, or they'd be applied to the mesh being replaced).
-- **The pin:** `History::pin(&mesh)` copies the points (one `Vec<Vec3>`, about 12 bytes a vertex, 12.6 ms on the window
-  at 2.6 million points), the worker packs it with the same byte planes and lz4 as a step (about 0.75 of plain) and it
-  counts in the budget; one pin at a time, refused with a reason when it would take over half the budget. It is not saved
+- **Big steps in slices:** a step with more points than a walk's frame allows is taken a slice of its points a frame
+  (`Delta::apply_part`; every change is an xor, so slices commute and a slice done twice is undone). `Partial` remembers how far
+  the step on top has got; turning round, stopping on a place or asking for a key's undo puts back what was taken or carries on,
+  and `History::busy` is true meanwhile so no stroke begins on clay that is half one state. A frame takes as many points as the
+  window has found fit in 2 ms of normals and bounds (`note_cost`, learned from the last walk frame, between 4 and 160 thousand;
+  `BARRO_WALK_VERTS` fixes it for the bench).
+- **The pins:** `History::pin(snap)` takes a `PageSnap` of the points from the same page cache a save uses
+  (`files.pos_cache`), so the window copies only the pages that moved since the last top-up and the worker joins them, packs them
+  with the same byte planes and lz4 as a step (about 0.75 of plain) and hands the plain points back for the brush. Up to four are
+  kept (the oldest goes for a new one, or when the pins together would take over half the budget), each counts in the budget;
+  one is chosen for the brush (`select_pin`), a single pin is refused with a reason when it alone would take over half the budget. It is not saved
   with the project (undo isn't either, and a snapshot of every point would double a file). `pin_points(want, mesh)` hands the
   History brush the plain points while the brush is in hand and lets them go when it isn't (the unpack is on the worker, 74 ms at
   2.6 million points); it says why it can't: no pin, still unpacking, or the topology changed. Topology is a number

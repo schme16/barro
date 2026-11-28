@@ -98,6 +98,7 @@ impl BarroApp {
         self.mesh.multi = None;
         let after = MeshData::of(&self.mesh);
         self.history.push_topology(before, after);
+        self.history.label("Delete the levels (for dynamic topology)");
         self.files.changed();
         self.dyntopo_start();
     }

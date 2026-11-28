@@ -33,6 +33,7 @@ mod pen;
 mod pencurve;
 mod penprefs;
 mod pills;
+mod recent;
 mod remesh;
 mod strokepath;
 mod sym_ui;

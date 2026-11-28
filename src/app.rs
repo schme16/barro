@@ -36,6 +36,7 @@ mod history_bench;
 mod levels_bench;
 mod open_bench;
 mod remesh;
+mod recent;
 mod remesh_bench;
 mod scene;
 mod sets;
@@ -190,6 +191,8 @@ pub struct BarroApp {
     spare: Before,
     /// Undo and redo, packed on a worker inside a memory budget (`history.rs`).
     history: History,
+    /// The points the last walk step moved and what the window spent applying them, until the frame's normals and bounds add theirs.
+    walked: Option<(usize, f32)>,
     timeline: timeline::Timeline,
     undo_settings: history::Settings,
     stats: Stats,
@@ -314,6 +317,7 @@ impl BarroApp {
                 let ctx = cc.egui_ctx.clone();
                 History::new(undo_settings.budget(), move || ctx.request_repaint())
             },
+            walked: None,
             timeline: Default::default(),
             undo_settings,
             stats: Stats::default(),
@@ -684,10 +688,12 @@ impl BarroApp {
         let mut stroke = a.stroke;
         let topo = stroke.take_topo();
         let mut before = stroke.before;
+        let reshaped = topo.as_ref().is_some_and(|t| t.splits + t.collapses + t.flips > 0);
         if !before.verts.is_empty() || !before.sets_tris.is_empty() {
             let step = Step::of(&mut before, topo.as_deref(), &self.mesh);
             self.keep_step(step);
-            self.history.label(tool.name());
+            // A stroke that split or joined triangles says so in the timeline, so it is easy to tell from a plain one.
+            self.history.label(if reshaped { format!("{}, dynamic topology", tool.name()) } else { tool.name().to_string() });
         }
         if let Some(t) = topo {
             if t.splits + t.collapses + t.flips > 0 {
@@ -1230,6 +1236,20 @@ impl BarroApp {
             };
             if let Some(id) = id {
                 ui.painter().image(id, rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+            }
+            // A save asked for a small picture of the view: it is drawn now, and taken a frame or two later when the card has brought it.
+            if let Some(tx) = self.files.thumb_ask.take() {
+                let w = crate::io::THUMB_WIDTH;
+                r.render_thumb(&rs, [w, ((w as f32 / aspect.clamp(0.4, 2.5)).round() as u32).clamp(64, 400)], &globals, [bg.r() as f64, bg.g() as f64, bg.b() as f64], &draws);
+                self.files.thumb_wait = Some(tx);
+            }
+            if self.files.thumb_wait.is_some() {
+                match r.thumb_take(&rs.device) {
+                    Some(picture) => {
+                        let _ = self.files.thumb_wait.take().map(|tx| tx.send(Some(picture)));
+                    }
+                    None => ctx.request_repaint_after(std::time::Duration::from_millis(8)),
+                }
             }
             self.stats.corner_gpu_ms = None;
             match card {
