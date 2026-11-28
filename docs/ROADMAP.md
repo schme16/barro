@@ -8,7 +8,7 @@ stack, its look and its lessons (`docs/LESSONS.md`).
 ## Starting decisions (carried over from Umber, confirmed)
 
 - **Platforms:** Linux first (X11 and Wayland). Windows and macOS later.
-- **Licence:** MIT, private for now. Only permissive dependencies (MIT, Apache, BSD, zlib, ISC,
+- **Licence:** MIT, open source at https://github.com/schme16/barro. Only permissive dependencies (MIT, Apache, BSD, zlib, ISC,
   OFL fonts). No GPL code, no Autodesk FBX SDK.
 - **Look:** Umber's Graphite layout and palette: a full-bleed view, floating rounded panels, one
   brass accent, neutral grey behind the model.
