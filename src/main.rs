@@ -10,6 +10,7 @@ mod brush;
 mod io;
 #[allow(dead_code)]
 mod camera;
+mod history;
 mod icon;
 mod mask;
 mod mask_ui;

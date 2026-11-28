@@ -530,8 +530,10 @@ pub struct Step {
 }
 
 impl Step {
-    /// Swaps the kept positions with the mesh's, so the same step serves undo and redo.
-    /// The changes join this frame's `dirty`, to be finished with the frame's dabs.
+    /// Swaps the kept positions with the mesh's, so the same step serves undo and redo. The changes
+    /// join this frame's `dirty`, to be finished with the frame's dabs. The history packs steps
+    /// differently now (`history::Delta`); this stays as the plain form the tests read.
+    #[allow(dead_code)]
     pub fn swap(&mut self, mesh: &mut SculptMesh, dirty: &mut Dirty) {
         for (v, p) in self.verts.iter().zip(&mut self.pos) {
             std::mem::swap(&mut mesh.pos[*v as usize], p);
@@ -548,6 +550,7 @@ impl Step {
         }
     }
 
+    #[allow(dead_code)]
     pub fn bytes(&self) -> usize {
         self.verts.len() * 4 + self.pos.len() * 12 + self.mask.len() * 4
     }

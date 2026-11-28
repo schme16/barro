@@ -10,7 +10,7 @@ The mesh (closed, paged, tight pages, picking, normals), the brushes (Draw build
 puts it back, inverted Draw digs, Smooth takes out a spike), the camera and the pen curve, the file formats (a `.barro` round trip, a cut-short or flipped
 file refused, a newer version named, OBJ, STL and glTF in and out, welding, atomic writes,
 the autosave timing and the recovery list). `cargo test --release timing -- --ignored
---nocapture` times saving and opening at 330 thousand, 1.3 and 5.2 million triangles. the updater (versions, picking the file for each system, checksums, unpacking and swapping a
+--nocapture` times saving and opening at 330 thousand, 1.3 and 5.2 million triangles. the undo history (a packed step comes back bit for bit, only the top step stays unpacked, the budget lets the oldest go and keeps the newest, mask steps, and a swapped-in different mesh undone and redone with strokes either side; `cargo test --release history_timing -- --ignored --nocapture` times packing a million-point step), the updater (versions, picking the file for each system, checksums, unpacking and swapping a
 tarball, a zip and a Mac app, and a whole check, download and install against a server on this
 machine, including a wrong checksum, a wrong size and a cancel). None
 of these need a GPU, so they run anywhere. When GPU tests arrive, run them with
@@ -27,7 +27,7 @@ BARRO_BENCH=8 WGPU_BACKEND=vulkan xvfb-run -a -s "-screen 0 1600x1000x24" ./targ
 ```
 
 It starts a sphere at that level (7 is 330 thousand triangles, 8 is 1.3 million, 9 is 5.2
-million), sculpts five strokes through the real input path, prints the median, p95 and worst of
+million), sculpts five strokes through the real input path, then undoes them one by one and redoes them (how long the undo or redo itself takes on the UI thread, and what those frames cost), prints the median, p95 and worst of
 the frame, brush and normals times and how much went to the GPU, then closes. Check
 `nvidia-smi` first: a game running beside it skews everything. Compare runs taken back to back.
 

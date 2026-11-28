@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::time::Instant;
 
-use egui::{Event, Modifiers, PointerButton, Pos2, Rect};
+use egui::{Event, Key, Modifiers, PointerButton, Pos2, Rect};
 use glam::Vec3;
 
 use crate::io::Scene;
@@ -25,6 +25,8 @@ pub struct FrameStats {
     pub draw_gpu_ms: Option<f32>,
     /// What the window's thread spent on saving this frame (taking the mesh, finished jobs).
     pub save_ms: f32,
+    /// What undo or redo took the window's thread this frame (0 in a frame with neither).
+    pub undo_ms: f32,
 }
 
 /// What `tick` wants the app to do next.
@@ -55,6 +57,11 @@ struct Samples {
     save: Vec<f32>,
     /// Brush plus normals time of the frame each stroke's first dab lands in.
     starts: Vec<f32>,
+    /// After the strokes, five undos then five redos, a few frames apart: each frame's time, what
+    /// undo or redo took on the window's thread, and the normals that followed it.
+    undo_frames: Vec<f32>,
+    undo_swap: Vec<f32>,
+    undo_finish: Vec<f32>,
 }
 
 /// One run's median, p95 and worst for each thing measured.
@@ -73,6 +80,7 @@ pub struct Bench {
     frame: u32,
     over: bool,
     last: Option<Instant>,
+    last_undo: Option<Instant>,
     now: Samples,
     all: Samples,
     summaries: Vec<Summary>,
@@ -83,6 +91,11 @@ pub struct Bench {
 const WARM_UP: u32 = 30;
 const STROKE_FRAMES: u32 = 60;
 const STROKES: u32 = 5;
+/// Frames between one undo (or redo) and the next, and how many of each.
+const UNDO_GAP: u32 = 8;
+const UNDOS: u32 = 5;
+/// Quiet frames before the first undo and after the last redo.
+const UNDO_REST: u32 = 12;
 
 /// Where the bench keeps its recovery file, when it made the folder itself.
 static SCRATCH: OnceLock<PathBuf> = OnceLock::new();
@@ -119,7 +132,7 @@ impl Bench {
     }
 
     fn new(level: u32, runs: u32, save: bool) -> Bench {
-        Bench { level, events: Vec::new(), save, runs, run: 0, frame: 0, over: false, last: None, now: Samples::default(), all: Samples::default(), summaries: Vec::new(), saves: 0, problems: Vec::new() }
+        Bench { level, events: Vec::new(), save, runs, run: 0, frame: 0, over: false, last: None, last_undo: None, now: Samples::default(), all: Samples::default(), summaries: Vec::new(), saves: 0, problems: Vec::new() }
     }
 
     /// Called once a frame with the view's rectangle.
@@ -151,8 +164,7 @@ impl Bench {
         let k = f - WARM_UP;
         let stroke = k / STROKE_FRAMES;
         if stroke >= STROKES {
-            self.over = true;
-            return Step::Over;
+            return self.undo_phase(k - STROKES * STROKE_FRAMES, now, &s);
         }
         // Each stroke a wavy line across the middle of the sphere, a little lower each time.
         let t = (k % STROKE_FRAMES) as f32 / (STROKE_FRAMES - 1) as f32;
@@ -172,6 +184,31 @@ impl Bench {
 
     /// Closes the run that just ended (with what the saved file showed, when autosave was on).
     /// True when there's another run to do; the app then starts a fresh sphere.
+    /// Undoes the strokes one by one, then redoes them, noting what each frame cost. The first
+    /// frames are a rest, so the last stroke's own cost (and its packing, on the worker) has gone.
+    fn undo_phase(&mut self, j: u32, now: Instant, s: &FrameStats) -> Step {
+        let rest = UNDO_REST;
+        if j >= rest + UNDOS * 2 * UNDO_GAP + rest {
+            self.over = true;
+            return Step::Over;
+        }
+        if j >= rest {
+            if let Some(last) = self.last_undo.replace(now) {
+                self.now.undo_frames.push((now - last).as_secs_f32() * 1000.0);
+            }
+            self.now.undo_swap.push(s.undo_ms);
+            self.now.undo_finish.push(s.finish_ms);
+            let at = j - rest;
+            if at % UNDO_GAP == 0 && at / UNDO_GAP < UNDOS * 2 {
+                let key = if at / UNDO_GAP < UNDOS { Key::Z } else { Key::Y };
+                for pressed in [true, false] {
+                    self.events.push(Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers: Modifiers::COMMAND });
+                }
+            }
+        }
+        Step::Go
+    }
+
     pub fn end_run(&mut self, check: Option<SaveCheck>) -> bool {
         if let Some(c) = check {
             self.saves += c.saves;
@@ -190,6 +227,7 @@ impl Bench {
             self.frame = 0;
             self.over = false;
             self.last = None;
+            self.last_undo = None;
             self.events.clear();
             return true;
         }
@@ -227,6 +265,14 @@ impl Bench {
             println!("  save ms (window)  {}", line(&a.save));
         }
         println!("  stroke starts ms {}", a.starts.iter().map(|v| format!("{v:.1}")).collect::<Vec<_>>().join(" "));
+        println!("  undo and redo     {UNDOS} each, {UNDO_GAP} frames apart:");
+        println!("    frame ms        {}", line(&a.undo_frames));
+        // The frames that did the undoing and redoing are the dearest in undo ms; the rest cost a hair for the check.
+        let mut swaps = a.undo_swap.clone();
+        swaps.sort_by(|x, y| y.total_cmp(x));
+        swaps.truncate((UNDOS * 2 * self.runs) as usize);
+        println!("    undo ms         {}", line(&swaps));
+        println!("    normals ms      {}", line(&a.undo_finish));
         println!("  sent              {:.1} MB over {} frames", sent as f64 / 1e6, a.upload.len());
         if self.save {
             if self.problems.is_empty() {
@@ -262,6 +308,9 @@ impl Samples {
         self.gpu.extend(o.gpu);
         self.save.extend(o.save);
         self.starts.extend(o.starts);
+        self.undo_frames.extend(o.undo_frames);
+        self.undo_swap.extend(o.undo_swap);
+        self.undo_finish.extend(o.undo_finish);
     }
 }
 
@@ -370,12 +419,12 @@ mod tests {
     fn runs_repeat_and_the_strokes_end() {
         let mut b = Bench::new(1, 2, false);
         let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
-        let stats = || FrameStats { brush_ms: 1.0, finish_ms: 1.0, upload_bytes: 0, draw_ms: 1.0, draw_gpu_ms: None, save_ms: 0.0 };
+        let stats = || FrameStats { brush_ms: 1.0, finish_ms: 1.0, upload_bytes: 0, draw_ms: 1.0, draw_gpu_ms: None, save_ms: 0.0, undo_ms: 0.0 };
         let mut frames = 0;
         while b.tick(rect, stats()) == Step::Go {
             frames += 1;
         }
-        assert_eq!(frames, WARM_UP + STROKES * STROKE_FRAMES);
+        assert_eq!(frames, WARM_UP + STROKES * STROKE_FRAMES + UNDO_REST * 2 + UNDOS * 2 * UNDO_GAP, "the strokes, then the undos and redos");
         assert_eq!(b.tick(rect, stats()), Step::Over, "stays over until the run is ended");
         assert!(b.end_run(None), "a second run follows");
         assert_eq!(b.tick(rect, stats()), Step::Go);

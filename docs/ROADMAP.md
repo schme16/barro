@@ -32,7 +32,9 @@ stack, its look and its lessons (`docs/LESSONS.md`).
 
 - `src/mesh.rs`: the mesh in spatial pages: median-split vertex order, adjacency, page bounds,
   picking
-- `src/brush.rs`: the brushes, strokes, the dirty set and undo steps
+- `src/brush.rs`: the brushes, strokes, the dirty set and the plain before picture of a stroke
+- `src/history.rs`: undo and redo (see **Undo** below): packed steps on a worker, a memory budget, and
+  whole-mesh steps for topology changes
 - `src/mask.rs`: the per-vertex mask (0 free, 1 protected), allocated on the first mask stroke; brushes
   skip masked clay, and the vertex's fourth normal slot carries it to the shader
 - `src/maskops.rs`: whole-mask operations (invert, blur, sharpen, grow, shrink, by cavity or peaks,
@@ -146,6 +148,26 @@ older Barro refuses the file rather than lose it); a small letter is skippable.
 - **Scripts:** `barro <file>` opens a file on start; `BARRO_AUTOSAVE_SECS` shortens the wait for
   captures; `BARRO_RECOVERY_DIR` moves the recovery folder.
 
+## Undo
+
+- **A step:** a stroke or mask operation ends as a list of vertices with the bits of the old value
+  xor the bits of the new (`history::Delta`). Applying it to either side gives the other, exactly, so
+  one list serves undo and redo and a hundred round trips never drift the model. The step on top of
+  each stack stays like that; every other is packed on the `history` worker (sorted by vertex, byte
+  planes, lz4), about 0.3 of the plain floats. The step under the top is unpacked in the background
+  as soon as the top one is used, so undo and redo are the same loop over the vertices as before.
+- **The budget:** all steps together stay inside it, the oldest let go first, the newest always kept.
+  Unset it is an eighth of the machine's memory between 512 MB and 4 GB (a gigabyte where memory
+  isn't read; only Linux reads it). Right-click **Undo** to pick 256 MB to 16 GB; it's kept in
+  `history.json` in the config folder. Hovering **Undo** and the cost overlay say how much is used.
+- **Topology steps, for later tools:** a remesh, a multiresolution level or dynamic topology hands
+  `History::push_topology(MeshData::of(&before), MeshData::of(&after))` (or the data it already has,
+  moved in) after it swaps the mesh. The worker packs both sides in chunks of 65 thousand points or
+  triangles (a chunk the same on both sides is kept once). Undo builds the other side's `SculptMesh`
+  on the worker and `BarroApp::history_frame` swaps it in (`install_built`); while that runs
+  (`History::busy`) sculpting waits and the model stays as it is. Any per-vertex layer a tool adds
+  has to travel in `MeshData` too.
+
 ## Research
 
 `docs/SCULPTING_RESEARCH.md` surveys ZBrush, Nomad, Blender, 3DCoat and the SDF tools: what
@@ -168,7 +190,7 @@ Start a ball, sculpt it with a pen, add detail, save, open again, export to Blen
 - Matcaps and a studio light, cavity, a wireframe view.
 - Open and save: own project format (versioned from the first save, atomic writes, recovery),
   glTF and OBJ in and out.
-- Undo that holds a long session within a memory budget, packed.
+- Undo that holds a long session within a memory budget, packed (done, see **Undo**).
 
 ## Later
 

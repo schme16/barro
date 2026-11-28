@@ -258,8 +258,7 @@ impl BarroApp {
         self.level = 0;
         self.mesh_new = true;
         self.dirty.begin(self.mesh.pos.len());
-        self.undo.clear();
-        self.redo.clear();
+        self.history.clear();
         self.active = None;
         // Layers (the mask, later paint) are applied here, in the mesh's vertex order.
         self.mesh.mask = crate::mask::Mask::from_layers(l.layers, self.mesh.pos.len());

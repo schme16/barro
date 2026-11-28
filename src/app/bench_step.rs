@@ -16,7 +16,7 @@ impl BarroApp {
     pub(super) fn bench_step(&mut self, ctx: &Context, rect: Rect) {
         let Some(mut bench) = self.bench.take() else { return };
         let s = &self.stats;
-        let stats = FrameStats { brush_ms: s.brush_ms, finish_ms: s.finish_ms, upload_bytes: s.upload_bytes, draw_ms: s.draw_ms, draw_gpu_ms: s.draw_gpu_ms, save_ms: s.save_ms };
+        let stats = FrameStats { brush_ms: s.brush_ms, finish_ms: s.finish_ms, upload_bytes: s.upload_bytes, draw_ms: s.draw_ms, draw_gpu_ms: s.draw_gpu_ms, save_ms: s.save_ms, undo_ms: s.undo_ms };
         if bench.tick(rect, stats) == Step::Go {
             self.bench = Some(bench);
             ctx.request_repaint();

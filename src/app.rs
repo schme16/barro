@@ -6,6 +6,7 @@ use egui::{Color32, Margin, Pos2, Rect, Sense, Stroke as Line, Vec2};
 use glam::Vec3;
 
 use crate::automask::{Auto, Curve};
+use crate::history::{self, History};
 use crate::brush::{Before, Dab, Dirty, Step, Stroke, Tool};
 use crate::camera::{OrbitCamera, Turning};
 use crate::mask_ui::{Ask, MaskTools, Pick};
@@ -18,10 +19,8 @@ use crate::view::{Look, SILHOUETTE_GROUND, View};
 
 mod bench_step;
 mod files;
+mod undo;
 mod updater;
-
-/// Undo keeps at most this much; the oldest strokes go first.
-const UNDO_BUDGET: usize = 512 << 20;
 
 /// The detail levels a new sphere can start at.
 const LEVELS: [(u32, &str); 5] = [(5, "20k"), (6, "80k"), (7, "330k"), (8, "1.3M"), (9, "5.2M")];
@@ -55,6 +54,8 @@ struct Active {
 struct Stats {
     brush_ms: f32,
     finish_ms: f32,
+    /// Undo or redo on the UI thread this frame, for the bench.
+    undo_ms: f32,
     upload_bytes: usize,
     /// What the last draw took the card (only measured by the bench).
     draw_ms: f32,
@@ -89,8 +90,9 @@ pub struct BarroApp {
     nav: Option<Nav>,
     dirty: Dirty,
     spare: Before,
-    undo: Vec<Step>,
-    redo: Vec<Step>,
+    /// Undo and redo, packed on a worker inside a memory budget (`history.rs`).
+    history: History,
+    undo_settings: history::Settings,
     stats: Stats,
     show_stats: bool,
     /// The last view drawn, so a frame where nothing moved doesn't draw it again.
@@ -128,6 +130,7 @@ impl BarroApp {
         dirty.begin(mesh.pos.len());
         let on = bench.is_none();
         let files = files::Files::new(on || bench.as_ref().is_some_and(|b| b.save));
+        let undo_settings = history::Settings::load();
         let mut app = BarroApp {
             mesh,
             level,
@@ -152,8 +155,11 @@ impl BarroApp {
             nav: None,
             dirty,
             spare: Before::default(),
-            undo: Vec::new(),
-            redo: Vec::new(),
+            history: {
+                let ctx = cc.egui_ctx.clone();
+                History::new(undo_settings.budget(), move || ctx.request_repaint())
+            },
+            undo_settings,
             stats: Stats::default(),
             show_stats: true,
             drawn: None,
@@ -174,8 +180,7 @@ impl BarroApp {
         self.level = level;
         self.mesh_new = true;
         self.dirty.begin(self.mesh.pos.len());
-        self.undo.clear();
-        self.redo.clear();
+        self.history.clear();
         self.active = None;
         self.mask_tools.reset();
     }
@@ -293,19 +298,17 @@ impl BarroApp {
         self.spare = before;
     }
 
-    /// Adds an undo step, and lets the oldest go when the budget is spent.
+    /// Adds an undo step (packed on the worker, the oldest let go when the budget is spent).
     fn keep_step(&mut self, step: Step) {
-        self.undo.push(step);
-        self.redo.clear();
+        self.history.push(step, &self.mesh);
         self.files.changed();
-        let mut total: usize = self.undo.iter().map(Step::bytes).sum();
-        while total > UNDO_BUDGET && self.undo.len() > 1 {
-            total -= self.undo.remove(0).bytes();
-        }
     }
 
     /// Something from the Mask menu or a shortcut.
     fn mask_ask(&mut self, ask: Ask) {
+        if self.history.busy() {
+            return;
+        }
         if ask == Ask::Clear {
             if let Some(step) = self.mask_tools.clear(&mut self.mesh, &mut self.dirty) {
                 self.keep_step(step);
@@ -315,12 +318,10 @@ impl BarroApp {
         }
     }
 
+    /// Asks for an undo or a redo; `history_frame` does it this frame, or when the step is ready.
     fn undo(&mut self, redo: bool) {
-        let (from, to) = if redo { (&mut self.redo, &mut self.undo) } else { (&mut self.undo, &mut self.redo) };
-        if let Some(mut step) = from.pop() {
-            step.swap(&mut self.mesh, &mut self.dirty);
-            to.push(step);
-            self.files.changed();
+        if self.active.is_none() {
+            self.history.request(redo);
         }
     }
 
@@ -422,14 +423,7 @@ impl BarroApp {
             ui.add_space(8.0);
             self.view_menu(ui);
             ui.add_space(8.0);
-            let undo = ui.add_enabled(!self.undo.is_empty(), egui::Button::new("Undo")).on_hover_text("Ctrl+Z");
-            let redo = ui.add_enabled(!self.redo.is_empty(), egui::Button::new("Redo")).on_hover_text("Ctrl+Shift+Z");
-            if undo.clicked() {
-                self.undo(false);
-            }
-            if redo.clicked() {
-                self.undo(true);
-            }
+            self.undo_buttons(ui);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let label = LEVELS.iter().find(|l| l.0 == self.level).map_or("?", |l| l.1);
                 let mut pick = None;
@@ -519,8 +513,8 @@ impl BarroApp {
         if pressed && resp.hovered()
             && let Some(p) = hover
         {
-            if masking && self.mask_tools.busy() {
-                // The mask is being worked on; wait for it.
+            if (masking && self.mask_tools.busy()) || self.history.busy() {
+                // The mask is being worked on, or undo is rebuilding the model; wait for it.
             } else if selecting && !space {
                 self.mask_tools.press(p, self.mask_tools.pick == Pick::Lasso && !(mods.ctrl && mods.shift));
             } else if !space && self.hit(rect, p).is_some() {
@@ -673,12 +667,13 @@ impl BarroApp {
             }
             self.stats.last_frame = Some(now);
             let text = format!(
-                "{} triangles · frame {:.1} ms · brush {:.2} ms · normals {:.2} ms · sent {:.0} KB",
+                "{} triangles · frame {:.1} ms · brush {:.2} ms · normals {:.2} ms · sent {:.0} KB · {}",
                 group(self.mesh.tris.len()),
                 self.stats.frame_ms,
                 self.stats.brush_ms,
                 self.stats.finish_ms,
-                self.stats.upload_bytes as f32 / 1024.0
+                self.stats.upload_bytes as f32 / 1024.0,
+                self.undo_line()
             );
             ui.painter().text(rect.left_bottom() + Vec2::new(14.0, -12.0), egui::Align2::LEFT_BOTTOM, text, theme::mono(11.0), pal().text_3);
         }
@@ -713,7 +708,9 @@ impl eframe::App for BarroApp {
         self.pen.pump();
         let ctx = ui.ctx().clone();
         self.pen.feed_touches(&ctx);
+        self.stats.undo_ms = 0.0;
         self.shortcuts(&ctx);
+        self.history_frame(&ctx);
         let saving = Instant::now();
         self.files_frame(&ctx);
         self.stats.save_ms = saving.elapsed().as_secs_f32() * 1000.0;
