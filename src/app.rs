@@ -58,6 +58,7 @@ enum Switch {
     Symmetry,
     Backface,
     Curve,
+    Topological,
     Stabiliser,
     /// Shows everything again.
     Hidden,
@@ -760,10 +761,11 @@ impl BarroApp {
         });
     }
 
-    /// The auto-masks: the back of a surface, or only hollows, or only ridges. Cavity and peaks
+    /// The auto-masks: the back of a surface, reach along the surface, or only hollows, or only ridges. Cavity and peaks
     /// are one choice, since nothing is both.
     fn auto_menu(&mut self, ui: &mut egui::Ui) {
         ui.checkbox(&mut self.auto.backface, "Backface").on_hover_text("Keep the brush off clay that faces away from the surface under it: the back of an ear, the far side of cloth");
+        ui.checkbox(&mut self.auto.topological, "Topological").on_hover_text("Measure the brush's reach along the surface instead of through the air, so Grab on one finger never pulls the next, and the upper lip can be worked without the lower");
         for (curve, name, tip) in [
             (Curve::Cavity, "Cavity", "Work only in the hollows and creases"),
             (Curve::Peaks, "Peaks", "Work only on the ridges and bumps"),
@@ -790,6 +792,10 @@ impl BarroApp {
         if self.auto.backface {
             pills.push(Pill { label: "Backface".into(), tip: "Strokes skip clay facing away from the brush. Click to turn it off" });
             which.push(Switch::Backface);
+        }
+        if self.auto.topological {
+            pills.push(Pill { label: "Topological".into(), tip: "Reach is measured along the surface, not through the air. Click to turn it off" });
+            which.push(Switch::Topological);
         }
         match self.auto.curve {
             Curve::Cavity => {
@@ -1163,6 +1169,7 @@ impl BarroApp {
         match shown.clicked.map(|i| which[i]) {
             Some(Switch::Symmetry) => self.sym.off(),
             Some(Switch::Backface) => self.auto.backface = false,
+            Some(Switch::Topological) => self.auto.topological = false,
             Some(Switch::Curve) => self.auto.curve = Curve::Off,
             Some(Switch::Stabiliser) => {
                 self.prefs.stabiliser = 0.0;

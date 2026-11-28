@@ -39,7 +39,7 @@ for anything you add to the shader. Where the card or driver has no timestamp qu
 and the waited line is all there is. `BARRO_LOOK=<look>[+wire][+corner]` opens in a look (`studio`,
 `terracotta`, `chavant`, `clay`, `ceramic`, `wax`, `zebra`, `silhouette`), so each can be benched
 and captured; `BARRO_TOOL=<brush>` opens with that brush picked (`clay`, `"clay buildup"`), so each can be benched; `BARRO_SYM=<symmetry>` (`off`, `x`, `xyz`, `radial8`, `x+radial6z`, add `+local`) opens with that symmetry, so the bench and the captures cover it; `BARRO_AUTO=backface+cavity` (or `peaks`) opens with those auto-masks on, so the bench and the captures
-cover them; `cargo test --release auto_mask_timing -- --ignored --nocapture` times a dab with each on a
+cover them; `cargo test --release walk_timing -- --ignored --nocapture` times one Topological walk at a few radii (it skips the open-ground shortcut, so it's the worst case); `BARRO_AUTO=topological` benches the brushes with it on; `cargo test --release auto_mask_timing -- --ignored --nocapture` times a dab with each on a
 bumpy mesh at `BARRO_BENCH`'s level. `BARRO_LEVEL=<n>` opens a plain window at that detail (the bench uses its own).
 
 `BARRO_BENCH_LEVELS=<n>` (with `BARRO_BENCH`) first subdivides n times, steps down n levels and back up n, and

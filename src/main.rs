@@ -6,6 +6,7 @@
 mod adjust;
 mod app;
 mod automask;
+mod geodesic;
 mod bench;
 mod brush;
 mod io;

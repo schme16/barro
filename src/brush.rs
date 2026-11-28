@@ -8,6 +8,7 @@
 use glam::{Affine3A, Mat3A, Vec3};
 
 use crate::automask::{Auto, Curve};
+use crate::geodesic::{Reach, Scratch};
 use crate::mesh::{DAB_PAR, SculptMesh, par_collect};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -296,6 +297,8 @@ pub struct Stroke {
     size: f32,
     /// Where each dab lands: the dab itself (the identity) and then its symmetry copies.
     copies: Vec<Affine3A>,
+    /// What Topological's walk keeps between dabs (empty until a walk needs it).
+    scratch: std::sync::Mutex<Scratch>,
 }
 
 /// One vertex a dab asks to change, kept as a change (not a place) so the copies of a dab that
@@ -535,7 +538,7 @@ impl Stroke {
     pub fn begin(tool: Tool, mesh: &SculptMesh, before: Before) -> Stroke {
         let mut before = before;
         before.begin(mesh.pos.len(), matches!(tool, Tool::Clay | Tool::ClayBuildup | Tool::Scrape));
-        Stroke { tool, before, grabbed: Vec::new(), grab_origin: Vec3::ZERO, heading: Vec3::ZERO, last_centre: None, lean: None, lock_plane: false, set_id: 0, locked: None, auto: Auto::default(), size: 1.0, copies: vec![Affine3A::IDENTITY] }
+        Stroke { tool, before, grabbed: Vec::new(), grab_origin: Vec3::ZERO, heading: Vec3::ZERO, last_centre: None, lean: None, lock_plane: false, set_id: 0, locked: None, auto: Auto::default(), size: 1.0, copies: vec![Affine3A::IDENTITY], scratch: Default::default() }
     }
 
     /// Sets where each dab of the stroke lands (see `Symmetry::copies`). Set once, as the stroke begins.
@@ -579,6 +582,8 @@ impl Stroke {
             .map(|&(k, centre)| {
                 let turn = self.copies[k].matrix3;
                 let pages = mesh.pages_near(centre, r);
+                // Topological: each copy walks the surface from where it lands, once, as the stroke begins.
+                let reach = self.auto.topological.then(|| Reach::walk(mesh, &pages, centre, r, &self.scratch));
                 let held = par_collect(&pages, DAB_PAR, |&p| {
                     let mut out = Vec::new();
                     for v in mesh.page_range(p) {
@@ -588,6 +593,13 @@ impl Stroke {
                         }
                         let pos = mesh.pos[v];
                         let d = pos.distance(centre);
+                        let d = match &reach {
+                            Some(reach) => match reach.reach_of(v, d) {
+                                Some(d) => d,
+                                None => continue,
+                            },
+                            None => d,
+                        };
                         if d < r {
                             let w = falloff(d, r) * free;
                             out.push((v as u32, w, w, pos, turn * w));
@@ -651,7 +663,8 @@ impl Stroke {
         // Scrape's locked plane is taken at the stroke's first contact and carried through each copy's symmetry.
         if self.tool == Tool::Scrape && self.lock_plane && self.locked.is_none() {
             let pages = mesh.pages_near(dab.centre, dab.radius);
-            self.locked = self.surface(mesh, &pages, dab);
+            let reach = self.auto.topological.then(|| Reach::walk(mesh, &pages, dab.centre, dab.radius, &self.scratch));
+            self.locked = self.surface(mesh, &pages, dab, reach.as_ref());
         }
         // Every copy reads the mesh as the dab found it, so none of them works on another's result.
         // A leaning pen turns the square tip by where it leans, where the stroke's own heading
@@ -711,11 +724,15 @@ impl Stroke {
         }
         let r = dab.radius;
         let sign = if dab.invert { -1.0 } else { 1.0 };
+        // Topological: this copy's reach along the surface, walked once for the dab. Everything below
+        // measures by it, so a vertex the surface doesn't reach within the radius is left alone.
+        let walk = (self.auto.topological && self.tool != Tool::Grab).then(|| Reach::walk(mesh, &pages, dab.centre, search, &self.scratch));
+        let walk = walk.as_ref();
         if self.tool == Tool::Mask {
-            return self.mask_moves(mesh, &pages, dab);
+            return self.mask_moves(mesh, &pages, dab, walk);
         }
 
-        let Some((normal, measured)) = self.surface(mesh, &pages, dab) else {
+        let Some((normal, measured)) = self.surface(mesh, &pages, dab, walk) else {
             return Vec::new();
         };
         // Scrape with its plane locked cuts to the one held from the stroke's first contact.
@@ -740,6 +757,13 @@ impl Stroke {
             for v in mesh.page_range(p) {
                 let pos = mesh.pos[v];
                 let d = pos.distance(dab.centre);
+                let d = match walk {
+                    Some(walk) if d < search => match walk.reach_of(v, d) {
+                        Some(d) => d,
+                        None => continue,
+                    },
+                    _ => d,
+                };
                 if d >= search {
                     continue;
                 }
@@ -832,7 +856,7 @@ impl Stroke {
     /// overlap (the stroke's kept positions, looked up by vertex). With backface masking only the
     /// clay that faces the way the nearest vertex does counts, so the two faces of a thin plate
     /// don't cancel each other out.
-    fn surface(&self, mesh: &SculptMesh, pages: &[usize], dab: Dab) -> Option<(Vec3, Vec3)> {
+    fn surface(&self, mesh: &SculptMesh, pages: &[usize], dab: Dab, reach: Option<&Reach>) -> Option<(Vec3, Vec3)> {
         let r = dab.radius;
         let reference = self.auto.backface.then(|| {
             let nearest = par_collect(pages, DAB_PAR, |&p| mesh.page_range(p).map(|v| (mesh.pos[v].distance_squared(dab.centre), v)).fold((f32::MAX, 0), |a, b| if b.0 < a.0 { b } else { a }));
@@ -844,6 +868,7 @@ impl Stroke {
             let mut acc = (Vec3::ZERO, Vec3::ZERO, 0.0f32);
             for v in mesh.page_range(p) {
                 let d = mesh.pos[v].distance(dab.centre);
+                let Some(d) = reach.map_or(Some(d), |reach| if d < r { reach.reach_of(v, d) } else { None }) else { continue };
                 if d < r {
                     let w = falloff(d, r) * reference.map_or(1.0, |n| crate::automask::facing(mesh.nrm[v].dot(n)));
                     acc.0 += mesh.nrm[v] * w;
@@ -891,7 +916,7 @@ impl Stroke {
 
     /// Adds to the mask under the brush, or (inverted) rubs it out. Like the other brushes it
     /// works out the changes first, a page per core; each is the mask's change in `d.x`.
-    fn mask_moves(&self, mesh: &SculptMesh, pages: &[usize], dab: Dab) -> Vec<Move> {
+    fn mask_moves(&self, mesh: &SculptMesh, pages: &[usize], dab: Dab, reach: Option<&Reach>) -> Vec<Move> {
         let sign = if dab.invert { -1.0 } else { 1.0 };
         let amount = dab.strength * crate::mask::RATE * sign;
         joined(par_collect(pages, DAB_PAR, |&p| {
@@ -902,6 +927,10 @@ impl Stroke {
                     continue;
                 }
                 if mesh.hide.vert(v) {
+                    continue;
+                }
+                let Some(d) = reach.map_or(Some(d), |reach| reach.reach_of(v, d)) else { continue };
+                if d >= dab.radius {
                     continue;
                 }
                 let old = mesh.mask.get(v);
@@ -1587,7 +1616,7 @@ mod tests {
         let start = held.pos.clone();
         let top = Vec3::new(0.0, 0.0, 0.05);
         auto_stroke(&mut free, Auto::default(), top, 0.4);
-        auto_stroke(&mut held, Auto { backface: true, curve: Curve::Off }, top, 0.4);
+        auto_stroke(&mut held, Auto { backface: true, ..Auto::default() }, top, 0.4);
         let low = |m: &SculptMesh, s: &[Vec3]| (0..m.pos.len()).filter(|&v| s[v].z < -0.02).any(|v| m.pos[v] != s[v]);
         assert!(low(&free, &start), "without it the stroke pulls the underside too");
         assert!(!low(&held, &start), "with it the underside stays put");
@@ -1599,7 +1628,7 @@ mod tests {
         let mut m = SculptMesh::icosphere(6, 1.0);
         stroke(Tool::Mask, &mut m, false);
         let painted = m.mask.values().to_vec();
-        auto_stroke(&mut m, Auto { backface: true, curve: Curve::Cavity }, Vec3::Z, 0.3);
+        auto_stroke(&mut m, Auto { backface: true, curve: Curve::Cavity, ..Auto::default() }, Vec3::Z, 0.3);
         assert_eq!(m.mask.values(), painted.as_slice());
     }
 
@@ -1621,8 +1650,8 @@ mod tests {
             (0..m.pos.len()).filter(|&v| m.pos[v] != before[v]).count()
         };
         let all = moved(Auto::default());
-        let hollows = moved(Auto { backface: false, curve: Curve::Cavity });
-        let ridges = moved(Auto { backface: false, curve: Curve::Peaks });
+        let hollows = moved(Auto { curve: Curve::Cavity, ..Auto::default() });
+        let ridges = moved(Auto { curve: Curve::Peaks, ..Auto::default() });
         assert!(all > 0 && hollows < all && ridges < all, "{all} {hollows} {ridges}");
         assert!(hollows + ridges <= all, "no vertex is both: {all} {hollows} {ridges}");
     }
@@ -1644,10 +1673,11 @@ mod tests {
         m.refit(&(0..m.pages.len()).collect::<Vec<_>>(), &all);
         for (name, auto) in [
             ("off", Auto::default()),
-            ("backface", Auto { backface: true, curve: Curve::Off }),
-            ("cavity", Auto { backface: false, curve: Curve::Cavity }),
-            ("peaks", Auto { backface: false, curve: Curve::Peaks }),
-            ("backface+cavity", Auto { backface: true, curve: Curve::Cavity }),
+            ("backface", Auto { backface: true, ..Auto::default() }),
+            ("cavity", Auto { curve: Curve::Cavity, ..Auto::default() }),
+            ("peaks", Auto { curve: Curve::Peaks, ..Auto::default() }),
+            ("backface+cavity", Auto { backface: true, curve: Curve::Cavity, ..Auto::default() }),
+            ("topological", Auto { topological: true, ..Auto::default() }),
         ] {
             let mut times = Vec::new();
             let mut moved = 0;
@@ -1799,6 +1829,109 @@ mod tests {
         // The right side moved right and the left moved left.
         let (right, left) = (start.iter().zip(&m.pos).filter(|(a, b)| a.x > 0.3 && b.x - a.x > 0.01).count(), start.iter().zip(&m.pos).filter(|(a, b)| a.x < -0.3 && b.x - a.x < -0.01).count());
         assert!(right > 0 && left == right, "{right} and {left}");
+    }
+
+    /// Topological reach, on two sheets 0.15 apart that join a long way off: the lower one is 0.15 below
+    /// the upper through the air and about 4 round. Returns which vertices moved.
+    fn folded_stroke(tool: Tool, topological: bool, mirror: bool, masked: bool) -> (SculptMesh, Vec<Vec3>) {
+        let mut m = crate::geodesic::fixtures::folded_at(20, 0.1, 0.15, -1.0);
+        if masked {
+            m.mask.ensure(m.pos.len());
+            for v in 0..m.pos.len() {
+                if m.pos[v].z > 0.1 && m.pos[v].x > 0.3 && m.pos[v].y > 0.5 {
+                    m.mask.set(v, 1.0);
+                }
+            }
+        }
+        let start = m.pos.clone();
+        let centre = Vec3::new(0.4, 0.8, 0.15);
+        let mut s = Stroke::begin(tool, &m, Before::default());
+        s.auto_mask(Auto { topological, ..Auto::default() }, &m);
+        s.symmetry(Symmetry { mirror: [mirror, false, false], ..Symmetry::default() }.copies(Affine3A::IDENTITY));
+        let mut d = Dirty::default();
+        d.begin(m.pos.len());
+        if tool == Tool::Grab {
+            s.grab(&m, Dab { centre, radius: 0.4, strength: 1.0, invert: false });
+            s.drag(&mut m, Vec3::new(0.0, 0.0, 0.3), &mut d);
+        } else {
+            s.dab(&mut m, Dab { centre, radius: 0.4, strength: 1.0, invert: false }, &mut d);
+        }
+        (m, start)
+    }
+
+    fn moved_on(m: &SculptMesh, start: &[Vec3], upper: bool) -> usize {
+        (0..m.pos.len()).filter(|&v| (m.pos[v].z > 0.1) == upper || (start[v].z > 0.1) == upper).filter(|&v| (start[v].z > 0.1) == upper && m.pos[v] != start[v]).count()
+    }
+
+    #[test]
+    fn grab_on_one_sheet_doesnt_pull_the_one_beside_it_when_topological() {
+        let (air, start) = folded_stroke(Tool::Grab, false, false, false);
+        assert!(moved_on(&air, &start, true) > 0 && moved_on(&air, &start, false) > 0, "through the air it takes both sheets");
+        let (surface, start) = folded_stroke(Tool::Grab, true, false, false);
+        assert!(moved_on(&surface, &start, true) > 0);
+        assert_eq!(moved_on(&surface, &start, false), 0, "the sheet below stayed");
+        // The sheet it holds goes just as far as it did.
+        let top = (0..start.len()).filter(|&v| start[v].z > 0.1 && start[v].distance(Vec3::new(0.4, 0.8, 0.15)) < 0.05).collect::<Vec<_>>();
+        assert!(top.iter().all(|&v| (surface.pos[v] - air.pos[v]).length() < 0.02), "held clay at the centre goes as far");
+    }
+
+    #[test]
+    fn every_brush_keeps_to_its_sheet_when_topological() {
+        for tool in [Tool::Draw, Tool::Clay, Tool::ClayBuildup, Tool::Inflate, Tool::Smooth, Tool::Flatten, Tool::Scrape, Tool::Polish, Tool::Pinch, Tool::Mask] {
+            let (m, start) = folded_stroke(tool, true, false, false);
+            let (upper, lower) = if tool == Tool::Mask {
+                let on = |upper: bool| (0..m.pos.len()).filter(|&v| (start[v].z > 0.1) == upper && m.mask.get(v) > 0.0).count();
+                (on(true), on(false))
+            } else {
+                (moved_on(&m, &start, true), moved_on(&m, &start, false))
+            };
+            // Clay buildup waits for a heading, and the others may have nothing to move on a flat sheet.
+            if !matches!(tool, Tool::ClayBuildup | Tool::Flatten | Tool::Scrape | Tool::Polish | Tool::Smooth | Tool::Pinch) {
+                assert!(upper > 0, "{tool:?} did nothing to its own sheet");
+            }
+            assert_eq!(lower, 0, "{tool:?} reached across the gap");
+        }
+        // And what each brush does without it is the same on the one sheet it reaches.
+        let (air, start) = folded_stroke(Tool::Draw, false, false, false);
+        assert!(moved_on(&air, &start, false) > 0, "a plain Draw reaches across the gap");
+    }
+
+    #[test]
+    fn each_symmetry_copy_gets_its_own_reach() {
+        for tool in [Tool::Draw, Tool::Grab] {
+            let (m, start) = folded_stroke(tool, true, true, false);
+            let side = |left: bool, upper: bool| (0..m.pos.len()).filter(|&v| (start[v].x < 0.0) == left && (start[v].z > 0.1) == upper && m.pos[v] != start[v]).count();
+            assert!(side(false, true) > 0 && side(true, true) == side(false, true), "{tool:?}: both copies move their own sheet ({} and {})", side(false, true), side(true, true));
+            assert_eq!(side(false, false) + side(true, false), 0, "{tool:?}: neither copy reaches the sheet below");
+        }
+    }
+
+    #[test]
+    fn masked_clay_resists_topological_reach() {
+        for tool in [Tool::Draw, Tool::Grab] {
+            let (m, start) = folded_stroke(tool, true, false, true);
+            let masked: Vec<usize> = (0..m.pos.len()).filter(|&v| m.mask.get(v) >= 1.0).collect();
+            assert!(!masked.is_empty());
+            assert!(masked.iter().all(|&v| m.pos[v] == start[v]), "{tool:?} moved masked clay");
+            assert!(moved_on(&m, &start, true) > 0, "{tool:?} still moves the free clay");
+        }
+    }
+
+    /// On a sphere nothing is round a fold, so reaching along the surface moves what reaching through the air does.
+    #[test]
+    fn topological_reach_on_a_ball_is_the_same_brush() {
+        let moved = |auto: Auto| {
+            let mut m = SculptMesh::icosphere(7, 1.0);
+            let before = m.pos.clone();
+            auto_stroke(&mut m, auto, Vec3::new(0.0, 0.0, 1.0), 0.4);
+            let n = (0..m.pos.len()).filter(|&v| m.pos[v] != before[v]).count();
+            let sum: f32 = (0..m.pos.len()).map(|v| (m.pos[v] - before[v]).length()).sum();
+            (n, sum)
+        };
+        let (air_n, air_sum) = moved(Auto::default());
+        let (top_n, top_sum) = moved(Auto { topological: true, ..Auto::default() });
+        assert!(top_n as f32 > air_n as f32 * 0.9 && top_n <= air_n, "{top_n} of {air_n}");
+        assert!((top_sum / air_sum - 1.0).abs() < 0.08, "{top_sum} against {air_sum}");
     }
 
     /// Times one dab of each planar brush and its neighbours on a bumpy sphere, to see what Scrape and Polish

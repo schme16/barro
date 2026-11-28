@@ -4,7 +4,9 @@
 //!
 //! **Backface** keeps a brush off clay that faces away from the surface under it (the back of an
 //! ear, the far side of a cloth). **Cavity** and **Peaks** keep it to the hollows or the ridges,
-//! measured the way the Masking menu's by-cavity and by-peaks measure them.
+//! measured the way the Masking menu's by-cavity and by-peaks measure them. **Topological** measures
+//! the brush's reach along the surface instead of through the air (see `geodesic.rs`), so a brush
+//! on one finger never pulls the next one, and the lower lip stays put while you work the upper.
 
 use glam::Vec3;
 
@@ -25,6 +27,7 @@ pub enum Curve {
 pub struct Auto {
     pub backface: bool,
     pub curve: Curve,
+    pub topological: bool,
 }
 
 /// How far a facing away reaches before the clay counts as the back: a vertex whose normal sits
@@ -41,7 +44,7 @@ pub fn facing(dot: f32) -> f32 {
 
 impl Auto {
     pub fn is_on(&self) -> bool {
-        self.backface || self.curve != Curve::Off
+        self.backface || self.curve != Curve::Off || self.topological
     }
 
     /// Whether the stroke needs the model's size (only the curvature measure does).
@@ -87,7 +90,7 @@ impl Auto {
         }
     }
 
-    /// `backface`, `cavity`, `peaks`, joined by `+`: what `BARRO_AUTO` takes.
+    /// `backface`, `cavity`, `peaks`, `topological`, joined by `+`: what `BARRO_AUTO` takes.
     pub fn parse(s: &str) -> Auto {
         let mut a = Auto::default();
         for word in s.split(['+', ',', ' ']) {
@@ -95,6 +98,7 @@ impl Auto {
                 "backface" => a.backface = true,
                 "cavity" => a.curve = Curve::Cavity,
                 "peaks" => a.curve = Curve::Peaks,
+                "topological" => a.topological = true,
                 _ => {}
             }
         }
@@ -112,7 +116,7 @@ impl Auto {
             Some("peaks") => Curve::Peaks,
             _ => Curve::Off,
         };
-        Some(Auto { backface, curve })
+        Some(Auto { backface, curve, topological: s["topological"].as_bool().unwrap_or(false) })
     }
 }
 
@@ -124,7 +128,7 @@ mod tests {
     #[test]
     fn backface_protects_what_faces_away_from_the_brush() {
         let m = SculptMesh::icosphere(5, 1.0);
-        let a = Auto { backface: true, curve: Curve::Off };
+        let a = Auto { backface: true, ..Auto::default() };
         let n = Vec3::Z;
         let front = (0..m.pos.len()).find(|&v| m.pos[v].z > 0.99).unwrap();
         let back = (0..m.pos.len()).find(|&v| m.pos[v].z < -0.99).unwrap();
@@ -138,17 +142,17 @@ mod tests {
     fn a_plain_sphere_has_neither_hollows_nor_ridges() {
         let m = SculptMesh::icosphere(5, 1.0);
         for curve in [Curve::Cavity, Curve::Peaks] {
-            let a = Auto { backface: false, curve };
+            let a = Auto { curve, ..Auto::default() };
             assert!((0..m.pos.len()).all(|v| a.curve_value(&m, v, crate::maskops::curvature_size(&m)) == 0.0), "{curve:?}");
         }
     }
 
     #[test]
     fn words_set_the_auto_masks() {
-        assert_eq!(Auto::parse("backface+peaks"), Auto { backface: true, curve: Curve::Peaks });
+        assert_eq!(Auto::parse("backface+peaks"), Auto { backface: true, curve: Curve::Peaks, topological: false });
         assert_eq!(Auto::parse("nonsense"), Auto::default());
-        let a = Auto { backface: true, curve: Curve::Cavity };
-        let saved = serde_json::json!({ "backface": a.backface, "curve": a.curve_name() });
+        let a = Auto { backface: true, curve: Curve::Cavity, topological: true };
+        let saved = serde_json::json!({ "backface": a.backface, "curve": a.curve_name(), "topological": a.topological });
         assert_eq!(Auto::from_saved(&saved), Some(a));
     }
 }

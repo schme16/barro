@@ -51,7 +51,10 @@ stack, its look and its lessons (`docs/LESSONS.md`).
 - `src/seen.rs`: what the camera sees of the model for a box or lasso (a depth grid laid from the triangles; used by the mask's box and hiding)
 - `src/maskops.rs`: whole-mask operations (invert, blur, sharpen, grow, shrink, by cavity or peaks,
   box and lasso) as jobs that work a pass at a time on a copy, so a dense mesh never holds a frame
-- `src/automask.rs`: the auto-masks (backface, cavity, peaks) a stroke works out per dab without touching the
+- `src/geodesic.rs`: reach along the surface (a fast march bounded by the brush radius over the vertex adjacency
+  and triangles); `brush.rs` takes it for Grab (once, as the stroke begins) and for every other brush per dab
+  when **Topological** is on, per symmetry copy
+- `src/automask.rs`: the auto-masks (backface, cavity, peaks, topological) a stroke works out per dab without touching the
   painted mask; `maskops::cavity_value` is the one curvature measure it shares with by-cavity and by-peaks
 - `src/symmetry.rs`: the symmetry settings and the copies of a dab they give (mirror planes, radial, world or local)
 - `src/sym_ui.rs`: the Symmetry menu, and the planes, cut lines and ghost rings drawn over the view
@@ -203,13 +206,24 @@ The **Auto-mask** menu in the top bar protects clay for each stroke without pain
 mask you made stays as it was and turning an auto-mask off puts the clay back in play at once.
 **Backface** keeps a brush off clay that faces away from the surface under it (the back of an ear, the
 far side of cloth); **Cavity** keeps it to hollows and creases, **Peaks** to ridges (one or the other).
-They apply to the sculpting brushes, not to Mask or Grab. Cavity and peaks read the curvature the way the
+**Topological** measures the brush's reach along the surface instead of through the air, so Grab on one
+finger never pulls the next one and the upper lip can be worked without the lower: a vertex counts only if
+the surface gets to it within the radius, and the falloff uses the longer of the two distances. Grab walks
+the surface once as the stroke begins (each symmetry copy from where it lands); the other brushes, Mask
+included, walk it for every dab. On open clay it's the same brush, since there's nothing to go round.
+It costs a walk, about a quarter of a millisecond for every thousand vertices under the brush, so it's skipped
+where the surface in the ball faces within about 75 degrees of the dab's own (a single sheet seen from above,
+with no wall or underside for a second sheet to hide behind). Level 9 bench, Draw: brush ms 1.79 median and 2.40 p95 off, 2.00 and 3.25
+on; Grab's press goes from 1.4 ms to about 15 (once per stroke, none of it in the drag). The fast zigzags, with
+16 dabs a frame on a rough surface, are the worst case: 5.6 and 12 ms off, 23 and 70 on. Reusing one walk for the
+dabs of a frame is the next step if that matters.
+Backface, cavity and peaks apply to the sculpting brushes, not to Mask or Grab. Cavity and peaks read the curvature the way the
 Masking menu's by-cavity and by-peaks do, averaged over two rings of neighbours and measured once per
 vertex per stroke, so a stroke that builds a ridge doesn't find more ridge to build on.
 
 A pill sits along the top left of the view for everything that's on and changes how a stroke lands
-(**Mirror X**, or whichever symmetry is on, **Backface**, **Cavity**, **Peaks**); click one to turn it off. The settings are saved with
-the project. `BARRO_AUTO=backface+peaks` opens with them on (for benches and captures).
+(**Mirror X**, or whichever symmetry is on, **Backface**, **Topological**, **Cavity**, **Peaks**); click one to turn it off. The settings are saved with
+the project. `BARRO_AUTO=backface+peaks` (or `topological`) opens with them on (for benches and captures).
 
 ## Symmetry
 
