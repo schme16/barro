@@ -132,6 +132,6 @@ mod tests {
         write(&mut bytes, &scene, &Progress::default()).unwrap();
         let (pos, tris) = parse(&bytes, &Progress::default()).unwrap();
         assert_eq!(pos, scene.pos);
-        assert_eq!(tris, scene.tris);
+        assert_eq!(tris, *scene.tris);
     }
 }

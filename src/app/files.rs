@@ -6,6 +6,7 @@
 //! hands the copy over, and shows how far along the worker is.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
@@ -15,6 +16,7 @@ use glam::{Quat, Vec3};
 use super::BarroApp;
 use crate::brush::Tool;
 use crate::io::session::{self, Edits, Recoverable};
+use crate::io::snapshot::{PageCache, PageSnap};
 use crate::io::{self, Format, Layer, Progress, Scene, View};
 use crate::mesh::SculptMesh;
 use crate::theme::{self, pal};
@@ -40,9 +42,29 @@ enum Kind {
     Autosave { count: u64 },
 }
 
+/// A scene waiting for its points to be stitched together, which the worker does.
+struct Snapshot {
+    scene: Scene,
+    pos: PageSnap<Vec3>,
+    mask: Option<PageSnap<f32>>,
+}
+
+impl Snapshot {
+    fn into_scene(self) -> Scene {
+        let Snapshot { mut scene, pos, mask } = self;
+        scene.pos = pos.flatten();
+        if let Some(m) = mask {
+            scene.layers.push(Layer { name: crate::mask::LAYER.into(), values: m.flatten() });
+        }
+        scene
+    }
+}
+
 /// A mesh read from a file, built on the worker so the window only has to swap it in.
 struct Loaded {
     mesh: SculptMesh,
+    /// The mesh's points in pages, ready for the first save to share.
+    pos_cache: PageCache<Vec3>,
     name: String,
     layers: Vec<Layer>,
     view: Option<View>,
@@ -84,6 +106,11 @@ pub struct Files {
     title: String,
     quit: bool,
     quit_when_idle: bool,
+    /// The points as of the last save, in pages, so the next one copies only what moved.
+    pub pos_cache: PageCache<Vec3>,
+    /// The same for the mask, and the mask's `epoch` it was copied at.
+    pub mask_cache: PageCache<f32>,
+    mask_epoch: u32,
     /// Off for the bench, which closes itself and shouldn't write to your recovery folder.
     on: bool,
 }
@@ -105,6 +132,9 @@ impl Files {
             title: String::new(),
             quit: false,
             quit_when_idle: false,
+            pos_cache: PageCache::default(),
+            mask_cache: PageCache::default(),
+            mask_epoch: 0,
             on,
         }
     }
@@ -157,15 +187,29 @@ impl BarroApp {
         }
     }
 
-    /// The scene as it stands, copied, for a worker to write.
-    fn snapshot(&self) -> Scene {
+    /// The scene as it stands, for a worker to write. The triangles are shared and only the pages
+    /// of points that moved since the last one are copied, so this costs the window next to nothing
+    /// (the worker stitches the points into one list; see `io::snapshot`).
+    fn snapshot(&mut self) -> Snapshot {
+        let pos = self.files.pos_cache.snapshot(&self.mesh.pos);
+        // The mask only has a layer once something is masked; a whole new mask starts its copy over.
+        let mask = if self.mesh.mask.is_empty() {
+            self.files.mask_cache = PageCache::default();
+            None
+        } else {
+            if self.files.mask_epoch != self.mesh.mask.epoch() {
+                self.files.mask_cache = PageCache::default();
+                self.files.mask_epoch = self.mesh.mask.epoch();
+            }
+            Some(self.files.mask_cache.snapshot(self.mesh.mask.values()))
+        };
         let c = &self.cam;
-        Scene {
+        let scene = Scene {
             name: self.files.name.clone(),
-            pos: self.mesh.pos.clone(),
+            pos: Vec::new(),
             tris: self.mesh.tris.clone(),
-            // Per-vertex layers (the mask, later paint) go here, in the mesh's vertex order.
-            layers: self.mesh.mask.to_layers(),
+            // Per-vertex layers (later paint too) are stitched in by the worker, in the mesh's vertex order.
+            layers: Vec::new(),
             view: Some(View { target: c.target.to_array(), distance: c.distance, rot: c.rot.to_array(), fov_y: c.fov_y, ortho: c.ortho }),
             settings: serde_json::json!({
                 "tool": self.tool.name(),
@@ -174,11 +218,14 @@ impl BarroApp {
                 "mirror": self.mirror,
             }),
             origin: self.files.path.as_ref().map(|p| p.to_string_lossy().into_owned()),
-        }
+        };
+        Snapshot { scene, pos, mask }
     }
 
     fn apply_loaded(&mut self, l: Loaded, path: Option<PathBuf>, recovered: bool) {
         self.mesh = l.mesh;
+        self.files.pos_cache = l.pos_cache;
+        self.files.mask_cache = PageCache::default();
         self.level = 0;
         self.mesh_new = true;
         self.dirty.begin(self.mesh.pos.len());
@@ -248,29 +295,32 @@ impl BarroApp {
             let opened = io::open(&p, progress)?;
             let io::Opened { scene, format, notes } = opened;
             let Scene { name, pos, tris, layers, view, settings, origin } = scene;
+            // Read fresh, so nothing else holds the triangles yet.
+            let tris = Arc::try_unwrap(tris).unwrap_or_else(|shared| (*shared).clone());
             let mesh = if format == Format::Barro { SculptMesh::from_paged(pos, tris) } else { SculptMesh::new(pos, tris) };
-            Ok(Output::Opened(Box::new(Loaded { mesh, name, layers, view, settings, origin, format, notes })))
+            let pos_cache = PageCache::build(&mesh.pos);
+            Ok(Output::Opened(Box::new(Loaded { mesh, pos_cache, name, layers, view, settings, origin, format, notes })))
         });
     }
 
     fn start_save(&mut self, ctx: &Context, path: PathBuf, after: Option<After>) {
         let t = Instant::now();
-        let mut scene = self.snapshot();
-        scene.name = stem(&path);
-        log::info!("copied the mesh for saving in {:.1} ms", t.elapsed().as_secs_f32() * 1000.0);
+        let mut snap = self.snapshot();
+        snap.scene.name = stem(&path);
+        log::info!("took the mesh for saving in {:.2} ms", t.elapsed().as_secs_f32() * 1000.0);
         let count = self.files.edits.count();
         let p = path.clone();
         self.start_job(ctx, Kind::Save { path, after, count }, move |progress| {
-            io::save(&p, &scene, true, progress)?;
+            io::save(&p, &snap.into_scene(), true, progress)?;
             Ok(Output::Wrote)
         });
     }
 
     fn start_export(&mut self, ctx: &Context, path: PathBuf) {
-        let scene = self.snapshot();
+        let snap = self.snapshot();
         let p = path.clone();
         self.start_job(ctx, Kind::Export { path }, move |progress| {
-            io::export(&p, &scene, progress)?;
+            io::export(&p, &snap.into_scene(), progress)?;
             Ok(Output::Wrote)
         });
     }
@@ -279,11 +329,11 @@ impl BarroApp {
         let Some(path) = self.files.recovery.clone().or_else(|| session::new_recovery_path(&self.files.name)) else { return };
         self.files.recovery = Some(path.clone());
         let t = Instant::now();
-        let scene = self.snapshot();
-        log::info!("copied the mesh for the recovery file in {:.1} ms", t.elapsed().as_secs_f32() * 1000.0);
+        let snap = self.snapshot();
+        log::info!("took the mesh for the recovery file in {:.2} ms", t.elapsed().as_secs_f32() * 1000.0);
         let count = self.files.edits.count();
         self.start_job(ctx, Kind::Autosave { count }, move |progress| {
-            io::save(&path, &scene, false, progress)?;
+            io::save(&path, &snap.into_scene(), false, progress)?;
             Ok(Output::Wrote)
         });
     }
@@ -482,6 +532,11 @@ impl BarroApp {
 
         // Keep the work safe while you sculpt: a copy in the recovery folder once the pen rests.
         let idle = self.active.is_none() && !ctx.input(|i| i.pointer.any_down());
+        if idle {
+            // A little of the next save's copying at a time, so none of it lands on one frame.
+            self.files.pos_cache.top_up(&self.mesh.pos, 64);
+            self.files.mask_cache.top_up(self.mesh.mask.values(), 64);
+        }
         if self.files.job.is_none() && self.files.picking.is_none() {
             match self.files.edits.next_autosave(Instant::now(), idle) {
                 Some(d) if d.is_zero() => self.start_autosave(ctx),

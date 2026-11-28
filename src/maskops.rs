@@ -541,7 +541,7 @@ mod tests {
         let far = SculptMesh::icosphere(5, 1.0);
         let mut pos = near.pos.clone();
         pos.extend(far.pos.iter().map(|p| *p - Vec3::Z * 2.0));
-        let mut tris = near.tris.clone();
+        let mut tris = (*near.tris).clone();
         let base = near.pos.len() as u32;
         tris.extend(far.tris.iter().map(|t| [t[0] + base, t[1] + base, t[2] + base]));
         let m = SculptMesh::new(pos, tris);

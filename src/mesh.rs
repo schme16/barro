@@ -8,6 +8,7 @@
 //! reached) applied to a mesh.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use glam::Vec3;
 use rayon::prelude::*;
@@ -57,7 +58,8 @@ impl Bounds {
 pub struct SculptMesh {
     pub pos: Vec<Vec3>,
     pub nrm: Vec<Vec3>,
-    pub tris: Vec<[u32; 3]>,
+    /// Shared, not copied, so a save can hand the same triangles to its worker (they don't change while you sculpt).
+    pub tris: Arc<Vec<[u32; 3]>>,
     /// Per vertex, the triangles that use it (compressed rows: `vt_start[v]..vt_start[v + 1]`).
     vt_start: Vec<u32>,
     vt: Vec<u32>,
@@ -170,7 +172,7 @@ impl SculptMesh {
         let mut mesh = SculptMesh {
             nrm: vec![Vec3::Y; n],
             pos,
-            tris,
+            tris: Arc::new(tris),
             vt_start,
             vt,
             vn_start,

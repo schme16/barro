@@ -187,7 +187,7 @@ mod tests {
         assert_eq!(bytes.len() % 4, 0);
         let (pos, tris) = parse(&bytes, None).unwrap();
         assert_eq!(pos, scene.pos);
-        assert_eq!(tris, scene.tris);
+        assert_eq!(tris, *scene.tris);
     }
 
     /// A .gltf with its data inline, a node moved and scaled, and a mirrored node that has to

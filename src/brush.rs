@@ -432,6 +432,21 @@ mod tests {
     }
 
     #[test]
+    fn the_pages_a_stroke_and_its_undo_list_are_all_a_save_needs_to_copy() {
+        let mut m = SculptMesh::icosphere(7, 1.0);
+        let mut cache = crate::io::snapshot::PageCache::build(&m.pos);
+        let (mut step, dirty) = stroke(Tool::Draw, &mut m, false);
+        cache.note(&dirty.pages);
+        assert_eq!(cache.snapshot(&m.pos).flatten(), m.pos, "after the stroke");
+        let mut d = Dirty::default();
+        d.begin(m.pos.len());
+        step.swap(&mut m, &mut d);
+        d.finish(&mut m);
+        cache.note(&d.pages);
+        assert_eq!(cache.snapshot(&m.pos).flatten(), m.pos, "after the undo");
+    }
+
+    #[test]
     fn inverted_draw_digs() {
         let mut m = SculptMesh::icosphere(5, 1.0);
         stroke(Tool::Draw, &mut m, true);

@@ -26,6 +26,7 @@
 use std::fs::File;
 use std::io::{BufReader, Read, Write};
 use std::path::Path;
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail, ensure};
 use glam::Vec3;
@@ -258,7 +259,7 @@ pub fn read(path: &Path, progress: &Progress) -> Result<Scene> {
     let (Some(pos), Some(tris)) = (pos, tris) else { bail!("the project has no mesh in it") };
     ensure!(pos.iter().all(|p| p.is_finite()), "the project has points that aren't numbers");
     ensure!(tris.iter().all(|t| t.iter().all(|&i| (i as usize) < n)), "a triangle points outside the mesh");
-    Ok(Scene { name: head.name, pos, tris, layers, view: head.view, settings: head.settings, origin: head.origin })
+    Ok(Scene { name: head.name, pos, tris: Arc::new(tris), layers, view: head.view, settings: head.settings, origin: head.origin })
 }
 
 /// Copies bytes into a vector of plain values (the bytes needn't be aligned).
@@ -384,6 +385,29 @@ mod timing {
             let clock = std::time::Instant::now();
             let scene = Scene { name: "t".into(), pos: mesh.pos.clone(), tris: mesh.tris.clone(), layers: vec![Layer { name: "mask".into(), values: vec![0.0; mesh.pos.len()] }], ..Scene::default() };
             let copy = clock.elapsed();
+            // What the window pays now: the triangles shared, the points from pages copied before. A stroke
+            // moves a few hundred pages, a whole-model smooth moves all of them. Best of five, since a busy machine adds noise.
+            let mut cache = crate::io::snapshot::PageCache::build(&mesh.pos);
+            let mut shared = mesh.tris.clone();
+            let mut times = Vec::new();
+            for moved in [0usize, 300, mesh.pages.len()] {
+                let pages: Vec<usize> = (0..moved.min(mesh.pages.len())).collect();
+                let mut best = std::time::Duration::MAX;
+                for _ in 0..5 {
+                    cache.note(&pages);
+                    let clock = std::time::Instant::now();
+                    shared = mesh.tris.clone();
+                    let _snap = cache.snapshot(&mesh.pos);
+                    best = best.min(clock.elapsed());
+                }
+                times.push(best);
+            }
+            let share = format!("{:?} for nothing moved, {:?} for 300 pages, {:?} for every page", times[0], times[1], times[2]);
+            let snap = cache.snapshot(&mesh.pos);
+            let clock = std::time::Instant::now();
+            let flat = snap.flatten();
+            let stitch = clock.elapsed();
+            assert!(flat == mesh.pos && std::sync::Arc::ptr_eq(&shared, &mesh.tris));
             let path = std::env::temp_dir().join(format!("barro-timing-{level}.barro"));
             let clock = std::time::Instant::now();
             crate::io::save(&path, &scene, false, &Progress::default()).unwrap();
@@ -393,9 +417,9 @@ mod timing {
             let back = read(&path, &Progress::default()).unwrap();
             let read_t = clock.elapsed();
             let clock = std::time::Instant::now();
-            let _m = crate::mesh::SculptMesh::from_paged(back.pos, back.tris);
+            let _m = crate::mesh::SculptMesh::from_paged(back.pos, (*back.tris).clone());
             let build = clock.elapsed();
-            println!("level {level}: {} tris; copy {copy:?}, save {save:?}, {} MB (raw {} MB), read {read_t:?}, build {build:?}", mesh.tris.len(), size >> 20, (mesh.pos.len() * 12 * 2 + mesh.tris.len() * 12) >> 20);
+            println!("level {level}: {} tris; copy {copy:?} (was the window's cost), share {share} (is now; the worker stitches in {stitch:?}), save {save:?}, {} MB (raw {} MB), read {read_t:?}, build {build:?}", mesh.tris.len(), size >> 20, (mesh.pos.len() * 12 * 2 + mesh.tris.len() * 12) >> 20);
             let _ = std::fs::remove_file(&path);
             if level == 8 {
                 for ext in ["obj", "stl", "glb"] {

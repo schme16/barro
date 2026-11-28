@@ -142,6 +142,8 @@ impl BarroApp {
 
     fn new_sphere(&mut self, level: u32) {
         self.mesh = SculptMesh::icosphere(level, 1.0);
+        self.files.pos_cache = crate::io::snapshot::PageCache::build(&self.mesh.pos);
+        self.files.mask_cache = Default::default();
         self.level = level;
         self.mesh_new = true;
         self.dirty.begin(self.mesh.pos.len());
@@ -504,6 +506,9 @@ impl BarroApp {
         }
         let finish = Instant::now();
         self.dirty.finish(&mut self.mesh);
+        // The pages that moved are the ones the next save has to copy again.
+        self.files.pos_cache.note(&self.dirty.pages);
+        self.files.mask_cache.note(&self.dirty.pages);
         self.stats.finish_ms = finish.elapsed().as_secs_f32() * 1000.0;
 
         let ppp = ctx.pixels_per_point();

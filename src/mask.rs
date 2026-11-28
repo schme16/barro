@@ -8,6 +8,8 @@
 #[derive(Default)]
 pub struct Mask {
     v: Vec<f32>,
+    /// Counts the times the values were replaced whole, so a save knows its copy of them is stale.
+    epoch: u32,
 }
 
 #[allow(dead_code)] // the mask tools (clear, invert, hide) build on the whole of it
@@ -33,6 +35,7 @@ impl Mask {
     pub fn ensure(&mut self, n: usize) {
         if self.v.len() != n {
             self.v = vec![0.0; n];
+            self.epoch += 1;
         }
     }
 
@@ -43,6 +46,12 @@ impl Mask {
     /// Drops the mask altogether, giving the memory back.
     pub fn clear(&mut self) {
         self.v = Vec::new();
+        self.epoch += 1;
+    }
+
+    /// Changes whenever the values are replaced whole (made, cleared, installed); single vertices set later don't count.
+    pub fn epoch(&self) -> u32 {
+        self.epoch
     }
 
     /// The raw values, empty when nothing was ever masked.
@@ -67,6 +76,7 @@ impl Mask {
     /// Takes a whole new mask (from a finished operation): all of the mesh's vertices, or nothing.
     pub fn install(&mut self, values: Vec<f32>) {
         self.v = if values.iter().any(|&m| m > 0.0) { values } else { Vec::new() };
+        self.epoch += 1;
     }
 }
 

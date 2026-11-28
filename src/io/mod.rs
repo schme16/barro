@@ -12,6 +12,7 @@ pub mod barro;
 pub mod glb;
 pub mod obj;
 pub mod session;
+pub mod snapshot;
 pub mod stl;
 pub mod weld;
 
@@ -30,7 +31,8 @@ pub struct Scene {
     /// What the model is called (the file name without its extension).
     pub name: String,
     pub pos: Vec<Vec3>,
-    pub tris: Vec<[u32; 3]>,
+    /// Shared with the mesh when saving, so the window never copies them.
+    pub tris: Arc<Vec<[u32; 3]>>,
     /// Per-vertex layers (a mask, later paint): a name and one `f32` per vertex.
     pub layers: Vec<Layer>,
     pub view: Option<View>,
@@ -116,7 +118,7 @@ pub fn open(path: &Path, progress: &Progress) -> Result<Opened> {
             progress.set(0.7);
             let (pos, tris, report) = weld::clean(pos, tris)?;
             notes.extend(report.notes());
-            Scene { name, pos, tris, ..Scene::default() }
+            Scene { name, pos, tris: Arc::new(tris), ..Scene::default() }
         }
     };
     progress.set(1.0);
@@ -203,7 +205,7 @@ pub(crate) mod tests {
         std::fs::write(&path, obj).unwrap();
         let opened = open(&path, &Progress::default()).unwrap();
         assert_eq!((opened.format, opened.scene.name.as_str()), (Format::Obj, "ball"));
-        let mesh = crate::mesh::SculptMesh::new(opened.scene.pos, opened.scene.tris);
+        let mesh = crate::mesh::SculptMesh::new(opened.scene.pos, (*opened.scene.tris).clone());
         assert_eq!(mesh.tris.len(), ball.tris.len());
         assert!(mesh.pages.len() > 1);
         for p in 0..mesh.pages.len() {
@@ -227,7 +229,7 @@ pub(crate) mod tests {
         assert!(atomic::backup_path(&path).exists(), "the previous save is kept");
         let opened = open(&path, &Progress::default()).unwrap();
         assert_eq!(opened.format, Format::Barro);
-        let mesh = crate::mesh::SculptMesh::from_paged(opened.scene.pos, opened.scene.tris);
+        let mesh = crate::mesh::SculptMesh::from_paged(opened.scene.pos, (*opened.scene.tris).clone());
         assert_eq!(mesh.pos, scene.pos);
         assert_eq!(opened.scene.layers[0].values, scene.layers[0].values);
         std::fs::remove_dir_all(&dir).unwrap();

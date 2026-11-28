@@ -48,7 +48,10 @@ stack, its look and its lessons (`docs/LESSONS.md`).
   (format written out at the top of it), `atomic.rs` writes through a temporary file and a
   rename, `obj.rs`, `stl.rs` and `glb.rs` are the exchange formats, `weld.rs` joins the
   repeated points an STL or glTF brings, `session.rs` knows where recovery copies live and
-  when the next is due
+  when the next is due, `snapshot.rs` is how a save takes the mesh without copying it (the
+  triangles are one shared `Arc`; the points are kept in pages and only the pages a brush
+  touched are copied again, so a save costs the window well under a millisecond at 5.2 million
+  triangles, not 45)
 - `src/app/files.rs`: the window's side of it: the **File** menu, Ctrl+O, Ctrl+S and
   Ctrl+Shift+S, the worker jobs, autosave, the unsaved-changes and recovery windows
 - `src/camera.rs`, `src/pen.rs`, `src/theme.rs`: from Umber, unchanged but for names
