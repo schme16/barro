@@ -1,0 +1,222 @@
+//! The brush panel: every brush in a rounded panel floating at the top left of the view, in Umber's
+//! rail style, grouped by what it does to the clay. The brush in hand is always lit, and the panel
+//! folds down to just its name when you want the room. The top bar keeps only what you reach for
+//! mid-stroke (size, strength, mirror), so adding a brush never widens it.
+
+use egui::{Align2, Area, Id, Order, Rect, Sense, Slider, Stroke, Vec2};
+
+use crate::brush::Tool;
+use crate::theme::{self, pal};
+
+/// What a group of brushes does, in the order the panel lists them.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Group {
+    Build,
+    Shape,
+    Carve,
+    Move,
+}
+
+impl Group {
+    pub const ALL: [Group; 4] = [Group::Build, Group::Shape, Group::Carve, Group::Move];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Group::Build => "Build",
+            Group::Shape => "Shape",
+            Group::Carve => "Carve",
+            Group::Move => "Move and mask",
+        }
+    }
+}
+
+impl Tool {
+    /// Where the panel lists it. A new brush has to say, so it can't turn up nowhere.
+    pub fn group(self) -> Group {
+        match self {
+            Tool::Draw | Tool::Clay | Tool::ClayBuildup | Tool::Inflate => Group::Build,
+            Tool::Smooth | Tool::Flatten | Tool::Pinch => Group::Shape,
+            Tool::DamStandard | Tool::Crease => Group::Carve,
+            Tool::Grab | Tool::Mask => Group::Move,
+        }
+    }
+
+    /// The hover words: the name and key, then what it does and what Alt does with it.
+    pub fn tip(self) -> String {
+        let name = match self.key_label() {
+            Some(key) => format!("{} ({key})", self.name()),
+            None => self.name().to_string(),
+        };
+        let what = match self {
+            Tool::Smooth => "Evens out bumps. Hold Shift with any brush to smooth",
+            Tool::Mask => "Paints the mask, and masked clay stays put. Hold Ctrl with any brush to paint the mask; Ctrl+Alt rubs it out",
+            Tool::DamStandard => "Cuts a channel along the stroke with a lip either side; hold Alt for a ridge",
+            Tool::Crease => "A sharp line cut along the stroke; hold Alt to raise it",
+            Tool::Grab => "Drags what was under the brush when the stroke began",
+            _ => "Hold Alt to work the other way",
+        };
+        format!("{name}. {what}")
+    }
+}
+
+/// What the panel remembers between frames.
+pub struct Panel {
+    /// Folded down to the brush in hand.
+    pub folded: bool,
+    /// How far right the panel reached last frame, from the view's left edge, so the pills sit clear of it.
+    pub right: f32,
+    /// Whether the pointer was over it, so the brush ring and a stroke stay off it.
+    pub over: bool,
+}
+
+impl Default for Panel {
+    fn default() -> Self {
+        Panel { folded: false, right: 0.0, over: false }
+    }
+}
+
+const WIDTH: f32 = 164.0;
+const ROW: f32 = 25.0;
+
+impl Panel {
+    /// Draws the panel at the top left of `vp`. `smooth` is Smooth's strength, which the panel
+    /// keeps handy because Shift uses it with every brush.
+    pub fn show(&mut self, ctx: &egui::Context, vp: Rect, tool: &mut Tool, smooth: &mut f32) {
+        // On a short window the group names go, and the panel is just the brushes.
+        let tall = 4.0 + 28.0 + Tool::ALL.len() as f32 * ROW + Group::ALL.len() as f32 * 20.0 + 56.0;
+        let labels = vp.height() - 32.0 >= tall;
+        let folded = self.folded;
+        let resp = Area::new(Id::unique("brush panel")).order(Order::Foreground).fixed_pos(vp.min + Vec2::splat(16.0)).show(ctx, |ui| {
+            theme::panel_frame().show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.set_width(WIDTH);
+                // The header: its name and a fold, or, folded, the brush in hand.
+                let (head, r) = ui.allocate_exact_size(Vec2::new(WIDTH, 26.0), Sense::click());
+                let r = r.on_hover_text(if folded { "Show every brush" } else { "Fold the panel down to the brush in hand" }).on_hover_cursor(egui::CursorIcon::PointingHand);
+                let p = ui.painter();
+                if folded {
+                    let chip = head.shrink2(Vec2::new(0.0, 1.0));
+                    p.rect_filled(chip, 6.0, if r.hovered() { pal().accent_hover } else { pal().accent });
+                    p.text(chip.left_center() + Vec2::new(10.0, 0.0), Align2::LEFT_CENTER, tool.name(), theme::medium(13.0), pal().on_accent);
+                } else {
+                    if r.hovered() {
+                        p.rect_filled(head, 6.0, pal().hover);
+                    }
+                    p.text(head.left_center() + Vec2::new(6.0, 0.0), Align2::LEFT_CENTER, "BRUSHES", theme::semibold(10.5), pal().text_2);
+                }
+                let tip = head.right_center() - Vec2::new(12.0, 0.0);
+                let (dx, dy) = (4.5, if folded { 2.5 } else { -2.5 });
+                let col = if folded { pal().on_accent } else { pal().text_2 };
+                let s = Stroke::new(1.5, col);
+                p.line_segment([tip + Vec2::new(-dx, -dy), tip + Vec2::new(0.0, dy)], s);
+                p.line_segment([tip + Vec2::new(0.0, dy), tip + Vec2::new(dx, -dy)], s);
+                if r.clicked() {
+                    self.folded = !self.folded;
+                }
+                if folded {
+                    return;
+                }
+                for group in Group::ALL {
+                    if labels {
+                        ui.add_space(6.0);
+                        let (at, _) = ui.allocate_exact_size(Vec2::new(WIDTH, 14.0), Sense::hover());
+                        ui.painter().text(at.left_center() + Vec2::new(6.0, 0.0), Align2::LEFT_CENTER, group.name().to_uppercase(), theme::semibold(9.5), pal().text_3);
+                    } else {
+                        ui.add_space(4.0);
+                    }
+                    for t in Tool::ALL.into_iter().filter(|t| t.group() == group) {
+                        if row(ui, t, *tool == t) {
+                            *tool = t;
+                        }
+                    }
+                }
+                ui.add_space(8.0);
+                let (line, _) = ui.allocate_exact_size(Vec2::new(WIDTH, 1.0), Sense::hover());
+                ui.painter().rect_filled(line, 0.0, pal().panel_line);
+                ui.add_space(4.0);
+                if *tool != Tool::Smooth {
+                    ui.horizontal(|ui| {
+                        ui.add_space(6.0);
+                        ui.label(egui::RichText::new("Shift smooths").font(theme::medium(11.5)).color(pal().text_2));
+                    });
+                    ui.spacing_mut().slider_width = WIDTH - 12.0;
+                    ui.horizontal(|ui| {
+                        ui.add_space(6.0);
+                        ui.add(Slider::new(smooth, 0.0..=1.0).show_value(false)).on_hover_text("How hard Smooth works, including when you hold Shift with any brush");
+                    });
+                } else {
+                    ui.horizontal(|ui| {
+                        ui.add_space(6.0);
+                        ui.label(egui::RichText::new("Hold Shift with any brush to smooth").font(theme::medium(11.5)).color(pal().text_3));
+                    });
+                }
+            });
+        });
+        let rect = resp.response.rect;
+        self.right = rect.right() - vp.left();
+        self.over = ctx.input(|i| i.pointer.hover_pos()).is_some_and(|p| rect.contains(p));
+    }
+}
+
+/// One brush: its name, and its key on the right. True when it was clicked (on press, so a pen tap that slides a little still lands).
+fn row(ui: &mut egui::Ui, tool: Tool, on: bool) -> bool {
+    let (rect, r) = ui.allocate_exact_size(Vec2::new(WIDTH, ROW), Sense::click());
+    let r = r.on_hover_text(tool.tip()).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let p = ui.painter();
+    if on {
+        p.rect_filled(rect, 6.0, if r.hovered() { pal().accent_hover } else { pal().accent });
+    } else if r.hovered() {
+        p.rect_filled(rect, 6.0, pal().hover);
+    }
+    let (name, key) = if on { (pal().on_accent, pal().on_accent.gamma_multiply(0.7)) } else { (pal().text, pal().text_3) };
+    p.text(rect.left_center() + Vec2::new(10.0, 0.0), Align2::LEFT_CENTER, tool.name(), theme::medium(13.0), name);
+    if let Some(label) = tool.key_label() {
+        p.text(rect.right_center() - Vec2::new(10.0, 0.0), Align2::RIGHT_CENTER, label, theme::mono(11.0), key);
+    }
+    r.is_pointer_button_down_on() && ui.input(|i| i.pointer.button_pressed(egui::PointerButton::Primary)) || r.clicked()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_brush_has_its_own_key() {
+        let keys: Vec<_> = Tool::ALL.iter().filter_map(|t| t.key()).collect();
+        for (i, k) in keys.iter().enumerate() {
+            assert!(!keys[..i].contains(k), "{k:?} picks two brushes");
+        }
+    }
+
+    #[test]
+    fn the_number_row_is_for_the_ten_most_used_and_letters_for_the_rest() {
+        use egui::Key::*;
+        let numbers = [Num1, Num2, Num3, Num4, Num5, Num6, Num7, Num8, Num9, Num0];
+        for t in Tool::ALL {
+            let Some(k) = t.key() else { continue };
+            assert!(numbers.contains(&k) || k.name().len() == 1 && k.name().chars().all(|c| c.is_ascii_uppercase()), "{} has an odd key {k:?}", t.name());
+            // The keys the view and the file already use are not a brush's.
+            assert!(!matches!(k, X | M | S | W | F | D | F3 | Z | Y | I | O | N), "{} takes {k:?}", t.name());
+        }
+    }
+
+    #[test]
+    fn the_panel_lists_every_brush_once() {
+        let listed: usize = Group::ALL.iter().map(|g| Tool::ALL.iter().filter(|t| t.group() == *g).count()).sum();
+        assert_eq!(listed, Tool::ALL.len());
+        for g in Group::ALL {
+            assert!(Tool::ALL.iter().any(|t| t.group() == g), "{} is empty", g.name());
+        }
+    }
+
+    #[test]
+    fn a_tip_names_the_brush_and_its_key() {
+        for t in Tool::ALL {
+            let tip = t.tip();
+            assert!(tip.starts_with(t.name()));
+            if let Some(k) = t.key_label() {
+                assert!(tip.contains(&format!("({k})")));
+            }
+        }
+    }
+}

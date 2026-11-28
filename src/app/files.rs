@@ -737,6 +737,15 @@ impl BarroApp {
             }
             ui.separator();
             ui.add_enabled_ui(idle, |ui| {
+                let label = super::LEVELS.iter().find(|l| l.0 == self.level).map_or("?", |l| l.1);
+                ui.menu_button(if self.level == 0 { "New sphere".to_string() } else { format!("New sphere ({label})") }, |ui| {
+                    for (level, name) in super::LEVELS {
+                        if ui.selectable_label(level == self.level, format!("{name} triangles")).clicked() {
+                            self.replace_with(&ctx, After::NewSphere(level));
+                            ui.close();
+                        }
+                    }
+                });
                 ui.menu_button("Export", |ui| {
                     for (f, label) in [(Format::Gltf, "glTF (.glb)"), (Format::Obj, "OBJ"), (Format::Stl, "STL")] {
                         if ui.button(label).clicked() {

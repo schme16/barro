@@ -62,15 +62,27 @@ impl Tool {
         Tool::ALL.into_iter().find(|t| squash(t.name()) == want)
     }
 
-    /// The key that picks it: 1 to 9, then 0 and minus for the tenth and eleventh.
-    pub fn key(self) -> egui::Key {
+    /// The key that picks it. The number row, 1 to 9 then 0, is for the ten brushes reached for most, in the panel's order; every other brush has a letter that says its name (the scheme is in the README, and `toolpanel` tests that no two share one). A brush with `None` has no key yet.
+    pub fn key(self) -> Option<egui::Key> {
         use egui::Key::*;
-        [Num1, Num2, Num3, Num4, Num5, Num6, Num7, Num8, Num9, Num0, Minus][self as usize]
+        Some(match self {
+            Tool::Draw => Num1,
+            Tool::Clay => Num2,
+            Tool::ClayBuildup => Num3,
+            Tool::Inflate => Num4,
+            Tool::Smooth => Num5,
+            Tool::Flatten => Num6,
+            Tool::Pinch => Num7,
+            Tool::Grab => Num8,
+            Tool::DamStandard => Num9,
+            Tool::Mask => Num0,
+            Tool::Crease => C,
+        })
     }
 
     /// What that key is called on the keyboard.
-    pub fn key_label(self) -> &'static str {
-        ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "-"][self as usize]
+    pub fn key_label(self) -> Option<&'static str> {
+        Some(self.key()?.name())
     }
 
     /// Whether the brush follows the stroke's heading, and so waits for the first bit of travel.

@@ -93,6 +93,8 @@ pub struct BarroApp {
     dab_ms: f32,
     curve: PressureCurve,
     tool: Tool,
+    /// The brush panel over the view (`toolpanel.rs`).
+    brushes: crate::toolpanel::Panel,
     /// Brush size on screen, in points, as sculpting apps keep it.
     radius: f32,
     /// Each brush keeps its own strength, so Shift smooths at Smooth's and Ctrl masks at Mask's.
@@ -162,6 +164,7 @@ impl BarroApp {
             dab_ms: 0.05,
             curve: PressureCurve::default(),
             // BARRO_TOOL=clay opens with that brush picked (the bench and the captures use it).
+            brushes: Default::default(),
             tool: std::env::var("BARRO_TOOL").ok().and_then(|n| Tool::parse(&n)).unwrap_or(Tool::Draw),
             radius: 60.0,
             strengths: {
@@ -387,7 +390,7 @@ impl BarroApp {
         }
         ctx.input(|i| {
             for t in Tool::ALL {
-                if i.key_pressed(t.key()) && i.modifiers.is_none() {
+                if t.key().is_some_and(|k| i.key_pressed(k)) && i.modifiers.is_none() {
                     self.tool = t;
                 }
             }
@@ -419,37 +422,11 @@ impl BarroApp {
         });
     }
 
+    /// The top bar holds the menus and what you reach for mid-stroke; the brushes are in their own panel over the view (`toolpanel.rs`), so adding a brush or a menu entry never widens it.
     fn top_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_centered(|ui| {
             ui.label(egui::RichText::new("Barro").font(theme::semibold(16.0)).color(pal().text));
             self.file_menu(ui);
-            ui.add_space(16.0);
-            for t in Tool::ALL {
-                let on = self.tool == t;
-                let tip = match t {
-                    Tool::Smooth => format!("Smooth ({}). Hold Shift with any brush to smooth", t.key_label()),
-                    Tool::Mask => format!("Mask ({}). Hold Ctrl with any brush to paint the mask; Ctrl+Alt rubs it out", t.key_label()),
-                    Tool::DamStandard => format!("Dam standard ({}). Cuts a channel along the stroke with a lip either side; hold Alt for a ridge", t.key_label()),
-                    Tool::Crease => format!("Crease ({}). A sharp line cut along the stroke; hold Alt to raise it", t.key_label()),
-                    _ => format!("{} ({}). Hold Alt to work the other way", t.name(), t.key_label()),
-                };
-                let r = ui.selectable_label(on, t.name()).on_hover_text(tip);
-                if r.clicked() {
-                    self.tool = t;
-                }
-            }
-            ui.add_space(16.0);
-            ui.label("Size");
-            ui.add(egui::Slider::new(&mut self.radius, 4.0..=400.0).logarithmic(true).show_value(false)).on_hover_text("Brush size on screen ( [ and ] )");
-            ui.label("Strength");
-            let own = format!("How hard {} works. Every brush keeps its own strength.", self.tool.name());
-            ui.add(egui::Slider::new(&mut self.strengths[self.tool as usize], 0.0..=1.0).show_value(false)).on_hover_text(own);
-            if self.tool != Tool::Smooth {
-                ui.label("Smooth");
-                ui.add(egui::Slider::new(&mut self.strengths[Tool::Smooth as usize], 0.0..=1.0).show_value(false)).on_hover_text("How hard Smooth works, including when you hold Shift");
-            }
-            ui.add_space(8.0);
-            ui.toggle_value(&mut self.mirror, "Mirror X").on_hover_text("Sculpt both sides at once (X)");
             let masked = !self.mesh.mask.is_empty();
             let menu = ui.menu_button(if masked || self.mask_tools.busy() { "Masking \u{2022}" } else { "Masking" }, |ui| {
                 if let Some(ask) = self.mask_tools.menu(ui, !masked) {
@@ -461,24 +438,17 @@ impl BarroApp {
             let auto = ui.menu_button(if self.auto.is_on() { "Auto-mask \u{2022}" } else { "Auto-mask" }, |ui| self.auto_menu(ui));
             auto.response.on_hover_text("Let each stroke protect what it shouldn't touch, without painting the mask");
             self.levels_menu(ui);
-            ui.add_space(8.0);
             self.view_menu(ui);
+            ui.add_space(16.0);
+            ui.label("Size");
+            ui.add(egui::Slider::new(&mut self.radius, 4.0..=400.0).logarithmic(true).show_value(false)).on_hover_text("Brush size on screen ( [ and ] )");
+            ui.label("Strength");
+            let own = format!("How hard {} works. Every brush keeps its own strength.", self.tool.name());
+            ui.add(egui::Slider::new(&mut self.strengths[self.tool as usize], 0.0..=1.0).show_value(false)).on_hover_text(own);
+            ui.add_space(8.0);
+            ui.toggle_value(&mut self.mirror, "Mirror X").on_hover_text("Sculpt both sides at once (X)");
             ui.add_space(8.0);
             self.undo_buttons(ui);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let label = LEVELS.iter().find(|l| l.0 == self.level).map_or("?", |l| l.1);
-                let mut pick = None;
-                egui::ComboBox::from_id_salt("new sphere").selected_text(if self.level == 0 { "New sphere".to_string() } else { format!("New sphere: {label}") }).show_ui(ui, |ui| {
-                    for (level, name) in LEVELS {
-                        if ui.selectable_label(level == self.level, format!("{name} triangles")).clicked() {
-                            pick = Some(level);
-                        }
-                    }
-                });
-                if let Some(level) = pick {
-                    self.replace_with(ui.ctx(), files::After::NewSphere(level));
-                }
-            });
         });
     }
 
@@ -527,15 +497,20 @@ impl BarroApp {
         (pills, which)
     }
 
-    /// The look picker, with the silhouette and wireframe toggles beside it.
+    /// The **View** menu: the look, and the silhouette and wireframe toggles. A dot says one of those is on.
     fn view_menu(&mut self, ui: &mut egui::Ui) {
-        egui::ComboBox::from_id_salt("look").selected_text(self.view.look.name()).show_ui(ui, |ui| {
+        let on = self.view.silhouette || self.view.wire;
+        let menu = ui.menu_button(if on { "View \u{2022}" } else { "View" }, |ui| {
+            ui.set_min_width(170.0);
+            ui.label(egui::RichText::new("Look (M, Shift+M for the one before)").font(theme::medium(11.5)).color(pal().text_3));
             for look in Look::ALL {
                 ui.selectable_value(&mut self.view.look, look, look.name()).on_hover_text(look.about());
             }
-        }).response.on_hover_text("How the model is lit (M, Shift+M for the one before)");
-        ui.toggle_value(&mut self.view.silhouette, "Silhouette").on_hover_text("The model pure black against a light ground (S)");
-        ui.toggle_value(&mut self.view.wire, "Wire").on_hover_text("Triangle edges over the model; they fade out where triangles get tiny (W)");
+            ui.separator();
+            ui.add(egui::Checkbox::new(&mut self.view.silhouette, "Silhouette")).on_hover_text("The model pure black against a light ground (S)");
+            ui.add(egui::Checkbox::new(&mut self.view.wire, "Wireframe")).on_hover_text("Triangle edges over the model; they fade out where triangles get tiny (W)");
+        });
+        menu.response.on_hover_text("How the model looks: its lighting, silhouette and wireframe");
     }
 
     fn viewport(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) {
@@ -668,6 +643,7 @@ impl BarroApp {
 
         // The brush ring, where it would land.
         if let Some(p) = hover
+            && !self.brushes.over
             && self.nav.is_none()
             && !self.mask_tools.dragging()
             && (self.active.is_some() || self.hit(rect, p).is_some())
@@ -697,13 +673,16 @@ impl BarroApp {
 
         // The pills, over everything else in the view. A click on one lands on it and not on the model beneath, which egui settles from the last frame's layout.
         let (pills, which) = self.pill_list();
-        let shown = crate::pills::show(ui, rect.left_top() + Vec2::new(14.0, 12.0), &pills);
+        let shown = crate::pills::show(ui, rect.left_top() + Vec2::new(self.brushes.right + 12.0, 12.0), &pills);
         match shown.clicked.map(|i| which[i]) {
             Some(Switch::Mirror) => self.mirror = false,
             Some(Switch::Backface) => self.auto.backface = false,
             Some(Switch::Curve) => self.auto.curve = Curve::Off,
             None => {}
         }
+
+        // The brushes, over the view at the left; the pills above sit clear of them (from last frame's width).
+        self.brushes.show(&ctx, rect, &mut self.tool, &mut self.strengths[Tool::Smooth as usize]);
 
         // The chords, always in view, the held ones lit.
         let held = ctx.input(|i| i.modifiers);

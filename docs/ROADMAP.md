@@ -48,7 +48,8 @@ stack, its look and its lessons (`docs/LESSONS.md`).
 - `src/renderer.rs` + `src/shaders/clay.wgsl`: the offscreen MSAA view, page uploads, the clay
   look
 - `src/view.rs`: the looks (studio clay, five matcaps made in code at start-up, zebra), the
-  silhouette and the wireframe; M, S and W, and the top bar's look picker
+  silhouette and the wireframe; M, S and W, and the top bar's **View** menu
+- `src/toolpanel.rs`: the brush panel floating over the view (grouped, the brush in hand lit, folds to just its name), each brush's group and hover words, and the key tests
 - `src/app.rs`: the window, input, top bar, the cost overlay
 - `src/bench.rs`: `BARRO_BENCH=<level>`, scripted strokes through the real input path
 - `src/io/`: opening and saving, none of it on the UI thread. `barro.rs` is the project file
@@ -73,6 +74,26 @@ stack, its look and its lessons (`docs/LESSONS.md`).
   `scripts/render-icons.sh <dir>` writes the .ico, .icns and PNGs for the release, `scripts/install-linux.sh <binary>`
   installs the .desktop entry and the scalable SVG into hicolor
 - `scripts/capture.sh`: screenshots and video on a hidden display (see `docs/TESTING.md`)
+
+## The top bar and the brush panel
+
+The brushes live in a panel floating at the top left of the view (Umber's rail look, with names and
+keys because Barro has no brush icons yet), grouped **Build**, **Shape**, **Carve** and **Move and
+mask**; the brush in hand is lit, and a click on the header folds the panel to just that brush. The top
+bar is only menus (**File**, **Masking**, **Auto-mask**, **Levels**, **View**) and what you reach for
+mid-stroke (**Size**, **Strength**, **Mirror X**, **Undo**, **Redo**), so a new brush goes in the
+panel (give it a group in `Tool::group` and a key) and a new menu entry in the menu it belongs to,
+and neither widens the bar. **New sphere** is under **File**; **Shift smooths**, the strength Shift
+uses with every brush, is the slider at the foot of the panel. At 1280 px the bar uses about three
+quarters of its width. The pills sit to the right of the panel.
+
+**Keys for brushes.** The number row, **1** to **9** then **0**, is for the ten brushes you reach for
+most, in the panel's order: Draw 1, Clay 2, Clay buildup 3, Inflate 4, Smooth 5, Flatten 6, Pinch 7,
+Grab 8, Dam standard 9, Mask 0. Every other brush takes a letter that says its name (Crease is **C**).
+A new brush takes the nearest free letter; the letters already spoken for are **X** (mirror), **M**,
+**S**, **W** (look, silhouette, wireframe), **F** (frame), **D** (levels), **I** (invert, with Ctrl),
+**N**, **O**, **Z** and **Y**. A test in `toolpanel.rs` fails when two brushes share a key or one takes a
+reserved letter. The key editor (task 48) is where people change them.
 
 ## Brush chords
 

@@ -24,6 +24,7 @@ mod strokepath;
 mod renderer;
 #[allow(dead_code)]
 mod theme;
+mod toolpanel;
 mod update;
 mod view;
 
