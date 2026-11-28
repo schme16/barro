@@ -54,6 +54,13 @@ First numbers (RTX 4080 SUPER, hidden display, median per frame while sculpting)
 triangles, 0.6 ms brush and 1 ms normals; 5.2 million, 1.1 ms brush and 2.9 ms normals. Spikes
 to 40 to 50 ms at the start of some strokes are the first thing to chase.
 
+## Research
+
+`docs/SCULPTING_RESEARCH.md` surveys ZBrush, Nomad, Blender, 3DCoat and the SDF tools: what
+artists love, what they hate, and where Barro can do better. `docs/RESEARCH-REVIEW.md` checks it
+against the code and sets the order. The board holds every task from both, tagged `phase-1` to
+`phase-4`; the board is the plan, this file the outline.
+
 ## Milestone 1: the sculpting loop
 
 Start a ball, sculpt it with a pen, add detail, save, open again, export to Blender.
