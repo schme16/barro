@@ -42,6 +42,8 @@ pub struct Scene {
     pub origin: Option<String>,
     /// The subdivision levels the mesh belongs to (`multires.rs`), shared with the mesh.
     pub multires: Option<Arc<crate::multires::Multires>>,
+    /// Which triangles are hidden (`hide.rs`): a bit each, or empty when none are. Shared with the mesh.
+    pub hidden: Arc<Vec<u64>>,
 }
 
 #[derive(Clone)]
@@ -193,6 +195,7 @@ pub(crate) mod tests {
             settings: serde_json::json!({ "tool": "Clay", "radius": 80.0, "mirror": false }),
             origin: None,
             multires: None,
+            hidden: Default::default(),
         }
     }
 

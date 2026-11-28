@@ -158,8 +158,8 @@ impl BarroApp {
                     let t = Instant::now();
                     let scene = snap.into_scene();
                     let mask: Vec<f32> = scene.layers.iter().find(|l| l.name == crate::mask::LAYER).map(|l| l.values.clone()).unwrap_or_default();
-                    let before = MeshData { pos: scene.pos.clone(), tris: scene.tris.clone(), mask: mask.clone(), multi: multi.clone() };
-                    let src = Source { pos: &scene.pos, tris: &scene.tris, adj: &adj, mask: &mask, multi: multi.as_ref() };
+                    let before = MeshData { pos: scene.pos.clone(), tris: scene.tris.clone(), mask: mask.clone(), hidden: scene.hidden.clone(), multi: multi.clone() };
+                    let src = Source { pos: &scene.pos, tris: &scene.tris, adj: &adj, mask: &mask, hidden: &scene.hidden, multi: multi.as_ref() };
                     let say = |f: f32| {
                         p.set(f);
                         ctx2.request_repaint();

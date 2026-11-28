@@ -41,6 +41,9 @@ stack, its look and its lessons (`docs/LESSONS.md`).
   place on the old surface kept so the mask (and later colour and face sets) can go across; GPU-free, on a worker
 - `src/mask.rs`: the per-vertex mask (0 free, 1 protected), allocated on the first mask stroke; brushes
   skip masked clay, and the vertex's fourth normal slot carries it to the shader
+- `src/hide.rs`: hidden triangles (a bit each, and a bit a point when all its triangles are), the hide operations as chunked
+  jobs, the xor change undo keeps, and how the bits cross subdivision levels; `SculptMesh::free` is what brushes ask
+- `src/seen.rs`: what the camera sees of the model for a box or lasso (a depth grid laid from the triangles; used by the mask's box and hiding)
 - `src/maskops.rs`: whole-mask operations (invert, blur, sharpen, grow, shrink, by cavity or peaks,
   box and lasso) as jobs that work a pass at a time on a copy, so a dense mesh never holds a frame
 - `src/automask.rs`: the auto-masks (backface, cavity, peaks) a stroke works out per dab without touching the
@@ -104,7 +107,7 @@ quarters of its width. The pills sit to the right of the panel.
 most, in the panel's order: Draw 1, Clay 2, Clay buildup 3, Inflate 4, Smooth 5, Flatten 6, Pinch 7,
 Grab 8, Dam standard 9, Mask 0. Every other brush takes a letter that says its name (Crease is **C**, Scrape **R**, Polish **P**).
 A new brush takes the nearest free letter; the letters already spoken for are **X** (the X mirror plane), **M**,
-**S**, **W** (look, silhouette, wireframe), **F** (frame), **D** (levels), **I** (invert, with Ctrl),
+**S**, **W** (look, silhouette, wireframe), **F** (frame), **D** (levels), **H** (hide, held for a box), **I** (invert, with Ctrl),
 **N**, **O**, **Z**, **Y**, **V** (voxel size) and **Q** (size and strength). A test in `toolpanel.rs` fails when two brushes share a key or one takes a
 reserved letter. The key editor (task 48) is where people change them.
 

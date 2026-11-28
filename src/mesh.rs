@@ -145,6 +145,8 @@ pub struct SculptMesh {
     pub tri_pages: Vec<Bounds>,
     /// What's protected from the brushes (see `mask.rs`).
     pub mask: crate::mask::Mask,
+    /// Which triangles are hidden: out of the view, picking and the brushes' reach (see `hide.rs`).
+    pub hide: crate::hide::Hidden,
     /// The subdivision levels this mesh is one of, with the detail of the ones above it (see
     /// `multires.rs`). Nothing until the model is first subdivided; a remesh leaves it empty.
     pub multi: Option<Arc<crate::multires::Multires>>,
@@ -218,6 +220,7 @@ impl SculptMesh {
             pages: Vec::new(),
             tri_pages: Vec::new(),
             mask: Default::default(),
+            hide: Default::default(),
             multi: None,
         };
         let (pages, tri_pages) = {
@@ -302,15 +305,19 @@ impl SculptMesh {
         }
     }
 
-    /// The nearest hit along a ray: distance and triangle.
+    /// The nearest hit along a ray: distance and triangle. Hidden triangles aren't there.
     pub fn raycast(&self, origin: Vec3, dir: Vec3) -> Option<(f32, u32)> {
         let inv = dir.recip();
+        let hidden = self.hide.any();
         // Which pages the ray touches is a few thousand box tests: quicker here than waking the pool.
         let hit: Vec<usize> = self.tri_pages.iter().enumerate().filter(|(_, b)| b.ray_entry(origin, inv, f32::MAX).is_some()).map(|(p, _)| p).collect();
         par_collect(&hit, RAY_PAR, |&p| {
             let r = p * TRI_PAGE..((p + 1) * TRI_PAGE).min(self.tris.len());
             let mut best: Option<(f32, u32)> = None;
             for ti in r {
+                if hidden && self.hide.tri(ti) {
+                    continue;
+                }
                 let [a, b, c] = self.tris[ti].map(|i| self.pos[i as usize]);
                 if let Some(t) = ray_triangle(origin, dir, a, b, c)
                     && best.is_none_or(|(bt, _)| t < bt)

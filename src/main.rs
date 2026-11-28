@@ -11,6 +11,7 @@ mod brush;
 mod io;
 #[allow(dead_code)]
 mod camera;
+mod hide;
 mod history;
 mod icon;
 mod mask;
@@ -29,6 +30,7 @@ mod sym_ui;
 mod symmetry;
 mod renderer;
 mod stabiliser;
+mod seen;
 #[allow(dead_code)]
 mod theme;
 mod toolpanel;

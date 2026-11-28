@@ -20,13 +20,17 @@
 //!   points (four `u32` each, from the level below), `MTRI` the triangles of every level but the
 //!   current, and for the levels above the current `MDET` the detail (three `f32` a point) and
 //!   `MMSK` what the mask adds to the level below's.
+//! - `HIDE` (something is hidden, see `hide.rs`): one bit per triangle, 64 to a `u64`, set when the
+//!   triangle is hidden. In a model with levels each level above the current one also has `MHID`:
+//!   the same for the triangles whose hiding differs from the level below's, split in four.
 //! - `FEND`: empty. A file without it was cut short.
 //!
 //! **Compatibility.** The version is 1 and changes only when an old chunk changes meaning or a file
 //! needs a chunk an older Barro would drop; Barro keeps reading every older version, and refuses a
 //! newer one by name instead of guessing. A file with subdivision levels is version 2 (the plain
 //! mesh in it would open in version 1, but the levels would be lost on the next save, so the version
-//! says so); a file without them is still written as version 1. New kinds of data arrive as new chunks. A tag that starts with a capital letter is one the work
+//! says so); a file with hidden triangles is version 3 (an older Barro would show them all and lose
+//! what was hidden on the next save); a file with neither is still written as version 1. New kinds of data arrive as new chunks. A tag that starts with a capital letter is one the work
 //! depends on, so a Barro that doesn't know it refuses the file rather than quietly lose it; a
 //! tag that starts with a small letter (a thumbnail, say) is skipped. New fields in `HEAD` are
 //! ignored by older Barros.
@@ -49,7 +53,7 @@ const _: () = assert!(cfg!(target_endian = "little"), "the .barro format is litt
 pub const EXTENSION: &str = "barro";
 pub const MAGIC: [u8; 8] = *b"\x89BARRO\r\n";
 /// The newest version this Barro writes and the newest it reads.
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 
 const RAW: u8 = 0;
 const LZ4: u8 = 1;
@@ -129,7 +133,8 @@ pub fn write(w: &mut impl Write, scene: &Scene, progress: &Progress) -> Result<(
     }
     w.write_all(&MAGIC)?;
     // Only a file that needs version 2 says so, so a plain one still opens in an older Barro.
-    w.write_all(&(if scene.multires.is_some() { VERSION } else { 1 }).to_le_bytes())?;
+    let hidden = scene.hidden.iter().any(|&w| w != 0);
+    w.write_all(&(if hidden { 3u32 } else if scene.multires.is_some() { 2 } else { 1 }).to_le_bytes())?;
     let head = Head {
         app: format!("Barro {}", env!("CARGO_PKG_VERSION")),
         saved: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()),
@@ -162,6 +167,11 @@ pub fn write(w: &mut impl Write, scene: &Scene, progress: &Progress) -> Result<(
         raw.extend_from_slice(bytemuck::cast_slice(&l.values));
         put(w, b"VLYR", &raw, true)?;
         step(l.values.len() * 4);
+    }
+    if hidden {
+        ensure!(scene.hidden.len() == crate::hide::words_for(scene.tris.len()), "the hidden triangles don't match the mesh");
+        put(w, b"HIDE", bytemuck::cast_slice(&scene.hidden), true)?;
+        step(scene.hidden.len() * 8);
     }
     if let Some(m) = &scene.multires {
         write_levels(w, m, &mut step)?;
@@ -204,6 +214,10 @@ fn write_levels(w: &mut impl Write, m: &Multires, step: &mut impl FnMut(usize)) 
             put_level(w, b"MMSK", j, bytemuck::cast_slice(k))?;
             step(k.len() * 4);
         }
+        if let Some(h) = &l.hide {
+            put_level(w, b"MHID", j, bytemuck::cast_slice(h))?;
+            step(h.len() * 8);
+        }
     }
     Ok(())
 }
@@ -216,6 +230,7 @@ struct LevelsRead {
     tris: Vec<Option<Vec<[u32; 3]>>>,
     detail: Vec<Option<Vec<[f32; 3]>>>,
     mask: Vec<Option<Vec<f32>>>,
+    hide: Vec<Option<Vec<u64>>>,
 }
 
 impl LevelsRead {
@@ -227,6 +242,7 @@ impl LevelsRead {
         self.tris = (0..n).map(|_| None).collect();
         self.detail = (0..n).map(|_| None).collect();
         self.mask = (0..n).map(|_| None).collect();
+        self.hide = (0..n).map(|_| None).collect();
         self.head = Some(head);
         Ok(())
     }
@@ -246,13 +262,14 @@ impl LevelsRead {
     fn into_multires(self, verts: usize, tris: usize) -> Result<Multires> {
         let head = self.head.context("the subdivision levels are damaged")?;
         let mut levels = Vec::new();
-        for (j, ((parent, t), (d, k))) in self.parent.into_iter().zip(self.tris).zip(self.detail.into_iter().zip(self.mask)).enumerate() {
+        for (j, (((parent, t), (d, k)), h)) in self.parent.into_iter().zip(self.tris).zip(self.detail.into_iter().zip(self.mask)).zip(self.hide).enumerate() {
             levels.push(Level {
                 verts: head.verts[j],
                 parent: Arc::new(parent.unwrap_or_default()),
                 tris: if j == head.current { None } else { t.map(Arc::new) },
                 detail: d.map(Arc::new),
                 mask: k.map(Arc::new),
+                hide: h.map(Arc::new),
             });
         }
         let m = Multires { current: head.current, levels };
@@ -331,6 +348,7 @@ pub fn read(path: &Path, progress: &Progress) -> Result<Scene> {
     let mut pos: Option<Vec<Vec3>> = None;
     let mut tris: Option<Vec<[u32; 3]>> = None;
     let mut layers = Vec::new();
+    let mut hidden: Vec<u64> = Vec::new();
     let mut levels = LevelsRead::default();
     let mut finished = false;
     let mut read_bytes = 0f32;
@@ -361,6 +379,11 @@ pub fn read(path: &Path, progress: &Progress) -> Result<Scene> {
             b"MTRI" => levels.level(&c, |_| None, |l| &mut l.tris)?,
             b"MDET" => levels.level(&c, |v| Some(v), |l| &mut l.detail)?,
             b"MMSK" => levels.level(&c, |v| Some(v), |l| &mut l.mask)?,
+            b"MHID" => levels.level(&c, |_| None, |l| &mut l.hide)?,
+            b"HIDE" => {
+                ensure!(c.data.len() == crate::hide::words_for(tn) * 8, "the hidden triangles don't match the project's description");
+                hidden = vec_from_bytes::<u64>(&c.data);
+            }
             b"FEND" => finished = true,
             tag if tag[0].is_ascii_lowercase() => {}
             tag => bail!("this project has a part ({}) from a newer Barro, and opening it here could lose work; update Barro to open it", String::from_utf8_lossy(tag)),
@@ -371,7 +394,7 @@ pub fn read(path: &Path, progress: &Progress) -> Result<Scene> {
     ensure!(tris.iter().all(|t| t.iter().all(|&i| (i as usize) < n)), "a triangle points outside the mesh");
     let tris = Arc::new(tris);
     let multires = if levels.head.is_some() { Some(Arc::new(levels.into_multires(n, tn).context("the project's subdivision levels are damaged")?)) } else { None };
-    Ok(Scene { name: head.name, pos, tris, layers, view: head.view, settings: head.settings, origin: head.origin, multires })
+    Ok(Scene { name: head.name, pos, tris, layers, view: head.view, settings: head.settings, origin: head.origin, multires, hidden: Arc::new(hidden) })
 }
 
 /// Copies bytes into a vector of plain values (the bytes needn't be aligned).
@@ -416,7 +439,7 @@ mod tests {
         let m = crate::mesh::SculptMesh::icosphere(2, 1.0);
         let mask: Vec<f32> = m.pos.iter().map(|p| if p.x > 0.0 { 0.75 } else { 0.0 }).collect();
         fn src<'a>(m: &'a crate::mesh::SculptMesh, mask: &'a [f32]) -> Source<'a> {
-            Source { pos: &m.pos, tris: &m.tris, adj: &m.adj, mask, multi: m.multi.as_ref() }
+            Source { pos: &m.pos, tris: &m.tris, adj: &m.adj, mask, hidden: m.hide.bits(), multi: m.multi.as_ref() }
         }
         let one = subdivide(&src(&m, &mask), &say).unwrap();
         let mut two = subdivide(&src(&one, one.mask.values()), &say).unwrap();
@@ -455,11 +478,57 @@ mod tests {
         let mut opened = crate::mesh::SculptMesh::from_paged(back.pos, (*back.tris).clone());
         opened.multi = back.multires;
         opened.mask = crate::mask::Mask::from_layers(back.layers, opened.pos.len());
-        let up = |m: &crate::mesh::SculptMesh| crate::multires::raise(&crate::multires::Source { pos: &m.pos, tris: &m.tris, adj: &m.adj, mask: m.mask.values(), multi: m.multi.as_ref() }, &|_| {}).unwrap();
+        let up = |m: &crate::mesh::SculptMesh| crate::multires::raise(&crate::multires::Source { pos: &m.pos, tris: &m.tris, adj: &m.adj, mask: m.mask.values(), hidden: m.hide.bits(), multi: m.multi.as_ref() }, &|_| {}).unwrap();
         let (x, y) = (up(&opened), up(&mid));
         assert_eq!(x.pos, y.pos);
         assert_eq!(x.mask.values(), y.mask.values());
         // A plain project stays version 1, so an older Barro still opens it.
+        let mut plain = Vec::new();
+        write(&mut plain, &sample(), &Progress::default()).unwrap();
+        assert_eq!(&plain[8..12], &1u32.to_le_bytes());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn hidden_triangles_come_back_with_the_file_across_levels_and_say_version_three() {
+        use crate::multires::{Source, lower, raise, subdivide};
+        let say = |_: f32| {};
+        fn src(m: &crate::mesh::SculptMesh) -> Source<'_> {
+            Source { pos: &m.pos, tris: &m.tris, adj: &m.adj, mask: m.mask.values(), hidden: m.hide.bits(), multi: m.multi.as_ref() }
+        }
+        let base = crate::mesh::SculptMesh::icosphere(2, 1.0);
+        let one = subdivide(&src(&base), &say).unwrap();
+        let mut two = subdivide(&src(&one), &say).unwrap();
+        // Hide the near cap of the top level, and a lone triangle that no coarse one is all hidden for.
+        let n = two.tris.len();
+        let mut bits = vec![0u64; crate::hide::words_for(n)];
+        for t in 0..n {
+            let c = two.tris[t].iter().map(|&v| two.pos[v as usize].z).sum::<f32>() / 3.0;
+            if c > 0.5 || t == 5 {
+                bits[t >> 6] |= 1 << (t & 63);
+            }
+        }
+        two.set_hidden(bits.clone());
+        assert!(two.hide.any());
+        let mid = lower(&src(&two), &say).unwrap();
+        assert!(mid.hide.any() && mid.hide.count() < two.hide.count());
+        let scene = Scene { name: "hid".into(), pos: mid.pos.clone(), tris: mid.tris.clone(), multires: mid.multi.clone(), hidden: mid.hide.bits().clone(), ..Scene::default() };
+        let mut bytes = Vec::new();
+        write(&mut bytes, &scene, &Progress::default()).unwrap();
+        assert_eq!(&bytes[8..12], &3u32.to_le_bytes());
+        let dir = temp_dir("barro-hidden");
+        let path = dir.join("h.barro");
+        crate::io::save(&path, &scene, false, &Progress::default()).unwrap();
+        let back = read(&path, &Progress::default()).unwrap();
+        assert_eq!(back.hidden, scene.hidden);
+        let mut opened = crate::mesh::SculptMesh::from_paged(back.pos, (*back.tris).clone());
+        opened.multi = back.multires;
+        opened.hide.install((*back.hidden).clone(), &opened.tris, &opened.adj, opened.pos.len());
+        assert_eq!(opened.hide.count(), mid.hide.count());
+        // Stepping up from what was opened brings every hidden triangle of the top level back, the lone one included.
+        let up = raise(&src(&opened), &say).unwrap();
+        assert_eq!(**up.hide.bits(), bits);
+        // Nothing hidden: version 1 or 2 as before, and no HIDE chunk to carry.
         let mut plain = Vec::new();
         write(&mut plain, &sample(), &Progress::default()).unwrap();
         assert_eq!(&plain[8..12], &1u32.to_le_bytes());

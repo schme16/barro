@@ -8,6 +8,7 @@ use glam::Vec2;
 
 use crate::brush::{Dirty, Step};
 use crate::camera::OrbitCamera;
+use crate::hide::{self, Change};
 use crate::maskops::{self, Eye, Job, Op, Shape, Sight};
 use crate::mesh::SculptMesh;
 use crate::theme::pal;
@@ -34,12 +35,24 @@ pub enum Ask {
     Shrink,
     Cavity,
     Peaks,
+    /// Hiding (see `hide.rs`): these ask for the same kind of job the mask's do.
+    HideMasked,
+    HideUnmasked,
+    ShowAll,
+    InvertHidden,
+    GrowShown,
+    ShrinkShown,
+    /// The next drag in the view hides a box or a lasso.
+    ArmBox,
+    ArmLasso,
 }
 
 /// A box or lasso being dragged.
 struct Drag {
     points: Vec<Pos2>,
     lasso: bool,
+    /// Hides what it covers instead of masking it.
+    hide: bool,
 }
 
 pub struct MaskTools {
@@ -47,31 +60,36 @@ pub struct MaskTools {
     /// How far grow, shrink and blur reach, as a fraction of the model's radius.
     pub amount: f32,
     job: Option<Job>,
+    hide_job: Option<hide::Job>,
     drag: Option<Drag>,
+    /// The next drag in the view hides a box or a lasso of the model (armed from the menu, until one is done or Esc).
+    pub hide_arm: Option<Pick>,
 }
 
 impl Default for MaskTools {
     fn default() -> MaskTools {
-        MaskTools { pick: Pick::Brush, amount: 0.08, job: None, drag: None }
+        MaskTools { pick: Pick::Brush, amount: 0.08, job: None, hide_job: None, drag: None, hide_arm: None }
     }
 }
 
 impl MaskTools {
     /// Whether an operation is still working (and the mask mustn't be painted meanwhile).
     pub fn busy(&self) -> bool {
-        self.job.is_some()
+        self.job.is_some() || self.hide_job.is_some()
     }
 
     /// Drops what's under way, for a new model.
     pub fn reset(&mut self) {
         self.job = None;
+        self.hide_job = None;
         self.drag = None;
+        self.hide_arm = None;
     }
 
     /// The menu's buttons. Returns what was asked for.
-    pub fn menu(&mut self, ui: &mut egui::Ui, mask_is_empty: bool) -> Option<Ask> {
+    pub fn menu(&mut self, ui: &mut egui::Ui, mask_is_empty: bool, hidden: bool) -> Option<Ask> {
         let mut ask = None;
-        let idle = self.job.is_none();
+        let idle = !self.busy();
         ui.set_min_width(250.0);
         ui.label(egui::RichText::new("Mask what's safe").color(pal().text_2));
         ui.label(egui::RichText::new("Masked clay doesn't move under any brush. Hold Ctrl with any brush to paint it; add Alt to rub it out.").size(11.5).color(pal().text_3));
@@ -118,7 +136,47 @@ impl MaskTools {
                 }
             }
         });
+        ui.separator();
+        ui.label(egui::RichText::new("Hide parts of the model").color(pal().text_2));
+        ui.label(egui::RichText::new("Hidden clay is out of the view and out of reach of every brush, and comes back with Show all. Hold H and drag to hide a box of it (Shift+H for a lasso).").size(11.5).color(pal().text_3));
+        ui.add_space(6.0);
+        ui.label("Hide what you drag over");
+        ui.horizontal(|ui| {
+            for (a, p, name, tip) in [
+                (Ask::ArmBox, Pick::Box, "Box", "Then drag a box over the model to hide the visible surface it covers (hold H and drag, any time)"),
+                (Ask::ArmLasso, Pick::Lasso, "Lasso", "Then draw round the part to hide (hold Shift+H and drag, any time)"),
+            ] {
+                if ui.add_enabled(idle, egui::Button::selectable(self.hide_arm == Some(p), name)).on_hover_text(tip).clicked() {
+                    ask = Some(a);
+                }
+            }
+        });
+        ui.add_space(6.0);
+        ui.label("Whole model");
+        ui.horizontal_wrapped(|ui| {
+            for (a, name, tip, enabled) in [
+                (Ask::HideMasked, "Hide masked", "Hide everything that's masked (Ctrl+H)", idle && !mask_is_empty),
+                (Ask::HideUnmasked, "Hide unmasked", "Hide everything that isn't masked, to work on the masked part alone (Ctrl+Shift+H)", idle && !mask_is_empty),
+                (Ask::InvertHidden, "Swap hidden", "Show what's hidden and hide what's shown", idle && hidden),
+                (Ask::ShowAll, "Show all", "Bring everything back (Alt+H)", idle && hidden),
+            ] {
+                if ui.add_enabled(enabled, egui::Button::new(name)).on_hover_text(tip).clicked() {
+                    ask = Some(a);
+                }
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            for (a, name, tip) in [(Ask::GrowShown, "Grow shown", "Show a little more round the edge of what's shown, by Reach"), (Ask::ShrinkShown, "Shrink shown", "Hide a little of the edge of what's shown, by Reach")] {
+                if ui.add_enabled(idle && hidden, egui::Button::new(name)).on_hover_text(tip).clicked() {
+                    ask = Some(a);
+                }
+            }
+        });
         if let Some(job) = &self.job {
+            ui.add_space(6.0);
+            ui.add(egui::ProgressBar::new(job.progress()).text(format!("{}...", job.op().name())).desired_width(230.0));
+        }
+        if let Some(job) = &self.hide_job {
             ui.add_space(6.0);
             ui.add(egui::ProgressBar::new(job.progress()).text(format!("{}...", job.op().name())).desired_width(230.0));
         }
@@ -127,12 +185,35 @@ impl MaskTools {
 
     /// Starts what the menu asked for, apart from Clear (see `clear`).
     pub fn begin(&mut self, mesh: &SculptMesh, ask: Ask) {
-        if self.job.is_some() {
+        if self.busy() {
             return;
         }
         let edge = maskops::mean_edge(mesh);
         let distance = self.amount * mesh.bounds().radius();
+        let hide_op = match ask {
+            Ask::HideMasked => Some(hide::Op::Masked),
+            Ask::HideUnmasked => Some(hide::Op::Unmasked),
+            Ask::InvertHidden => Some(hide::Op::Invert),
+            Ask::GrowShown => Some(hide::Op::Grow { rings: maskops::rings_for(distance, edge) }),
+            Ask::ShrinkShown => Some(hide::Op::Shrink { rings: maskops::rings_for(distance, edge) }),
+            _ => None,
+        };
+        if let Some(op) = hide_op {
+            if !(matches!(ask, Ask::HideMasked | Ask::HideUnmasked) && mesh.mask.is_empty()) {
+                self.hide_job = Some(hide::Job::start(op, mesh));
+            }
+            return;
+        }
         let op = match ask {
+            Ask::ArmBox => {
+                self.hide_arm = if self.hide_arm == Some(Pick::Box) { None } else { Some(Pick::Box) };
+                return;
+            }
+            Ask::ArmLasso => {
+                self.hide_arm = if self.hide_arm == Some(Pick::Lasso) { None } else { Some(Pick::Lasso) };
+                return;
+            }
+            Ask::HideMasked | Ask::HideUnmasked | Ask::InvertHidden | Ask::GrowShown | Ask::ShrinkShown | Ask::ShowAll => return,
             Ask::Invert => Op::Invert,
             Ask::Clear => return,
             Ask::Blur => Op::Blur { passes: maskops::blur_passes_for(distance, edge) },
@@ -147,7 +228,7 @@ impl MaskTools {
 
     /// Frees everything at once: the undo step puts the old values back.
     pub fn clear(&mut self, mesh: &mut SculptMesh, dirty: &mut Dirty) -> Option<Step> {
-        if self.job.is_some() || mesh.mask.is_empty() {
+        if self.busy() || mesh.mask.is_empty() {
             return None;
         }
         let zeros = vec![0.0; mesh.pos.len()];
@@ -157,6 +238,31 @@ impl MaskTools {
             dirty.note_mask(v);
         }
         (!verts.is_empty()).then(|| Step { verts, pos: Vec::new(), mask })
+    }
+
+    /// Shows everything again at once: the change comes back for undo.
+    pub fn show_all(&mut self, mesh: &mut SculptMesh, dirty: &mut Dirty) -> Option<Change> {
+        if self.busy() || !mesh.hide.any() {
+            return None;
+        }
+        let change = mesh.set_hidden(Vec::new());
+        dirty.note_hide();
+        (!change.is_empty()).then_some(change)
+    }
+
+    /// Gives the running hide operation its time this frame; when it finishes, the new bits go in and the change comes back for undo.
+    pub fn tick_hide(&mut self, mesh: &mut SculptMesh, dirty: &mut Dirty) -> (bool, Option<Change>) {
+        let Some(job) = &mut self.hide_job else { return (false, None) };
+        if !job.step(mesh, BUDGET) {
+            return (true, None);
+        }
+        let bits = self.hide_job.take().unwrap().finish();
+        let change = mesh.set_hidden(bits);
+        if change.is_empty() {
+            return (false, None);
+        }
+        dirty.note_hide();
+        (false, Some(change))
     }
 
     /// Gives the running operation its time this frame. When it finishes, the new mask goes in
@@ -177,8 +283,8 @@ impl MaskTools {
     }
 
     /// A box or lasso starts at `p`.
-    pub fn press(&mut self, p: Pos2, lasso: bool) {
-        self.drag = Some(Drag { points: vec![p], lasso });
+    pub fn press(&mut self, p: Pos2, lasso: bool, hide: bool) {
+        self.drag = Some(Drag { points: vec![p], lasso, hide });
     }
 
     pub fn dragging(&self) -> bool {
@@ -200,7 +306,7 @@ impl MaskTools {
     /// The drag is over: starts masking (or, with `remove`, freeing) what it covered.
     pub fn release(&mut self, mesh: &SculptMesh, cam: &OrbitCamera, rect: Rect, remove: bool) {
         let Some(d) = self.drag.take() else { return };
-        if self.job.is_some() || d.points.len() < 2 {
+        if self.busy() || d.points.len() < 2 {
             return;
         }
         let v = |p: &Pos2| Vec2::new(p.x, p.y);
@@ -227,7 +333,12 @@ impl MaskTools {
             size: Vec2::new(rect.width(), rect.height()),
             world_per_point: cam.world_per_point(cam.depth_of(centre), rect.height()),
         };
-        self.job = Some(Job::start(Op::Select { shape, sight, remove }, mesh.mask.values(), mesh.pos.len()));
+        if d.hide {
+            self.hide_job = Some(hide::Job::start(hide::Op::Cover { shape, sight }, mesh));
+            self.hide_arm = None;
+        } else {
+            self.job = Some(Job::start(Op::Select { shape, sight, remove }, mesh.mask.values(), mesh.pos.len()));
+        }
     }
 
     /// The outline being dragged, in the brass accent (grey when it will free instead).

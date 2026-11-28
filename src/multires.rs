@@ -92,6 +92,9 @@ pub struct Level {
     /// Above the one on screen: the mask's offset from the level below's, point by point. `None` is
     /// zero (nothing was masked up here).
     pub mask: Option<Arc<Vec<f32>>>,
+    /// Above the one on screen: which triangles differ in hiding from the level below's, split in four (`hide.rs`).
+    /// `None` is none (the same as the level below's).
+    pub hide: Option<Arc<Vec<u64>>>,
 }
 
 /// The whole stack, with the level on the screen marked. Cheap to clone: everything is shared.
@@ -131,6 +134,9 @@ impl Multires {
             if let Some(m) = &l.mask {
                 out.push((Arc::as_ptr(m) as usize, m.len() * 4));
             }
+            if let Some(h) = &l.hide {
+                out.push((Arc::as_ptr(h) as usize, h.len() * 8));
+            }
         }
         out
     }
@@ -155,7 +161,7 @@ impl Multires {
                 }
             }
             if j == self.current {
-                ensure!(l.tris.is_none() && l.detail.is_none() && l.mask.is_none(), "the levels are damaged");
+                ensure!(l.tris.is_none() && l.detail.is_none() && l.mask.is_none() && l.hide.is_none(), "the levels are damaged");
                 continue;
             }
             let t = l.tris.as_ref();
@@ -166,8 +172,9 @@ impl Multires {
             if j > self.current {
                 ensure!(l.detail.as_ref().is_some_and(|d| d.len() == l.verts), "the levels are damaged");
                 ensure!(l.mask.as_ref().is_none_or(|m| m.len() == l.verts), "the levels are damaged");
+                ensure!(l.hide.as_ref().is_none_or(|h| h.len() == crate::hide::words_for(t.len())), "the levels are damaged");
             } else {
-                ensure!(l.detail.is_none() && l.mask.is_none(), "the levels are damaged");
+                ensure!(l.detail.is_none() && l.mask.is_none() && l.hide.is_none(), "the levels are damaged");
             }
         }
         for j in 1..self.levels.len() {
@@ -184,6 +191,8 @@ pub struct Source<'a> {
     pub adj: &'a Adjacency,
     /// One value a point, or empty when nothing is masked.
     pub mask: &'a [f32],
+    /// The hidden triangles' bits, or empty when none are.
+    pub hidden: &'a [u64],
     pub multi: Option<&'a Arc<Multires>>,
 }
 
@@ -346,7 +355,7 @@ pub fn subdivide(src: &Source, say: Say) -> Result<SculptMesh> {
             ensure!(!m.can_raise(), "step up to the top level before subdividing again");
             (**m).clone()
         }
-        None => Multires { current: 0, levels: vec![Level { verts: n, parent: Arc::new(Vec::new()), tris: None, detail: None, mask: None }] },
+        None => Multires { current: 0, levels: vec![Level { verts: n, parent: Arc::new(Vec::new()), tris: None, detail: None, mask: None, hide: None }] },
     };
     ensure!(src.tris.len() * 4 <= MAX_TRIS, "that would be over {} million triangles, more than Barro holds", MAX_TRIS / 1_000_000);
     let nat = split_topology(src.tris, n)?;
@@ -369,9 +378,13 @@ pub fn subdivide(src: &Source, say: Say) -> Result<SculptMesh> {
     let mut mesh = SculptMesh::from_shared(pos, tris);
     say(0.95);
     mesh.mask.install(mask);
+    if !src.hidden.is_empty() {
+        let bits = crate::hide::raise_bits(src.hidden, None, mesh.tris.len());
+        mesh.hide.install(bits, &mesh.tris, &mesh.adj, mesh.pos.len());
+    }
     let current = multi.current;
     multi.levels[current].tris = Some(src.tris.clone());
-    multi.levels.push(Level { verts: mesh.pos.len(), parent: Arc::new(parents), tris: None, detail: None, mask: None });
+    multi.levels.push(Level { verts: mesh.pos.len(), parent: Arc::new(parents), tris: None, detail: None, mask: None, hide: None });
     multi.current += 1;
     mesh.multi = Some(Arc::new(multi));
     Ok(mesh)
@@ -405,10 +418,12 @@ pub fn raise(src: &Source, say: Say) -> Result<SculptMesh> {
         mask.par_iter_mut().zip(m.par_iter()).for_each(|(a, b)| *a = (*a + b).clamp(0.0, 1.0));
     }
     mesh.mask.install(mask);
+    let bits = crate::hide::raise_bits(src.hidden, up.hide.as_deref().map(|h| h.as_slice()), mesh.tris.len());
+    mesh.hide.install(bits, &mesh.tris, &mesh.adj, mesh.pos.len());
     let mut m = (**multi).clone();
     m.levels[m.current].tris = Some(src.tris.clone());
     let up = &mut m.levels[m.current + 1];
-    (up.tris, up.detail, up.mask) = (None, None, None);
+    (up.tris, up.detail, up.mask, up.hide) = (None, None, None, None);
     m.current += 1;
     mesh.multi = Some(Arc::new(m));
     Ok(mesh)
@@ -474,6 +489,10 @@ pub fn lower(src: &Source, say: Say) -> Result<SculptMesh> {
     m.levels[c].tris = Some(src.tris.clone());
     m.levels[c].detail = Some(Arc::new(detail));
     m.levels[c].mask = mask_detail;
+    // What's hidden comes down as the triangles whose four children all are; the rest is kept to put back.
+    let coarse = if src.hidden.is_empty() { Vec::new() } else { crate::hide::contract(src.hidden, below.tris.len()) };
+    m.levels[c].hide = crate::hide::detail_between(src.hidden, &coarse, src.tris.len()).map(Arc::new);
+    below.hide.install(coarse, &below.tris, &below.adj, below.pos.len());
     m.levels[c - 1].tris = None;
     m.current -= 1;
     below.multi = Some(Arc::new(m));
@@ -485,7 +504,7 @@ mod tests {
     use super::*;
 
     fn source<'a>(m: &'a SculptMesh, mask: &'a [f32]) -> Source<'a> {
-        Source { pos: &m.pos, tris: &m.tris, adj: &m.adj, mask, multi: m.multi.as_ref() }
+        Source { pos: &m.pos, tris: &m.tris, adj: &m.adj, mask, hidden: m.hide.bits(), multi: m.multi.as_ref() }
     }
 
     fn quiet() -> impl Fn(f32) + Sync {

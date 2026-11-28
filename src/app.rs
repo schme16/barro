@@ -53,6 +53,10 @@ enum Switch {
     Backface,
     Curve,
     Stabiliser,
+    /// Shows everything again.
+    Hidden,
+    /// Puts the hide box or lasso away.
+    HideArm,
 }
 
 struct Active {
@@ -165,7 +169,10 @@ impl BarroApp {
         let bench = crate::bench::Bench::from_env();
         // BARRO_LEVEL picks the detail a window opens at (the captures use it).
         let level = bench.as_ref().map_or_else(|| std::env::var("BARRO_LEVEL").ok().and_then(|l| l.parse().ok()).unwrap_or(7), |b| b.level);
-        let mesh = SculptMesh::icosphere(level, 1.0);
+        let mut mesh = SculptMesh::icosphere(level, 1.0);
+        if bench.is_some() {
+            crate::hide::hide_half_for_bench(&mut mesh);
+        }
         let mut cam = OrbitCamera::default();
         let b = mesh.bounds();
         cam.frame(b.centre(), b.radius());
@@ -251,6 +258,9 @@ impl BarroApp {
 
     fn new_sphere(&mut self, level: u32) {
         self.mesh = SculptMesh::icosphere(level, 1.0);
+        if self.bench.is_some() {
+            crate::hide::hide_half_for_bench(&mut self.mesh);
+        }
         self.files.pos_cache = crate::io::snapshot::PageCache::build(&self.mesh.pos);
         self.files.mask_cache = Default::default();
         self.level = level;
@@ -491,6 +501,12 @@ impl BarroApp {
         self.files.changed();
     }
 
+    /// Adds the undo step for triangles just hidden or shown.
+    fn keep_hide(&mut self, change: crate::hide::Change) {
+        self.history.push_hide(change);
+        self.files.changed();
+    }
+
     /// Something from the Mask menu or a shortcut.
     fn mask_ask(&mut self, ask: Ask) {
         if self.history.busy() || self.swapping() {
@@ -500,6 +516,10 @@ impl BarroApp {
             if let Some(step) = self.mask_tools.clear(&mut self.mesh, &mut self.dirty) {
                 self.keep_step(step);
             }
+        } else if ask == Ask::ShowAll {
+            if let Some(change) = self.mask_tools.show_all(&mut self.mesh, &mut self.dirty) {
+                self.keep_hide(change);
+            }
         } else {
             self.mask_tools.begin(&self.mesh, ask);
         }
@@ -507,7 +527,7 @@ impl BarroApp {
 
     /// Asks for an undo or a redo; `history_frame` does it this frame, or when the step is ready.
     fn undo(&mut self, redo: bool) {
-        if self.active.is_none() && !self.swapping() {
+        if self.active.is_none() && !self.swapping() && !self.mask_tools.busy() {
             self.history.request(redo);
         }
     }
@@ -535,6 +555,18 @@ impl BarroApp {
         }
         if clear {
             self.mask_ask(Ask::Clear);
+        }
+        // Hiding: Ctrl+Shift+H hides what isn't masked, Ctrl+H what is, Alt+H shows it all (Shift+Alt+H is left alone).
+        let (hide_unmasked, hide_masked, show_all) = ctx.input_mut(|i| {
+            (i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::H), i.consume_key(egui::Modifiers::COMMAND, egui::Key::H), i.consume_key(egui::Modifiers::ALT, egui::Key::H))
+        });
+        for (on, ask) in [(hide_unmasked, Ask::HideUnmasked), (hide_masked, Ask::HideMasked), (show_all, Ask::ShowAll)] {
+            if on {
+                self.mask_ask(ask);
+            }
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.mask_tools.hide_arm = None;
         }
         ctx.input(|i| {
             for t in Tool::ALL {
@@ -576,13 +608,14 @@ impl BarroApp {
             ui.label(egui::RichText::new("Barro").font(theme::semibold(16.0)).color(pal().text));
             self.file_menu(ui);
             let masked = !self.mesh.mask.is_empty();
-            let menu = ui.menu_button(if masked || self.mask_tools.busy() { "Masking \u{2022}" } else { "Masking" }, |ui| {
-                if let Some(ask) = self.mask_tools.menu(ui, !masked) {
+            let hidden = self.mesh.hide.any();
+            let menu = ui.menu_button(if masked || hidden || self.mask_tools.busy() { "Masking \u{2022}" } else { "Masking" }, |ui| {
+                if let Some(ask) = self.mask_tools.menu(ui, !masked, hidden) {
                     self.mask_ask(ask);
                     ui.close();
                 }
             });
-            menu.response.on_hover_text("Protect parts of the model from the brushes: invert, grow, blur, box and lasso");
+            menu.response.on_hover_text("Protect parts of the model from the brushes (invert, grow, blur, box and lasso), or hide parts of it");
             let auto = ui.menu_button(if self.auto.is_on() { "Auto-mask \u{2022}" } else { "Auto-mask" }, |ui| self.auto_menu(ui));
             auto.response.on_hover_text("Let each stroke protect what it shouldn't touch, without painting the mask");
             self.levels_menu(ui);
@@ -652,6 +685,17 @@ impl BarroApp {
         if self.prefs.reach().is_some() {
             pills.push(Pill { label: "Stabiliser".into(), tip: "The brush trails the pen on a string. Click to turn it off" });
             which.push(Switch::Stabiliser);
+        }
+        if let Some(p) = self.mask_tools.hide_arm {
+            let label = if p == Pick::Lasso { "Hide: draw a lasso" } else { "Hide: drag a box" };
+            pills.push(Pill { label: label.into(), tip: "Drag in the view to hide what the outline covers of the visible surface. Click to put it away (Esc)" });
+            which.push(Switch::HideArm);
+        }
+        if self.mesh.hide.any() {
+            let share = crate::hide::share(&self.mesh) * 100.0;
+            let label = if share < 1.0 { "Hidden <1%".to_string() } else { format!("Hidden {:.0}%", share) };
+            pills.push(Pill { label, tip: "Part of the model is hidden, and out of reach of the brushes. Click to show it all (undo brings the hiding back)" });
+            which.push(Switch::Hidden);
         }
         (pills, which)
     }
@@ -725,13 +769,19 @@ impl BarroApp {
         // Painting the mask with a box or lasso: Ctrl and the Mask menu's pick, or Ctrl+Shift for a box from anywhere.
         let masking = mods.ctrl || self.tool == Tool::Mask;
         let selecting = masking && (self.mask_tools.pick != Pick::Brush || (mods.ctrl && mods.shift));
+        // Hiding: a box or lasso armed from the menu, or H held (Shift as well for a lasso).
+        let hold_h = ctx.input(|i| i.key_down(egui::Key::H)) && !mods.ctrl && !mods.alt && !mods.command;
+        let hiding = self.mask_tools.hide_arm.is_some() || hold_h;
+        let hide_lasso = self.mask_tools.hide_arm == Some(Pick::Lasso) || (hold_h && mods.shift);
         if pressed && resp.hovered()
             && let Some(p) = hover
         {
             if (masking && self.mask_tools.busy()) || self.history.busy() || self.swapping() || self.remesh_holding() {
                 // The mask is being worked on, or undo is rebuilding the model; wait for it.
+            } else if hiding && !space {
+                self.mask_tools.press(p, hide_lasso, true);
             } else if selecting && !space {
-                self.mask_tools.press(p, self.mask_tools.pick == Pick::Lasso && !(mods.ctrl && mods.shift));
+                self.mask_tools.press(p, self.mask_tools.pick == Pick::Lasso && !(mods.ctrl && mods.shift), false);
             } else if !space && self.hit(rect, p).is_some() {
                 self.begin_stroke(&ctx, rect, p);
             } else {
@@ -791,8 +841,15 @@ impl BarroApp {
         if more {
             ctx.request_repaint();
         }
+        let (more, change) = self.mask_tools.tick_hide(&mut self.mesh, &mut self.dirty);
+        if let Some(change) = change {
+            self.keep_hide(change);
+        }
+        if more {
+            ctx.request_repaint();
+        }
         let finish = Instant::now();
-        if !self.dirty.pages.is_empty() || self.mesh_new {
+        if !self.dirty.pages.is_empty() || self.mesh_new || self.dirty.hide_changed {
             self.rev += 1;
         }
         self.dirty.finish(&mut self.mesh);
@@ -825,6 +882,18 @@ impl BarroApp {
                 r.upload_pages(&rs.queue, &self.mesh, &self.dirty.pages);
                 self.stats.upload_bytes = r.last_upload;
                 self.drawn = None;
+            }
+            // Triangles hidden or shown: a new list of the ones to draw goes over a slice a frame; sculpting carries on meanwhile.
+            if std::mem::take(&mut self.dirty.hide_changed) && !r.streaming() {
+                r.begin_indices(&rs.device, &self.mesh);
+            }
+            if r.indexing() {
+                if r.pump_indices(&rs.queue, &self.mesh, crate::renderer::STREAM_BYTES) {
+                    self.drawn = None;
+                } else {
+                    ctx.request_repaint();
+                }
+                self.stats.upload_bytes += r.last_index_upload;
             }
             self.dirty.begin(self.mesh.pos.len());
             let aspect = rect.width() / rect.height().max(1.0);
@@ -893,6 +962,8 @@ impl BarroApp {
                 self.prefs.stabiliser = 0.0;
                 self.prefs.save();
             }
+            Some(Switch::Hidden) => self.mask_ask(Ask::ShowAll),
+            Some(Switch::HideArm) => self.mask_tools.hide_arm = None,
             None => {}
         }
 

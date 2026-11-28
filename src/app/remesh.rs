@@ -164,7 +164,7 @@ impl BarroApp {
                     let t = Instant::now();
                     let scene = snap.into_scene();
                     let mask: Vec<f32> = scene.layers.iter().find(|l| l.name == crate::mask::LAYER).map(|l| l.values.clone()).unwrap_or_default();
-                    let before = MeshData { pos: scene.pos.clone(), tris: scene.tris.clone(), mask: mask.clone(), multi };
+                    let before = MeshData { pos: scene.pos.clone(), tris: scene.tris.clone(), mask: mask.clone(), hidden: scene.hidden.clone(), multi };
                     let say = |f: f32| {
                         p.set(f * 0.95);
                         ctx2.request_repaint();
@@ -173,7 +173,7 @@ impl BarroApp {
                     // What goes across by where each new point sits on the old surface: the mask now; colour and face sets
                     // are further layers of the same shape (`remesh::carry`, `Carry::nearest_vertex`).
                     let mask_after = if mask.is_empty() { Vec::new() } else { remesh::carry(&mask, &scene.tris, &out.source) };
-                    let mesh = MeshData { pos: out.pos, tris: Arc::new(out.tris), mask: mask_after, multi: None }.into_mesh();
+                    let mesh = MeshData { pos: out.pos, tris: Arc::new(out.tris), mask: mask_after, hidden: Default::default(), multi: None }.into_mesh();
                     let after = MeshData::of(&mesh);
                     let pos_cache = PageCache::build(&mesh.pos);
                     p.set(1.0);

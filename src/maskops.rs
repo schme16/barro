@@ -11,13 +11,13 @@
 //! through the mesh's own edge length, so the same setting feels the same on 20 thousand
 //! triangles and on five million.
 
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use glam::{Mat4, Vec2, Vec3};
 use rayon::prelude::*;
 
 use crate::mesh::SculptMesh;
+use crate::seen::Seen;
 
 /// How far the camera is from what it looks at: a point for perspective, a direction for
 /// orthographic.
@@ -29,7 +29,7 @@ pub enum Eye {
 
 impl Eye {
     /// Whether a surface point with this normal faces the camera.
-    fn faces(self, p: Vec3, n: Vec3) -> bool {
+    pub(crate) fn faces(self, p: Vec3, n: Vec3) -> bool {
         match self {
             Eye::Point(e) => n.dot(e - p) > 0.0,
             Eye::Along(d) => n.dot(d) < 0.0,
@@ -52,7 +52,7 @@ pub struct Sight {
 
 impl Sight {
     /// Screen point and view depth of a world point, if it's in front of the camera.
-    fn project(&self, p: Vec3) -> Option<(Vec2, f32)> {
+    pub(crate) fn project(&self, p: Vec3) -> Option<(Vec2, f32)> {
         let clip = self.view_proj * p.extend(1.0);
         if clip.w <= 1e-6 {
             return None;
@@ -72,14 +72,14 @@ pub enum Shape {
 }
 
 impl Shape {
-    fn bounds(&self) -> (Vec2, Vec2) {
+    pub(crate) fn bounds(&self) -> (Vec2, Vec2) {
         match self {
             Shape::Box(a, b) => (a.min(*b), a.max(*b)),
             Shape::Lasso(pts) => pts.iter().fold((Vec2::splat(f32::MAX), Vec2::splat(f32::MIN)), |(lo, hi), p| (lo.min(*p), hi.max(*p))),
         }
     }
 
-    fn contains(&self, p: Vec2) -> bool {
+    pub(crate) fn contains(&self, p: Vec2) -> bool {
         match self {
             Shape::Box(a, b) => p.cmpge(a.min(*b)).all() && p.cmple(a.max(*b)).all(),
             Shape::Lasso(pts) => {
@@ -282,46 +282,16 @@ impl Job {
     }
 
     fn select(&mut self, mesh: &SculptMesh, shape: &Shape, sight: &Sight, remove: bool) {
-        let n = mesh.pos.len();
-        let edge = mean_edge(mesh);
-        // Cells about as wide as the vertices are far apart, so each holds one or more of them.
-        let cell = (edge / sight.world_per_point.max(1e-9)).clamp(2.0, 10.0);
-        let (lo, hi) = shape.bounds();
-        let (lo, hi) = (lo.max(sight.origin), hi.min(sight.origin + sight.size));
-        if lo.x >= hi.x || lo.y >= hi.y {
-            return;
-        }
-        let cols = ((hi.x - lo.x) / cell).ceil() as usize + 1;
-        let rows = ((hi.y - lo.y) / cell).ceil() as usize + 1;
-        // The nearest front-facing depth in each cell, as bits (positive floats sort as integers).
-        let nearest: Vec<AtomicU32> = (0..cols * rows).map(|_| AtomicU32::new(f32::MAX.to_bits())).collect();
-        let cell_of = |s: Vec2| -> Option<usize> {
-            (s.cmpge(lo).all() && s.cmple(hi).all()).then(|| ((s.y - lo.y) / cell) as usize * cols + ((s.x - lo.x) / cell) as usize)
-        };
-        (0..n).into_par_iter().for_each(|v| {
-            let p = mesh.pos[v];
-            if !sight.eye.faces(p, mesh.nrm[v]) {
-                return;
-            }
-            if let Some((s, depth)) = sight.project(p)
-                && let Some(c) = cell_of(s)
-            {
-                nearest[c].fetch_min(depth.to_bits(), Ordering::Relaxed);
-            }
-        });
-        // How much nearer than the front a vertex may be and still count as on it: the slope of a
-        // surface seen at a glancing angle across a cell, and a little over an edge.
-        let slack = cell * sight.world_per_point * 3.0 + edge * 2.0;
+        let Some(seen) = Seen::build(mesh, shape, sight) else { return };
         let value = if remove { 0.0 } else { 1.0 };
-        let nearest = &nearest;
+        let seen = &seen;
+        let hidden = mesh.hide.any();
         self.work.par_iter_mut().enumerate().for_each(|(v, m)| {
-            let p = mesh.pos[v];
-            if !sight.eye.faces(p, mesh.nrm[v]) {
+            if hidden && mesh.hide.vert(v) {
                 return;
             }
-            let Some((s, depth)) = sight.project(p) else { return };
-            let Some(c) = cell_of(s) else { return };
-            if shape.contains(s) && depth <= f32::from_bits(nearest[c].load(Ordering::Relaxed)) + slack {
+            let (p, n) = (mesh.pos[v], mesh.nrm[v]);
+            if sight.eye.faces(p, n) && seen.sees(shape, p, n) {
                 *m = value;
             }
         });

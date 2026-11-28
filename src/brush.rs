@@ -120,6 +120,8 @@ pub struct Dirty {
     pub pages: Vec<usize>,
     /// Pages whose mask changed: they need sending, but not new normals or bounds.
     mask_pages: Vec<usize>,
+    /// Which triangles are hidden changed: the card's list of what to draw is made again.
+    pub hide_changed: bool,
 }
 
 impl Dirty {
@@ -136,6 +138,12 @@ impl Dirty {
         self.moved.clear();
         self.pages.clear();
         self.mask_pages.clear();
+        self.hide_changed = false;
+    }
+
+    /// Triangles were hidden or shown.
+    pub fn note_hide(&mut self) {
+        self.hide_changed = true;
     }
 
     /// Vertex `v`'s mask changed. Vertices of a page tend to arrive together, so a repeat of the
@@ -557,7 +565,7 @@ impl Stroke {
                 let held = par_collect(&pages, DAB_PAR, |&p| {
                     let mut out = Vec::new();
                     for v in mesh.page_range(p) {
-                        let free = mesh.mask.free(v);
+                        let free = mesh.free(v);
                         if free <= 0.0 {
                             continue;
                         }
@@ -714,7 +722,7 @@ impl Stroke {
                 if d >= search {
                     continue;
                 }
-                let free = mesh.mask.free(v);
+                let free = mesh.free(v);
                 if free <= 0.0 {
                     continue;
                 }
@@ -839,6 +847,9 @@ impl Stroke {
             for v in mesh.page_range(p) {
                 let d = mesh.pos[v].distance(dab.centre);
                 if d >= dab.radius {
+                    continue;
+                }
+                if mesh.hide.vert(v) {
                     continue;
                 }
                 let old = mesh.mask.get(v);

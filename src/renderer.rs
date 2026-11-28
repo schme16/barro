@@ -3,7 +3,8 @@
 //! The vertex buffer mirrors the mesh's pages. After a stroke only the changed pages are
 //! written, merged into runs, so a dab on a million-vertex model sends a few hundred kilobytes,
 //! not tens of megabytes. Triangles don't change while sculpting, so the index buffer is written
-//! once per model.
+//! once per model, and again (a slice a frame, into a fresh buffer) when triangles are hidden or
+//! shown: the buffer holds only the triangles you can see, so hidden clay costs the card nothing.
 
 use bytemuck::{Pod, Zeroable};
 use eframe::egui_wgpu::RenderState;
@@ -71,9 +72,20 @@ struct Stream {
     ibuf: wgpu::Buffer,
     wire_bind: wgpu::BindGroup,
     index_count: u32,
-    /// Triangles and pages already sent.
+    /// Triangles read from the mesh, visible triangles written, and pages sent.
     tris_done: usize,
+    written: usize,
     pages_done: usize,
+}
+
+/// A new list of the triangles to draw on its way to the card, for the points that are already there: made when
+/// triangles are hidden or shown, and swapped in when whole. The points keep going to the live buffer meanwhile.
+struct IndexStream {
+    ibuf: wgpu::Buffer,
+    wire_bind: wgpu::BindGroup,
+    index_count: u32,
+    tris_done: usize,
+    written: usize,
 }
 
 /// How much of a new model one frame sends (indices and vertices together). 8 MB of copying is a
@@ -95,8 +107,14 @@ pub struct Renderer {
     scratch: Vec<GpuVertex>,
     /// A new model being sent over a few frames, while the old one stays on screen.
     stream: Option<Stream>,
+    /// A new list of visible triangles being sent while the old one stays drawn.
+    index_stream: Option<IndexStream>,
+    /// Triangles gathered for a write.
+    gathered: Vec<[u32; 3]>,
     /// Bytes of vertices sent last time `upload_pages` ran.
     pub last_upload: usize,
+    /// Bytes of the new list of visible triangles sent last frame.
+    pub last_index_upload: usize,
     /// Wait for the card after each draw and time it (the bench turns this on).
     pub time_draws: bool,
     /// How long the last draw took the card, waited for from the window's side, so it swings with
@@ -249,31 +267,44 @@ impl Renderer {
             multiview_mask: None,
             cache: None,
         });
-        Renderer { pipeline, wire_pipeline, wire_layout, wire_bind: None, globals, bind_group, vbuf: None, ibuf: None, index_count: 0, targets: None, scratch: Vec::new(), stream: None, last_upload: 0, time_draws: false, last_draw_ms: 0.0, last_gpu_ms: None, timer: device.features().contains(wgpu::Features::TIMESTAMP_QUERY).then(|| GpuTimer::new(device, queue)) }
+        Renderer { pipeline, wire_pipeline, wire_layout, wire_bind: None, globals, bind_group, vbuf: None, ibuf: None, index_count: 0, targets: None, scratch: Vec::new(), stream: None, index_stream: None, gathered: Vec::new(), last_upload: 0, last_index_upload: 0, time_draws: false, last_draw_ms: 0.0, last_gpu_ms: None, timer: device.features().contains(wgpu::Features::TIMESTAMP_QUERY).then(|| GpuTimer::new(device, queue)) }
     }
 
     /// Fresh buffers for a mesh, and the bind group the wireframe reads them through. Nothing is sent yet.
     fn make_buffers(&self, device: &wgpu::Device, mesh: &SculptMesh) -> (wgpu::Buffer, wgpu::Buffer, wgpu::BindGroup) {
         let make = |label: &str, size: u64, usage: wgpu::BufferUsages| device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage: usage | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         let vbuf = make("vertices", (mesh.pos.len() * std::mem::size_of::<GpuVertex>()) as u64, wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::STORAGE);
-        let ibuf = make("indices", (mesh.tris.len() * 12) as u64, wgpu::BufferUsages::INDEX | wgpu::BufferUsages::STORAGE);
-        let wire_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let ibuf = self.make_indices(device, mesh);
+        let wire_bind = self.wire_bind_for(device, &vbuf, &ibuf);
+        (vbuf, ibuf, wire_bind)
+    }
+
+    /// A buffer for the triangles of the mesh that aren't hidden (room for one at least, so it can always be bound).
+    fn make_indices(&self, device: &wgpu::Device, mesh: &SculptMesh) -> wgpu::Buffer {
+        let tris = mesh.hide.visible(mesh.tris.len()).max(1);
+        device.create_buffer(&wgpu::BufferDescriptor { label: Some("indices"), size: (tris * 12) as u64, usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false })
+    }
+
+    fn wire_bind_for(&self, device: &wgpu::Device, vbuf: &wgpu::Buffer, ibuf: &wgpu::Buffer) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("wire mesh"),
             layout: &self.wire_layout,
             entries: &[wgpu::BindGroupEntry { binding: 0, resource: vbuf.as_entire_binding() }, wgpu::BindGroupEntry { binding: 1, resource: ibuf.as_entire_binding() }],
-        });
-        (vbuf, ibuf, wire_bind)
+        })
     }
 
     /// A new model: fresh buffers for all of it, sent at once. (A mesh that replaces one on screen goes through `begin_stream`.)
     pub fn set_mesh(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, mesh: &SculptMesh) {
         let (vbuf, ibuf, wire_bind) = self.make_buffers(device, mesh);
-        queue.write_buffer(&ibuf, 0, bytemuck::cast_slice(&mesh.tris));
+        self.gathered.clear();
+        gather(mesh, 0, usize::MAX, &mut self.gathered);
+        queue.write_buffer(&ibuf, 0, bytemuck::cast_slice(&self.gathered));
+        self.index_count = self.gathered.len() as u32 * 3;
         self.wire_bind = Some(wire_bind);
         self.vbuf = Some(vbuf);
         self.ibuf = Some(ibuf);
-        self.index_count = mesh.tris.len() as u32 * 3;
         self.stream = None;
+        self.index_stream = None;
         let all: Vec<usize> = (0..mesh.pages.len()).collect();
         self.upload_pages(queue, mesh, &all);
     }
@@ -287,7 +318,42 @@ impl Renderer {
     /// `pump_stream` a slice a frame. The old model stays drawn until the new one is whole.
     pub fn begin_stream(&mut self, device: &wgpu::Device, mesh: &SculptMesh) {
         let (vbuf, ibuf, wire_bind) = self.make_buffers(device, mesh);
-        self.stream = Some(Stream { vbuf, ibuf, wire_bind, index_count: mesh.tris.len() as u32 * 3, tris_done: 0, pages_done: 0 });
+        self.stream = Some(Stream { vbuf, ibuf, wire_bind, index_count: mesh.hide.visible(mesh.tris.len()) as u32 * 3, tris_done: 0, written: 0, pages_done: 0 });
+        self.index_stream = None;
+    }
+
+    /// Triangles were hidden or shown: starts a new list of the ones to draw, sent by `pump_indices` while the old list
+    /// stays on screen. A list still on its way is dropped for the new one.
+    pub fn begin_indices(&mut self, device: &wgpu::Device, mesh: &SculptMesh) {
+        let (Some(vbuf), None) = (&self.vbuf, &self.stream) else { return };
+        let ibuf = self.make_indices(device, mesh);
+        let wire_bind = self.wire_bind_for(device, vbuf, &ibuf);
+        self.index_stream = Some(IndexStream { ibuf, wire_bind, index_count: mesh.hide.visible(mesh.tris.len()) as u32 * 3, tris_done: 0, written: 0 });
+    }
+
+    pub fn indexing(&self) -> bool {
+        self.index_stream.is_some()
+    }
+
+    /// Sends the next `budget` bytes of the new list, and once it's whole swaps it in. True when that happened (or none was on its way).
+    pub fn pump_indices(&mut self, queue: &wgpu::Queue, mesh: &SculptMesh, budget: usize) -> bool {
+        let Some(s) = &mut self.index_stream else { return true };
+        self.last_index_upload = 0;
+        self.gathered.clear();
+        s.tris_done = gather(mesh, s.tris_done, budget / 12, &mut self.gathered);
+        if !self.gathered.is_empty() {
+            queue.write_buffer(&s.ibuf, (s.written * 12) as u64, bytemuck::cast_slice(&self.gathered));
+            s.written += self.gathered.len();
+            self.last_index_upload = self.gathered.len() * 12;
+        }
+        if s.tris_done < mesh.tris.len() {
+            return false;
+        }
+        let s = self.index_stream.take().unwrap();
+        self.ibuf = Some(s.ibuf);
+        self.wire_bind = Some(s.wire_bind);
+        self.index_count = s.index_count;
+        true
     }
 
     pub fn streaming(&self) -> bool {
@@ -300,12 +366,15 @@ impl Renderer {
         let Some(s) = &mut self.stream else { return true };
         self.last_upload = 0;
         let mut left = budget;
-        while left > 0 && s.tris_done < mesh.tris.len() {
-            let n = (left / 12).clamp(1, mesh.tris.len() - s.tris_done);
-            queue.write_buffer(&s.ibuf, (s.tris_done * 12) as u64, bytemuck::cast_slice(&mesh.tris[s.tris_done..s.tris_done + n]));
-            s.tris_done += n;
-            left = left.saturating_sub(n * 12);
-            self.last_upload += n * 12;
+        if left > 0 && s.tris_done < mesh.tris.len() {
+            self.gathered.clear();
+            s.tris_done = gather(mesh, s.tris_done, (left / 12).max(1), &mut self.gathered);
+            if !self.gathered.is_empty() {
+                queue.write_buffer(&s.ibuf, (s.written * 12) as u64, bytemuck::cast_slice(&self.gathered));
+                s.written += self.gathered.len();
+            }
+            left = left.saturating_sub(self.gathered.len() * 12);
+            self.last_upload += self.gathered.len() * 12;
         }
         let page_bytes = PAGE * std::mem::size_of::<GpuVertex>();
         while left > 0 && s.pages_done < mesh.pages.len() {
@@ -444,6 +513,39 @@ impl Renderer {
         }
         t.egui_id
     }
+}
+
+/// Appends to `out` the triangles of the mesh that aren't hidden, reading on from triangle `from` until `out` holds `want`
+/// of them or the triangles run out. Returns where it got to.
+fn gather(mesh: &SculptMesh, from: usize, want: usize, out: &mut Vec<[u32; 3]>) -> usize {
+    let n = mesh.tris.len();
+    if !mesh.hide.any() {
+        let end = from.saturating_add(want).min(n);
+        out.extend_from_slice(&mesh.tris[from..end]);
+        return end;
+    }
+    let bits = mesh.hide.bits();
+    let mut t = from;
+    while t < n && out.len() < want {
+        let word = bits[t >> 6];
+        // Whole words of hidden triangles are skipped at once, and of shown ones taken at once.
+        if t & 63 == 0 && t + 64 <= n {
+            if word == u64::MAX {
+                t += 64;
+                continue;
+            }
+            if word == 0 && out.len() + 64 <= want {
+                out.extend_from_slice(&mesh.tris[t..t + 64]);
+                t += 64;
+                continue;
+            }
+        }
+        if word >> (t & 63) & 1 == 0 {
+            out.push(mesh.tris[t]);
+        }
+        t += 1;
+    }
+    t
 }
 
 /// The matcaps as one array texture, a layer each, in `Look` order. Made here rather than loaded
