@@ -18,7 +18,8 @@ cargo run --release
 - **Look from a side:** the gizmo at the top right of the view shows which way the model sits; click
   a dot (X is Right, Y is Top, Z is Front, the rings are Left, Bottom and Back) and the view swings
   round to look from there, and a click on the side you're already on goes to the opposite one. Hold
-  **A** while you turn the view and it settles on the nearest side. The gizmo also says the lens.
+  **A** while you turn the view and it settles on the nearest side. On the number pad, **1** looks from the front, **3** from the right and **7** from the top; with **Ctrl** the opposite side (the number row still picks brushes). The gizmo also says the lens.
+- **The whole model in the corner:** **View > Whole model in the corner** puts a small black silhouette of the whole model under the gizmo, turned the way you look, with a box for what the view covers; a click on it frames the model. Close up you always see where you are.
 - **Lens:** **View > Lens** picks 24, 35, 50, 85 or 135 mm, or **Orthographic**; the model stays the same
   size on screen as the camera moves in or out. 50 mm is the start. **View > Saved views** keeps the
   camera under a name (type one and **Save this view**, or save with none for View 1, View 2...); a click

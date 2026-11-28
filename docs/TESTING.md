@@ -36,7 +36,7 @@ after each draw (only while benching, since waiting stalls the frame), so it swi
 else the machine is doing (0.8 to 6 ms for the same look). **Card** is the card's own clock, from
 timestamp queries around the render pass, and stays put when the machine is busy; read that one
 for anything you add to the shader. Where the card or driver has no timestamp queries it says so
-and the waited line is all there is. `BARRO_LOOK=<look>[+wire]` opens in a look (`studio`,
+and the waited line is all there is. `BARRO_LOOK=<look>[+wire][+corner]` opens in a look (`studio`,
 `terracotta`, `chavant`, `clay`, `ceramic`, `wax`, `zebra`, `silhouette`), so each can be benched
 and captured; `BARRO_TOOL=<brush>` opens with that brush picked (`clay`, `"clay buildup"`), so each can be benched; `BARRO_SYM=<symmetry>` (`off`, `x`, `xyz`, `radial8`, `x+radial6z`, add `+local`) opens with that symmetry, so the bench and the captures cover it; `BARRO_AUTO=backface+cavity` (or `peaks`) opens with those auto-masks on, so the bench and the captures
 cover them; `cargo test --release auto_mask_timing -- --ignored --nocapture` times a dab with each on a
@@ -122,6 +122,7 @@ changes the lowest, and steps back up, with a shot at each stop and a video of t
 
 `scripts/captures/planar.sh` raises a field of lumps with Draw, then sweeps the brush named by `TOOLKEY` (`6` Flatten, `r` Scrape, `p` Polish, `5` Smooth; `PASSES=<n>` sweeps) across them; `scripts/captures/polish.sh` cuts a Crease line and sweeps Polish or Smooth along it. `BARRO_TOOL` and `BARRO_LOCK_PLANE=1` open with a brush picked and Scrape's plane locked.
 `scripts/captures/camera.sh` (give it an OBJ; `BARRO_SYM=off` keeps the mirror plane out) shows one model through each lens and the axis gizmo after each click; `scripts/captures/camera-video.sh` records a gizmo swing, a saved view recalled and holding A while turning. Their menu and gizmo positions are for 1600 x 1000.
+`scripts/captures/corner.sh` pulls horns, goes close up, turns to a side and takes the corner layout with the updater's question up (its first lines say how to run it). `BARRO_LOOK=studio+corner` with `BARRO_BENCH` draws the corner silhouette too: the bench adds a `corner ms (card)` line (the corner's own draws, and how many frames drew it) and the `draw ms (card)` line then counts both passes in a frame that drew the two.
 `scripts/captures/mask.sh` shows the mask: Ctrl+drag paints it, then a Draw stroke crosses it.
 `scripts/captures/hide.sh` shows hiding: a box and a lasso with H held, hide masked and unmasked, show all. `BARRO_BENCH_HIDE=1` (with `BARRO_BENCH`) hides the +X half of the model first, so the card's draw time (`draw ms (card)`) can be set beside the same run with nothing hidden; run both back to back, since the card is shared.
 `scripts/captures/facesets.sh` paints face sets with the Face set brush (`BARRO_TOOL="face set"`), then isolates one, masks by one and splits one off, with a shot of each; `BARRO_BENCH_SETS=1` (with `BARRO_BENCH`) puts the model in eight sets first, so the draw and brush times can be set beside the same run with none (the sets cost the card nothing extra: they ride in a spare byte of each point). `cargo test --release set_timing -- --ignored --nocapture` times each whole-model set operation on 5.2 million triangles.

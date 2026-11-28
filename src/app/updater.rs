@@ -105,7 +105,7 @@ impl BarroApp {
         if matches!(self.updater.phase, Phase::Asking) && quiet {
             if let Some(release) = self.updater.latest.clone() {
                 let mut choice = None;
-                egui::Window::new(format!("Barro {} is out", release.version.text())).collapsible(false).resizable(false).anchor(Align2::RIGHT_TOP, [-16.0, 64.0]).show(ctx, |ui| {
+                egui::Window::new(format!("Barro {} is out", release.version.text())).collapsible(false).resizable(false).anchor(Align2::RIGHT_TOP, [-16.0, self.right_stack + 8.0]).show(ctx, |ui| {
                     ui.set_max_width(380.0);
                     ui.label(RichText::new(format!("You have {}.", current.text())).color(p.text_2));
                     if !release.notes.is_empty() {

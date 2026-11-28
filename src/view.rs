@@ -103,11 +103,13 @@ pub struct View {
     pub silhouette: bool,
     /// The triangles' edges over the model; they fade out where triangles get tiny.
     pub wire: bool,
+    /// A small black silhouette of the whole model in the view's corner (`corner.rs`), turned with the view.
+    pub corner: bool,
 }
 
 impl Default for View {
     fn default() -> View {
-        View { look: Look::Studio, silhouette: false, wire: false }
+        View { look: Look::Studio, silhouette: false, wire: false, corner: false }
     }
 }
 
@@ -115,7 +117,7 @@ impl Default for View {
 pub const SILHOUETTE_GROUND: u8 = 232;
 
 impl View {
-    /// `BARRO_LOOK=ceramic`, `BARRO_LOOK=zebra+wire`, `BARRO_LOOK=silhouette`: opens in that view,
+    /// `BARRO_LOOK=ceramic`, `BARRO_LOOK=zebra+wire`, `BARRO_LOOK=silhouette`, `BARRO_LOOK=studio+corner`: opens in that view,
     /// for the bench and the captures. Anything it doesn't know is ignored.
     pub fn from_env() -> View {
         std::env::var("BARRO_LOOK").map_or(View::default(), |s| View::parse(&s))
@@ -127,6 +129,7 @@ impl View {
             match part.as_str() {
                 "wire" => v.wire = true,
                 "silhouette" => v.silhouette = true,
+                "corner" => v.corner = true,
                 p => {
                     if let Some(l) = Look::ALL.iter().find(|l| l.slug() == p) {
                         v.look = *l;
@@ -286,6 +289,7 @@ mod tests {
     fn view_reads_from_a_name() {
         let v = View::parse("Ceramic+wire");
         assert_eq!((v.look, v.wire, v.silhouette), (Look::Ceramic, true, false));
+        assert!(View::parse("studio+corner").corner && !View::parse("ceramic").corner);
         let v = View::parse("silhouette");
         assert!(v.silhouette && !v.wire && v.look == Look::Studio);
         assert_eq!(View::parse("nonsense"), View::default());
@@ -294,9 +298,9 @@ mod tests {
     #[test]
     fn shader_numbers_say_what_is_on() {
         assert_eq!(View::default().shader_numbers(), [0.0, 0.0, 0.0, 0.0]);
-        assert_eq!(View { look: Look::Ceramic, silhouette: false, wire: true }.shader_numbers(), [1.0, 3.0, 1.0, 0.0]);
-        assert_eq!(View { look: Look::Zebra, silhouette: true, wire: false }.shader_numbers()[0], 2.0);
-        assert_eq!(View { look: Look::Zebra, silhouette: false, wire: false }.shader_numbers()[0], 3.0);
+        assert_eq!(View { look: Look::Ceramic, silhouette: false, wire: true, corner: false }.shader_numbers(), [1.0, 3.0, 1.0, 0.0]);
+        assert_eq!(View { look: Look::Zebra, silhouette: true, wire: false, corner: false }.shader_numbers()[0], 2.0);
+        assert_eq!(View { look: Look::Zebra, silhouette: false, wire: false, corner: false }.shader_numbers()[0], 3.0);
     }
 
     #[test]

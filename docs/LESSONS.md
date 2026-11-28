@@ -119,6 +119,11 @@ every graph each frame.
 
 **For Barro:** the view is drawn only when the camera, size or mesh changed (`drawn` in
 `app.rs`), and egui asks for a frame only when there's input, so Barro at rest costs nothing.
+The corner silhouette (`corner.rs`) is a second full pass, 4.0 ms on the card at 5.2 million triangles
+against 4.3 ms for the view itself, so it keeps the same rule one step further: it is drawn only when the
+model or the turn changed (zooming and panning don't change it), and on a big model not more often than
+every triangles / 25 000 ms (about 200 ms at level 9), with the last change always landing. While sculpting
+at level 9 that is 356 draws in 2020 frames, about 0.7 ms a frame on average.
 
 ## 10. Measure everything, the same way every time
 

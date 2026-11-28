@@ -82,15 +82,43 @@ impl BarroApp {
         ui.set_width(190.0);
         let mut recall = None;
         let mut delete = None;
+        let mut rename = None;
+        let mut renamed = None;
         for v in &self.camui.views.list {
             ui.horizontal(|ui| {
-                if ui.add_sized([150.0, 20.0], egui::Button::new(&v.name).truncate().frame_when_inactive(false)).on_hover_text("Swing to this view").clicked() {
+                if let Some((from, typed)) = self.camui.views.renaming.as_mut().filter(|(from, _)| *from == v.name) {
+                    // Typing the new name: Enter or a click away keeps it, Escape leaves the old one.
+                    let edit = ui.add(egui::TextEdit::singleline(typed).desired_width(150.0));
+                    if !edit.has_focus() && !edit.lost_focus() {
+                        edit.request_focus();
+                    }
+                    if edit.lost_focus() {
+                        renamed = Some((from.clone(), if ui.input(|i| i.key_pressed(egui::Key::Escape)) { None } else { Some(typed.clone()) }));
+                    }
+                    return;
+                }
+                if ui.add_sized([126.0, 20.0], egui::Button::new(&v.name).truncate().frame_when_inactive(false)).on_hover_text("Swing to this view").clicked() {
                     recall = Some(v.name.clone());
+                }
+                if ui.small_button("Aa").on_hover_text("Rename this view").clicked() {
+                    rename = Some(v.name.clone());
                 }
                 if ui.small_button("\u{d7}").on_hover_text("Forget this view").clicked() {
                     delete = Some(v.name.clone());
                 }
             });
+        }
+        if let Some(name) = rename {
+            self.camui.views.renaming = Some((name.clone(), name));
+        }
+        if let Some((from, to)) = renamed {
+            self.camui.views.renaming = None;
+            if let Some(to) = to
+                && to.trim() != from
+                && self.camui.views.rename(&from, &to)
+            {
+                self.files.changed();
+            }
         }
         if let Some(name) = delete {
             self.camui.views.remove(&name);
@@ -139,6 +167,21 @@ impl BarroApp {
             self.cam.snap_to(near, Self::now(ctx));
         }
         self.camui.aim = Some(aim);
+    }
+
+    /// The number pad's 1, 3 and 7 (with Ctrl, the opposite side) swing the view to a side; the number row is left alone, since it picks brushes.
+    pub(super) fn camera_numpad(&mut self, ctx: &Context, pad: &[u8]) {
+        if !ctx.input(|i| i.focused) {
+            return;
+        }
+        for &digit in pad {
+            let ctrl = ctx.input(|i| i.modifiers.command);
+            let (Some(side), Some(key)) = (crate::numpad::side(digit, ctrl), crate::numpad::egui_key(digit)) else { continue };
+            // The same press also reached egui as the row's key, which would pick a brush.
+            ctx.input_mut(|i| i.consume_key(i.modifiers, key));
+            self.cam.snap_to(side, Self::now(ctx));
+            ctx.request_repaint();
+        }
     }
 
     /// Carries a swing on a step, and asks for the next frame while it is still moving.

@@ -92,6 +92,8 @@ struct Stats {
     draw_ms: f32,
     /// The same by the card's own clock, where it has timestamp queries.
     draw_gpu_ms: Option<f32>,
+    /// What the corner silhouette took the card, in a frame that drew it (only measured by the bench).
+    corner_gpu_ms: Option<f32>,
     /// What the window's thread spent on saving this frame (only measured by the bench).
     save_ms: f32,
     frame_ms: f32,
@@ -119,6 +121,12 @@ pub struct BarroApp {
     cam: OrbitCamera,
     /// The axis gizmo, the saved views and the snap-while-turning aim (`app/cameraview.rs`).
     camui: cameraview::CameraUi,
+    /// The corner silhouette of the whole model (`corner.rs`).
+    corner: crate::corner::Corner,
+    /// The number pad's keys, told apart from the number row (`numpad.rs`).
+    numpad: crate::numpad::Numpad,
+    /// Where the stack down the view's right edge ends, in window points (the gizmo, and the corner silhouette when it's on), so the updater's popup sits below it.
+    right_stack: f32,
     pen: PenInput,
     /// What the pen reported since the frame before, through the curves.
     readings: Vec<Reading>,
@@ -240,6 +248,9 @@ impl BarroApp {
             open_bench: None,
             cam,
             camui: Default::default(),
+            corner: Default::default(),
+            numpad: Default::default(),
+            right_stack: 64.0,
             pen: PenInput::start(cc.egui_ctx.clone()),
             readings: Vec::new(),
             prefs: PenPrefs::from_env(bench.is_some()),
@@ -638,9 +649,12 @@ impl BarroApp {
     }
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
+        // Read every frame, so a press while typing in a box isn't taken for a new one afterwards.
+        let pad = self.numpad.pressed();
         if ctx.egui_wants_keyboard_input() {
             return;
         }
+        self.camera_numpad(ctx, &pad);
         self.levels_keys(ctx);
         self.remesh_keys(ctx);
         let (undo, redo) = ctx.input_mut(|i| {
@@ -810,9 +824,9 @@ impl BarroApp {
         (pills, which)
     }
 
-    /// The **View** menu: the look, and the silhouette and wireframe toggles. A dot says one of those is on.
+    /// The **View** menu: the look, and the silhouette, wireframe and corner toggles. A dot says one of those is on.
     fn view_menu(&mut self, ui: &mut egui::Ui) {
-        let on = self.view.silhouette || self.view.wire;
+        let on = self.view.silhouette || self.view.wire || self.view.corner;
         let menu = ui.menu_button(if on { "View \u{2022}" } else { "View" }, |ui| {
             ui.set_min_width(170.0);
             ui.label(egui::RichText::new("Look (M, Shift+M for the one before)").font(theme::medium(11.5)).color(pal().text_3));
@@ -826,9 +840,10 @@ impl BarroApp {
             if ui.add(egui::Checkbox::new(&mut tinted, "Face sets")).on_hover_text("Tint each face set a colour of its own, softly, in every lit look (the Face set brush shows them whatever this says)").changed() {
                 self.sets.off = !tinted;
             }
+            ui.add(egui::Checkbox::new(&mut self.view.corner, "Whole model in the corner")).on_hover_text("A small black silhouette of the whole model, turned the way you look, with a box for what the view covers. Click it to frame the model (F)");
             self.camera_menu(ui);
         });
-        menu.response.on_hover_text("How the model looks: its lighting, silhouette and wireframe");
+        menu.response.on_hover_text("How the model looks: its lighting, silhouette, wireframe and the corner view");
     }
 
     /// The brush ring at the pointer. While the pen is down it shows what the pressure gives (a disc
@@ -998,6 +1013,8 @@ impl BarroApp {
         let size = [(rect.width() * ppp).round() as u32, (rect.height() * ppp).round() as u32];
         // With no triangle in a set the shader is told there's nothing to tint, so it skips the work.
         let tint = self.tint_sets() && self.mesh.sets.any();
+        let card = crate::corner::card(rect).filter(|_| self.view.corner);
+        self.right_stack = crate::corner::stack_bottom(rect, card.is_some());
         if let (Some(rs), Some(r)) = (frame.wgpu_render_state(), self.renderer.as_mut()) {
             if std::mem::take(&mut self.mesh_new) {
                 if std::mem::take(&mut self.stream_new) && r.has_mesh() {
@@ -1045,6 +1062,8 @@ impl BarroApp {
                 globals = globals.with_grid(size);
             }
             let bg = egui::Rgba::from(if self.view.silhouette { Color32::from_gray(SILHOUETTE_GROUND) } else { pal().viewport });
+            // Anything that put the model in a new state left `drawn` empty; the corner silhouette needs to know.
+            let model_changed = self.drawn.is_none();
             let same = self.drawn.as_ref().is_some_and(|(s, g)| *s == size && g.as_slice() == bytemuck::bytes_of(&globals));
             let id = if same {
                 r.texture_id()
@@ -1058,12 +1077,47 @@ impl BarroApp {
             if let Some(id) = id {
                 ui.painter().image(id, rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
             }
+            self.stats.corner_gpu_ms = None;
+            match card {
+                Some(card) => {
+                    if model_changed {
+                        self.corner.model_changed();
+                    }
+                    let px = (crate::corner::SIZE * ppp).round() as u32;
+                    let b = self.mesh.bounds();
+                    let (now, gap) = (Instant::now(), crate::corner::gap(self.mesh.tris.len()));
+                    if self.corner.wants_fit(now, gap) {
+                        self.corner.radius = self.mesh.fit_radius(b.centre());
+                    }
+                    let framing = crate::corner::Framing::new(&self.cam, b.centre(), self.corner.radius);
+                    let globals = Globals::new(framing.view_proj, framing.view, [0.50, 0.40, 0.33], 0.0, &View { silhouette: true, wire: false, ..self.view });
+                    let camera = bytemuck::bytes_of(&globals);
+                    match self.corner.due(px, camera, now, gap) {
+                        crate::corner::Due::Yes => {
+                            let ground = egui::Rgba::from(Color32::from_gray(SILHOUETTE_GROUND));
+                            r.render_corner(rs, px, &globals, [ground.r() as f64, ground.g() as f64, ground.b() as f64]);
+                            self.corner.drew(px, camera, now);
+                            self.stats.corner_gpu_ms = r.last_corner_ms;
+                        }
+                        crate::corner::Due::Wait(wait) => ctx.request_repaint_after(wait),
+                        crate::corner::Due::No => {}
+                    }
+                    if let Some(id) = r.corner_texture_id()
+                        && self.corner.paint(ui, card, id, &framing, &self.cam, aspect)
+                    {
+                        let b = self.mesh.bounds();
+                        self.cam.frame(b.centre(), b.radius());
+                    }
+                }
+                None => self.corner.put_away(),
+            }
         }
 
         // The brush ring, where it would land.
         if let Some(p) = hover
             && !self.brushes.over
             && !self.camui.gizmo.over
+            && !self.corner.over
             && self.nav.is_none()
             && !self.mask_tools.dragging()
             && !self.adjust.live()

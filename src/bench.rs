@@ -28,6 +28,8 @@ pub struct FrameStats {
     pub draw_ms: f32,
     /// The same draw by the card's own clock, when it has timestamp queries.
     pub draw_gpu_ms: Option<f32>,
+    /// What the corner silhouette took the card, in a frame that drew it (the card's own clock again).
+    pub corner_gpu_ms: Option<f32>,
     /// What the window's thread spent on saving this frame (taking the mesh, finished jobs).
     pub save_ms: f32,
     /// What undo or redo took the window's thread this frame (0 in a frame with neither).
@@ -59,6 +61,8 @@ struct Samples {
     upload: Vec<usize>,
     draw: Vec<f32>,
     gpu: Vec<f32>,
+    /// The corner silhouette's draws on the card, one for each frame that drew it.
+    corner: Vec<f32>,
     save: Vec<f32>,
     /// Brush plus normals time of the frame each stroke's first dab lands in.
     starts: Vec<f32>,
@@ -206,7 +210,9 @@ impl Bench {
             self.now.finish.push(s.finish_ms);
             self.now.upload.push(s.upload_bytes);
             self.now.draw.push(s.draw_ms);
-            self.now.gpu.extend(s.draw_gpu_ms);
+            // A frame that drew the corner silhouette too is the two passes together; the corner's own share is kept apart.
+            self.now.gpu.extend(s.draw_gpu_ms.map(|m| m + s.corner_gpu_ms.unwrap_or(0.0)));
+            self.now.corner.extend(s.corner_gpu_ms);
             self.now.save.push(s.save_ms);
         }
         self.last = Some(now);
@@ -352,6 +358,9 @@ impl Bench {
         } else {
             println!("  draw ms (card)    {}", line(&a.gpu));
         }
+        if !a.corner.is_empty() {
+            println!("  corner ms (card)  {}  ({} of {} frames drew it)", line(&a.corner), a.corner.len(), a.frames.len());
+        }
         if self.save {
             println!("  save ms (window)  {}", line(&a.save));
         }
@@ -402,6 +411,7 @@ impl Samples {
         self.upload.extend(o.upload);
         self.draw.extend(o.draw);
         self.gpu.extend(o.gpu);
+        self.corner.extend(o.corner);
         self.save.extend(o.save);
         self.starts.extend(o.starts);
         self.undo_frames.extend(o.undo_frames);
@@ -419,6 +429,9 @@ impl Summary {
         let mut rows = vec![("frame ms", row(&s.frames)), ("brush ms", row(&s.brush)), ("normals ms", row(&s.finish)), ("draw ms (waited)", row(&s.draw))];
         if !s.gpu.is_empty() {
             rows.push(("draw ms (card)", row(&s.gpu)));
+        }
+        if !s.corner.is_empty() {
+            rows.push(("corner ms (card)", row(&s.corner)));
         }
         if save {
             rows.push(("save ms (window)", row(&s.save)));
@@ -520,7 +533,7 @@ mod tests {
     fn runs_repeat_and_the_strokes_end() {
         let mut b = Bench::new(1, 2, false);
         let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
-        let stats = || FrameStats { brush_ms: 1.0, finish_ms: 1.0, upload_bytes: 0, draw_ms: 1.0, draw_gpu_ms: None, save_ms: 0.0, undo_ms: 0.0 };
+        let stats = || FrameStats { brush_ms: 1.0, finish_ms: 1.0, upload_bytes: 0, draw_ms: 1.0, draw_gpu_ms: None, corner_gpu_ms: None, save_ms: 0.0, undo_ms: 0.0 };
         let mut frames = 0;
         let (mut moves, mut readings) = (0, 0);
         while b.tick(rect, stats()) == Step::Go {

@@ -14,12 +14,14 @@ mod camera;
 mod faceset;
 mod hide;
 mod camviews;
+mod corner;
 mod history;
 mod icon;
 mod mask;
 mod mask_ui;
 mod maskops;
 mod mesh;
+mod numpad;
 mod multires;
 #[allow(dead_code)]
 mod pen;

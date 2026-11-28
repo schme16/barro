@@ -253,6 +253,14 @@ impl SculptMesh {
         self.refresh_normals(&all);
     }
 
+    /// The radius of the sphere round `centre` that just holds every point. A pass over all of them (a page a core),
+    /// so ask when something has changed, not every frame. Tighter than half the box's diagonal, which a round model
+    /// overshoots by two thirds.
+    pub fn fit_radius(&self, centre: Vec3) -> f32 {
+        use rayon::prelude::*;
+        self.pos.par_chunks(PAGE).map(|c| c.iter().map(|p| (*p - centre).length_squared()).fold(0.0, f32::max)).reduce(|| 0.0, f32::max).sqrt()
+    }
+
     pub fn bounds(&self) -> Bounds {
         self.pages.iter().fold(Bounds::EMPTY, |b, p| Bounds { min: b.min.min(p.min), max: b.max.max(p.max) })
     }
@@ -419,6 +427,15 @@ mod tests {
         let large = par_collect(&items, 16, |&i| i * 2);
         assert_eq!(small, (0..8).map(|i| i * 2).collect::<Vec<_>>());
         assert_eq!(large, (0..100).map(|i| i * 2).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn the_fitting_sphere_holds_every_point_and_is_much_tighter_than_the_box_diagonal_on_a_round_model() {
+        let m = SculptMesh::icosphere(6, 1.0);
+        let centre = m.bounds().centre();
+        let fit = m.fit_radius(centre);
+        assert!(m.pos.iter().all(|p| (*p - centre).length() <= fit + 1e-4));
+        assert!(fit < 1.05 && fit < m.bounds().radius() * 0.65, "{fit} against {}", m.bounds().radius());
     }
 
     #[test]

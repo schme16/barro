@@ -20,6 +20,8 @@ use crate::theme::{self, pal};
 const REACH: f32 = 30.0;
 /// How far the gizmo sits in from the view's top right corner.
 const INSET: f32 = 62.0;
+/// How far down from the view's top the gizmo and the words under it reach, so what sits below it keeps clear.
+pub const GIZMO_BOTTOM: f32 = INSET + REACH + DOT_NEAR + 20.0;
 /// A dot's radius, large for the sides that are nearer to you and small for the far ones.
 const DOT_NEAR: f32 = 9.0;
 const DOT_FAR: f32 = 6.0;
@@ -204,6 +206,8 @@ pub struct SavedViews {
     pub list: Vec<SavedView>,
     /// The name being typed in the **View** menu.
     pub typing: String,
+    /// A view being renamed in the menu: its name as it is, and what's typed so far.
+    pub renaming: Option<(String, String)>,
 }
 
 impl SavedViews {
@@ -225,6 +229,22 @@ impl SavedViews {
         name
     }
 
+    /// Gives the view `from` the name `to`, where it is in the list. A name already used by another view,
+    /// or none at all, changes nothing; returns whether it did.
+    pub fn rename(&mut self, from: &str, to: &str) -> bool {
+        let to = to.trim();
+        if to.is_empty() || (to != from && self.list.iter().any(|v| v.name == to)) {
+            return false;
+        }
+        match self.list.iter_mut().find(|v| v.name == from) {
+            Some(v) => {
+                v.name = to.to_string();
+                true
+            }
+            None => false,
+        }
+    }
+
     pub fn remove(&mut self, name: &str) {
         self.list.retain(|v| v.name != name);
     }
@@ -242,7 +262,7 @@ impl SavedViews {
     /// entry never stops a project opening.
     pub fn from_json(v: &serde_json::Value) -> SavedViews {
         let list = v.as_array().map(|a| a.iter().filter_map(|e| serde_json::from_value::<SavedView>(e.clone()).ok()).filter(|v| !v.name.is_empty()).collect()).unwrap_or_default();
-        SavedViews { list, typing: String::new() }
+        SavedViews { list, typing: String::new(), renaming: None }
     }
 }
 
@@ -332,6 +352,24 @@ mod tests {
         views.remove("A");
         assert!(views.get("A").is_none());
         assert_eq!(views.next_name(), "View 1");
+    }
+
+    #[test]
+    fn renaming_keeps_the_place_and_the_pose_and_refuses_a_name_that_is_taken_or_empty() {
+        let mut cam = OrbitCamera::default();
+        let mut v = SavedViews::default();
+        v.save("Left ear", &cam);
+        cam.distance = 9.0;
+        v.save("Nose", &cam);
+        v.save("Back", &cam);
+        assert!(v.rename("Nose", "  Snout "));
+        assert_eq!(v.list.iter().map(|v| v.name.as_str()).collect::<Vec<_>>(), ["Left ear", "Snout", "Back"]);
+        assert_eq!(v.get("Snout").unwrap().distance, 9.0);
+        assert!(!v.rename("Snout", "Back"), "taken");
+        assert!(!v.rename("Snout", "   "), "empty");
+        assert!(!v.rename("Nothing here", "Fresh"), "no such view");
+        assert!(v.rename("Snout", "Snout"), "the same name is a no-op that still succeeds");
+        assert_eq!(v.list.len(), 3);
     }
 
     #[test]

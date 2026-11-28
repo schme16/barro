@@ -134,6 +134,13 @@ pub struct Renderer {
     /// machine is. Only when `time_draws` is on and the card has timestamp queries.
     pub last_gpu_ms: Option<f32>,
     timer: Option<GpuTimer>,
+    /// The corner silhouette's own targets, globals and timer (see `render_corner`).
+    corner: Option<Targets>,
+    corner_globals: wgpu::Buffer,
+    corner_bind: wgpu::BindGroup,
+    corner_timer: Option<GpuTimer>,
+    /// What the card says the last corner silhouette took, when `time_draws` is on and it has timestamp queries.
+    pub last_corner_ms: Option<f32>,
 }
 
 /// Two timestamps around the render pass, and the buffers that bring them back.
@@ -228,6 +235,16 @@ impl Renderer {
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&sampler) },
             ],
         });
+        let corner_globals = device.create_buffer(&wgpu::BufferDescriptor { label: Some("corner globals"), size: std::mem::size_of::<Globals>() as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let corner_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("corner globals"),
+            layout: &layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: corner_globals.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&matcaps) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&sampler) },
+            ],
+        });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("clay layout"), bind_group_layouts: &[Some(&layout)], ..Default::default() });
         let wire_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("wire layout"), bind_group_layouts: &[Some(&layout), Some(&wire_layout)], ..Default::default() });
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -282,7 +299,7 @@ impl Renderer {
             multiview_mask: None,
             cache: None,
         });
-        Renderer { pipeline, wire_pipeline, wire_layout, wire_bind: None, globals, bind_group, vbuf: None, ibuf: None, index_count: 0, targets: None, scratch: Vec::new(), stream: None, index_stream: None, gathered: Vec::new(), last_upload: 0, last_index_upload: 0, time_draws: false, last_draw_ms: 0.0, last_gpu_ms: None, timer: device.features().contains(wgpu::Features::TIMESTAMP_QUERY).then(|| GpuTimer::new(device, queue)) }
+        Renderer { pipeline, wire_pipeline, wire_layout, wire_bind: None, globals, bind_group, vbuf: None, ibuf: None, index_count: 0, targets: None, scratch: Vec::new(), stream: None, index_stream: None, gathered: Vec::new(), last_upload: 0, last_index_upload: 0, time_draws: false, last_draw_ms: 0.0, last_gpu_ms: None, timer: device.features().contains(wgpu::Features::TIMESTAMP_QUERY).then(|| GpuTimer::new(device, queue)), corner: None, corner_globals, corner_bind, corner_timer: device.features().contains(wgpu::Features::TIMESTAMP_QUERY).then(|| GpuTimer::new(device, queue)), last_corner_ms: None }
     }
 
     /// Fresh buffers for a mesh, and the bind group the wireframe reads them through. Nothing is sent yet.
@@ -445,35 +462,7 @@ impl Renderer {
         if self.targets.as_ref().is_some_and(|t| t.size == size) {
             return;
         }
-        let device = &rs.device;
-        let make = |label: &str, format, samples, usage, view_formats: &[wgpu::TextureFormat]| {
-            device.create_texture(&wgpu::TextureDescriptor {
-                label: Some(label),
-                size: wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
-                mip_level_count: 1,
-                sample_count: samples,
-                dimension: wgpu::TextureDimension::D2,
-                format,
-                usage,
-                view_formats,
-            })
-        };
-        let msaa = make("view msaa", COLOR_FORMAT, SAMPLES, wgpu::TextureUsages::RENDER_ATTACHMENT, &[]).create_view(&Default::default());
-        // egui shows native textures with no colour conversion, so it gets a plain UNORM view of
-        // the same bytes we render through an sRGB view.
-        let resolve_tex = make("view resolve", wgpu::TextureFormat::Rgba8Unorm, 1, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING, &[COLOR_FORMAT]);
-        let resolve = resolve_tex.create_view(&wgpu::TextureViewDescriptor { format: Some(COLOR_FORMAT), ..Default::default() });
-        let display = resolve_tex.create_view(&Default::default());
-        let depth = make("view depth", DEPTH_FORMAT, SAMPLES, wgpu::TextureUsages::RENDER_ATTACHMENT, &[]).create_view(&Default::default());
-        let mut renderer = rs.renderer.write();
-        let egui_id = match &self.targets {
-            Some(old) => {
-                renderer.update_egui_texture_from_wgpu_texture(device, &display, wgpu::FilterMode::Nearest, old.egui_id);
-                old.egui_id
-            }
-            None => renderer.register_native_texture(device, &display, wgpu::FilterMode::Nearest),
-        };
-        self.targets = Some(Targets { size, msaa, resolve, depth, egui_id });
+        self.targets = Some(make_targets(rs, size, self.targets.as_ref().map(|t| t.egui_id)));
     }
 
     /// The texture the view was last drawn into.
@@ -533,6 +522,95 @@ impl Renderer {
         }
         t.egui_id
     }
+
+    /// Draws the whole model again, small, for the corner silhouette: a square of `size` pixels, flat black on
+    /// `background`, from `globals` (the model's own camera, framed to fit). It is a second pass over every triangle,
+    /// so the caller draws it only when the model or the way it's turned has changed. Returns the texture egui shows.
+    pub fn render_corner(&mut self, rs: &RenderState, size: u32, globals: &Globals, background: [f64; 3]) -> egui::TextureId {
+        let size = [size.max(1), size.max(1)];
+        if !self.corner.as_ref().is_some_and(|t| t.size == size) {
+            self.corner = Some(make_targets(rs, size, self.corner.as_ref().map(|t| t.egui_id)));
+        }
+        let t = self.corner.as_ref().unwrap();
+        rs.queue.write_buffer(&self.corner_globals, 0, bytemuck::bytes_of(globals));
+        let timer = self.corner_timer.as_ref().filter(|_| self.time_draws);
+        let mut enc = rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("corner") });
+        {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("corner silhouette"),
+                timestamp_writes: timer.map(|t| wgpu::RenderPassTimestampWrites { query_set: &t.set, beginning_of_pass_write_index: Some(0), end_of_pass_write_index: Some(1) }),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &t.msaa,
+                    depth_slice: None,
+                    resolve_target: Some(&t.resolve),
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color { r: background[0], g: background[1], b: background[2], a: 1.0 }), store: wgpu::StoreOp::Discard },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &t.depth,
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Discard }),
+                    stencil_ops: None,
+                }),
+                ..Default::default()
+            });
+            if let (Some(v), Some(i)) = (&self.vbuf, &self.ibuf) {
+                pass.set_pipeline(&self.pipeline);
+                pass.set_bind_group(0, &self.corner_bind, &[]);
+                pass.set_vertex_buffer(0, v.slice(..));
+                pass.set_index_buffer(i.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..self.index_count, 0, 0..1);
+            }
+        }
+        if let Some(t) = timer {
+            enc.resolve_query_set(&t.set, 0..2, &t.resolve, 0);
+            enc.copy_buffer_to_buffer(&t.resolve, 0, &t.read, 0, 16);
+        }
+        rs.queue.submit([enc.finish()]);
+        self.last_corner_ms = None;
+        if self.time_draws {
+            let _ = rs.device.poll(wgpu::PollType::wait_indefinitely());
+            self.last_corner_ms = timer.and_then(|t| t.read_ms(&rs.device));
+        }
+        t.egui_id
+    }
+
+    /// The texture the corner silhouette was last drawn into.
+    pub fn corner_texture_id(&self) -> Option<egui::TextureId> {
+        self.corner.as_ref().map(|t| t.egui_id)
+    }
+}
+
+/// The multisampled target, the resolved picture egui shows, and the depth, at `size`; `reuse` is the id of
+/// a texture egui already shows, which takes the new picture so the id stays the same.
+fn make_targets(rs: &RenderState, size: [u32; 2], reuse: Option<egui::TextureId>) -> Targets {
+    let device = &rs.device;
+    let make = |label: &str, format, samples, usage, view_formats: &[wgpu::TextureFormat]| {
+        device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: samples,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage,
+            view_formats,
+        })
+    };
+    let msaa = make("view msaa", COLOR_FORMAT, SAMPLES, wgpu::TextureUsages::RENDER_ATTACHMENT, &[]).create_view(&Default::default());
+    // egui shows native textures with no colour conversion, so it gets a plain UNORM view of
+    // the same bytes we render through an sRGB view.
+    let resolve_tex = make("view resolve", wgpu::TextureFormat::Rgba8Unorm, 1, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING, &[COLOR_FORMAT]);
+    let resolve = resolve_tex.create_view(&wgpu::TextureViewDescriptor { format: Some(COLOR_FORMAT), ..Default::default() });
+    let display = resolve_tex.create_view(&Default::default());
+    let depth = make("view depth", DEPTH_FORMAT, SAMPLES, wgpu::TextureUsages::RENDER_ATTACHMENT, &[]).create_view(&Default::default());
+    let mut renderer = rs.renderer.write();
+    let egui_id = match reuse {
+        Some(old) => {
+            renderer.update_egui_texture_from_wgpu_texture(device, &display, wgpu::FilterMode::Nearest, old);
+            old
+        }
+        None => renderer.register_native_texture(device, &display, wgpu::FilterMode::Nearest),
+    };
+    Targets { size, msaa, resolve, depth, egui_id }
 }
 
 /// Appends to `out` the triangles of the mesh that aren't hidden, reading on from triangle `from` until `out` holds `want`
