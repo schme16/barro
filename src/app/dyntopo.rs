@@ -105,7 +105,7 @@ impl BarroApp {
 
     /// Starts a stroke with dynamic topology when it's on and the brush works the surface.
     pub(super) fn dyntopo_begin(&mut self, stroke: &mut Stroke, tool: Tool) {
-        if !self.dyntopo.settings.on || matches!(tool, Tool::Mask | Tool::Grab | Tool::FaceSet) || self.mesh.hide.any() || self.mesh.multi.is_some() {
+        if !self.dyntopo.settings.on || matches!(tool, Tool::Mask | Tool::Grab | Tool::ElasticGrab | Tool::FaceSet) || self.mesh.hide.any() || self.mesh.multi.is_some() {
             return;
         }
         let topo = std::mem::take(&mut self.dyntopo.topo);

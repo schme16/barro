@@ -141,7 +141,7 @@ quarters of its width. The pills sit to the right of the panel.
 
 **Keys for brushes.** The number row, **1** to **9** then **0**, is for the ten brushes you reach for
 most, in the panel's order: Draw 1, Clay 2, Clay buildup 3, Inflate 4, Smooth 5, Flatten 6, Pinch 7,
-Grab 8, Dam standard 9, Mask 0. Every other brush takes a letter that says its name (Crease is **C**, Scrape **R**, Polish **P**).
+Grab 8, Dam standard 9, Mask 0. Every other brush takes a letter that says its name (Crease is **C**, Scrape **R**, Polish **P**, Snake hook **K**, Elastic grab **E**).
 A new brush takes the nearest free letter; the letters already spoken for are **X** (the X mirror plane), **M**,
 **S**, **W** (look, silhouette, wireframe), **F** (frame), **G** (face sets), **D** (levels), **H** (hide, held for a box), **I** (invert, with Ctrl),
 **N**, **O**, **Z**, **Y**, **V** (voxel size), **Q** (size and strength) and **A** (align the turn to the nearest side). A test in `toolpanel.rs` fails when two brushes share a key or one takes a
@@ -557,7 +557,7 @@ against the code and sets the order. The board holds every task from both, tagge
 Start a ball, sculpt it with a pen, add detail, save, open again, export to Blender.
 
 - Brushes: Draw, Clay (builds to a height and stops), Clay buildup (square soft tip), Inflate, Smooth, Flatten,
-  Pinch, Scrape (optional locked plane), Polish (edge-keeping, volume-keeping), Dam standard, Crease, Grab, Mask (done, first pass; Scrape is R, Polish is P); Snake hook, Move; falloff curves; brush alphas.
+  Pinch, Scrape (optional locked plane), Polish (edge-keeping, volume-keeping), Dam standard, Crease, Grab, Mask (done, first pass; Scrape is R, Polish is P); Snake hook, Elastic grab, falloff curves and tips (done, see **Snake hook, Elastic grab, falloff and tips**); Move.
 - Pressure for size and strength, a stabiliser, sub-frame pen samples, tilt (done: per brush curves are not).
 - Detail: multiresolution subdivision (done, Loop levels you can step between, see **Levels**), then dynamic
   topology (done, first pass: local split, collapse and flip under the brush, Nomad and Sculptris style; see **Dynamic topology**).
@@ -617,3 +617,48 @@ the brush, so a bigger brush leaves bigger triangles), or one **Edge** length in
   empty slots closed up, the points sorted into tight pages again, the triangles after them, and the mask and any other layer
   with the points and the hidden bits and face sets with the triangles. The window's own mesh keeps its slots.
 - **Not done yet:** colour layers; hiding while it's on; relaxing new points along the surface; Grab and Mask strokes skip it.
+
+  shorter list than the mesh's slots). Subdivide and export close the empty slots up first (`topo::compact`); a save keeps them.
+- **Not done yet:** a save and open keep the slots (and the page order of a stroke's new pages), so a model that's been
+  worked a lot wants a re-sort on open; face sets and colour layers; hiding while it's on; relaxing new points along the
+  surface; Grab and Mask strokes skip it.
+
+## Snake hook, Elastic grab, falloff and tips
+
+All four go through the shared dab path (`landings()` and `moves()` in `brush.rs`), so symmetry copies, masked
+clay (`mesh.free`), Topological reach and undo (one step a stroke) work as for every other brush.
+
+**Snake hook** (`K`, in **Move and mask**). Like Grab it takes hold as the stroke begins and follows the pointer in the plane
+it began in, but it isn't a fixed set of points: the hook (a point and a radius) is carried to the pointer in dabs a quarter of
+its radius apart, and each dab moves the clay under it along the step it takes, by the falloff and strength. The clay at the
+middle goes with the hook and what's round it is drawn after, so the pull is a tendril that grows as it goes. Dabs go through
+`dab_with`, so with **Dynamic topology** on the dab's own split-and-collapse pass runs first at the hook, and the points a long, thin tendril
+needs are made where it's stretched. With it off (no points to make) the hook stops `HOOK_LIMIT`, three radii, from where it began, so a long drag
+can't stretch a few triangles into slivers. A frame lays no more dabs than the dab budget allows (`strokepath::dabs_in`), and a long move in few dabs
+takes longer steps instead. Strength is how much of the step the middle takes (1 by default, so the middle goes exactly with the hook).
+
+**Elastic grab** (`E`). Grab's hold, with the regularised Kelvinlet of de Goes and James (2017) in place of the falloff: the
+bi-scale form, the answer to a point load on an elastic solid at Poisson ratio a half (it can't change volume), with the slow 1/distance
+tail of a single Kelvinlet taken out by subtracting a softer one, so it dies off as 1/distance cubed. `kelvin()` gives each held
+point a 3 by 3 matrix on the pointer's move (the push along it and the push aside); the matrix is scaled so the point at the middle goes exactly
+as far as the pointer, a smooth window takes it to nothing at 2 radii, and the copies of a symmetric grab are added (Kelvinlets add), not averaged.
+Pulling a 0.35 radius lump 0.5 out of a unit ball changes its volume by 0.55%, where Grab changes it by 1.5% (`elastic_grab_keeps_the_volume_a_plain_grab_doesnt`).
+It reaches 2 rings, so its held list is about 4 times Grab's (175 thousand points to Grab's 44 thousand at level 9, ring 0.26: press 7.8 ms against 1.1, a drag frame 1.5 ms against 0.7 before the normals, which cover the pages it moved); use a small ring on a dense model (`elastic_timing`).
+
+**Falloff** (`shape.rs`, `app/brushshape.rs`). Each brush has a `Falloff`: one of five shapes (Smooth, the old one and the
+default, which is worked out as it always was; Sphere, Linear, Sharp, Flat) or a curve of up to nine points dragged in the pen curve's editor
+(`penprefs::curve_editor_for`, so the same drag, click to add and double-click to remove), read from a table of 65 values. A stroke takes a copy of its brush's `Shape`
+as it begins. Dam standard, Crease, Clay buildup, Face set and Elastic grab have their own section and take none. The ring on the clay draws its soft inside
+and its half-strength line from the falloff (`Look.rings`), so the shape you picked is the one you see.
+
+**Tips.** A tip is a square picture of weights (0 to 1) laid on the clay in the dab's tangent frame: its sides are the surface's along and across directions at the dab,
+half a side is the brush's radius, and a vertex's weight is the picture's value where it falls (bilinear), in place of the falloff. It turns with the pen's lean when the pen leans, else with the stroke's
+heading, else it's square to the view (**Turn with the stroke**), or stays square to the view as the stroke began (**Stay square to the view**). The picture's top is the stroke's left, so it reads
+upright when you draw to the right. The search reaches 1.415 radii so the corners aren't cut off. Seven tips are made in code
+(soft square, diamond, ring, star, cross, stripes, grain), and a greyscale PNG is read on a worker (`png`; colour by brightness, transparency by opacity; padded to a square, cut to 256 each way).
+The brushes that take one are Draw, Clay, Inflate, Smooth, Flatten, Scrape, Polish and Pinch. Brush settings (falloffs, tips) are saved in `brush-shapes.json`
+in the config folder as they change, not in the project. `BARRO_FALLOFF=<shape>`, `BARRO_TIP=<name or png path>` and `BARRO_TIP_SPIN=view` set every brush's for a bench or a capture, unsaved.
+
+Brush ms at level 9 (5.2 million triangles; median over the five wavy strokes, then the fast zigzags; the machine was shared, so read the
+spread): Draw 1.9 and 9.6 before, 1.9 and 6.0 after (no cost for the falloff or the tip's existence); Draw with the Star tip 1.1 and 6.2; Elastic grab 1.3 and 2.7
+(a press of 21 ms for the first, 3 to 5 after, normals 7.5 median); Snake hook 0.55 and 5.6; Snake hook with dynamic topology (detail 28) 2.1 and 8.3.

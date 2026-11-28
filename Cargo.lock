@@ -480,6 +480,7 @@ dependencies = [
  "log",
  "lz4_flex",
  "octotablet",
+ "png",
  "pollster",
  "raw-window-handle",
  "rayon",

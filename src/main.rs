@@ -38,6 +38,7 @@ mod recent;
 mod remesh;
 mod strokepath;
 mod sym_ui;
+mod shape;
 mod sizemode;
 mod splitlink;
 mod symmetry;

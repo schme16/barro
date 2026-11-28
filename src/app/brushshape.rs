@@ -1,0 +1,332 @@
+//! How each brush fades and what it stamps, in the window: a small panel under the brush panel with the
+//! falloff (a shape to start from and a curve to drag) and the tip, kept for each brush and saved as soon
+//! as it changes. The maths is in `shape.rs`; the stroke gets a copy as it begins.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, channel};
+
+use egui::{Align2, Area, Id, Order, Rect, RichText, Sense, Vec2};
+
+use super::BarroApp;
+use crate::brush::Tool;
+use crate::pencurve::Curve;
+use crate::penprefs::{Axes, curve_editor_for};
+use crate::shape::{Falloff, Made, Profile, Shape, Spin, Tip, TipId};
+use crate::theme::{self, pal};
+
+/// What is saved for one brush.
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+#[serde(default)]
+struct Saved {
+    falloff: Vec<[f32; 2]>,
+    tip: Option<String>,
+    spin: Spin,
+}
+
+/// Every brush's shape, and the panel's own state.
+pub struct Shapes {
+    per: Vec<Shape>,
+    /// The panel is unfolded.
+    pub open: bool,
+    /// The pointer is over the panel, so the brush ring and a stroke stay off it.
+    pub over: bool,
+    /// A picture being chosen and read on a worker: for which brush, and what it found.
+    pending: Option<(Tool, Receiver<anyhow::Result<Option<Tip>>>)>,
+    /// What went wrong with the last picture, in plain words.
+    note: Option<String>,
+}
+
+impl Default for Shapes {
+    fn default() -> Self {
+        Shapes { per: vec![Shape::default(); Tool::ALL.len()], open: false, over: false, pending: None, note: None }
+    }
+}
+
+const WIDTH: f32 = 164.0;
+
+impl Shapes {
+    fn file() -> Option<PathBuf> {
+        Some(crate::update::config_dir()?.join("brush-shapes.json"))
+    }
+
+    /// What the window starts with: yours, or (when benching, so a bench is the same on any machine) every brush plain.
+    /// `BARRO_FALLOFF=<smooth|sphere|linear|sharp|flat>` sets every brush's falloff, `BARRO_TIP=<name or path to a PNG>` gives the
+    /// stamping brushes a tip and `BARRO_TIP_SPIN=view` keeps it square to the view; none of these is saved.
+    pub fn from_env(bench: bool) -> Shapes {
+        let mut s = if bench { Shapes::default() } else { Shapes::load() };
+        if let Some(p) = std::env::var("BARRO_FALLOFF").ok().and_then(|n| Profile::ALL.into_iter().find(|p| p.name().eq_ignore_ascii_case(&n))) {
+            for shape in &mut s.per {
+                shape.falloff = Falloff::of(p);
+            }
+        }
+        if let Some(id) = std::env::var("BARRO_TIP").ok().and_then(|n| TipId::parse(&n)) {
+            match Tip::load(id) {
+                Ok(tip) => {
+                    for t in Tool::ALL.into_iter().filter(|t| t.takes_tip()) {
+                        s.per[t as usize].tip = Some(tip.clone());
+                    }
+                }
+                Err(e) => log::warn!("BARRO_TIP: {e:#}"),
+            }
+        }
+        if std::env::var("BARRO_TIP_SPIN").is_ok_and(|v| v.eq_ignore_ascii_case("view")) {
+            for shape in &mut s.per {
+                shape.spin = Spin::View;
+            }
+        }
+        s
+    }
+
+    fn load() -> Shapes {
+        Shapes::decode(&Shapes::file().and_then(|f| std::fs::read(f).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default())
+    }
+
+    /// The shapes a file holds, each put right (a curve out of range, a picture that has gone, a brush that no longer exists: the usual instead).
+    fn decode(saved: &BTreeMap<String, Saved>) -> Shapes {
+        let mut s = Shapes::default();
+        for t in Tool::ALL {
+            let Some(v) = saved.get(t.name()) else { continue };
+            let shape = &mut s.per[t as usize];
+            if v.falloff.len() >= 2 {
+                shape.falloff = Falloff::new(Curve { points: v.falloff.clone() });
+            }
+            shape.spin = v.spin;
+            if t.takes_tip()
+                && let Some(id) = v.tip.as_deref().and_then(TipId::parse)
+            {
+                match Tip::load(id) {
+                    Ok(tip) => shape.tip = Some(tip),
+                    Err(e) => log::warn!("{}'s tip: {e:#}", t.name()),
+                }
+            }
+        }
+        s
+    }
+
+    /// What goes in the file: only what isn't the usual.
+    fn encode(&self) -> BTreeMap<String, Saved> {
+        let plain = Shape::default();
+        Tool::ALL
+            .into_iter()
+            .filter_map(|t| {
+                let shape = &self.per[t as usize];
+                let tip = shape.tip.as_ref().map(|t| t.id.text());
+                (shape.falloff != plain.falloff || tip.is_some() || shape.spin != plain.spin).then(|| (t.name().to_string(), Saved { falloff: shape.falloff.curve.points.clone(), tip, spin: shape.spin }))
+            })
+            .collect()
+    }
+
+    /// Saved at once whenever it changes. A failure is only logged.
+    fn save(&self) {
+        let Some(path) = Shapes::file() else { return };
+        let saved = self.encode();
+        if let Err(e) = crate::io::atomic::write(&path, false, |w| serde_json::to_writer_pretty(w, &saved).map_err(Into::into)) {
+            log::warn!("couldn't save the brush shapes: {e:#}");
+        }
+    }
+
+    /// How `tool` weighs a dab.
+    pub fn of(&self, tool: Tool) -> &Shape {
+        &self.per[tool as usize]
+    }
+
+    /// The tip `tool` stamps, if it takes one and has one.
+    pub fn tip_of(&self, tool: Tool) -> Option<&Tip> {
+        self.per[tool as usize].tip.as_ref().filter(|_| tool.takes_tip())
+    }
+
+    /// Picks up a picture the worker has read.
+    fn poll(&mut self) {
+        let Some((tool, rx)) = &self.pending else { return };
+        let tool = *tool;
+        match rx.try_recv() {
+            Ok(Ok(Some(tip))) => {
+                self.per[tool as usize].tip = Some(tip);
+                self.note = None;
+                self.pending = None;
+                self.save();
+            }
+            Ok(Ok(None)) => self.pending = None,
+            Ok(Err(e)) => {
+                self.note = Some(format!("{e:#}"));
+                self.pending = None;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(_) => self.pending = None,
+        }
+    }
+
+    /// Asks which picture to use, on a worker (the dialog and the reading both take longer than a frame).
+    fn choose_picture(&mut self, tool: Tool) {
+        if self.pending.is_some() {
+            return;
+        }
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let picked = rfd::FileDialog::new().set_title("Pick a picture for the tip").add_filter("PNG picture", &["png"]).pick_file();
+            let _ = tx.send(match picked {
+                Some(path) => Tip::load(TipId::File(path)).map(Some),
+                None => Ok(None),
+            });
+        });
+        self.pending = Some((tool, rx));
+        self.note = None;
+    }
+}
+
+impl BarroApp {
+    /// The brush's falloff and tip, in a panel under the brush panel (or beside it when the window is short).
+    pub(super) fn shape_panel(&mut self, ctx: &egui::Context, vp: Rect) {
+        self.shapes.poll();
+        let tool = self.tool;
+        let stamps = self.shapes.tip_of(tool).is_some();
+        let mut changed = false;
+        let mut choose = false;
+        let (open, summary) = (self.shapes.open, shape_summary(self.shapes.of(tool), tool));
+        let tall = 34.0 + if open { 40.0 + if tool.takes_falloff() { 215.0 } else { 24.0 } + if tool.takes_tip() { 100.0 } else { 0.0 } } else { 0.0 };
+        let below = vp.min.y + 16.0 + self.brushes.bottom + 8.0;
+        let pos = if below + tall <= vp.max.y - 8.0 { egui::pos2(vp.min.x + 16.0, below) } else { egui::pos2(vp.min.x + 16.0 + WIDTH + 24.0, (vp.max.y - tall - 40.0).max(vp.min.y + 16.0)) };
+        let note = self.shapes.note.clone();
+        let busy = self.shapes.pending.is_some();
+        let resp = Area::new(Id::NULL.with("brush shape panel")).order(Order::Foreground).fixed_pos(pos).show(ctx, |ui| {
+            theme::panel_frame().show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
+                ui.set_width(WIDTH);
+                let (head, r) = ui.allocate_exact_size(Vec2::new(WIDTH, 24.0), Sense::click());
+                let r = r.on_hover_text("Falloff: how the brush fades from the middle to the rim. Tip: a picture the brush stamps in place of a round dab").on_hover_cursor(egui::CursorIcon::PointingHand);
+                if r.hovered() {
+                    ui.painter().rect_filled(head, 6.0, pal().hover);
+                }
+                ui.painter().text(head.left_center() + Vec2::new(6.0, 0.0), Align2::LEFT_CENTER, "FALLOFF AND TIP", theme::semibold(10.5), pal().text_2);
+                ui.painter().text(head.right_center() - Vec2::new(6.0, 0.0), Align2::RIGHT_CENTER, if open { "-" } else { "+" }, theme::mono(12.0), pal().text_3);
+                if !open {
+                    ui.horizontal(|ui| {
+                        ui.add_space(6.0);
+                        ui.label(RichText::new(summary).font(theme::medium(11.5)).color(pal().text_3));
+                    });
+                }
+                if r.clicked() {
+                    self.shapes.open = !self.shapes.open;
+                }
+                if !open {
+                    return;
+                }
+                let shape = &mut self.shapes.per[tool as usize];
+                if tool.takes_falloff() {
+                    ui.label(RichText::new("Falloff").font(theme::medium(12.0)).color(pal().text_2));
+                    let name = shape.falloff.profile().map_or("Custom", Profile::name);
+                    egui::ComboBox::from_id_salt("falloff shape").selected_text(name).width(WIDTH - 12.0).show_ui(ui, |ui| {
+                        for p in Profile::ALL {
+                            if ui.selectable_label(shape.falloff.profile() == Some(p), p.name()).on_hover_text(p.about()).clicked() {
+                                shape.falloff = Falloff::of(p);
+                                changed = true;
+                            }
+                        }
+                    });
+                    ui.add_enabled_ui(!stamps, |ui| {
+                        let mut curve = shape.falloff.curve.clone();
+                        let axes = Axes { label: "from the middle", hint: "How far from the middle of the dab across, how strongly the brush works there up.", diagonal: false };
+                        if curve_editor_for(ui, 140.0, &mut curve, None, &axes) {
+                            shape.falloff = Falloff::new(curve);
+                            changed = true;
+                        }
+                    });
+                    let words = if stamps { "The tip sets the shape, so this is for when it's off." } else { "Drag a point to bend the curve. Click the line to add one, double-click a point to take it out." };
+                    ui.label(RichText::new(words).font(theme::medium(11.0)).color(pal().text_3));
+                } else {
+                    ui.label(RichText::new(if tool == Tool::ElasticGrab { "Elastic grab has its own spring, so no falloff to set." } else { "This brush cuts its own shape, so no falloff to set." }).font(theme::medium(11.0)).color(pal().text_3));
+                }
+                if tool.takes_tip() {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("Tip").font(theme::medium(12.0)).color(pal().text_2));
+                    let name = shape.tip.as_ref().map_or_else(|| "None (round)".to_string(), |t| t.id.name());
+                    egui::ComboBox::from_id_salt("tip pick").selected_text(name).width(WIDTH - 12.0).show_ui(ui, |ui| {
+                        if ui.selectable_label(shape.tip.is_none(), "None (round)").on_hover_text("A round dab, shaped by the falloff").clicked() {
+                            shape.tip = None;
+                            changed = true;
+                        }
+                        for m in Made::ALL {
+                            let on = shape.tip.as_ref().is_some_and(|t| t.id == TipId::Made(m));
+                            if ui.selectable_label(on, m.name()).on_hover_text(m.about()).clicked() {
+                                shape.tip = Some(Tip::made(m));
+                                changed = true;
+                            }
+                        }
+                        ui.separator();
+                        if ui.add_enabled(!busy, egui::Button::new("Open a picture...")).on_hover_text("A greyscale PNG: white lays or takes the full amount, black leaves the clay alone").clicked() {
+                            choose = true;
+                        }
+                    });
+                    if shape.tip.is_some() {
+                        let mut spin = shape.spin;
+                        egui::ComboBox::from_id_salt("tip spin").selected_text(spin.name()).width(WIDTH - 12.0).show_ui(ui, |ui| {
+                            for s in [Spin::Stroke, Spin::View] {
+                                ui.selectable_value(&mut spin, s, s.name());
+                            }
+                        });
+                        if spin != shape.spin {
+                            shape.spin = spin;
+                            changed = true;
+                        }
+                    }
+                    if let Some(note) = &note {
+                        ui.label(RichText::new(note).font(theme::medium(11.0)).color(pal().warn));
+                    }
+                }
+            });
+        });
+        self.shapes.over = ctx.input(|i| i.pointer.hover_pos()).is_some_and(|p| resp.response.rect.contains(p));
+        if choose {
+            self.shapes.choose_picture(tool);
+        }
+        if changed {
+            self.shapes.save();
+        }
+    }
+}
+
+/// "Smooth, no tip": the folded panel's one line.
+fn shape_summary(shape: &Shape, tool: Tool) -> String {
+    let fall = if !tool.takes_falloff() { "Own shape".to_string() } else { shape.falloff.profile().map_or("Custom falloff", Profile::name).to_string() };
+    match (&shape.tip, tool.takes_tip()) {
+        (Some(t), true) => format!("{fall}, {}", t.id.name()),
+        _ => fall,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_what_isnt_the_usual_is_saved_and_it_comes_back() {
+        let mut s = Shapes::default();
+        assert!(s.encode().is_empty());
+        s.per[Tool::Draw as usize].falloff = Falloff::of(Profile::Sharp);
+        let mut curve = Profile::Linear.curve();
+        curve.move_to(3, 0.4, 0.9);
+        s.per[Tool::Clay as usize].falloff = Falloff::new(curve.clone());
+        s.per[Tool::Clay as usize].tip = Some(Tip::made(Made::Star));
+        s.per[Tool::Clay as usize].spin = Spin::View;
+        let text = serde_json::to_string(&s.encode()).unwrap();
+        let back = Shapes::decode(&serde_json::from_str(&text).unwrap());
+        assert_eq!(back.of(Tool::Draw).falloff.profile(), Some(Profile::Sharp));
+        assert_eq!(back.of(Tool::Clay).falloff.curve, curve);
+        assert_eq!(back.of(Tool::Clay).tip.as_ref().map(|t| t.id.clone()), Some(TipId::Made(Made::Star)));
+        assert_eq!(back.of(Tool::Clay).spin, Spin::View);
+        assert_eq!(back.of(Tool::Smooth).falloff.profile(), Some(Profile::Smooth));
+        assert_eq!(text.matches("falloff").count(), 2, "{text}");
+    }
+
+    #[test]
+    fn a_file_with_odd_things_in_it_gives_the_usual() {
+        let odd: BTreeMap<String, Saved> = serde_json::from_str(r#"{"Draw": {"falloff": [[0.3, 7.0], [0.2, -1.0]], "tip": "/no/such/picture.png"}, "Smooth": {"tip": "star"}, "Gone": {}}"#).unwrap();
+        let s = Shapes::decode(&odd);
+        // Out of range, out of order: put right, and still a falloff that runs from the middle to the rim.
+        let f = &s.of(Tool::Draw).falloff;
+        assert!(f.at(0.0) >= 0.0 && f.at(1.0) <= 1.0 && f.at(0.5).is_finite());
+        assert!(s.of(Tool::Draw).tip.is_none(), "a picture that isn't there isn't a tip");
+        assert!(s.of(Tool::Smooth).tip.is_some());
+    }
+}

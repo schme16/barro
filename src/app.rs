@@ -28,6 +28,7 @@ use crate::theme::{self, pal};
 use crate::view::{Look, SILHOUETTE_GROUND, View};
 
 mod bench_step;
+mod brushshape;
 mod cameraview;
 mod dyntopo;
 mod files;
@@ -161,6 +162,8 @@ pub struct BarroApp {
     tool: Tool,
     /// The brush panel over the view (`toolpanel.rs`).
     brushes: crate::toolpanel::Panel,
+    /// How each brush fades and what it stamps (`brushshape.rs`).
+    shapes: brushshape::Shapes,
     /// The brush size (the ring's radius): in points on the screen, or in model units when `world_size` is on
     /// (`sizemode.rs`), so it's the same number of points across at any zoom, or the same size on the clay.
     radius: f32,
@@ -296,6 +299,7 @@ impl BarroApp {
             dab_ms: 0.05,
             // BARRO_TOOL=clay opens with that brush picked (the bench and the captures use it).
             brushes: Default::default(),
+            shapes: brushshape::Shapes::from_env(bench.is_some()),
             tool: std::env::var("BARRO_TOOL").ok().and_then(|n| Tool::parse(&n)).unwrap_or(Tool::Draw),
             // BARRO_LOCK_PLANE=1 opens with Scrape's plane locked.
             lock_plane: std::env::var("BARRO_LOCK_PLANE").is_ok(),
@@ -308,6 +312,8 @@ impl BarroApp {
             strengths: {
                 let mut s = [0.5; Tool::ALL.len()];
                 s[Tool::Mask as usize] = 1.0;
+                // The hook's middle should go with it; less lets the clay slip behind.
+                s[Tool::SnakeHook as usize] = 1.0;
                 s
             },
             sym: Symmetry::from_env().unwrap_or_else(Symmetry::start),
@@ -568,6 +574,7 @@ impl BarroApp {
         stroke.auto_mask(self.auto, &self.mesh);
         stroke.symmetry(self.sym.copies(self.object));
         stroke.lock_plane = self.lock_plane;
+        stroke.shaped(self.shapes.of(tool).clone(), self.cam.view().row(0).truncate());
         if let Some(pin) = pin {
             stroke.pinned(pin);
         }
@@ -580,18 +587,23 @@ impl BarroApp {
         }
         self.dyntopo_begin(&mut stroke, tool);
         let mut grab_depth = 0.0;
-        if tool == Tool::Grab
+        if tool.drags()
             && let Some(centre) = self.hit(rect, p)
         {
             grab_depth = self.cam.depth_of(centre);
             let radius = sizemode::world_radius(self.world_size, self.radius, self.cam.world_per_point(grab_depth, rect.height()));
-            stroke.grab(&self.mesh, Dab { centre, radius, strength: 1.0, invert: false });
+            if tool == Tool::SnakeHook {
+                stroke.hook_begin(centre, radius);
+                stroke.grab_origin = centre;
+            } else {
+                stroke.grab(&self.mesh, Dab { centre, radius, strength: 1.0, invert: false });
+            }
         }
         let first = self.current();
         let spot = Spot { at: p, pressure: first.strength, size: first.size, tilt: first.tilt };
         let eraser = self.pen.status().sample.eraser && self.pen.status().active;
         self.active = Some(Active { stroke, walker: Walker::new(spot), grab_depth, lazy: Some(Lazy::new(p)), pen_spot: spot, eraser });
-        if tool != Tool::Grab {
+        if !tool.drags() {
             let invert = self.inverting(ctx);
             self.dab_at(rect, p, invert, &spot, 1.0, Vec::new());
         }
@@ -613,14 +625,28 @@ impl BarroApp {
         });
         let invert = self.inverting(ctx);
         let Some(a) = &self.active else { return };
-        if a.stroke.tool == Tool::Grab {
+        if a.stroke.tool.drags() {
             let Some(&p) = points.last() else { return };
             let (o, d) = self.ray(rect, p);
             // Along the ray to the depth the grab began at.
             let along = a.grab_depth / d.dot(self.cam.forward()).max(1e-4);
             let offset = o + d * along - a.stroke.grab_origin;
+            let hook = a.stroke.tool == Tool::SnakeHook;
+            let strength = self.strengths[a.stroke.tool as usize] * self.current().strength;
+            let at = o + d * along;
+            // A hook can take fewer, longer steps than the brushes that lay a line: the clay at its middle goes with it however far the step.
+            let dabs = if hook { ((DAB_BUDGET_MS / self.dab_ms.max(1e-3)) as usize).clamp(3, strokepath::MAX_DABS_PER_FRAME) } else { 0 };
             let a = self.active.as_mut().unwrap();
-            a.stroke.drag(&mut self.mesh, offset, &mut self.dirty);
+            if hook {
+                // The hook follows the pointer in the plane it began in, a few dabs a frame as the budget allows.
+                let timed = Instant::now();
+                let laid = a.stroke.hook_to(&mut self.mesh, at, strength, &mut self.dirty, dabs);
+                if laid >= 4 {
+                    self.dab_ms += (timed.elapsed().as_secs_f32() * 1000.0 / laid as f32 - self.dab_ms) * 0.3;
+                }
+            } else {
+                a.stroke.drag(&mut self.mesh, offset, &mut self.dirty);
+            }
             return;
         }
         let spots = strokepath::spots(&points, &self.readings, self.current());
@@ -674,7 +700,7 @@ impl BarroApp {
         }
         let Some(a) = &self.active else { return };
         let (Some(lazy), tool) = (a.lazy, a.stroke.tool) else { return };
-        if tool == Tool::Grab || lazy.brush == a.pen_spot.at {
+        if tool.drags() || lazy.brush == a.pen_spot.at {
             return;
         }
         let spot = a.pen_spot;
@@ -1003,8 +1029,19 @@ impl BarroApp {
         let pen = self.pen.status();
         let lean = if pen.active { self.lean(pen.sample.tilt) } else { None };
         let heading = self.active.as_ref().and_then(|a| a.stroke.heading());
-        let way = if tool == Tool::ClayBuildup { lean.or(heading) } else { heading };
-        surfring::Spot { centre: h, normal, radius, way, lean: lean.filter(|_| matches!(tool, Tool::ClayBuildup | Tool::Flatten)), bend }
+        // A tip turns the way a stroke would turn it: with the pen's lean, else the heading, else square to the view.
+        let stamping = self.shapes.tip_of(tool).is_some();
+        let way = if tool == Tool::ClayBuildup {
+            lean.or(heading)
+        } else if stamping {
+            match self.shapes.of(tool).spin {
+                crate::shape::Spin::View => Some(self.cam.view().row(0).truncate()),
+                crate::shape::Spin::Stroke => lean.or(heading).or(Some(self.cam.view().row(0).truncate())),
+            }
+        } else {
+            heading
+        };
+        surfring::Spot { centre: h, normal, radius, way, lean: lean.filter(|_| matches!(tool, Tool::ClayBuildup | Tool::Flatten) || stamping), bend }
     }
 
     /// The ring's mode: from Alt and the tool, or for Face sets the colour of the set it paints (brass for the plain first set).
@@ -1020,7 +1057,10 @@ impl BarroApp {
     fn ring_look(&self, tool: Tool, invert: bool) -> surfring::Look {
         let pen = self.pen.status();
         let pressed = (pen.active && pen.sample.touching).then(|| (self.prefs.size_at(pen.sample.pressure), self.prefs.strength_at(pen.sample.pressure)));
-        surfring::Look { mode: self.ring_mode(tool, invert), square: tool == Tool::ClayBuildup, pressed }
+        let shape = self.shapes.of(tool);
+        // The ring's soft inside follows the falloff (the usual one's layers are the ones it always had).
+        let rings = if tool.takes_falloff() && shape.falloff.profile() != Some(crate::shape::Profile::Smooth) { [shape.falloff.reach(0.2), shape.falloff.reach(0.5), shape.falloff.reach(0.83)] } else { surfring::USUAL_RINGS };
+        surfring::Look { mode: self.ring_mode(tool, invert), square: tool == Tool::ClayBuildup, pressed, rings, tip: self.shapes.tip_of(tool).map(|t| t.stamp.preview()) }
     }
 
     fn viewport(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) {
@@ -1369,6 +1409,8 @@ impl BarroApp {
         // The brushes, over the view at the left; the pills above sit clear of them (from last frame's width).
         let mut in_hand = crate::toolpanel::SetInHand { current: self.sets.current, new: false };
         self.brushes.show(&ctx, rect, &mut self.tool, &mut self.strengths[Tool::Smooth as usize], &mut self.lock_plane, &mut in_hand);
+        self.shape_panel(&ctx, rect);
+        self.brushes.over |= self.shapes.over;
         self.timeline_ui(&ctx);
         if in_hand.new {
             self.sets.current = self.next_set();

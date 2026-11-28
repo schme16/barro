@@ -37,7 +37,7 @@ impl Tool {
             Tool::Draw | Tool::Clay | Tool::ClayBuildup | Tool::Inflate => Group::Build,
             Tool::Smooth | Tool::Flatten | Tool::Scrape | Tool::Polish | Tool::Pinch => Group::Shape,
             Tool::DamStandard | Tool::Crease => Group::Carve,
-            Tool::Grab | Tool::Mask | Tool::FaceSet | Tool::History => Group::Move,
+            Tool::Grab | Tool::ElasticGrab | Tool::SnakeHook | Tool::Mask | Tool::FaceSet | Tool::History => Group::Move,
         }
     }
 
@@ -53,6 +53,8 @@ impl Tool {
             Tool::DamStandard => "Cuts a channel along the stroke with a lip either side; hold Alt for a ridge",
             Tool::Crease => "A sharp line cut along the stroke; hold Alt to raise it",
             Tool::Grab => "Drags what was under the brush when the stroke began",
+            Tool::ElasticGrab => "Drags a broad area the way rubber gives: the middle follows the pointer and the clay round it follows less and less, reaching about two rings out, with no pinching and no change in volume. For changing proportions, not detail",
+            Tool::SnakeHook => "Pulls what's under the brush along as you go, drawing out a tendril: horns, tentacles, hair, branches. Best with Dynamic topology on, which makes the points a long pull needs; with it off the pull stops about three rings out",
             Tool::FaceSet => "Paints the current face set onto the triangles under the brush, to hide, mask or split them off as a part; hold Alt to take them out of any set. Right click a patch to pick its set",
             Tool::Scrape => "Planes off what stands above the plane under the brush and leaves hollows alone, for rock, armour and hair; hold Alt to fill hollows instead. Lock plane (at the panel's foot) holds the plane from where the stroke began",
             Tool::Polish => "Smooths without rounding creases or corners and without shrinking the shape",
@@ -78,11 +80,13 @@ pub struct Panel {
     pub right: f32,
     /// Whether the pointer was over it, so the brush ring and a stroke stay off it.
     pub over: bool,
+    /// How far down it reached last frame, from the view's top edge less the margin, so what sits under it can find its place.
+    pub bottom: f32,
 }
 
 impl Default for Panel {
     fn default() -> Self {
-        Panel { folded: false, right: 0.0, over: false }
+        Panel { folded: false, right: 0.0, over: false, bottom: 0.0 }
     }
 }
 
@@ -185,6 +189,7 @@ impl Panel {
         });
         let rect = resp.response.rect;
         self.right = rect.right() - vp.left();
+        self.bottom = rect.bottom() - vp.top() - 16.0;
         self.over = ctx.input(|i| i.pointer.hover_pos()).is_some_and(|p| rect.contains(p));
     }
 }

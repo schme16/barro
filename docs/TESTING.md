@@ -159,6 +159,8 @@ pointer.
 
 `scripts/captures/files-save-thumb.sh` (`VARIANT=1|2|3`, give it a `.barro`) sculpts and saves from the File menu, so the project gets its picture; `scripts/captures/files-recent.sh` opens **File > Open recent** over a config folder holding a `recent.json` (set `BARRO_CONFIG_DIR`, and `XDG_CACHE_HOME` to a temporary folder so the save's desktop thumbnail stays out of the real cache). `cargo test --release gpu_a_thumbnail` draws one on the card.
 
+`scripts/captures/snake.sh` pulls three tendrils with Snake hook (`BARRO_TOOL=snake-hook`, with `BARRO_DYNTOPO=40` to give it points to stretch; `BARRO_TOOL=elastic-grab` runs the same pulls with Elastic grab). `scripts/captures/falloff.sh` and `scripts/captures/tips.sh` draw the same strokes with each falloff (`BARRO_FALLOFF=<smooth|sphere|linear|sharp|flat>`) and tip (`BARRO_TIP=<name or PNG path>`, `BARRO_TIP_SPIN=view`); their first lines have the loop to run.
+
 `scripts/captures/grab.sh` pulls horns with Grab (`BARRO_TOOL=grab`), several from near the mirror line, where Grab once tore. `scripts/captures/carve.sh` runs the same strokes through Dam standard or Crease (`BARRO_TOOL="dam standard"`, `BARRO_TOOL=crease`).
 
 `scripts/captures/levels.sh` (with `BARRO_LEVEL=5`) subdivides three times, scribbles on the top level, steps down level by level,

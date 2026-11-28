@@ -385,6 +385,25 @@ fn lean_and_string(ui: &mut egui::Ui, prefs: &mut PenPrefs) {
 /// curve at the pen's pressure now. Dragging a point bends it; a click on the line adds one
 /// (up to `MAX_POINTS`); a double-click on a point takes it out.
 pub fn curve_editor(ui: &mut egui::Ui, side: f32, curve: &mut Curve, live: Option<f32>) -> bool {
+    curve_editor_for(ui, side, curve, live, &Axes::PRESSURE)
+}
+
+/// What a curve editor's two directions mean, and so what it says about them.
+pub struct Axes {
+    /// Written at the bottom right of the box.
+    pub label: &'static str,
+    /// The hover words, before the number of points.
+    pub hint: &'static str,
+    /// A faint straight line from corner to corner to compare the curve with.
+    pub diagonal: bool,
+}
+
+impl Axes {
+    pub const PRESSURE: Axes = Axes { label: "pressure", hint: "Pressure across, what it does up.", diagonal: true };
+}
+
+/// `curve_editor` for any pair of directions: the pen's pressure, or (for a brush's falloff) how far from the middle of the dab.
+pub fn curve_editor_for(ui: &mut egui::Ui, side: f32, curve: &mut Curve, live: Option<f32>, axes: &Axes) -> bool {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(side), Sense::click_and_drag());
     let inner = rect.shrink(10.0);
     let to_screen = |x: f32, y: f32| Pos2::new(inner.left() + inner.width() * x, inner.bottom() - inner.height() * y);
@@ -436,7 +455,9 @@ pub fn curve_editor(ui: &mut egui::Ui, side: f32, curve: &mut Curve, live: Optio
         p.line_segment([to_screen(f, 0.0), to_screen(f, 1.0)], Stroke::new(1.0, pal().grid));
         p.line_segment([to_screen(0.0, f), to_screen(1.0, f)], Stroke::new(1.0, pal().grid));
     }
-    p.line_segment([to_screen(0.0, 0.0), to_screen(1.0, 1.0)], Stroke::new(1.0, pal().track));
+    if axes.diagonal {
+        p.line_segment([to_screen(0.0, 0.0), to_screen(1.0, 1.0)], Stroke::new(1.0, pal().track));
+    }
     let line: Vec<Pos2> = (0..=48).map(|i| i as f32 / 48.0).map(|x| to_screen(x, curve.apply(x))).collect();
     p.add(egui::Shape::line(line, Stroke::new(2.0, pal().accent)));
     if let Some(x) = live {
@@ -449,8 +470,8 @@ pub fn curve_editor(ui: &mut egui::Ui, side: f32, curve: &mut Curve, live: Optio
         let at = to_screen(c[0], c[1]);
         p.circle(at, if on { 6.0 } else { 4.5 }, if on { pal().accent } else { pal().panel }, Stroke::new(2.0, pal().accent));
     }
-    p.text(Pos2::new(rect.right() - 6.0, rect.bottom() - 12.0), Align2::RIGHT_BOTTOM, "pressure", theme::mono(9.0), pal().text_3);
-    resp.on_hover_text(format!("Pressure across, what it does up. {} of {MAX_POINTS} points", curve.points.len()));
+    p.text(Pos2::new(rect.right() - 6.0, rect.bottom() - 12.0), Align2::RIGHT_BOTTOM, axes.label, theme::mono(9.0), pal().text_3);
+    resp.on_hover_text(format!("{} {} of {MAX_POINTS} points", axes.hint, curve.points.len()));
     changed
 }
 

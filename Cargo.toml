@@ -19,6 +19,8 @@ env_logger = "0.11"
 gltf = { version = "1.4", default-features = false, features = ["utils"] }
 glam = { version = "0.30", features = ["bytemuck"] }
 log = "0.4"
+# Brush tips are read from greyscale PNG pictures (already built for the app icon's renderer, so no new weight).
+png = "0.18"
 # Meshes in .barro files are packed with lz4 (fast to write on the autosave worker).
 lz4_flex = { version = "0.11", default-features = false, features = ["safe-encode", "safe-decode", "std"] }
 raw-window-handle = "0.6"

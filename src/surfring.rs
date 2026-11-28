@@ -198,7 +198,17 @@ pub struct Look {
     pub square: bool,
     /// While the pen presses: the size its pressure gives (a share of the radius) and how hard it presses, as a disc inside.
     pub pressed: Option<(f32, f32)>,
+    /// How far out (a share of the radius) the brush is at about a fifth, a half and four fifths of its strength, from its falloff: the layers of the soft inside and the ring's inner line.
+    pub rings: [f32; 3],
+    /// A tip being stamped: its picture, small, so the ring shows what the dab will lay.
+    pub tip: Option<[u8; TIP_CELLS * TIP_CELLS]>,
 }
+
+/// What `rings` is for the usual falloff.
+pub const USUAL_RINGS: [f32; 3] = [0.78, HALF, 0.3];
+
+/// How many cells across the ring's picture of a tip is.
+pub const TIP_CELLS: usize = crate::shape::PREVIEW;
 
 /// How far past the ring the clay is looked at, so the bend is known at the ring's own edge.
 const REACH: f32 = 1.3;
@@ -256,6 +266,7 @@ fn fit_bend(points: &[(Vec3, f32)], normal: Vec3, radius: f32) -> Option<Bend> {
 /// `toward` is a world direction that points to the right on the screen, which a square with no heading yet lines up with.
 pub fn paint(painter: &Painter, proj: &Projector, look: &Look, spot: &Spot, ghost: bool, toward: Vec3) {
     let line = look.mode.line();
+    let [wide, half, tight] = look.rings;
     let k = if ghost { 0.75 } else { 1.0 };
     let Some(outer) = spot.circle(proj, 1.0, toward) else { return };
     let rgba = |c: Color32, a: u8| Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a);
@@ -264,10 +275,13 @@ pub fn paint(painter: &Painter, proj: &Projector, look: &Look, spot: &Spot, ghos
     if !ghost {
         let tint = look.mode.tint();
         let boost = if look.mode == Mode::Mask { 2.2 } else { 1.0 };
-        let layers: &[(f32, u8)] = if look.square { &[(1.0, 14), (0.7, 16), (0.4, 18)] } else { &[(1.0, 14), (0.78, 14), (HALF, 18), (0.3, 22)] };
+        let layers: &[(f32, u8)] = if look.square { &[(1.0, 14), (0.7, 16), (0.4, 18)] } else { &[(1.0, 14), (wide, 14), (half, 18), (tight, 22)] };
         for &(scale, alpha) in layers {
             let alpha = (alpha as f32 * boost) as u8;
-            let shape = if look.square {
+            let shape = if look.tip.is_some() {
+                // A tip's picture, below, is what's laid; the circle is the size.
+                if scale < 1.0 { continue } else { spot.circle(proj, 1.0, toward) }
+            } else if look.square {
                 spot.square(proj, SQUARE_EDGE * scale, toward)
             } else {
                 spot.circle(proj, scale, toward)
@@ -283,7 +297,10 @@ pub fn paint(painter: &Painter, proj: &Projector, look: &Look, spot: &Spot, ghos
         }
     }
 
-    if look.square {
+    if let Some(tip) = &look.tip {
+        paint_tip(painter, proj, spot, tip, look.mode, ghost, toward);
+        painter.add(Shape::closed_line(outer, Stroke::new(if ghost { 1.0 } else { 1.2 }, line.gamma_multiply(0.45 * k))));
+    } else if look.square {
         // The circle is the size; the square is what's laid, solid where it's at full strength.
         painter.add(Shape::closed_line(outer, Stroke::new(1.0, line.gamma_multiply(0.35 * k))));
         if let Some(edge) = spot.square(proj, SQUARE_EDGE, toward) {
@@ -301,7 +318,7 @@ pub fn paint(painter: &Painter, proj: &Projector, look: &Look, spot: &Spot, ghos
             painter.add(Shape::closed_line(outer.clone(), Stroke::new(3.0, Color32::from_black_alpha(60))));
         }
         painter.add(Shape::closed_line(outer, Stroke::new(if ghost { 1.3 } else { 1.5 }, line.gamma_multiply(k))));
-        if let Some(inner) = spot.circle(proj, HALF, toward) {
+        if let Some(inner) = spot.circle(proj, half, toward) {
             painter.add(Shape::closed_line(inner, Stroke::new(1.0, line.gamma_multiply(0.5 * k))));
         }
     }
@@ -319,6 +336,68 @@ pub fn paint(painter: &Painter, proj: &Projector, look: &Look, spot: &Spot, ghos
     }
     if let Some(c) = proj.at(spot.centre) {
         mark(painter, c, look.mode, line);
+    }
+}
+
+/// A tip's picture lying on the clay: a soft tint where it's strong, and a line round what's more than half strength, so its shape reads on any clay.
+fn paint_tip(painter: &Painter, proj: &Projector, spot: &Spot, tip: &[u8; TIP_CELLS * TIP_CELLS], mode: Mode, ghost: bool, toward: Vec3) {
+    let (u, v) = spot.basis(toward);
+    let n = TIP_CELLS;
+    // The picture's top is the stroke's left: image down is away from the way across.
+    let at = |i: usize, j: usize| {
+        let (x, y) = (i as f32 / n as f32 * 2.0 - 1.0, j as f32 / n as f32 * 2.0 - 1.0);
+        proj.at(spot.lifted(u * (x * spot.radius) - v * (y * spot.radius)))
+    };
+    let cell = |i: usize, j: usize| tip[j.min(n - 1) * n + i.min(n - 1)] as f32 / 255.0;
+    let grid: Vec<Option<Pos2>> = (0..=n).flat_map(|j| (0..=n).map(move |i| (i, j))).map(|(i, j)| at(i, j)).collect();
+    let tint = mode.tint();
+    let k = if ghost { 0.5 } else { 1.0 };
+    let mut mesh = egui::Mesh::default();
+    for j in 0..n {
+        for i in 0..n {
+            let a = cell(i, j);
+            if a < 0.02 {
+                continue;
+            }
+            let corners = [(i, j), (i + 1, j), (i + 1, j + 1), (i, j + 1)];
+            let Some(pts) = corners.iter().map(|&(x, y)| grid[y * (n + 1) + x]).collect::<Option<Vec<Pos2>>>() else { continue };
+            let col = Color32::from_rgba_unmultiplied(tint.r(), tint.g(), tint.b(), (a * 70.0 * k) as u8);
+            let base = mesh.vertices.len() as u32;
+            for p in pts {
+                mesh.colored_vertex(p, col);
+            }
+            mesh.add_triangle(base, base + 1, base + 2);
+            mesh.add_triangle(base, base + 2, base + 3);
+        }
+    }
+    painter.add(Shape::mesh(mesh));
+    // The edge of what's past half strength: the sides of cells that cross it.
+    let line = Stroke::new(1.5, mode.line().gamma_multiply(k));
+    for j in 0..n {
+        for i in 0..n {
+            let on = cell(i, j) >= 0.5;
+            let right = i + 1 < n && (cell(i + 1, j) >= 0.5) != on;
+            let below = j + 1 < n && (cell(i, j + 1) >= 0.5) != on;
+            let (edge_left, edge_top) = (i == 0 && on, j == 0 && on);
+            let (edge_right, edge_bottom) = (i + 1 == n && on, j + 1 == n && on);
+            let seg = |a: (usize, usize), b: (usize, usize)| {
+                if let (Some(p), Some(q)) = (grid[a.1 * (n + 1) + a.0], grid[b.1 * (n + 1) + b.0]) {
+                    painter.line_segment([p, q], line);
+                }
+            };
+            if right || edge_right {
+                seg((i + 1, j), (i + 1, j + 1));
+            }
+            if below || edge_bottom {
+                seg((i, j + 1), (i + 1, j + 1));
+            }
+            if edge_left {
+                seg((i, j), (i, j + 1));
+            }
+            if edge_top {
+                seg((i, j), (i + 1, j));
+            }
+        }
     }
 }
 
@@ -508,7 +587,7 @@ mod tests {
             let normal_ms = t.elapsed().as_secs_f64() * 1000.0 / n as f64;
             let spot = Spot { centre: at, normal: at, radius: 0.15, way: Some(Vec3::X), lean: None, bend: footprint(&mesh, at, 0.15).and_then(|f| f.1) };
             for (name, square, ghosts) in [("circle", false, 0), ("square", true, 0), ("circle with 7 ghosts", false, 7)] {
-                let look = Look { mode: Mode::Build, square, pressed: Some((0.7, 0.5)) };
+                let look = Look { mode: Mode::Build, square, pressed: Some((0.7, 0.5)), rings: USUAL_RINGS, tip: None };
                 let ctx = egui::Context::default();
                 let t = std::time::Instant::now();
                 for _ in 0..n {

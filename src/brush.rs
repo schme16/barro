@@ -11,6 +11,7 @@ use rayon::prelude::*;
 use crate::automask::{Auto, Curve};
 use crate::geodesic::Reach;
 use crate::mesh::{DAB_PAR, SculptMesh, par_collect};
+use crate::shape::{Shape, Spin, TIP_REACH};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tool {
@@ -44,10 +45,14 @@ pub enum Tool {
     FaceSet,
     /// Paints the points pinned earlier back, with the brush's falloff and strength; masked clay resists (see `history.rs`).
     History,
+    /// Pulls what's under the brush along with it as the stroke goes, drawing a tendril out (best with dynamic topology on).
+    SnakeHook,
+    /// Drags a broad, springy area the way a lump of rubber gives: the middle follows the pointer and the clay round it follows less and less, without pinching or losing volume.
+    ElasticGrab,
 }
 
 impl Tool {
-    pub const ALL: [Tool; 15] = [Tool::Draw, Tool::Clay, Tool::ClayBuildup, Tool::Inflate, Tool::Smooth, Tool::Flatten, Tool::Scrape, Tool::Polish, Tool::Pinch, Tool::DamStandard, Tool::Crease, Tool::Grab, Tool::Mask, Tool::FaceSet, Tool::History];
+    pub const ALL: [Tool; 17] = [Tool::Draw, Tool::Clay, Tool::ClayBuildup, Tool::Inflate, Tool::Smooth, Tool::Flatten, Tool::Scrape, Tool::Polish, Tool::Pinch, Tool::DamStandard, Tool::Crease, Tool::Grab, Tool::ElasticGrab, Tool::SnakeHook, Tool::Mask, Tool::FaceSet, Tool::History];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -66,6 +71,8 @@ impl Tool {
             Tool::Mask => "Mask",
             Tool::FaceSet => "Face set",
             Tool::History => "History",
+            Tool::SnakeHook => "Snake hook",
+            Tool::ElasticGrab => "Elastic grab",
         }
     }
 
@@ -95,12 +102,29 @@ impl Tool {
             Tool::Polish => P,
             Tool::FaceSet => G,
             Tool::History => T,
+            Tool::SnakeHook => K,
+            Tool::ElasticGrab => E,
         })
     }
 
     /// What that key is called on the keyboard.
     pub fn key_label(self) -> Option<&'static str> {
         Some(self.key()?.name())
+    }
+
+    /// Whether the stroke takes hold when it begins and then follows the pointer in the view's plane, instead of laying dabs on the surface under it.
+    pub fn drags(self) -> bool {
+        matches!(self, Tool::Grab | Tool::ElasticGrab | Tool::SnakeHook)
+    }
+
+    /// Whether a falloff curve means anything to it (the line brushes cut their own section, Clay buildup has its square, Face set takes whole triangles, Elastic grab has its own spring).
+    pub fn takes_falloff(self) -> bool {
+        !matches!(self, Tool::ClayBuildup | Tool::DamStandard | Tool::Crease | Tool::FaceSet | Tool::ElasticGrab)
+    }
+
+    /// Whether it can stamp a tip: the brushes that lay or take away a dab's worth, not the ones that follow a line, drag, or paint a set.
+    pub fn takes_tip(self) -> bool {
+        matches!(self, Tool::Draw | Tool::Clay | Tool::Inflate | Tool::Smooth | Tool::Flatten | Tool::Scrape | Tool::Polish | Tool::Pinch)
     }
 
     /// Whether the brush follows the stroke's heading, and so waits for the first bit of travel.
@@ -341,7 +365,27 @@ pub struct Stroke {
     pin: Option<std::sync::Arc<Vec<Vec3>>>,
     /// Dynamic topology for this stroke: what it was asked for, and its working lists.
     topo: Option<(crate::topo::Settings, Box<crate::topo::Topo>)>,
+    /// How this brush fades from the middle to the rim, and the tip it stamps (see `shape.rs`).
+    shape: Shape,
+    /// Which way is right on the view as the stroke began, in the model's space, for a tip that stays square to it.
+    view_way: Option<Vec3>,
+    /// Snake hook: where the hook is, and the way it's been carried this dab (the dabs move the clay by it).
+    hook: Option<Hook>,
 }
+
+/// Snake hook's hold on the clay: the point it drags, where it began, how big it is and how far it may go.
+struct Hook {
+    at: Vec3,
+    origin: Vec3,
+    radius: f32,
+    /// How far from where it began the hook may be taken (none with dynamic topology, which makes the points a long pull needs).
+    limit: Option<f32>,
+    /// The move the dab being laid makes, set before each.
+    step: Vec3,
+}
+
+/// How far, in brush radii, a hook may be taken with no new points being made for it: past that the clay is only stretched thin.
+pub const HOOK_LIMIT: f32 = 3.0;
 
 /// One vertex a dab asks to change, kept as a change (not a place) so the copies of a dab that
 /// overlap can be merged into one. A mask stroke keeps its change to the mask in `d.x`.
@@ -438,6 +482,37 @@ fn merge_holds(a: Vec<Hold>, b: Vec<Hold>) -> Vec<Hold> {
     out.extend_from_slice(&a[i..]);
     out.extend_from_slice(&b[j..]);
     out
+}
+
+/// Elastic grab: how many brush radii the spring reaches (it's nothing there), where its smooth end begins, and the two softnesses (in
+/// radii) of the two Kelvinlets it's made of: the inner one is how wide the middle that moves as one is, the outer one is how far the pull is felt.
+pub const ELASTIC_REACH: f32 = 2.0;
+const ELASTIC_FADE: f32 = 1.2;
+const ELASTIC_IN: f32 = 0.4;
+const ELASTIC_OUT: f32 = 1.1;
+
+/// How a point `off` from the middle of an elastic grab (`d` away along the surface) moves, as a matrix on the pointer's move.
+/// It's the bi-scale regularised Kelvinlet of de Goes and James (2017): the answer to a point load on an elastic solid, with the
+/// Poisson ratio at a half so the solid can't change volume. Each Kelvinlet is `(1 / 2 re + e^2 / 2 re^3) f + (1 / 2 re^3) (off . f) off`
+/// (`re` the distance with the softness `e` added in quadrature, finite and smooth at the middle, so nothing pinches); the softer one
+/// is taken from the sharper, which cancels the slow 1/distance tail every Kelvinlet has and leaves one that dies off as 1/distance^3.
+/// It's scaled so the point at the middle goes exactly as far as the pointer. Being divergence free, the clay isn't made or lost:
+/// it's pushed aside and drawn along the way rubber is. A smooth window takes the last of it to nothing at `ELASTIC_REACH`, so the pull has an end.
+fn kelvin(off: Vec3, d: f32, r: f32) -> Mat3A {
+    let (e1, e2) = (r * ELASTIC_IN, r * ELASTIC_OUT);
+    let parts = |e: f32| {
+        let re2 = d * d + e * e;
+        let re = re2.sqrt();
+        let re3 = re2 * re;
+        (0.5 / re + 0.5 * e * e / re3, 0.5 / re3)
+    };
+    let ((i1, d1), (i2, d2)) = (parts(e1), parts(e2));
+    let scale = 1.0 / (1.0 / e1 - 1.0 / e2);
+    let x = ((d - r * ELASTIC_FADE) / (r * (ELASTIC_REACH - ELASTIC_FADE))).clamp(0.0, 1.0);
+    let window = 1.0 - x * x * (3.0 - 2.0 * x);
+    let off = glam::Vec3A::from(off);
+    let outer = Mat3A::from_cols(off * off.x, off * off.y, off * off.z);
+    (Mat3A::IDENTITY * (i1 - i2) + outer * (d1 - d2)) * (scale * window)
 }
 
 /// How far a fully leaning pen tilts Flatten's plane (the lean's flat part is added to the normal, so 0.8 is about 40 degrees).
@@ -582,7 +657,7 @@ impl Stroke {
     pub fn begin(tool: Tool, mesh: &SculptMesh, before: Before) -> Stroke {
         let mut before = before;
         before.begin(mesh.pos.len(), matches!(tool, Tool::Clay | Tool::ClayBuildup | Tool::Scrape));
-        Stroke { tool, before, grabbed: Vec::new(), grab_origin: Vec3::ZERO, heading: Vec3::ZERO, last_centre: None, lean: None, lock_plane: false, set_id: 0, locked: None, auto: Auto::default(), size: 1.0, copies: vec![Affine3A::IDENTITY], pin: None, topo: None }
+        Stroke { tool, before, grabbed: Vec::new(), grab_origin: Vec3::ZERO, heading: Vec3::ZERO, last_centre: None, lean: None, lock_plane: false, set_id: 0, locked: None, auto: Auto::default(), size: 1.0, copies: vec![Affine3A::IDENTITY], pin: None, topo: None, shape: Shape::default(), view_way: None, hook: None }
     }
 
     /// Turns on dynamic topology for the stroke: under each dab (and each symmetry copy of it) edges are split or collapsed to the settings' detail. Set once, as the stroke begins.
@@ -614,6 +689,28 @@ impl Stroke {
         out
     }
 
+    /// How the brush fades and what it stamps. Set once, as the stroke begins, with which way is right on the view (in the model's space) for a tip that stays square to it.
+    pub fn shaped(&mut self, shape: Shape, view_right: Vec3) {
+        self.shape = shape;
+        self.view_way = Some(view_right);
+    }
+
+    /// Whether this stroke stamps a tip.
+    fn stamping(&self) -> bool {
+        self.tool.takes_tip() && self.shape.tip.is_some()
+    }
+
+    /// How far a dab's search reaches, in radii: past the ring for a square tip's corners.
+    fn reach_of(&self) -> f32 {
+        if self.tool == Tool::ClayBuildup {
+            SQUARE_REACH
+        } else if self.stamping() {
+            TIP_REACH
+        } else {
+            1.0
+        }
+    }
+
     /// The points the History brush paints back. Set once, as the stroke begins.
     pub fn pinned(&mut self, pin: std::sync::Arc<Vec<Vec3>>) {
         self.pin = Some(pin);
@@ -636,14 +733,18 @@ impl Stroke {
         self.grab_origin = dab.centre;
         let landings = self.landings(dab.centre, dab.radius);
         let r = dab.radius;
+        let elastic = self.tool == Tool::ElasticGrab;
+        // The spring reaches well past the ring; the ring is where it's still most of the way along.
+        let reach = if elastic { r * ELASTIC_REACH } else { r };
+        let fall = &self.shape.falloff;
         // Each copy's find, in vertex order.
         let mut lists: Vec<Vec<Hold>> = landings
             .iter()
             .map(|&(k, centre)| {
                 let turn = self.copies[k].matrix3;
-                let pages = mesh.pages_near(centre, r);
+                let pages = mesh.pages_near(centre, reach);
                 // Topological: each copy walks the surface from where it lands, once, as the stroke begins.
-                let reach = self.auto.topological.then(|| Reach::walk(mesh, &pages, centre, r));
+                let walk = self.auto.topological.then(|| Reach::walk(mesh, &pages, centre, reach));
                 let held = par_collect(&pages, DAB_PAR, |&p| {
                     let mut out = Vec::new();
                     for v in mesh.page_range(p) {
@@ -653,15 +754,20 @@ impl Stroke {
                         }
                         let pos = mesh.pos[v];
                         let d = pos.distance(centre);
-                        let d = match &reach {
-                            Some(reach) => match reach.reach_of(v, d) {
+                        let d = match &walk {
+                            Some(walk) => match walk.reach_of(v, d) {
                                 Some(d) => d,
                                 None => continue,
                             },
                             None => d,
                         };
-                        if d < r {
-                            let w = falloff(d, r) * free;
+                        if d < reach {
+                            if elastic {
+                                let m = kelvin(pos - centre, d, r);
+                                out.push((v as u32, 1.0, 1.0, pos, m * turn * free));
+                                continue;
+                            }
+                            let w = fall.at(d / r) * free;
                             out.push((v as u32, w, w, pos, turn * w));
                         }
                     }
@@ -682,7 +788,47 @@ impl Stroke {
             }
             lists = next;
         }
-        self.grabbed = lists.pop().unwrap_or_default().into_iter().map(|(v, w_sum, w_max, start, sum)| Held { v, w_max, turn: sum * (1.0 / w_sum), start }).collect();
+        // The spring's copies add (each is a push, and pushes add); the grab's average, by how firmly each holds.
+        self.grabbed = lists.pop().unwrap_or_default().into_iter().map(|(v, w_sum, w_max, start, sum)| Held { v, w_max, turn: if elastic { sum } else { sum * (1.0 / w_sum) }, start }).collect();
+    }
+
+    /// Snake hook takes hold at `at` (where the brush first touched the clay), `radius` big. With dynamic topology on the stroke
+    /// makes the points a long pull needs, so it may go as far as the pointer does; without, it stops short of `HOOK_LIMIT` radii.
+    pub fn hook_begin(&mut self, at: Vec3, radius: f32) {
+        let limit = self.topo.is_none().then_some(radius * HOOK_LIMIT);
+        self.hook = Some(Hook { at, origin: at, radius, limit, step: Vec3::ZERO });
+    }
+
+    /// Snake hook: carries the hook to `target` in dabs a quarter of its radius apart (or, to keep to `dabs`, further apart), each dab
+    /// moving the clay under it along the step it takes; so the clay at the middle goes with the hook, and what's round it is drawn after.
+    /// Returns how many dabs it laid.
+    pub fn hook_to(&mut self, mesh: &mut SculptMesh, target: Vec3, strength: f32, dirty: &mut Dirty, dabs: usize) -> usize {
+        let Some(h) = &self.hook else { return 0 };
+        let mut goal = target;
+        if let Some(limit) = h.limit {
+            let out = goal - h.origin;
+            if out.length() > limit {
+                goal = h.origin + out.normalize() * limit;
+            }
+        }
+        let way = goal - h.at;
+        let radius = h.radius;
+        if way.length() < radius * 0.02 {
+            return 0;
+        }
+        let n = ((way.length() / (radius * 0.25)).ceil() as usize).clamp(1, dabs.max(1));
+        let step = way / n as f32;
+        for _ in 0..n {
+            let at = self.hook.as_ref().map_or(Vec3::ZERO, |h| h.at);
+            if let Some(h) = &mut self.hook {
+                h.step = step;
+            }
+            self.dab_with(mesh, Dab { centre: at, radius, strength, invert: false }, dirty, Vec::new());
+            if let Some(h) = &mut self.hook {
+                h.at += step;
+            }
+        }
+        n
     }
 
     /// Grab: move what it holds by `offset` from where the stroke began (each copy's own way).
@@ -725,7 +871,7 @@ impl Stroke {
             .enumerate()
             .flat_map(|(i, site)| {
                 let (centre, radius) = site.unwrap_or((Vec3::ZERO, 0.0));
-                let search = if self.tool == Tool::ClayBuildup { radius * SQUARE_REACH } else { radius };
+                let search = radius * self.reach_of();
                 self.landings(centre, radius).into_iter().filter(|_| site.is_some()).map(move |(_, at)| (i, at, search))
             })
             .collect();
@@ -766,7 +912,7 @@ impl Stroke {
         let landings = self.landings(dab.centre, dab.radius);
         // Detail first, so the brush works the finer clay it just made.
         if let Some((settings, topo)) = &mut self.topo
-            && !matches!(self.tool, Tool::Mask | Tool::Grab | Tool::FaceSet)
+            && !matches!(self.tool, Tool::Mask | Tool::Grab | Tool::ElasticGrab | Tool::FaceSet)
         {
             let target = settings.target(dab.radius);
             self.before.grow(mesh.pos.len());
@@ -786,14 +932,24 @@ impl Stroke {
         // Every copy reads the mesh as the dab found it, so none of them works on another's result.
         // A leaning pen turns the square tip by where it leans, where the stroke's own heading
         // would; the carving lines still cut along the stroke.
-        let tip_way = if self.tool == Tool::ClayBuildup { self.lean.unwrap_or(self.heading) } else { self.heading };
+        let tip_way = match self.tool {
+            Tool::ClayBuildup => self.lean.unwrap_or(self.heading),
+            // The hook's dabs are moved along the step the hook takes.
+            Tool::SnakeHook => self.hook.as_ref().map_or(Vec3::ZERO, |h| h.step),
+            // A tip turns with the pen's lean, else the stroke, else (before there is a heading) sits square to the view.
+            _ if self.stamping() => match self.shape.spin {
+                Spin::View => self.view_way.unwrap_or(self.heading),
+                Spin::Stroke => self.lean.or((self.heading != Vec3::ZERO).then_some(self.heading)).or(self.view_way).unwrap_or(Vec3::ZERO),
+            },
+            _ => self.heading,
+        };
         // Walked ahead only when it was walked for each of the copies there are now.
         if ahead.len() != landings.len() {
             ahead = landings.iter().map(|_| None).collect();
         }
         let mut lists: Vec<Vec<Move>> = landings.iter().zip(ahead).map(|(&(k, centre), walked)| self.moves(mesh, Dab { centre, ..dab }, self.copies[k].transform_vector3(tip_way), self.lean.map(|l| self.copies[k].transform_vector3(l)), self.locked.filter(|_| self.lock_plane).map(|(n, p)| (self.copies[k].transform_vector3(n).normalize_or(n), self.copies[k].transform_point3(p))), walked)).collect();
         // Copies that reach one another (a dab near a plane) are merged, so the seam isn't done twice.
-        let search = if self.tool == Tool::ClayBuildup { dab.radius * SQUARE_REACH } else { dab.radius };
+        let search = dab.radius * self.reach_of();
         let reaching = landings.iter().enumerate().any(|(i, a)| landings[i + 1..].iter().any(|b| a.1.distance(b.1) < search * 2.0));
         if reaching {
             while lists.len() > 1 {
@@ -838,7 +994,7 @@ impl Stroke {
             return Vec::new();
         }
         // The square tip reaches past the radius at its corners.
-        let search = if self.tool == Tool::ClayBuildup { dab.radius * SQUARE_REACH } else { dab.radius };
+        let search = dab.radius * self.reach_of();
         let pages = mesh.pages_near(dab.centre, search);
         if pages.is_empty() {
             return Vec::new();
@@ -876,6 +1032,8 @@ impl Stroke {
         let layer = reach * if tool == Tool::Clay { 3.0 } else { 4.0 };
         let polish = (tool == Tool::Polish).then(|| Shrunk::new(mesh, &pages));
         let (auto, size, cache) = (self.auto, self.size, &self.before.curve);
+        let fall = &self.shape.falloff;
+        let stamp = self.shape.stamp().filter(|_| tool.takes_tip());
         let moves = par_collect(&pages, DAB_PAR, |&p| {
             let mut out: Vec<Move> = Vec::new();
             for v in mesh.page_range(p) {
@@ -918,7 +1076,17 @@ impl Stroke {
                     }
                     continue;
                 }
-                let w = if tool == Tool::ClayBuildup { tip.weight(pos - dab.centre) } else if d < r { falloff(d, r) } else { 0.0 } * free;
+                let w = if tool == Tool::ClayBuildup {
+                    tip.weight(pos - dab.centre)
+                } else if let Some(stamp) = stamp {
+                    let off = pos - dab.centre;
+                    // The picture's top is the stroke's left, so a tip reads the right way up when you draw to the right.
+                    stamp.sample(off.dot(tip.along) / r, -off.dot(tip.across) / r)
+                } else if d < r {
+                    fall.at(d / r)
+                } else {
+                    0.0
+                } * free;
                 if w <= 0.0 {
                     continue;
                 }
@@ -966,7 +1134,9 @@ impl Stroke {
                         pos + along * (w * dab.strength * 0.25 * sign)
                     }
                     Tool::Smooth => smooth_target(mesh, v as u32, pos, w * dab.strength.max(0.05)),
-                    Tool::Grab | Tool::Mask | Tool::FaceSet | Tool::History => continue,
+                    // The hook carries what's under it along the step this dab makes, the middle all of it and the rim none.
+                    Tool::SnakeHook => pos + heading * (w * dab.strength),
+                    Tool::Grab | Tool::ElasticGrab | Tool::Mask | Tool::FaceSet | Tool::History => continue,
                 };
                 out.push(Move { v: v as u32, d: new - pos, w_sum: w, w_max: w, fresh });
             }
@@ -986,6 +1156,7 @@ impl Stroke {
             let nearest = par_collect(pages, DAB_PAR, |&p| mesh.page_range(p).filter(|&v| mesh.alive(v)).map(|v| (mesh.pos[v].distance_squared(dab.centre), v)).fold((f32::MAX, 0), |a, b| if b.0 < a.0 { b } else { a }));
             mesh.nrm[nearest.into_iter().fold((f32::MAX, 0), |a, b| if b.0 < a.0 { b } else { a }).1]
         });
+        let fall = &self.shape.falloff;
         let before = &self.before;
         let from_start = before.indexed;
         let (nsum, psum, wsum) = par_collect(pages, DAB_PAR, |&p| {
@@ -994,7 +1165,7 @@ impl Stroke {
                 let d = mesh.pos[v].distance(dab.centre);
                 let Some(d) = reach.map_or(Some(d), |reach| if d < r { reach.reach_of(v, d) } else { None }) else { continue };
                 if d < r && mesh.alive(v) {
-                    let w = falloff(d, r) * reference.map_or(1.0, |n| crate::automask::facing(mesh.nrm[v].dot(n)));
+                    let w = fall.at(d / r) * reference.map_or(1.0, |n| crate::automask::facing(mesh.nrm[v].dot(n)));
                     acc.0 += mesh.nrm[v] * w;
                     acc.1 += if from_start { before.start(v, mesh.pos[v]) } else { mesh.pos[v] } * w;
                     acc.2 += w;
@@ -1060,7 +1231,7 @@ impl Stroke {
                 if d >= dab.radius {
                     continue;
                 }
-                let w = falloff(d, dab.radius) * free;
+                let w = self.shape.falloff.at(d / dab.radius) * free;
                 if w > 0.0 {
                     out.push(Move { v: v as u32, d: (then - pos) * (w * amount).min(1.0), w_sum: w, w_max: w, fresh: f32::NAN });
                 }
@@ -1089,7 +1260,7 @@ impl Stroke {
                     continue;
                 }
                 let old = mesh.mask.get(v);
-                let w = falloff(d, dab.radius);
+                let w = self.shape.falloff.at(d / dab.radius);
                 let new = (old + amount * w).clamp(0.0, 1.0);
                 if new != old {
                     out.push(Move { v: v as u32, d: Vec3::new(new - old, 0.0, 0.0), w_sum: w, w_max: w, fresh: f32::NAN });
@@ -2234,3 +2405,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "brush_shape_tests.rs"]
+mod shape_tests;

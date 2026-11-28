@@ -1,0 +1,338 @@
+//! Tests for Snake hook, Elastic grab, falloff curves and tips (the rest of the brushes' tests are in `brush.rs`).
+
+use std::sync::Arc;
+
+use super::*;
+use crate::symmetry::Symmetry;
+use crate::shape::{Falloff, Made, Profile, Spin, Stamp, Tip, TipId};
+
+fn fresh(level: u32) -> (SculptMesh, Dirty) {
+    let m = SculptMesh::icosphere(level, 1.0);
+    let mut d = Dirty::default();
+    d.begin(m.pos.len());
+    (m, d)
+}
+
+/// The volume the mesh holds (a closed surface's signed volume, from its triangles).
+fn volume(m: &SculptMesh) -> f32 {
+    m.tris.iter().map(|t| m.pos[t[0] as usize].dot(m.pos[t[1] as usize].cross(m.pos[t[2] as usize])) / 6.0).sum()
+}
+
+fn elastic(m: &mut SculptMesh, d: &mut Dirty, tool: Tool, centre: Vec3, radius: f32, offset: Vec3, mirror: bool) {
+    let mut s = Stroke::begin(tool, m, Before::default());
+    s.symmetry(Symmetry { mirror: [mirror, false, false], ..Symmetry::default() }.copies(Affine3A::IDENTITY));
+    s.grab(m, Dab { centre, radius, strength: 1.0, invert: false });
+    s.drag(m, offset, d);
+}
+
+#[test]
+fn elastic_grab_takes_the_middle_exactly_as_far_as_the_pointer() {
+    let (mut m, mut d) = fresh(6);
+    let c = Vec3::new(0.0, 0.0, 1.0);
+    let nearest = (0..m.pos.len()).min_by(|&a, &b| m.pos[a].distance(c).total_cmp(&m.pos[b].distance(c))).unwrap();
+    let start = m.pos[nearest];
+    let pull = Vec3::new(0.1, 0.05, 0.3);
+    elastic(&mut m, &mut d, Tool::ElasticGrab, c, 0.3, pull, false);
+    // The nearest point is a hair from the middle, so it goes nearly all the way.
+    let went = m.pos[nearest] - start;
+    assert!((went - pull).length() < pull.length() * 0.03, "{went:?} for {pull:?}");
+}
+
+#[test]
+fn elastic_grab_reaches_a_broad_area_and_then_stops() {
+    let (mut m, mut d) = fresh(6);
+    let start = m.pos.clone();
+    let c = Vec3::new(0.0, 0.0, 1.0);
+    elastic(&mut m, &mut d, Tool::ElasticGrab, c, 0.2, Vec3::new(0.0, 0.0, 0.2), false);
+    let moved: Vec<f32> = (0..m.pos.len()).filter(|&v| m.pos[v] != start[v]).map(|v| start[v].distance(c)).collect();
+    assert!(!moved.is_empty());
+    let farthest = moved.iter().cloned().fold(0.0, f32::max);
+    assert!(farthest > 0.2 * 1.8 && farthest <= 0.2 * ELASTIC_REACH + 0.02, "reached {farthest}");
+    // A plain grab of the same ring stops at the ring.
+    let (mut g, mut gd) = fresh(6);
+    elastic(&mut g, &mut gd, Tool::Grab, c, 0.2, Vec3::new(0.0, 0.0, 0.2), false);
+    let plain = (0..g.pos.len()).filter(|&v| g.pos[v] != start[v]).count();
+    assert!(moved.len() > plain * 3, "{} against {plain}", moved.len());
+}
+
+#[test]
+fn elastic_grab_keeps_the_volume_a_plain_grab_doesnt() {
+    // Pulling a lump out of a ball with Grab adds the lump's volume; the spring pushes the clay aside instead.
+    let c = Vec3::new(0.0, 0.0, 1.0);
+    let pull = Vec3::new(0.0, 0.0, 0.5);
+    let (mut a, mut ad) = fresh(7);
+    let v0 = volume(&a);
+    elastic(&mut a, &mut ad, Tool::ElasticGrab, c, 0.35, pull, false);
+    let spring = (volume(&a) - v0).abs() / v0;
+    let (mut b, mut bd) = fresh(7);
+    elastic(&mut b, &mut bd, Tool::Grab, c, 0.35, pull, false);
+    let plain = (volume(&b) - v0).abs() / v0;
+    eprintln!("volume change: spring {spring:.4}, grab {plain:.4}");
+    assert!(plain > 0.01, "grab changed it by only {plain}");
+    assert!(spring < plain * 0.5, "spring {spring}, grab {plain}");
+}
+
+#[test]
+fn the_spring_has_no_divergence_inside_its_ring() {
+    // The field is divergence free (volume keeping) away from where the window takes it down.
+    let (r, f) = (0.4, Vec3::new(0.3, -0.2, 0.5));
+    let at = |p: Vec3| kelvin(p, p.length(), r).mul_vec3(f);
+    let h = 1e-3;
+    for p in [Vec3::new(0.05, 0.02, 0.1), Vec3::new(0.2, -0.1, 0.15), Vec3::new(-0.25, 0.1, 0.2), Vec3::new(0.1, 0.25, -0.2)] {
+        let div = (at(p + Vec3::X * h) - at(p - Vec3::X * h)).x / (2.0 * h) + (at(p + Vec3::Y * h) - at(p - Vec3::Y * h)).y / (2.0 * h) + (at(p + Vec3::Z * h) - at(p - Vec3::Z * h)).z / (2.0 * h);
+        let slope = (at(p + Vec3::X * h) - at(p - Vec3::X * h)).length() / (2.0 * h);
+        assert!(div.abs() < slope * 0.02 + 1e-3, "divergence {div} against slope {slope} at {p:?}");
+    }
+}
+
+#[test]
+fn elastic_grab_with_mirror_pulls_the_two_sides_as_mirror_images() {
+    let (mut m, mut d) = fresh(6);
+    let start = m.pos.clone();
+    elastic(&mut m, &mut d, Tool::ElasticGrab, Vec3::new(0.7, 0.3, 0.6).normalize(), 0.25, Vec3::new(0.2, 0.3, 0.2), true);
+    let moved = |x: f32| m.pos.iter().zip(&start).filter(|(p, s)| (**p - **s).length() > 1e-4 && s.x * x > 0.0).count();
+    let (right, left) = (moved(1.0), moved(-1.0));
+    assert!(right > 300 && (right as f32 - left as f32).abs() < right as f32 * 0.15, "{right} {left}");
+}
+
+#[test]
+fn elastic_grab_leaves_masked_clay_where_it_is() {
+    let (mut m, mut d) = fresh(6);
+    let c = Vec3::new(0.0, 0.0, 1.0);
+    for _ in 0..3 {
+        let mut s = Stroke::begin(Tool::Mask, &m, Before::default());
+        s.dab(&mut m, Dab { centre: c, radius: 0.15, strength: 1.0, invert: false }, &mut d);
+    }
+    let start = m.pos.clone();
+    elastic(&mut m, &mut d, Tool::ElasticGrab, c, 0.3, Vec3::new(0.0, 0.3, 0.2), false);
+    let masked: Vec<usize> = (0..m.pos.len()).filter(|&v| m.mask.get(v) >= 1.0).collect();
+    assert!(!masked.is_empty() && masked.iter().all(|&v| m.pos[v] == start[v]));
+    assert!((0..m.pos.len()).any(|v| m.pos[v] != start[v]));
+}
+
+/// A hook taken from the top of a ball up and out `length` radii, with dynamic topology on or off.
+fn hooked(level: u32, radius: f32, length: f32, topo: bool, mirror: bool) -> (SculptMesh, Vec<Vec3>, usize) {
+    let (mut m, mut d) = fresh(level);
+    let start = m.pos.clone();
+    let c = Vec3::new(0.0, 0.0, 1.0);
+    let mut s = Stroke::begin(Tool::SnakeHook, &m, Before::default());
+    s.symmetry(Symmetry { mirror: [mirror, false, false], ..Symmetry::default() }.copies(Affine3A::IDENTITY));
+    if topo {
+        s.dyntopo(crate::topo::Settings { on: true, detail: 28.0, ..Default::default() }, Box::default(), &mut m);
+    }
+    s.hook_begin(c, radius);
+    let mut laid = 0;
+    // The pointer goes a bit further each frame, as it would.
+    for i in 1..=10 {
+        laid += s.hook_to(&mut m, c + Vec3::Z * (radius * length * i as f32 / 10.0), 1.0, &mut d, 64);
+        d.finish(&mut m);
+        d.begin(m.pos.len());
+    }
+    (m, start, laid)
+}
+
+fn highest(m: &SculptMesh) -> f32 {
+    (0..m.pos.len()).filter(|&v| m.alive(v)).map(|v| m.pos[v].z).fold(f32::MIN, f32::max)
+}
+
+#[test]
+fn snake_hook_carries_the_clay_under_it_along() {
+    let (m, _, laid) = hooked(6, 0.25, 2.0, false, false);
+    assert!(laid >= 10);
+    // The top of the ball was a unit up; the hook went half a unit past it, and what it held went with it.
+    assert!(highest(&m) > 1.0 + 0.25 * 2.0 * 0.8, "top at {}", highest(&m));
+}
+
+#[test]
+fn without_dynamic_topology_the_pull_stops_at_the_limit() {
+    let (m, _, _) = hooked(6, 0.25, 8.0, false, false);
+    assert!(highest(&m) < 1.0 + 0.25 * HOOK_LIMIT * 1.05, "top at {}", highest(&m));
+    assert!(highest(&m) > 1.0 + 0.25 * HOOK_LIMIT * 0.6);
+}
+
+#[test]
+fn with_dynamic_topology_the_pull_goes_as_far_as_the_pointer_and_makes_the_points() {
+    let before = SculptMesh::icosphere(6, 1.0).tris.len();
+    let (m, _, _) = hooked(6, 0.25, 8.0, true, false);
+    assert!(highest(&m) > 1.0 + 0.25 * 8.0 * 0.6, "top at {}", highest(&m));
+    assert!(m.tris.len() > before, "no triangles were added");
+}
+
+#[test]
+fn snake_hook_pulls_both_sides_with_a_mirror() {
+    let (m, start, _) = hooked(6, 0.25, 1.5, false, true);
+    // On the mirror plane the hook is its own copy: the top goes up once, not twice.
+    assert!(highest(&m) < 1.0 + 0.25 * 1.5 * 1.1, "top at {}", highest(&m));
+    let moved = |x: f32| m.pos.iter().zip(&start).filter(|(p, s)| (**p - **s).length() > 1e-4 && s.x * x > 0.0).count();
+    let (right, left) = (moved(1.0), moved(-1.0));
+    assert!(right > 100 && (right as f32 - left as f32).abs() < right as f32 * 0.1, "{right} {left}");
+}
+
+#[test]
+fn snake_hook_leaves_masked_clay_where_it_is() {
+    let (mut m, mut d) = fresh(6);
+    let c = Vec3::new(0.0, 0.0, 1.0);
+    for _ in 0..3 {
+        let mut s = Stroke::begin(Tool::Mask, &m, Before::default());
+        s.dab(&mut m, Dab { centre: c, radius: 0.2, strength: 1.0, invert: false }, &mut d);
+    }
+    let start = m.pos.clone();
+    let mut s = Stroke::begin(Tool::SnakeHook, &m, Before::default());
+    s.hook_begin(c, 0.25);
+    s.hook_to(&mut m, c + Vec3::Z * 0.5, 1.0, &mut d, 64);
+    let masked: Vec<usize> = (0..m.pos.len()).filter(|&v| m.mask.get(v) >= 1.0).collect();
+    assert!(!masked.is_empty() && masked.iter().all(|&v| m.pos[v] == start[v]));
+    assert!((0..m.pos.len()).any(|v| m.pos[v] != start[v]), "the hook moved nothing");
+}
+
+#[test]
+fn a_hook_undoes_as_one_step() {
+    let (mut m, mut d) = fresh(6);
+    let start = m.pos.clone();
+    let c = Vec3::new(0.0, 0.0, 1.0);
+    let mut s = Stroke::begin(Tool::SnakeHook, &m, Before::default());
+    s.hook_begin(c, 0.25);
+    s.hook_to(&mut m, c + Vec3::Z * 0.6, 1.0, &mut d, 64);
+    d.finish(&mut m);
+    let mut before = s.before;
+    let mut step = Step::of(&mut before, None, &m);
+    d.begin(m.pos.len());
+    step.swap(&mut m, &mut d);
+    assert_eq!(m.pos, start);
+}
+
+/// The vertices a Draw dab moves, with the falloff or tip given, and how far each.
+fn drawn(shape: Shape, way: Vec3) -> (SculptMesh, Vec<Vec3>) {
+    let (mut m, mut d) = fresh(7);
+    let start = m.pos.clone();
+    let mut s = Stroke::begin(Tool::Draw, &m, Before::default());
+    s.shaped(shape, way);
+    s.dab(&mut m, Dab { centre: Vec3::new(0.0, 0.0, 1.0), radius: 0.3, strength: 1.0, invert: false }, &mut d);
+    (m, start)
+}
+
+fn lift(m: &SculptMesh, start: &[Vec3], at: Vec3) -> f32 {
+    let v = (0..m.pos.len()).min_by(|&a, &b| start[a].distance(at).total_cmp(&start[b].distance(at))).unwrap();
+    (m.pos[v] - start[v]).length()
+}
+
+#[test]
+fn the_usual_falloff_changes_nothing() {
+    // Left as it comes, the stroke is what it was before falloffs were choosable.
+    let (a, start) = drawn(Shape::default(), Vec3::X);
+    let (mut b, mut d) = fresh(7);
+    let mut s = Stroke::begin(Tool::Draw, &b, Before::default());
+    s.dab(&mut b, Dab { centre: Vec3::new(0.0, 0.0, 1.0), radius: 0.3, strength: 1.0, invert: false }, &mut d);
+    assert_eq!(a.pos, b.pos);
+    assert!((0..a.pos.len()).any(|v| a.pos[v] != start[v]));
+}
+
+#[test]
+fn the_falloff_shapes_reach_the_rim_their_way() {
+    let at = Vec3::new(0.18, 0.0, 1.0).normalize();
+    let by = |p: Profile| {
+        let (m, start) = drawn(Shape { falloff: Falloff::of(p), ..Shape::default() }, Vec3::X);
+        (lift(&m, &start, Vec3::new(0.0, 0.0, 1.0)), lift(&m, &start, at))
+    };
+    let (smooth_mid, smooth_out) = by(Profile::Smooth);
+    let (flat_mid, flat_out) = by(Profile::Flat);
+    let (sharp_mid, sharp_out) = by(Profile::Sharp);
+    // The middle is the same strength whichever; out at 0.6 of the radius they part.
+    assert!((smooth_mid - flat_mid).abs() < flat_mid * 0.1 && (smooth_mid - sharp_mid).abs() < flat_mid * 0.1);
+    assert!(flat_out > smooth_out * 1.15 && smooth_out > sharp_out * 1.3, "flat {flat_out}, smooth {smooth_out}, sharp {sharp_out}");
+}
+
+#[test]
+fn a_dragged_falloff_curve_is_what_the_brush_follows() {
+    let mut c = Profile::Linear.curve();
+    c.move_to(4, 0.5, 0.95);
+    let fall = Falloff::new(c);
+    assert!(fall.profile().is_none());
+    let (m, start) = drawn(Shape { falloff: fall, ..Shape::default() }, Vec3::X);
+    let (lin, linstart) = drawn(Shape { falloff: Falloff::of(Profile::Linear), ..Shape::default() }, Vec3::X);
+    let at = Vec3::new(0.15, 0.0, 1.0).normalize();
+    assert!(lift(&m, &start, at) > lift(&lin, &linstart, at) * 1.3);
+}
+
+#[test]
+fn a_tip_lays_only_where_its_picture_is_and_turns_with_the_stroke() {
+    // Left half bright, right half dark.
+    let half = Arc::new(Stamp::from_grey(2, 1, &[255, 0]));
+    let tip = Tip { id: TipId::Made(Made::Square), stamp: half };
+    let shape = Shape { falloff: Falloff::default(), tip: Some(tip), spin: Spin::View };
+    // Square to a view whose right is +X: the left, -X, is laid.
+    let (m, start) = drawn(shape.clone(), Vec3::X);
+    let (left, right) = (Vec3::new(-0.15, 0.0, 1.0).normalize(), Vec3::new(0.15, 0.0, 1.0).normalize());
+    assert!(lift(&m, &start, left) > 0.01 && lift(&m, &start, right) < 0.002, "{} {}", lift(&m, &start, left), lift(&m, &start, right));
+    // Turned a quarter, the bright half is -Y.
+    let (m, start) = drawn(shape, Vec3::Y);
+    let (below, above) = (Vec3::new(0.0, -0.15, 1.0).normalize(), Vec3::new(0.0, 0.15, 1.0).normalize());
+    assert!(lift(&m, &start, below) > 0.01 && lift(&m, &start, above) < 0.002, "{} {}", lift(&m, &start, below), lift(&m, &start, above));
+}
+
+#[test]
+fn a_tip_is_the_right_way_up_when_the_stroke_goes_right() {
+    // Top row bright, bottom dark; on the view with +Z towards you and +Y up, the bright row is the +Y side.
+    let top = Arc::new(Stamp::from_grey(1, 2, &[255, 0]));
+    let shape = Shape { falloff: Falloff::default(), tip: Some(Tip { id: TipId::Made(Made::Square), stamp: top }), spin: Spin::View };
+    let (m, start) = drawn(shape, Vec3::X);
+    let (up, down) = (Vec3::new(0.0, 0.15, 1.0).normalize(), Vec3::new(0.0, -0.15, 1.0).normalize());
+    assert!(lift(&m, &start, up) > 0.01 && lift(&m, &start, down) < 0.002, "{} {}", lift(&m, &start, up), lift(&m, &start, down));
+}
+
+#[test]
+fn a_square_tip_reaches_its_corners_past_the_ring() {
+    let shape = Shape { falloff: Falloff::default(), tip: Some(Tip::made(Made::Square)), spin: Spin::View };
+    let (m, start) = drawn(shape, Vec3::X);
+    // At 1.1 radii along a diagonal (the ring's own edge is nearer than that), the square is still laying.
+    let corner = Vec3::new(0.3 * 0.78, 0.3 * 0.78, 1.0).normalize();
+    assert!(lift(&m, &start, corner) > 1e-4, "{}", lift(&m, &start, corner));
+}
+
+#[test]
+fn the_tools_that_cut_their_own_shape_ignore_a_tip() {
+    for t in [Tool::DamStandard, Tool::Crease, Tool::ClayBuildup, Tool::Grab, Tool::Mask, Tool::SnakeHook, Tool::ElasticGrab] {
+        assert!(!t.takes_tip(), "{}", t.name());
+    }
+    for t in [Tool::Draw, Tool::Clay, Tool::Smooth, Tool::Flatten] {
+        assert!(t.takes_tip() && t.takes_falloff());
+    }
+}
+
+/// `cargo test --release elastic_timing -- --ignored --nocapture`: what Elastic grab's press and each drag frame cost against Grab's, at
+/// `BARRO_BENCH`'s level (default 9) and `FRAME_RADIUS` (default 0.26, about what the default ring is on a ball filling the view).
+#[test]
+#[ignore]
+fn elastic_timing() {
+    let level = std::env::var("BARRO_BENCH").ok().and_then(|v| v.parse().ok()).unwrap_or(9);
+    let radius: f32 = std::env::var("FRAME_RADIUS").ok().and_then(|v| v.parse().ok()).unwrap_or(0.26);
+    let m0 = SculptMesh::icosphere(level, 1.0);
+    for tool in [Tool::Grab, Tool::ElasticGrab] {
+        let mut m = SculptMesh::icosphere(level, 1.0);
+        let (mut press, mut drag, mut held) = (Vec::new(), Vec::new(), 0);
+        for _ in 0..9 {
+            let mut s = Stroke::begin(tool, &m, Before::default());
+            let t = std::time::Instant::now();
+            s.grab(&m, Dab { centre: Vec3::new(0.0, 0.0, 1.0), radius, strength: 1.0, invert: false });
+            press.push(t.elapsed().as_secs_f32() * 1000.0);
+            held = s.grabbed.len();
+            let mut d = Dirty::default();
+            d.begin(m.pos.len());
+            let t = std::time::Instant::now();
+            s.drag(&mut m, Vec3::new(0.05, 0.1, 0.2), &mut d);
+            drag.push(t.elapsed().as_secs_f32() * 1000.0);
+            let t = std::time::Instant::now();
+            d.finish(&mut m);
+            let finish = t.elapsed().as_secs_f32() * 1000.0;
+            if drag.len() == 1 {
+                eprintln!("{}: first finish {finish:.2} ms", tool.name());
+            }
+            for (p, q) in m.pos.iter_mut().zip(&m0.pos) {
+                *p = *q;
+            }
+        }
+        press.sort_by(f32::total_cmp);
+        drag.sort_by(f32::total_cmp);
+        eprintln!("{}: holds {held}, press median {:.2} ms, drag median {:.2} ms", tool.name(), press[4], drag[4]);
+    }
+}
