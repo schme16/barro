@@ -35,6 +35,7 @@ The bench also prints **draw ms**: how long the card took to draw the view, wait
 draw (only while benching, since waiting stalls the frame). That's the number to read for anything
 you add to the shader. `BARRO_LOOK=<look>[+wire]` opens in a look (`studio`, `terracotta`,
 `chavant`, `clay`, `ceramic`, `wax`, `zebra`, `silhouette`), so each can be benched and captured;
+`BARRO_TOOL=<brush>` opens with that brush picked (`clay`, `"clay buildup"`), so each can be benched;
 `BARRO_LEVEL=<n>` opens a plain window at that detail (the bench uses its own).
 
 Under Xvfb frames never come faster than about 32 ms (that's the hidden display's presenting),

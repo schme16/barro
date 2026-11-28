@@ -15,7 +15,7 @@ cargo run --release
 - **Sculpt:** drag on the model. **Ctrl** or **Alt** digs instead of building; **Shift** smooths.
 - **Turn the view:** drag off the model, or right drag. **Shift**+drag off the model pans,
   **Ctrl**+drag zooms, middle drag pans, the wheel zooms.
-- **Brushes:** **1** to **7** (Draw, Clay, Inflate, Smooth, Flatten, Pinch, Grab).
+- **Brushes:** **1** to **9** (Draw, Clay, Clay buildup, Inflate, Smooth, Flatten, Pinch, Grab, Mask). Clay lays a layer and stops however often you go over it; Clay buildup lays strips with a square, soft tip that turns with your stroke, and each new stroke adds a layer.
 - **Size:** **[** and **]**. **X** mirrors across the middle. **F** frames the model.
 - **Undo:** **Ctrl+Z**, redo **Ctrl+Shift+Z**. **F3** hides the cost line at the bottom.
 

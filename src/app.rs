@@ -117,7 +117,8 @@ impl BarroApp {
             cam,
             pen: PenInput::start(cc.egui_ctx.clone()),
             curve: PressureCurve::default(),
-            tool: Tool::Draw,
+            // BARRO_TOOL=clay opens with that brush picked (the bench and the captures use it).
+            tool: std::env::var("BARRO_TOOL").ok().and_then(|n| Tool::parse(&n)).unwrap_or(Tool::Draw),
             radius: 60.0,
             strengths: {
                 let mut s = [0.5; Tool::ALL.len()];
@@ -365,8 +366,8 @@ impl BarroApp {
             for t in Tool::ALL {
                 let on = self.tool == t;
                 let tip = match t {
-                    Tool::Smooth => "Smooth (4). Hold Shift with any brush to smooth".to_string(),
-                    Tool::Mask => "Mask (8). Hold Ctrl with any brush to paint the mask; Ctrl+Alt rubs it out".to_string(),
+                    Tool::Smooth => format!("Smooth ({}). Hold Shift with any brush to smooth", t as usize + 1),
+                    Tool::Mask => format!("Mask ({}). Hold Ctrl with any brush to paint the mask; Ctrl+Alt rubs it out", t as usize + 1),
                     _ => format!("{} ({}). Hold Alt to work the other way", t.name(), t as usize + 1),
                 };
                 let r = ui.selectable_label(on, t.name()).on_hover_text(tip);

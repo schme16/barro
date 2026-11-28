@@ -13,8 +13,10 @@ use crate::mesh::{DAB_PAR, SculptMesh, par_collect};
 pub enum Tool {
     /// Builds up (or digs, inverted) along the surface under the brush.
     Draw,
-    /// Like Draw but flattens as it builds, as a layer of clay does.
+    /// Lays a flat layer of clay that builds to a height and stops, however often dabs overlap.
     Clay,
+    /// Lays strips with a square, soft-edged tip that turns with the stroke; each pass adds a layer.
+    ClayBuildup,
     /// Swells along each vertex's own normal.
     Inflate,
     /// Evens out bumps.
@@ -30,12 +32,13 @@ pub enum Tool {
 }
 
 impl Tool {
-    pub const ALL: [Tool; 8] = [Tool::Draw, Tool::Clay, Tool::Inflate, Tool::Smooth, Tool::Flatten, Tool::Pinch, Tool::Grab, Tool::Mask];
+    pub const ALL: [Tool; 9] = [Tool::Draw, Tool::Clay, Tool::ClayBuildup, Tool::Inflate, Tool::Smooth, Tool::Flatten, Tool::Pinch, Tool::Grab, Tool::Mask];
 
     pub fn name(self) -> &'static str {
         match self {
             Tool::Draw => "Draw",
             Tool::Clay => "Clay",
+            Tool::ClayBuildup => "Clay buildup",
             Tool::Inflate => "Inflate",
             Tool::Smooth => "Smooth",
             Tool::Flatten => "Flatten",
@@ -45,9 +48,16 @@ impl Tool {
         }
     }
 
+    /// The tool a name picks, ignoring case, spaces and dashes (`clay buildup`, `ClayBuildup`).
+    pub fn parse(name: &str) -> Option<Tool> {
+        let squash = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase();
+        let want = squash(name);
+        Tool::ALL.into_iter().find(|t| squash(t.name()) == want)
+    }
+
     pub fn key(self) -> egui::Key {
         use egui::Key::*;
-        [Num1, Num2, Num3, Num4, Num5, Num6, Num7, Num8][self as usize]
+        [Num1, Num2, Num3, Num4, Num5, Num6, Num7, Num8, Num9][self as usize]
     }
 }
 
@@ -147,10 +157,19 @@ pub struct Before {
     /// A mask stroke keeps the old mask values here instead of positions (a stroke is one or the
     /// other, so the two share `seen`).
     pub mask: Vec<f32>,
+    /// For the brushes that cap a vertex's rise against where it began: each vertex's place in
+    /// `verts` and `pos`, good while `seen` says it was kept this stroke. Only sized (4 bytes a
+    /// vertex) for strokes that ask for it.
+    slot: Vec<u32>,
+    indexed: bool,
 }
 
 impl Before {
-    fn begin(&mut self, verts: usize) {
+    fn begin(&mut self, verts: usize, indexed: bool) {
+        self.indexed = indexed;
+        if indexed && self.slot.len() != verts {
+            self.slot = vec![0; verts];
+        }
         if self.seen.len() != verts {
             self.seen = vec![0; verts];
             self.stamp = 0;
@@ -164,9 +183,18 @@ impl Before {
     fn keep(&mut self, v: u32, p: Vec3) {
         if self.seen[v as usize] != self.stamp {
             self.seen[v as usize] = self.stamp;
+            if self.indexed {
+                self.slot[v as usize] = self.verts.len() as u32;
+            }
             self.verts.push(v);
             self.pos.push(p);
         }
+    }
+
+    /// Where vertex `v` stood when the stroke began: its kept position, or `now` if the stroke
+    /// hasn't moved it yet. Needs an indexed stroke.
+    fn start(&self, v: usize, now: Vec3) -> Vec3 {
+        if self.seen[v] == self.stamp { self.pos[self.slot[v] as usize] } else { now }
     }
 
     fn keep_mask(&mut self, v: u32, m: f32) {
@@ -185,6 +213,36 @@ pub struct Stroke {
     /// Grab: the vertices it holds, their weights and where they started.
     grabbed: Vec<(u32, f32, Vec3)>,
     pub grab_origin: Vec3,
+    /// Clay buildup: which way the stroke is heading (smoothed) and where its last dab was, so the
+    /// square tip can turn with it.
+    heading: Vec3,
+    last_centre: Option<Vec3>,
+}
+
+/// How far past its radius the square tip's corners reach, so the search takes them in.
+const SQUARE_REACH: f32 = 1.25;
+
+/// Clay buildup's tip: a square on the surface, one side along the stroke, soft at its edges.
+struct Tip {
+    along: Vec3,
+    across: Vec3,
+    half: f32,
+}
+
+impl Tip {
+    fn new(normal: Vec3, heading: Vec3, r: f32) -> Tip {
+        // The stroke's heading flattened onto the surface; with no heading yet, any way along it.
+        let flat = heading - normal * heading.dot(normal);
+        let along = flat.try_normalize().unwrap_or_else(|| normal.any_orthonormal_vector());
+        Tip { along, across: normal.cross(along), half: r * 0.9 }
+    }
+
+    /// 1 across the middle, easing to 0 at the edges; 0 outside the square.
+    fn weight(&self, off: Vec3) -> f32 {
+        let t = off.dot(self.along).abs().max(off.dot(self.across).abs()) / self.half;
+        let x = ((t - 0.5) * 2.0).clamp(0.0, 1.0);
+        1.0 - x * x * (3.0 - 2.0 * x)
+    }
 }
 
 /// Smooth falloff: 1 at the centre, 0 at the rim, flat at both.
@@ -197,8 +255,8 @@ fn falloff(d: f32, r: f32) -> f32 {
 impl Stroke {
     pub fn begin(tool: Tool, mesh: &SculptMesh, before: Before) -> Stroke {
         let mut before = before;
-        before.begin(mesh.pos.len());
-        Stroke { tool, before, grabbed: Vec::new(), grab_origin: Vec3::ZERO }
+        before.begin(mesh.pos.len(), matches!(tool, Tool::Clay | Tool::ClayBuildup));
+        Stroke { tool, before, grabbed: Vec::new(), grab_origin: Vec3::ZERO, heading: Vec3::ZERO, last_centre: None }
     }
 
     /// Grab takes hold of what's under its first dab.
@@ -230,13 +288,24 @@ impl Stroke {
 
     /// One dab, and its mirror across X when `mirror` is on.
     pub fn dab(&mut self, mesh: &mut SculptMesh, dab: Dab, mirror: bool, dirty: &mut Dirty) {
-        for centre in mirrored(dab.centre, mirror) {
-            self.one(mesh, Dab { centre, ..dab }, dirty);
+        // Which way the stroke is going, a little smoothed so the square tip doesn't twitch.
+        if let Some(last) = self.last_centre {
+            let step = dab.centre - last;
+            if step.length() > dab.radius * 0.02 {
+                self.heading = (self.heading + step.normalize() * 0.5).normalize_or(step.normalize());
+            }
+        }
+        self.last_centre = Some(dab.centre);
+        for (i, centre) in mirrored(dab.centre, mirror).enumerate() {
+            let heading = if i == 0 { self.heading } else { Vec3::new(-self.heading.x, self.heading.y, self.heading.z) };
+            self.one(mesh, Dab { centre, ..dab }, heading, dirty);
         }
     }
 
-    fn one(&mut self, mesh: &mut SculptMesh, dab: Dab, dirty: &mut Dirty) {
-        let pages = mesh.pages_near(dab.centre, dab.radius);
+    fn one(&mut self, mesh: &mut SculptMesh, dab: Dab, heading: Vec3, dirty: &mut Dirty) {
+        // The square tip reaches past the radius at its corners.
+        let search = if self.tool == Tool::ClayBuildup { dab.radius * SQUARE_REACH } else { dab.radius };
+        let pages = mesh.pages_near(dab.centre, search);
         if pages.is_empty() {
             return;
         }
@@ -247,7 +316,11 @@ impl Stroke {
             return;
         }
 
-        // The surface under the brush: its average normal and point.
+        // The surface under the brush: its average normal and point. Clay measures the point from
+        // where its vertices began the stroke, so the plane it builds to holds still while dabs
+        // overlap (the stroke's kept positions, looked up by vertex).
+        let before = &self.before;
+        let from_start = before.indexed;
         let (nsum, psum, wsum) = par_collect(&pages, DAB_PAR, |&p| {
             let mut acc = (Vec3::ZERO, Vec3::ZERO, 0.0f32);
             for v in mesh.page_range(p) {
@@ -255,7 +328,7 @@ impl Stroke {
                 if d < r {
                     let w = falloff(d, r);
                     acc.0 += mesh.nrm[v] * w;
-                    acc.1 += mesh.pos[v] * w;
+                    acc.1 += if from_start { before.start(v, mesh.pos[v]) } else { mesh.pos[v] } * w;
                     acc.2 += w;
                 }
             }
@@ -273,27 +346,50 @@ impl Stroke {
         // feels the same at any zoom and any model size.
         let reach = r * 0.12 * dab.strength;
         let tool = self.tool;
+        // Clay buildup: the square tip's two sides, across the surface.
+        let tip = Tip::new(normal, heading, r);
+        // How thick a layer is: Clay stops a vertex at this rise above where it began, and
+        // buildup lays this much under the middle of its tip.
+        let layer = reach * if tool == Tool::Clay { 3.0 } else { 4.0 };
         let moves = par_collect(&pages, DAB_PAR, |&p| {
             let mut out = Vec::new();
             for v in mesh.page_range(p) {
                 let pos = mesh.pos[v];
                 let d = pos.distance(dab.centre);
-                if d >= r {
+                if d >= search {
                     continue;
                 }
                 let free = mesh.mask.free(v);
                 if free <= 0.0 {
                     continue;
                 }
-                let w = falloff(d, r) * free;
+                let w = if tool == Tool::ClayBuildup { tip.weight(pos - dab.centre) } else if d < r { falloff(d, r) } else { 0.0 } * free;
+                if w <= 0.0 {
+                    continue;
+                }
                 let new = match tool {
                     Tool::Draw => pos + normal * (reach * w * sign),
                     Tool::Inflate => pos + mesh.nrm[v] * (reach * w * sign),
                     Tool::Clay => {
-                        // Build up to a plane a little above the surface, never past it.
-                        let target = plane + normal * (reach * sign * 2.0);
+                        // Build up to a plane a little above where the surface began, and no more
+                        // than a layer's rise for any vertex, however many dabs pass over it.
+                        let start = before.start(v, pos);
+                        let target = plane + normal * (layer * sign);
                         let h = (pos - target).dot(normal);
-                        if h * sign >= 0.0 { continue } else { pos - normal * (h * w * 0.5) }
+                        if h * sign >= 0.0 {
+                            continue;
+                        }
+                        let new = pos - normal * (h * w * 0.5);
+                        let rise = (pos - start).dot(normal) * sign;
+                        let over = (new - start).dot(normal) * sign - layer.max(rise);
+                        if over > 0.0 { new - normal * (over * sign) } else { new }
+                    }
+                    Tool::ClayBuildup => {
+                        // Each vertex climbs towards a rise shaped like the tip, so the stroke
+                        // lays an even strip and a vertex that has reached it stays put.
+                        let rise = (pos - before.start(v, pos)).dot(normal) * sign;
+                        let goal = layer * w;
+                        if rise >= goal { continue } else { pos + normal * (sign * (goal - rise) * 0.4) }
                     }
                     Tool::Flatten => {
                         let h = (pos - plane).dot(normal);
@@ -488,7 +584,7 @@ mod tests {
 
     #[test]
     fn masked_clay_stays_put_under_every_brush() {
-        for tool in [Tool::Draw, Tool::Clay, Tool::Inflate, Tool::Smooth, Tool::Flatten, Tool::Pinch] {
+        for tool in [Tool::Draw, Tool::Clay, Tool::ClayBuildup, Tool::Inflate, Tool::Smooth, Tool::Flatten, Tool::Pinch] {
             let mut m = SculptMesh::icosphere(6, 1.0);
             for _ in 0..3 {
                 stroke(Tool::Mask, &mut m, false);
@@ -516,5 +612,76 @@ mod tests {
         stroke(Tool::Draw, &mut half, false);
         let rise = |m: &SculptMesh| m.pos.iter().map(|p| p.length()).fold(0.0f32, f32::max) - 1.0;
         assert!((rise(&half) / rise(&free) - 0.5).abs() < 0.05, "{} {}", rise(&half), rise(&free));
+    }
+
+    /// A stroke of `n` dabs along a line across the front of a sphere (x from -0.3 to 0.3, on the surface).
+    fn long_stroke(tool: Tool, mesh: &mut SculptMesh, n: usize, passes: usize) -> Step {
+        let mut s = Stroke::begin(tool, mesh, Before::default());
+        let mut dirty = Dirty::default();
+        dirty.begin(mesh.pos.len());
+        for _ in 0..passes {
+            for i in 0..n {
+                let x = -0.3 + 0.6 * i as f32 / (n - 1) as f32;
+                let centre = Vec3::new(x, 0.0, (1.0 - x * x).sqrt());
+                s.dab(mesh, Dab { centre, radius: 0.25, strength: 1.0, invert: false }, false, &mut dirty);
+                dirty.finish(mesh);
+                dirty.begin(mesh.pos.len());
+            }
+        }
+        Step { verts: s.before.verts, pos: s.before.pos, mask: s.before.mask }
+    }
+
+    fn highest_rise(m: &SculptMesh, step: &Step) -> f32 {
+        step.verts.iter().zip(&step.pos).map(|(&v, p)| (m.pos[v as usize] - *p).dot(p.normalize())).fold(0.0, f32::max)
+    }
+
+    #[test]
+    fn clay_builds_to_a_height_and_stops() {
+        // Draw keeps mounding as dabs overlap; Clay stops at a layer however many dabs pass.
+        let (mut few, mut many, mut draw) = (SculptMesh::icosphere(6, 1.0), SculptMesh::icosphere(6, 1.0), SculptMesh::icosphere(6, 1.0));
+        let a = long_stroke(Tool::Clay, &mut few, 8, 1);
+        let b = long_stroke(Tool::Clay, &mut many, 8, 6);
+        let c = long_stroke(Tool::Draw, &mut draw, 8, 6);
+        let layer = 0.25 * 0.12 * 2.0;
+        assert!(highest_rise(&many, &b) <= layer * 1.1, "{} over {layer}", highest_rise(&many, &b));
+        assert!(highest_rise(&few, &a) > layer * 0.2);
+        assert!(highest_rise(&draw, &c) > layer * 2.0, "Draw {}", highest_rise(&draw, &c));
+    }
+
+    #[test]
+    fn clay_buildup_lays_a_strip_with_a_cap_and_a_next_pass_adds() {
+        let mut m = SculptMesh::icosphere(7, 1.0);
+        let a = long_stroke(Tool::ClayBuildup, &mut m, 10, 4);
+        let cap = 0.25 * 0.12 * 3.0;
+        let top = highest_rise(&m, &a);
+        assert!(top > cap * 0.6 && top <= cap * 1.05, "{top} of {cap}");
+        // Square and soft: the strip is wide and doesn't reach far past its tip's half width.
+        let wide = a.verts.iter().map(|&v| m.pos[v as usize].y.abs()).fold(0.0, f32::max);
+        assert!(wide < 0.25 * 1.3, "{wide}");
+        // Another stroke starts from the new surface, so it adds a layer.
+        let b = long_stroke(Tool::ClayBuildup, &mut m, 10, 4);
+        let total = m.pos.iter().map(|p| p.length()).fold(0.0f32, f32::max) - 1.0;
+        assert!(total > top * 1.5 && highest_rise(&m, &b) > cap * 0.5, "{total}");
+    }
+
+    #[test]
+    fn the_height_cap_undoes_cleanly() {
+        for tool in [Tool::Clay, Tool::ClayBuildup] {
+            let mut m = SculptMesh::icosphere(6, 1.0);
+            let start = m.pos.clone();
+            let mut step = long_stroke(tool, &mut m, 8, 3);
+            let mut d = Dirty::default();
+            d.begin(m.pos.len());
+            step.swap(&mut m, &mut d);
+            d.finish(&mut m);
+            assert_eq!(m.pos, start, "{tool:?}");
+        }
+    }
+
+    #[test]
+    fn tools_are_found_by_name() {
+        assert_eq!(Tool::parse("clay buildup"), Some(Tool::ClayBuildup));
+        assert_eq!(Tool::parse("Clay"), Some(Tool::Clay));
+        assert_eq!(Tool::parse("nope"), None);
     }
 }

@@ -140,8 +140,8 @@ against the code and sets the order. The board holds every task from both, tagge
 
 Start a ball, sculpt it with a pen, add detail, save, open again, export to Blender.
 
-- Brushes: Draw, Clay, Inflate, Smooth, Flatten, Pinch, Grab (done, first pass); Crease, Clay
-  strips, Snake hook, Mask, Move; falloff curves; brush alphas.
+- Brushes: Draw, Clay (builds to a height and stops), Clay buildup (square soft tip), Inflate, Smooth, Flatten,
+  Pinch, Grab, Mask (done, first pass); Crease, Snake hook, Move; falloff curves; brush alphas.
 - Pressure for size and strength, a stabiliser, sub-frame pen samples, tilt.
 - Detail: multiresolution subdivision (Catmull-Clark levels you can step between), then dynamic
   topology (local subdivide and collapse under the brush, Nomad and Sculptris style).
