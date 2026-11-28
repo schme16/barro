@@ -10,8 +10,9 @@ const SMALL: &str = include_str!("../assets/icon/barro-small.svg");
 
 /// At or below this many pixels the small cut is used.
 pub const SMALL_CUT_MAX: u32 = 32;
-/// What the window gets: window managers scale it down for the taskbar and title bar themselves.
-pub const WINDOW_SIZE: u32 = 256;
+/// What the window gets: window managers scale it for the taskbar and title bar themselves. Not bigger than this: on X11 a
+/// 256 px icon is one request past what a plain X connection takes, so the property silently stays empty.
+pub const WINDOW_SIZE: u32 = 128;
 
 /// The icon rendered `size` pixels square, as straight (not premultiplied) RGBA, row by row.
 pub fn render_rgba(size: u32) -> Vec<u8> {
@@ -69,6 +70,13 @@ mod tests {
         let rgba = render_rgba(256);
         let rim = pixel(&rgba, 256, 128, 17);
         assert!(rim[3] > 0 && rim[0] > 0x40, "edge pixel {rim:?} should keep the rim colour, not be darkened");
+    }
+
+    #[test]
+    fn window_icon_stays_within_what_x11_takes_in_one_request() {
+        assert!(WINDOW_SIZE <= 128);
+        let icon = window_icon();
+        assert_eq!(icon.rgba.len(), (icon.width * icon.height * 4) as usize);
     }
 
     #[test]
