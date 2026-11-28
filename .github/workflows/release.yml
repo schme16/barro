@@ -189,6 +189,8 @@ jobs:
           echo "$APPIMAGETOOL_SHA256  appimagetool" | sha256sum -c -
           chmod +x appimagetool
           dir=target/Barro.AppDir
+          # The cache can bring back the folder from an earlier run, so start from nothing.
+          rm -rf "$dir"
           install -Dm755 target/release/barro "$dir/usr/bin/barro"
           install -Dm644 assets/icon/barro.svg "$dir/usr/share/icons/hicolor/scalable/apps/barro.svg"
           install -Dm644 assets/icon/barro.svg "$dir/barro.svg"
