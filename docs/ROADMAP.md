@@ -66,6 +66,7 @@ stack, its look and its lessons (`docs/LESSONS.md`).
   pressure, hardest press, lean, readings a second, the last four seconds as a line)
 - `src/stabiliser.rs`: the lazy string the brush trails the pen on
 - `src/sizemode.rs`: the brush size on the screen or in the world (the ranges, converting between them, how it's written)
+- `src/surfring.rs`: the brush ring lying on the clay (falloff, mode, Clay buildup's square, the lean), drawn as egui shapes, also at each symmetry copy
 - `src/pills.rs`: the pills on the view for what's left on that changes how a stroke lands
 - `src/mask_ui.rs`: the **Masking** menu, the box and lasso you drag, and the job that's running
 - `src/renderer.rs` + `src/shaders/clay.wgsl`: the offscreen MSAA view, page uploads, the clay
@@ -142,6 +143,18 @@ model's reach (a 250th to 1.2 times). Switching converts at the clay in the midd
 jump. Saved with the project as `world_size` beside `radius`; `BARRO_WORLD_SIZE=1` opens in it (for captures).
 In the world the ring's width on the screen is read from the depth of the clay under the pointer, so it grows as you come
 close and is a little larger on the near side of a ball than the far.
+
+**The ring on the clay** (`surfring.rs`). The ring lies on the plane the surface makes under the brush (the clay's normals
+within its reach, weighted as the falloff is, so a bump smaller than the ring doesn't tip it), so on a slope it's the
+ellipse the brush really is. A second line marks where the brush is at half strength, and a soft gradient inside deepens
+to the middle. The colour says what it'll do: brass to build, a warm red to dig (Alt, or the pen's eraser end), ivory
+to smooth, a charcoal fill with an ivory line to mask (hollow mark for rubbing it out), with a small mark at the middle
+(a cross, a bar, a wave, a solid or a hollow square) for anyone who can't tell the colours apart. Clay buildup draws the
+square it lays (solid to where it's at full strength, faint to where it fades) inside the circle of its size, turned
+with the stroke's heading or the pen's lean, and with a short line along the clay for the lean where it steers (Clay
+buildup, Flatten). Every symmetry copy gets the same shape, fainter, where it lands. The Q ring lies on the clay too.
+It is all egui shapes over the view: no mesh and no pass. Where the brush is past the model's edge mid stroke, it's the
+flat ring on the screen. `scripts/captures/ring.sh` shows each look.
 
 ## Brush chords
 

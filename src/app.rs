@@ -19,6 +19,7 @@ use crate::pills::Pill;
 use crate::strokepath::{self, Reading, Spot, Walker};
 use crate::renderer::{Globals, Renderer};
 use crate::sizemode;
+use crate::surfring;
 use crate::sym_ui::{self, Guides};
 use crate::symmetry::Symmetry;
 use crate::theme::{self, pal};
@@ -852,15 +853,9 @@ impl BarroApp {
         menu.response.on_hover_text("How the model looks: its lighting, silhouette, wireframe and the corner view");
     }
 
-    /// The brush ring at the pointer. While the pen is down it shows what the pressure gives (a disc
-    /// the size it makes), leans into an ellipse when tilt steers, and with the stabiliser it sits
-    /// where the brush is, on its string to the pen.
-    fn brush_ring(&self, ui: &egui::Ui, pen: Pos2, ring: f32, col: Color32) {
+    /// The stabiliser's string, when the brush trails the pen on one, and where the brush is: the pen's place, or the end of the string.
+    fn brush_place(&self, ui: &egui::Ui, pen: Pos2) -> Pos2 {
         let painter = ui.painter();
-        let pen_state = self.pen.status();
-        let down = pen_state.active && pen_state.sample.touching;
-        let tilt = if self.prefs.tilt && pen_state.active { pen_state.sample.tilt } else { [0.0, 0.0] };
-        let mut at = pen;
         if let Some(a) = &self.active
             && let (Some(reach), Some(lazy)) = (self.prefs.reach(), a.lazy)
         {
@@ -869,14 +864,52 @@ impl BarroApp {
                 painter.line_segment([from, to], Line::new(1.2, penprefs::string_colour()));
                 painter.circle(to, 3.0, penprefs::string_colour(), Line::new(1.0, Color32::from_black_alpha(120)));
             }
-            at = lazy.brush;
+            return lazy.brush;
         }
+        pen
+    }
+
+    /// The flat ring on the screen, for where the brush is off the model (a stroke carried past its edge). While the pen is down it
+    /// shows what the pressure gives (a disc the size it makes), and leans into an ellipse when tilt steers.
+    fn flat_ring(&self, ui: &egui::Ui, at: Pos2, ring: f32, col: Color32) {
+        let painter = ui.painter();
+        let pen_state = self.pen.status();
+        let down = pen_state.active && pen_state.sample.touching;
+        let tilt = if self.prefs.tilt && pen_state.active { pen_state.sample.tilt } else { [0.0, 0.0] };
         if down {
             let size = self.prefs.size_at(pen_state.sample.pressure);
             let fill = col.gamma_multiply(0.15 + 0.35 * self.prefs.strength_at(pen_state.sample.pressure));
             painter.add(egui::Shape::convex_polygon(penprefs::ring_points(at, ring * size, tilt), fill, Line::NONE));
         }
         painter.add(egui::Shape::closed_line(penprefs::ring_points(at, ring, tilt), Line::new(1.5, col)));
+    }
+
+    /// Where the brush lands at `h` on the clay: how far it reaches, which way the clay faces under it, and which way its square tip
+    /// and the pen's lean point (Clay buildup turns with the pen's lean, else with the stroke's heading).
+    fn landing(&self, rect: Rect, h: Vec3, tool: Tool) -> surfring::Spot {
+        let radius = sizemode::world_radius(self.world_size, self.radius, self.cam.world_per_point(self.cam.depth_of(h), rect.height()));
+        let (normal, bend) = surfring::footprint(&self.mesh, h, radius).unwrap_or_else(|| (self.cam.towards_eye(h), None));
+        let pen = self.pen.status();
+        let lean = if pen.active { self.lean(pen.sample.tilt) } else { None };
+        let heading = self.active.as_ref().and_then(|a| a.stroke.heading());
+        let way = if tool == Tool::ClayBuildup { lean.or(heading) } else { heading };
+        surfring::Spot { centre: h, normal, radius, way, lean: lean.filter(|_| matches!(tool, Tool::ClayBuildup | Tool::Flatten)), bend }
+    }
+
+    /// The ring's mode: from Alt and the tool, or for Face sets the colour of the set it paints (brass for the plain first set).
+    fn ring_mode(&self, tool: Tool, invert: bool) -> surfring::Mode {
+        if tool == Tool::FaceSet {
+            let [r, g, b] = crate::faceset::colour_of(self.sets.current);
+            return surfring::Mode::Set(if self.sets.current == 0 { pal().accent } else { Color32::from_rgb(r, g, b) });
+        }
+        surfring::Mode::of(tool, invert)
+    }
+
+    /// How the ring is dressed for `tool`: its mode from Alt and the tool, the square for Clay buildup and, while the pen presses, the size and strength it gives.
+    fn ring_look(&self, tool: Tool, invert: bool) -> surfring::Look {
+        let pen = self.pen.status();
+        let pressed = (pen.active && pen.sample.touching).then(|| (self.prefs.size_at(pen.sample.pressure), self.prefs.strength_at(pen.sample.pressure)));
+        surfring::Look { mode: self.ring_mode(tool, invert), square: tool == Tool::ClayBuildup, pressed }
     }
 
     fn viewport(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) {
@@ -1119,46 +1152,50 @@ impl BarroApp {
             }
         }
 
-        // The brush ring, where it would land.
+        // The brush ring, lying on the clay where it would land, and a fainter one at each symmetry copy.
+        let proj = surfring::Projector::new(&self.cam, rect);
+        let toward = self.cam.view().row(0).truncate();
+        let shown = hover.is_some() && !self.brushes.over && !self.camui.gizmo.over && !self.corner.over && self.nav.is_none() && !self.mask_tools.dragging() && !self.adjust.live();
+        let hover_hit = hover.filter(|_| shown).and_then(|p| self.hit(rect, p));
+        let mut landed: Option<(surfring::Spot, surfring::Look)> = None;
         if let Some(p) = hover
-            && !self.brushes.over
-            && !self.camui.gizmo.over
-            && !self.corner.over
-            && self.nav.is_none()
-            && !self.mask_tools.dragging()
-            && !self.adjust.live()
-            && (self.active.is_some() || self.hit(rect, p).is_some())
+            && shown
+            && (self.active.is_some() || hover_hit.is_some())
         {
-            let col = match self.stroke_tool(&ctx) {
-                Tool::Smooth => pal().text_2,
-                Tool::Mask => pal().text,
-                Tool::FaceSet => {
-                    let [r, g, b] = crate::faceset::colour_of(self.sets.current);
-                    if self.sets.current == 0 { pal().accent } else { Color32::from_rgb(r, g, b) }
+            let tool = self.active.as_ref().map_or_else(|| self.stroke_tool(&ctx), |a| a.stroke.tool);
+            let look = self.ring_look(tool, self.inverting(&ctx));
+            let at = self.brush_place(ui, p);
+            let under = if at == p { hover_hit } else { self.hit(rect, at) };
+            match under {
+                Some(h) => {
+                    let spot = self.landing(rect, h, tool);
+                    surfring::paint(&ui.painter().with_clip_rect(rect), &proj, &look, &spot, false, toward);
+                    landed = Some((spot, look));
                 }
-                _ => pal().accent,
-            };
-            let ring = self.ring_px(rect, p);
-            self.brush_ring(ui, p, ring, col);
+                None => self.flat_ring(ui, at, self.ring_px(rect, at), look.mode.line()),
+            }
         }
 
         if self.adjust.live() {
             ctx.set_cursor_icon(egui::CursorIcon::None);
-            let col = match self.tool {
-                Tool::Smooth => pal().text_2,
-                Tool::Mask => pal().text,
-                _ => pal().accent,
-            };
+            let tool = self.stroke_tool(&ctx);
+            let look = self.ring_look(tool, self.inverting(&ctx));
+            let col = look.mode.line();
             // The ring's place is fixed while Q is held, so one reading of the zoom there serves both the old ring and the new.
-            let per_point = self.adjust.anchor().map_or(1.0, |a| self.per_point(rect, a));
+            let anchor = self.adjust.anchor();
+            let per_point = anchor.map_or(1.0, |a| self.per_point(rect, a));
             let world = self.world_size;
-            self.adjust.paint(&ui.painter().with_clip_rect(rect), rect, self.radius, self.strengths[self.tool as usize], col, &|v| sizemode::ring_points(world, v, per_point), &|v| sizemode::label(world, v));
+            let under = anchor.and_then(|a| self.hit(rect, a));
+            let spot = under.map(|h| self.landing(rect, h, tool));
+            // On the clay when there's clay under it, else flat on the screen.
+            let lying = |px: f32| spot.and_then(|s| surfring::Spot { radius: px * per_point, ..s }.circle(&proj, 1.0, toward));
+            self.adjust.paint(&ui.painter().with_clip_rect(rect), rect, self.radius, self.strengths[self.tool as usize], col, &|v| sizemode::ring_points(world, v, per_point), &lying, &|v| sizemode::label(world, v));
+            landed = spot.map(|s| (s, surfring::Look { pressed: None, ..look }));
         }
 
-        // The mirror planes, and a ghost ring where each copy of the brush lands.
-        let aiming = self.adjust.anchor().or(hover).filter(|_| self.sym.is_on() && self.nav.is_none() && !self.mask_tools.dragging());
-        let hit = aiming.and_then(|p| self.hit(rect, p)).map(|h| (h, sizemode::world_radius(self.world_size, self.radius, self.cam.world_per_point(self.cam.depth_of(h), rect.height()))));
-        self.guides.paint(&ui.painter().with_clip_rect(rect), rect, &self.cam, &self.mesh, &self.sym, self.object, self.rev, self.active.is_some(), hit);
+        // The mirror planes, and where each copy of the brush lands.
+        let landing = landed.as_ref().filter(|_| self.sym.is_on() && self.nav.is_none() && !self.mask_tools.dragging()).map(|(s, l)| (s, l, toward));
+        self.guides.paint(&ui.painter().with_clip_rect(rect), rect, &self.cam, &self.mesh, &self.sym, self.object, self.rev, self.active.is_some(), landing);
 
         self.mask_tools.paint(ui.painter(), mods.alt);
         self.camera_gizmo(ui, rect);

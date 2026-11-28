@@ -7,6 +7,7 @@ use glam::{Affine3A, Vec3};
 
 use crate::camera::OrbitCamera;
 use crate::mesh::SculptMesh;
+use crate::surfring::{self, Look, Projector, Spot};
 use crate::symmetry::{Axis, MAX_RADIAL, Symmetry};
 use crate::theme::pal;
 
@@ -105,10 +106,10 @@ fn across(normal: Vec3) -> (Vec3, Vec3) {
 
 impl Guides {
     /// Draws the planes, the axis and (when the brush is over the model) a ghost ring for each
-    /// copy. `rev` changes whenever the model's shape does; `hit` is the brush's centre on the
-    /// model and its radius in the world.
+    /// copy. `rev` changes whenever the model's shape does; `landing` is where the brush is on the
+    /// model, how it's dressed and which way is the screen's right in the world.
     #[allow(clippy::too_many_arguments)]
-    pub fn paint(&mut self, painter: &egui::Painter, rect: Rect, cam: &OrbitCamera, mesh: &SculptMesh, sym: &Symmetry, frame: Affine3A, rev: u64, stroking: bool, hit: Option<(Vec3, f32)>) {
+    pub fn paint(&mut self, painter: &egui::Painter, rect: Rect, cam: &OrbitCamera, mesh: &SculptMesh, sym: &Symmetry, frame: Affine3A, rev: u64, stroking: bool, landing: Option<(&Spot, &Look, Vec3)>) {
         if !sym.is_on() {
             *self = Guides::default();
             return;
@@ -153,23 +154,21 @@ impl Guides {
                 }
             }
         }
-        if let Some((at, radius)) = hit {
-            let mut shown = vec![at];
+        if let Some((spot, look, toward)) = landing {
+            let proj = Projector::new(cam, rect);
+            let mut shown = vec![spot.centre];
             for t in sym.copies(frame).iter().skip(1) {
-                let m = t.transform_point3(at);
+                let copy = spot.through(t);
                 // A copy on a plane or the axis is the brush itself.
-                if shown.iter().any(|s| s.distance(m) < radius * 0.02) {
+                if shown.iter().any(|s| s.distance(copy.centre) < spot.radius * 0.02) {
                     continue;
                 }
-                shown.push(m);
-                // The copies on the far side of the model are hidden by it.
-                if (m - centre).dot(cam.towards_eye(m)) < 0.0 {
+                shown.push(copy.centre);
+                // The copies on the far side of the model, facing away, are hidden by it.
+                if copy.normal.dot(cam.towards_eye(copy.centre)) < 0.0 {
                     continue;
                 }
-                if let Some(s) = to_screen(cam, rect, m) {
-                    let px = radius / cam.world_per_point(cam.depth_of(m), rect.height());
-                    painter.circle_stroke(s, px, Stroke::new(1.0, pal().accent.gamma_multiply(0.45)));
-                }
+                surfring::paint(painter, &proj, &Look { pressed: None, ..*look }, &copy, true, toward);
             }
         }
     }

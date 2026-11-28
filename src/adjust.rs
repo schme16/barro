@@ -128,13 +128,14 @@ impl Adjust {
     }
 
     /// The ring where Q went down at the new size (the old one faint behind it), and the values beside it.
-    /// `ring` says how many points across a size is on the screen; `words` how a size is written.
-    pub fn paint(&self, painter: &egui::Painter, view: Rect, size: f32, strength: f32, colour: Color32, ring: &dyn Fn(f32) -> f32, words: &dyn Fn(f32) -> String) {
+    /// `ring` says how many points across a size is on the screen; `lying` its outline on the clay under the ring, where there is some; `words` how a size is written.
+    pub fn paint(&self, painter: &egui::Painter, view: Rect, size: f32, strength: f32, colour: Color32, ring: &dyn Fn(f32) -> f32, lying: &dyn Fn(f32) -> Option<Vec<Pos2>>, words: &dyn Fn(f32) -> String) {
         let Some(h) = self.held.as_ref().filter(|h| !h.cancelled) else { return };
         let (old_px, size_px) = (ring(h.size0), ring(size));
-        painter.add(egui::Shape::closed_line(penprefs::ring_points(h.anchor, old_px, [0.0, 0.0]), Stroke::new(1.0, colour.gamma_multiply(0.35))));
-        painter.add(egui::Shape::convex_polygon(penprefs::ring_points(h.anchor, size_px, [0.0, 0.0]), colour.gamma_multiply(0.15 + 0.35 * strength), Stroke::NONE));
-        painter.add(egui::Shape::closed_line(penprefs::ring_points(h.anchor, size_px, [0.0, 0.0]), Stroke::new(1.5, colour)));
+        let outline = |px: f32| lying(px).unwrap_or_else(|| penprefs::ring_points(h.anchor, px, [0.0, 0.0]));
+        painter.add(egui::Shape::closed_line(outline(old_px), Stroke::new(1.0, colour.gamma_multiply(0.35))));
+        painter.add(egui::Shape::convex_polygon(outline(size_px), colour.gamma_multiply(0.15 + 0.35 * strength), Stroke::NONE));
+        painter.add(egui::Shape::closed_line(outline(size_px), Stroke::new(1.5, colour)));
 
         let lit = |on: bool| if on { pal().text } else { pal().text_3 };
         let size_text = format!("Size {}", words(size));

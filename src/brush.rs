@@ -634,6 +634,11 @@ impl Stroke {
         }
     }
 
+    /// Which way the stroke is heading over the clay, once it has gone far enough to say.
+    pub fn heading(&self) -> Option<Vec3> {
+        (self.heading != Vec3::ZERO).then_some(self.heading)
+    }
+
     /// Which way the pen leans from now on (none for a pen that doesn't, or with tilt off).
     pub fn set_lean(&mut self, lean: Option<Vec3>) {
         self.lean = lean;

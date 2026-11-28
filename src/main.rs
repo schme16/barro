@@ -36,6 +36,7 @@ mod sizemode;
 mod symmetry;
 mod renderer;
 mod stabiliser;
+mod surfring;
 mod seen;
 #[allow(dead_code)]
 mod theme;

@@ -365,7 +365,7 @@ fn shape_menu(ui: &mut egui::Ui, id: &str, curve: &mut Curve) {
 /// Tilt and the stabiliser.
 fn lean_and_string(ui: &mut egui::Ui, prefs: &mut PenPrefs) {
     ui.label(egui::RichText::new("Pen").font(theme::semibold(14.0)).color(pal().text));
-    ui.checkbox(&mut prefs.tilt, "Tilt steers the tip").on_hover_text("Where the pen leans turns Clay buildup's square tip and tilts the plane Flatten presses to, and the ring squashes the way it leans. Needs a pen that reports tilt");
+    ui.checkbox(&mut prefs.tilt, "Tilt steers the tip").on_hover_text("Where the pen leans turns Clay buildup's square tip and tilts the plane Flatten presses to, and the ring shows the lean (a short line along the clay). Needs a pen that reports tilt");
     ui.checkbox(&mut prefs.eraser_inverts, "The eraser end works the other way").on_hover_text("Flip the pen over and the brush digs where it built, as with Alt");
     ui.horizontal(|ui| {
         ui.label("Stabiliser");
