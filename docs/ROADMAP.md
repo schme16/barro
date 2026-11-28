@@ -32,12 +32,22 @@ stack, its look and its lessons (`docs/LESSONS.md`).
 - `src/mesh.rs`: the mesh in spatial pages: median-split vertex order, adjacency, page bounds,
   picking
 - `src/brush.rs`: the brushes, strokes, the dirty set and undo steps
+- `src/mask.rs`: the per-vertex mask (0 free, 1 protected), allocated on the first mask stroke; brushes
+  skip masked clay, and the vertex's fourth normal slot carries it to the shader
 - `src/renderer.rs` + `src/shaders/clay.wgsl`: the offscreen MSAA view, page uploads, the clay
   look
 - `src/app.rs`: the window, input, top bar, the cost overlay
 - `src/bench.rs`: `BARRO_BENCH=<level>`, scripted strokes through the real input path
 - `src/camera.rs`, `src/pen.rs`, `src/theme.rs`: from Umber, unchanged but for names
 - `scripts/capture.sh`: screenshots and video on a hidden display (see `docs/TESTING.md`)
+
+## Brush chords
+
+Alt works the brush the other way (digs instead of builds), Ctrl paints the mask (Ctrl+Alt rubs it
+out), Shift smooths. They match ZBrush and Blender. Ctrl and Shift pick the tool when the stroke
+begins; Alt is read on every dab. Each brush keeps its own strength, so Shift smooths at Smooth's
+and Ctrl masks at Mask's, whatever brush is picked. Under some window managers Alt+drag moves the
+window, so turn that off there.
 
 ## How sculpting works now
 
