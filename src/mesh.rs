@@ -18,6 +18,20 @@ pub const PAGE: usize = 1024;
 /// Triangles per picking page.
 pub const TRI_PAGE: usize = 512;
 
+// How many items a job needs before it goes to the thread pool. A stroke's first frame finds the
+// pool asleep, and waking it costs more than a small job (and on a busy machine a worker that's
+// slow to wake holds the whole frame up: 40 to 50 ms at 1.3 million triangles), so smaller jobs
+// run on the calling thread.
+pub const DAB_PAR: usize = 48;
+const RAY_PAR: usize = 16;
+const NORMALS_PAR: usize = 32768;
+const REFIT_PAR: usize = 256;
+
+/// `f` over `items`, on the pool only when there are `min` of them or more.
+pub fn par_collect<T: Sync, R: Send>(items: &[T], min: usize, f: impl Fn(&T) -> R + Sync + Send) -> Vec<R> {
+    if items.len() < min { items.iter().map(f).collect() } else { items.par_iter().map(f).collect() }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Bounds {
     pub min: Vec3,
@@ -215,17 +229,14 @@ impl SculptMesh {
 
     /// Recomputes the normals of these vertices from the triangles round them (area weighted).
     pub fn refresh_normals(&mut self, verts: &[u32]) {
-        let fresh: Vec<Vec3> = verts
-            .par_iter()
-            .map(|&v| {
-                let mut sum = Vec3::ZERO;
-                for &ti in self.tris_of(v) {
-                    let [a, b, c] = self.tris[ti as usize].map(|i| self.pos[i as usize]);
-                    sum += (b - a).cross(c - a);
-                }
-                sum.normalize_or(Vec3::Y)
-            })
-            .collect();
+        let fresh = par_collect(verts, NORMALS_PAR, |&v| {
+            let mut sum = Vec3::ZERO;
+            for &ti in self.tris_of(v) {
+                let [a, b, c] = self.tris[ti as usize].map(|i| self.pos[i as usize]);
+                sum += (b - a).cross(c - a);
+            }
+            sum.normalize_or(Vec3::Y)
+        });
         for (&v, n) in verts.iter().zip(fresh) {
             self.nrm[v as usize] = n;
         }
@@ -240,7 +251,7 @@ impl SculptMesh {
         let mut tri_pages: Vec<usize> = moved.iter().flat_map(|&v| self.tris_of(v).iter().map(|&t| t as usize / TRI_PAGE)).collect();
         tri_pages.sort_unstable();
         tri_pages.dedup();
-        let fresh: Vec<(usize, Bounds)> = tri_pages.par_iter().map(|&p| (p, self.tri_page_bounds(p))).collect();
+        let fresh = par_collect(&tri_pages, REFIT_PAR, |&p| (p, self.tri_page_bounds(p)));
         for (p, b) in fresh {
             self.tri_pages[p] = b;
         }
@@ -249,24 +260,24 @@ impl SculptMesh {
     /// The nearest hit along a ray: distance and triangle.
     pub fn raycast(&self, origin: Vec3, dir: Vec3) -> Option<(f32, u32)> {
         let inv = dir.recip();
-        self.tri_pages
-            .par_iter()
-            .enumerate()
-            .filter_map(|(p, b)| b.ray_entry(origin, inv, f32::MAX).map(|_| p))
-            .filter_map(|p| {
-                let r = p * TRI_PAGE..((p + 1) * TRI_PAGE).min(self.tris.len());
-                let mut best: Option<(f32, u32)> = None;
-                for ti in r {
-                    let [a, b, c] = self.tris[ti].map(|i| self.pos[i as usize]);
-                    if let Some(t) = ray_triangle(origin, dir, a, b, c)
-                        && best.is_none_or(|(bt, _)| t < bt)
-                    {
-                        best = Some((t, ti as u32));
-                    }
+        // Which pages the ray touches is a few thousand box tests: quicker here than waking the pool.
+        let hit: Vec<usize> = self.tri_pages.iter().enumerate().filter(|(_, b)| b.ray_entry(origin, inv, f32::MAX).is_some()).map(|(p, _)| p).collect();
+        par_collect(&hit, RAY_PAR, |&p| {
+            let r = p * TRI_PAGE..((p + 1) * TRI_PAGE).min(self.tris.len());
+            let mut best: Option<(f32, u32)> = None;
+            for ti in r {
+                let [a, b, c] = self.tris[ti].map(|i| self.pos[i as usize]);
+                if let Some(t) = ray_triangle(origin, dir, a, b, c)
+                    && best.is_none_or(|(bt, _)| t < bt)
+                {
+                    best = Some((t, ti as u32));
                 }
-                best
-            })
-            .min_by(|a, b| a.0.total_cmp(&b.0))
+            }
+            best
+        })
+        .into_iter()
+        .flatten()
+        .min_by(|a, b| a.0.total_cmp(&b.0))
     }
 
     /// The pages a sphere reaches.
@@ -333,6 +344,15 @@ fn spatial_sort(pos: Vec<Vec3>, tris: Vec<[u32; 3]>) -> (Vec<Vec3>, Vec<[u32; 3]
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn small_and_large_jobs_give_the_same_answers_in_order() {
+        let items: Vec<u32> = (0..100).collect();
+        let small = par_collect(&items[..8], 16, |&i| i * 2);
+        let large = par_collect(&items, 16, |&i| i * 2);
+        assert_eq!(small, (0..8).map(|i| i * 2).collect::<Vec<_>>());
+        assert_eq!(large, (0..100).map(|i| i * 2).collect::<Vec<_>>());
+    }
 
     #[test]
     fn icosphere_is_closed_and_paged() {

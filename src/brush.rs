@@ -6,9 +6,8 @@
 //! gathered in `Dirty`, so normals, bounds and the GPU upload cover only that.
 
 use glam::Vec3;
-use rayon::prelude::*;
 
-use crate::mesh::SculptMesh;
+use crate::mesh::{DAB_PAR, SculptMesh, par_collect};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tool {
@@ -249,22 +248,21 @@ impl Stroke {
         }
 
         // The surface under the brush: its average normal and point.
-        let (nsum, psum, wsum) = pages
-            .par_iter()
-            .map(|&p| {
-                let mut acc = (Vec3::ZERO, Vec3::ZERO, 0.0f32);
-                for v in mesh.page_range(p) {
-                    let d = mesh.pos[v].distance(dab.centre);
-                    if d < r {
-                        let w = falloff(d, r);
-                        acc.0 += mesh.nrm[v] * w;
-                        acc.1 += mesh.pos[v] * w;
-                        acc.2 += w;
-                    }
+        let (nsum, psum, wsum) = par_collect(&pages, DAB_PAR, |&p| {
+            let mut acc = (Vec3::ZERO, Vec3::ZERO, 0.0f32);
+            for v in mesh.page_range(p) {
+                let d = mesh.pos[v].distance(dab.centre);
+                if d < r {
+                    let w = falloff(d, r);
+                    acc.0 += mesh.nrm[v] * w;
+                    acc.1 += mesh.pos[v] * w;
+                    acc.2 += w;
                 }
-                acc
-            })
-            .reduce(|| (Vec3::ZERO, Vec3::ZERO, 0.0), |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2));
+            }
+            acc
+        })
+        .into_iter()
+        .fold((Vec3::ZERO, Vec3::ZERO, 0.0), |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2));
         if wsum <= 1e-6 {
             return;
         }
@@ -275,48 +273,45 @@ impl Stroke {
         // feels the same at any zoom and any model size.
         let reach = r * 0.12 * dab.strength;
         let tool = self.tool;
-        let moves: Vec<(u32, Vec3)> = pages
-            .par_iter()
-            .flat_map_iter(|&p| {
-                let mut out = Vec::new();
-                for v in mesh.page_range(p) {
-                    let pos = mesh.pos[v];
-                    let d = pos.distance(dab.centre);
-                    if d >= r {
-                        continue;
-                    }
-                    let free = mesh.mask.free(v);
-                    if free <= 0.0 {
-                        continue;
-                    }
-                    let w = falloff(d, r) * free;
-                    let new = match tool {
-                        Tool::Draw => pos + normal * (reach * w * sign),
-                        Tool::Inflate => pos + mesh.nrm[v] * (reach * w * sign),
-                        Tool::Clay => {
-                            // Build up to a plane a little above the surface, never past it.
-                            let target = plane + normal * (reach * sign * 2.0);
-                            let h = (pos - target).dot(normal);
-                            if h * sign >= 0.0 { continue } else { pos - normal * (h * w * 0.5) }
-                        }
-                        Tool::Flatten => {
-                            let h = (pos - plane).dot(normal);
-                            pos - normal * (h * w * dab.strength * 0.5)
-                        }
-                        Tool::Pinch => {
-                            let to = dab.centre - pos;
-                            let along = to - normal * to.dot(normal);
-                            pos + along * (w * dab.strength * 0.25 * sign)
-                        }
-                        Tool::Smooth => smooth_target(mesh, v as u32, pos, w * dab.strength.max(0.05)),
-                        Tool::Grab | Tool::Mask => continue,
-                    };
-                    out.push((v as u32, new));
+        let moves = par_collect(&pages, DAB_PAR, |&p| {
+            let mut out = Vec::new();
+            for v in mesh.page_range(p) {
+                let pos = mesh.pos[v];
+                let d = pos.distance(dab.centre);
+                if d >= r {
+                    continue;
                 }
-                out.into_iter()
-            })
-            .collect();
-        for (v, p) in moves {
+                let free = mesh.mask.free(v);
+                if free <= 0.0 {
+                    continue;
+                }
+                let w = falloff(d, r) * free;
+                let new = match tool {
+                    Tool::Draw => pos + normal * (reach * w * sign),
+                    Tool::Inflate => pos + mesh.nrm[v] * (reach * w * sign),
+                    Tool::Clay => {
+                        // Build up to a plane a little above the surface, never past it.
+                        let target = plane + normal * (reach * sign * 2.0);
+                        let h = (pos - target).dot(normal);
+                        if h * sign >= 0.0 { continue } else { pos - normal * (h * w * 0.5) }
+                    }
+                    Tool::Flatten => {
+                        let h = (pos - plane).dot(normal);
+                        pos - normal * (h * w * dab.strength * 0.5)
+                    }
+                    Tool::Pinch => {
+                        let to = dab.centre - pos;
+                        let along = to - normal * to.dot(normal);
+                        pos + along * (w * dab.strength * 0.25 * sign)
+                    }
+                    Tool::Smooth => smooth_target(mesh, v as u32, pos, w * dab.strength.max(0.05)),
+                    Tool::Grab | Tool::Mask => continue,
+                };
+                out.push((v as u32, new));
+            }
+            out
+        });
+        for (v, p) in moves.into_iter().flatten() {
             self.before.keep(v, mesh.pos[v as usize]);
             mesh.pos[v as usize] = p;
             dirty.note(v);
@@ -329,25 +324,22 @@ impl Stroke {
         mesh.mask.ensure(mesh.pos.len());
         let sign = if dab.invert { -1.0 } else { 1.0 };
         let amount = dab.strength * crate::mask::RATE * sign;
-        let changes: Vec<(u32, f32)> = pages
-            .par_iter()
-            .flat_map_iter(|&p| {
-                let mut out = Vec::new();
-                for v in mesh.page_range(p) {
-                    let d = mesh.pos[v].distance(dab.centre);
-                    if d >= dab.radius {
-                        continue;
-                    }
-                    let old = mesh.mask.get(v);
-                    let new = (old + amount * falloff(d, dab.radius)).clamp(0.0, 1.0);
-                    if new != old {
-                        out.push((v as u32, new));
-                    }
+        let changes = par_collect(pages, DAB_PAR, |&p| {
+            let mut out = Vec::new();
+            for v in mesh.page_range(p) {
+                let d = mesh.pos[v].distance(dab.centre);
+                if d >= dab.radius {
+                    continue;
                 }
-                out.into_iter()
-            })
-            .collect();
-        for (v, m) in changes {
+                let old = mesh.mask.get(v);
+                let new = (old + amount * falloff(d, dab.radius)).clamp(0.0, 1.0);
+                if new != old {
+                    out.push((v as u32, new));
+                }
+            }
+            out
+        });
+        for (v, m) in changes.into_iter().flatten() {
             self.before.keep_mask(v, mesh.mask.get(v as usize));
             mesh.mask.set(v as usize, m);
             dirty.note_mask(v);
