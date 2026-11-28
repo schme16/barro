@@ -208,12 +208,15 @@ Each is one undo step and takes a few milliseconds even at 5 million triangles, 
   triangles at its edge. The tint is on in the studio and matcap looks (not zebra or the silhouette) and shows in the
   wireframe; **View > Face sets** turns it off, and the brush shows it anyway. Hiding, masking and splitting read the
   triangles' own numbers, not the points', so they're exact whatever the tint shows.
-- **Levels.** A triangle's children are `4t` to `4t + 3` and inherit its number. (Hidden triangles relied on the same
-  order, but `subdivide` used to sort the new triangles by their lowest point, which broke it; the children now stay
-  where they were made.) Stepping down takes the first child's number and keeps the xor of the rest in the level's `sets`,
-  so stepping up puts back exactly what was painted. Saved as `FSET` (and `MSET` per level), file version 5.
+- **Levels.** A triangle's children are made as `4t` to `4t + 3` and inherit its number, and are then sorted by their lowest
+  point so the picking pages stay as tight as a plain mesh's (left in made order they came out about 1.8 times wider).
+  Each level keeps `made`, where each of its triangles was made (4 bytes a triangle, saved as the small-letter `mkid` chunk),
+  and subdivide, raise and lower carry the hidden bits and the numbers through it (`hide::gather_bits` and `scatter_bits`,
+  `faceset::gather_ids` and `scatter_ids`) instead of going by index. Stepping down takes the first child's number and keeps
+  the xor of the rest in the level's `sets` (in made order), so stepping up puts back exactly what was painted. Saved as `FSET`
+  (and `MSET` per level), file version 5.
 - **Remesh.** Each new triangle takes the number most of its three corners' nearest old triangles have
-  (`faceset::carry_remesh`). Hiding isn't carried, as before.
+  (`faceset::carry_remesh`), and is hidden when most of them are (`hide::carry_remesh`).
 - **Split.** `faceset::split` doubles the points a set shares with the rest, gives the set's triangles the copies, puts
   everything in page order again and carries the mask, the hidden bits and the numbers along. It changes the topology, so it
   runs on a worker like a remesh, drops levels (asking first) and undoes as a whole-mesh step. Until the multiple-objects task

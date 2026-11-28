@@ -71,6 +71,9 @@ and while the card was being sent the new level; the strokes then run on the top
 sends the whole new level in the swap frame, as a topology swap used to. `cargo test --release multires_timing --
 --ignored --nocapture` times the three steps without a window. Run it as `BARRO_BENCH=7 BARRO_BENCH_LEVELS=2` for
 level 7 to 9, beside `BARRO_BENCH=9` for the same sphere with no levels.
+`BARRO_BENCH=9 cargo test --release subdivided_pages_timing -- --ignored --nocapture` measures the same pair without a window and without the
+shared card's noise: the picking pages' size, a ray, the normals under a brush's reach and a refit (the window's brush ms swings by far more than a
+subdivided level's difference).
 
 `BARRO_BENCH_OPEN=<file>,<file>...` and `BARRO_BENCH_NEW=<level>,<level>...` (with `BARRO_BENCH`) first open each project and make
 each new sphere, and print what the window's thread spent on the frames while a file was read, on the frame that swapped the

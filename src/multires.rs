@@ -116,6 +116,10 @@ pub struct Level {
     /// Above the one on screen: which triangles' face sets differ from the level below's, split in four, as the xor of the two
     /// numbers (`faceset.rs`). `None` is none.
     pub sets: Option<Arc<Vec<u16>>>,
+    /// Where each of this level's triangles was made: triangle `t` of the level below splits into `4t` to `4t + 3`, and the
+    /// triangles are then sorted so the picking pages stay tight, so `made[i]` is the number triangle `i` had before the sort
+    /// (what the hidden triangles and the face sets go up and down a level by). `None` when they stand where they were made.
+    pub made: Option<Arc<Vec<u32>>>,
 }
 
 /// The whole stack, with the level on the screen marked. Cheap to clone: everything is shared.
@@ -153,6 +157,7 @@ impl Multires {
         m.current = 0;
         m.levels[0].parent = Arc::new(Vec::new());
         m.levels[0].rule = Rule::Loop;
+        m.levels[0].made = None;
         (m.levels.len() > 1).then_some(m)
     }
 
@@ -178,6 +183,9 @@ impl Multires {
             if let Some(s) = &l.sets {
                 out.push((Arc::as_ptr(s) as usize, s.len() * 2));
             }
+            if let Some(m) = &l.made {
+                out.push((Arc::as_ptr(m) as usize, m.len() * 4));
+            }
         }
         out
     }
@@ -202,6 +210,7 @@ impl Multires {
                 }
             }
             if j == self.current {
+                ensure!(l.made.as_ref().is_none_or(|m| m.len() == tris && m.iter().all(|&i| (i as usize) < tris)), "the levels are damaged");
                 ensure!(l.tris.is_none() && l.detail.is_none() && l.mask.is_none() && l.hide.is_none() && l.sets.is_none(), "the levels are damaged");
                 continue;
             }
@@ -210,6 +219,7 @@ impl Multires {
             let t = t.unwrap();
             ensure!(t.iter().all(|t| t.iter().all(|&i| (i as usize) < l.verts)), "the levels are damaged");
             tri_count[j] = Some(t.len());
+            ensure!(l.made.as_ref().is_none_or(|m| m.len() == t.len() && m.iter().all(|&i| (i as usize) < t.len())), "the levels are damaged");
             if j > self.current {
                 ensure!(l.detail.as_ref().is_some_and(|d| d.len() == l.verts), "the levels are damaged");
                 ensure!(l.mask.as_ref().is_none_or(|m| m.len() == l.verts), "the levels are damaged");
@@ -407,7 +417,7 @@ pub fn subdivide_with(src: &Source, rule: Rule, say: Say) -> Result<SculptMesh> 
             ensure!(!m.can_raise(), "step up to the top level before subdividing again");
             (**m).clone()
         }
-        None => Multires { current: 0, levels: vec![Level { verts: n, rule: Rule::Loop, parent: Arc::new(Vec::new()), tris: None, detail: None, mask: None, hide: None, sets: None }] },
+        None => Multires { current: 0, levels: vec![Level { verts: n, rule: Rule::Loop, parent: Arc::new(Vec::new()), tris: None, detail: None, mask: None, hide: None, sets: None, made: None }] },
     };
     ensure!(src.tris.len() * 4 <= MAX_TRIS, "that would be over {} million triangles, more than Barro holds", MAX_TRIS / 1_000_000);
     let nat = split_topology(src.tris, n)?;
@@ -423,10 +433,15 @@ pub fn subdivide_with(src: &Source, rule: Rule, say: Say) -> Result<SculptMesh> 
     let pos: Vec<Vec3> = order.par_iter().map(|&o| smooth_nat[o as usize]).collect();
     let parents: Vec<Parent> = order.par_iter().map(|&o| nat.parents[o as usize]).collect();
     drop((smooth_nat, order));
-    // The children stay where they were made, `4t` to `4t + 3` for triangle `t` (what the hidden triangles and the face sets
-    // rely on to go up and down a level), so they aren't sorted by their lowest corner as a plain mesh's are: they're
-    // already in runs, since the level below is.
-    let tris: Vec<[u32; 3]> = nat.tris.into_par_iter().map(|t| t.map(|v| remap[v as usize])).collect();
+    // The triangles go in page order, by their lowest corner (children left at `4t` to `4t + 3` make picking pages about
+    // twice as wide); `made` keeps where each was made, which is how the hidden triangles and the face sets follow.
+    let made_tris: Vec<[u32; 3]> = nat.tris.into_par_iter().map(|t| t.map(|v| remap[v as usize])).collect();
+    let mut keyed: Vec<(u32, u32)> = made_tris.par_iter().enumerate().map(|(i, t)| (t[0].min(t[1]).min(t[2]), i as u32)).collect();
+    keyed.par_sort_unstable();
+    let made: Vec<u32> = keyed.par_iter().map(|k| k.1).collect();
+    drop(keyed);
+    let tris: Vec<[u32; 3]> = made.par_iter().map(|&m| made_tris[m as usize]).collect();
+    drop(made_tris);
     say(0.55);
     let mask = prolong(src.mask, &parents);
     let tris = Arc::new(tris);
@@ -434,16 +449,16 @@ pub fn subdivide_with(src: &Source, rule: Rule, say: Say) -> Result<SculptMesh> 
     say(0.95);
     mesh.mask.install(mask);
     if !src.hidden.is_empty() {
-        let bits = crate::hide::raise_bits(src.hidden, None, mesh.tris.len());
+        let bits = crate::hide::gather_bits(&crate::hide::raise_bits(src.hidden, None, mesh.tris.len()), &made);
         mesh.hide.install(bits, &mesh.tris, &mesh.adj, mesh.pos.len());
     }
     if !src.sets.is_empty() {
-        let ids = crate::faceset::raise_ids(src.sets, None, mesh.tris.len());
+        let ids = crate::faceset::gather_ids(&crate::faceset::raise_ids(src.sets, None, mesh.tris.len()), &made);
         mesh.sets.install(ids, &mesh.tris, &mesh.adj, mesh.pos.len());
     }
     let current = multi.current;
     multi.levels[current].tris = Some(src.tris.clone());
-    multi.levels.push(Level { verts: mesh.pos.len(), rule, parent: Arc::new(parents), tris: None, detail: None, mask: None, hide: None, sets: None });
+    multi.levels.push(Level { verts: mesh.pos.len(), rule, parent: Arc::new(parents), tris: None, detail: None, mask: None, hide: None, sets: None, made: Some(Arc::new(made)) });
     multi.current += 1;
     mesh.multi = Some(Arc::new(multi));
     Ok(mesh)
@@ -477,9 +492,18 @@ pub fn raise(src: &Source, say: Say) -> Result<SculptMesh> {
         mask.par_iter_mut().zip(m.par_iter()).for_each(|(a, b)| *a = (*a + b).clamp(0.0, 1.0));
     }
     mesh.mask.install(mask);
+    // The kept detail is in the order the triangles were made; the mesh's are sorted (`made`).
     let bits = crate::hide::raise_bits(src.hidden, up.hide.as_deref().map(|h| h.as_slice()), mesh.tris.len());
+    let bits = match &up.made {
+        Some(m) => crate::hide::gather_bits(&bits, m),
+        None => bits,
+    };
     mesh.hide.install(bits, &mesh.tris, &mesh.adj, mesh.pos.len());
     let ids = crate::faceset::raise_ids(src.sets, up.sets.as_deref().map(|s| s.as_slice()), mesh.tris.len());
+    let ids = match &up.made {
+        Some(m) => crate::faceset::gather_ids(&ids, m),
+        None => ids,
+    };
     mesh.sets.install(ids, &mesh.tris, &mesh.adj, mesh.pos.len());
     let mut m = (**multi).clone();
     m.levels[m.current].tris = Some(src.tris.clone());
@@ -555,13 +579,23 @@ pub fn lower(src: &Source, say: Say) -> Result<SculptMesh> {
     m.levels[c].tris = Some(src.tris.clone());
     m.levels[c].detail = Some(Arc::new(detail));
     m.levels[c].mask = mask_detail;
-    // What's hidden comes down as the triangles whose four children all are; the rest is kept to put back.
-    let coarse = if src.hidden.is_empty() { Vec::new() } else { crate::hide::contract(src.hidden, below.tris.len()) };
-    m.levels[c].hide = crate::hide::detail_between(src.hidden, &coarse, src.tris.len()).map(Arc::new);
+    // What's hidden comes down as the triangles whose four children all are; the rest is kept to put back. Both go by the order
+    // the triangles were made in, so the children of a triangle are together (`made`).
+    let made = multi.levels[c].made.clone();
+    let hidden = match &made {
+        Some(m) => crate::hide::scatter_bits(src.hidden, m),
+        None => src.hidden.to_vec(),
+    };
+    let sets = match &made {
+        Some(m) => crate::faceset::scatter_ids(src.sets, m),
+        None => src.sets.to_vec(),
+    };
+    let coarse = if hidden.is_empty() { Vec::new() } else { crate::hide::contract(&hidden, below.tris.len()) };
+    m.levels[c].hide = crate::hide::detail_between(&hidden, &coarse, src.tris.len()).map(Arc::new);
     below.hide.install(coarse, &below.tris, &below.adj, below.pos.len());
     // The face sets come down the same way: a triangle takes its first child's number, and the rest is kept to put back.
-    let coarse_sets = if src.sets.is_empty() { Vec::new() } else { crate::faceset::contract(src.sets, below.tris.len()) };
-    m.levels[c].sets = crate::faceset::detail_between(src.sets, &coarse_sets, src.tris.len()).map(Arc::new);
+    let coarse_sets = if sets.is_empty() { Vec::new() } else { crate::faceset::contract(&sets, below.tris.len()) };
+    m.levels[c].sets = crate::faceset::detail_between(&sets, &coarse_sets, src.tris.len()).map(Arc::new);
     below.sets.install(coarse_sets, &below.tris, &below.adj, below.pos.len());
     m.levels[c - 1].tris = None;
     m.current -= 1;
@@ -597,32 +631,103 @@ mod tests {
         a.iter().zip(b).map(|(a, b)| a.distance(*b)).fold(0.0, f32::max)
     }
 
+    fn mid(m: &SculptMesh, t: usize) -> Vec3 {
+        m.tris[t].iter().map(|&v| m.pos[v as usize]).sum::<Vec3>() / 3.0
+    }
+
+    /// Where the triangles of a level were made, which the first split of a model always keeps.
+    fn made_of(m: &SculptMesh) -> Vec<u32> {
+        let multi = m.multi.as_ref().unwrap();
+        multi.levels[multi.current].made.as_ref().expect("a subdivided level knows where its triangles were made").to_vec()
+    }
+
     #[test]
-    fn the_four_children_of_a_triangle_sit_where_it_was() {
-        // What the hidden triangles and the face sets go up and down a level by: triangle `t`'s children are `4t` to `4t + 3`.
+    fn the_four_children_of_a_triangle_are_found_where_they_were_made() {
+        // What the hidden triangles and the face sets go up and down a level by: triangle `t`'s children were made as `4t` to
+        // `4t + 3`, and `made` says where the sorted ones came from.
         let m = lumpy(3);
         let up = subdivide(&source(&m, &[]), &quiet()).unwrap();
-        let mid = |mm: &SculptMesh, t: usize| mm.tris[t].iter().map(|&v| mm.pos[v as usize]).sum::<Vec3>() / 3.0;
+        let made = made_of(&up);
+        let mut seen = vec![false; up.tris.len()];
+        for &k in &made {
+            assert!(!std::mem::replace(&mut seen[k as usize], true), "a made place used twice");
+        }
+        let mut kids = vec![Vec3::ZERO; m.tris.len()];
+        for (i, &k) in made.iter().enumerate() {
+            kids[k as usize / 4] += mid(&up, i) / 4.0;
+        }
         for t in 0..m.tris.len() {
-            let kids = (0..4).map(|k| mid(&up, t * 4 + k)).sum::<Vec3>() / 4.0;
-            assert!(mid(&m, t).distance(kids) < 0.06, "triangle {t}");
+            assert!(mid(&m, t).distance(kids[t]) < 0.06, "triangle {t}");
         }
-        // Nothing hidden or in a set goes to the wrong place when the level is made.
-        let mut sets = lumpy(3);
-        let ids: Vec<u16> = (0..m.tris.len()).map(|t| u16::from(mid(&m, t).z > 0.3)).collect();
-        sets.set_face_sets(ids.clone());
-        let up = subdivide(&Source { sets: sets.sets.ids(), ..source(&sets, &[]) }, &quiet()).unwrap();
-        for t in 0..up.tris.len() {
-            assert_eq!(up.sets.id(t), ids[t / 4]);
+        // Sorted by lowest corner, as a plain mesh's are.
+        let low: Vec<u32> = up.tris.iter().map(|t| t[0].min(t[1]).min(t[2])).collect();
+        assert!(low.windows(2).all(|w| w[0] <= w[1]));
+    }
+
+    #[test]
+    fn what_is_hidden_and_set_at_a_low_level_lands_on_the_right_triangles_two_levels_up() {
+        // The picking pages want the triangles sorted, so the layers can't go by index: paint a region at level 3, subdivide
+        // twice, and every triangle's number is that of the region its middle is in (away from the border, where the smoothing
+        // moves the surface).
+        let low = lumpy(3);
+        let region = |p: Vec3| p.z > 0.3;
+        let ids: Vec<u16> = (0..low.tris.len()).map(|t| u16::from(region(mid(&low, t)))).collect();
+        assert!(ids.contains(&0) && ids.contains(&1));
+        let mut m = lumpy(3);
+        m.set_face_sets(ids.clone());
+        m.set_hidden(crate::faceset::hide_bits(&ids, m.tris.len(), &[], 1, false));
+        let mut at = Vec::new();
+        for _ in 0..2 {
+            m = subdivide(&Source { sets: m.sets.ids(), hidden: m.hide.bits(), ..source(&m, &[]) }, &quiet()).unwrap();
+            at.push(m.tris.len());
         }
-        // The same for what's hidden.
-        let mut hid = lumpy(3);
-        let bits = crate::faceset::hide_bits(&ids, hid.tris.len(), &[], 1, false);
-        hid.set_hidden(bits);
-        let up = subdivide(&Source { hidden: hid.hide.bits(), ..source(&hid, &[]) }, &quiet()).unwrap();
-        for t in 0..up.tris.len() {
-            assert_eq!(up.hide.tri(t), hid.hide.tri(t / 4));
+        let (mut inside, mut outside) = (0, 0);
+        for t in 0..m.tris.len() {
+            let z = mid(&m, t).z;
+            if (z - 0.3).abs() < 0.15 {
+                continue;
+            }
+            assert_eq!(m.sets.id(t), u16::from(z > 0.3), "triangle {t} at z {z}");
+            assert_eq!(m.hide.tri(t), z > 0.3, "triangle {t} at z {z}");
+            if z > 0.3 { inside += 1 } else { outside += 1 }
         }
+        assert!(inside > 100 && outside > 100, "{inside} {outside}");
+        // Edit at the top (a box of sets and hiding the other way), step down, up, and down again: what was done comes back.
+        let top_ids: Vec<u16> = (0..m.tris.len()).map(|t| u16::from(mid(&m, t).x > 0.1) * 2 + u16::from(m.sets.id(t) == 1)).collect();
+        m.set_face_sets(top_ids.clone());
+        let bits = crate::faceset::hide_bits(&top_ids, m.tris.len(), &[], 3, false);
+        m.set_hidden(bits.clone());
+        let down = lower(&source(&m, &[]), &quiet()).unwrap();
+        let back = raise(&source(&down, &[]), &quiet()).unwrap();
+        assert_eq!(back.sets.ids().to_vec(), top_ids);
+        assert_eq!(**back.hide.bits(), bits);
+        // The level below holds what the four children share, found by the made places: a triangle hidden there has all four hidden here.
+        let made = made_of(&m);
+        let mut kids_hidden = vec![0u8; down.tris.len()];
+        for (i, &k) in made.iter().enumerate() {
+            kids_hidden[k as usize / 4] += u8::from(m.hide.tri(i));
+        }
+        for t in 0..down.tris.len() {
+            assert_eq!(down.hide.tri(t), kids_hidden[t] == 4, "triangle {t}");
+        }
+        // Two steps down and up keep the made places and the numbers of the levels in between.
+        let lowest = lower(&source(&down, &[]), &quiet()).unwrap();
+        let mid_again = raise(&source(&lowest, &[]), &quiet()).unwrap();
+        let top_again = raise(&source(&mid_again, &[]), &quiet()).unwrap();
+        assert_eq!(top_again.sets.ids().to_vec(), top_ids);
+        assert_eq!(**top_again.hide.bits(), bits);
+    }
+
+    #[test]
+    fn a_subdivided_level_keeps_the_picking_pages_as_tight_as_a_plain_one() {
+        // Children left at `4t` to `4t + 3` made the pages about twice as wide (0.13 against 0.06 at level 9).
+        let radius = |m: &SculptMesh| m.tri_pages.iter().map(|b| b.radius()).sum::<f32>() / m.tri_pages.len() as f32;
+        let plain = SculptMesh::icosphere(6, 1.0);
+        let mut m = SculptMesh::icosphere(4, 1.0);
+        for _ in 0..2 {
+            m = subdivide(&source(&m, &[]), &quiet()).unwrap();
+        }
+        assert!(radius(&m) < radius(&plain) * 1.15, "{} against {}", radius(&m), radius(&plain));
     }
 
     #[test]
@@ -905,6 +1010,71 @@ mod tests {
         // Taken to the top and below the top both go: nothing is left of a stack of one.
         let top = up.multi.as_ref().unwrap();
         assert!(top.without_below().is_none());
+    }
+
+    /// `BARRO_BENCH=9 cargo test --release subdivided_pages_timing -- --ignored --nocapture`: a plain sphere of that level beside one
+    /// made from two levels down by subdividing twice, and the same one with its triangles left as they were made (what a
+    /// subdivide did before they were sorted again), with no window: how big the picking pages are, what a ray costs, the normals
+    /// under a brush's reach, a refit, and a whole Inflate dab with its normals and refit.
+    #[test]
+    #[ignore]
+    fn subdivided_pages_timing() {
+        use crate::brush::{Before, Dab, Dirty, Stroke, Tool};
+        let level: u32 = std::env::var("BARRO_BENCH").ok().and_then(|v| v.parse().ok()).unwrap_or(9);
+        let plain = SculptMesh::icosphere(level, 1.0);
+        let mut sub = SculptMesh::icosphere(level - 2, 1.0);
+        for _ in 0..2 {
+            sub = subdivide(&source(&sub, &[]), &quiet()).unwrap();
+        }
+        let made = made_of(&sub);
+        let mut unsorted = vec![[0u32; 3]; sub.tris.len()];
+        for (i, &m) in made.iter().enumerate() {
+            unsorted[m as usize] = sub.tris[i];
+        }
+        let unsorted = SculptMesh::from_shared(sub.pos.clone(), Arc::new(unsorted));
+        for (name, m) in [("plain", &plain), ("subdivided", &sub), ("made order", &unsorted)] {
+            let mean = |b: &[crate::mesh::Bounds]| b.iter().map(|b| b.radius()).sum::<f32>() / b.len() as f32;
+            let med = |v: &mut Vec<f32>| {
+                v.sort_by(f32::total_cmp);
+                v[v.len() / 2]
+            };
+            let mut rays = Vec::new();
+            for i in 0..200 {
+                let a = i as f32 * 0.37;
+                let origin = Vec3::new(a.cos() * 0.6, a.sin() * 0.6, 4.0);
+                let t = std::time::Instant::now();
+                std::hint::black_box(m.raycast(origin, -Vec3::Z));
+                rays.push(t.elapsed().as_secs_f32() * 1000.0);
+            }
+            let (mut norms, mut refits, mut dabs) = (Vec::new(), Vec::new(), Vec::new());
+            let mut m2 = SculptMesh::from_shared(m.pos.clone(), m.tris.clone());
+            let mut points = 0;
+            for i in 0..40 {
+                let a = i as f32 * 0.9;
+                let at = Vec3::new(a.cos(), a.sin() * 0.5, 0.8).normalize();
+                let verts: Vec<u32> = m2.pages_near(at, 0.12).into_iter().flat_map(|p| m2.page_range(p)).filter(|&v| m2.pos[v].distance(at) < 0.12).map(|v| v as u32).collect();
+                points = verts.len();
+                let t = std::time::Instant::now();
+                m2.refresh_normals(&verts);
+                norms.push(t.elapsed().as_secs_f32() * 1000.0);
+                let pages = m2.pages_near(at, 0.12);
+                let t = std::time::Instant::now();
+                m2.refit(&pages, &verts);
+                refits.push(t.elapsed().as_secs_f32() * 1000.0);
+                let rad = m2.pos[0].length();
+                let mut stroke = Stroke::begin(Tool::Inflate, &m2, Before::default());
+                let mut d = Dirty::default();
+                d.begin(m2.pos.len());
+                let t = std::time::Instant::now();
+                stroke.dab(&mut m2, Dab { centre: at * rad, radius: 0.12, strength: 0.2, invert: false }, &mut d);
+                d.finish(&mut m2);
+                dabs.push(t.elapsed().as_secs_f32() * 1000.0);
+            }
+            println!(
+                "{name:>10}: {} triangles, mean tri page radius {:.4}, point page radius {:.4}; ray median {:.3} ms; normals median {:.3} ms ({points} points), refit {:.3} ms, whole dab {:.3} ms",
+                m.tris.len(), mean(&m.tri_pages), mean(&m.pages), med(&mut rays), med(&mut norms), med(&mut refits), med(&mut dabs)
+            );
+        }
     }
 
     /// `cargo test --release multires_timing -- --ignored --nocapture`

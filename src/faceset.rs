@@ -394,6 +394,26 @@ pub fn tally(ids: &[u16]) -> Vec<(u16, usize)> {
 // ---------------------------------------------------------------------------------------------
 // Across levels
 
+/// The numbers in another triangle order: triangle `i` of the result takes the number of triangle `from[i]` (`from` is a permutation).
+pub fn gather_ids(ids: &[u16], from: &[u32]) -> Vec<u16> {
+    if ids.is_empty() {
+        return Vec::new();
+    }
+    from.par_iter().map(|&t| ids.get(t as usize).copied().unwrap_or(0)).collect()
+}
+
+/// The other way: the number of triangle `i` goes to triangle `to[i]`.
+pub fn scatter_ids(ids: &[u16], to: &[u32]) -> Vec<u16> {
+    if ids.is_empty() {
+        return Vec::new();
+    }
+    let mut out = vec![0u16; to.len()];
+    for (&id, &t) in ids.iter().zip(to) {
+        out[t as usize] = id;
+    }
+    out
+}
+
 /// The next level's numbers: each triangle of a level splits in four, numbered `4t` to `4t + 3`, and each takes its parent's.
 pub fn expand(ids: &[u16]) -> Vec<u16> {
     ids.par_iter().flat_map_iter(|&i| [i; 4]).collect()

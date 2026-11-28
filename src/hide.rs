@@ -185,6 +185,60 @@ impl SculptMesh {
 // ---------------------------------------------------------------------------------------------
 // Across levels
 
+/// The hidden bits of a remeshed model's triangles: each is hidden when most of its corners came from hidden triangles (the old
+/// triangle each new point sits nearest), so what was hidden stays hidden and the rest stays shown (`faceset::carry_remesh` does the same for sets).
+/// Empty when nothing ends up hidden.
+pub fn carry_remesh(bits: &[u64], new_tris: &[[u32; 3]], source: &[crate::remesh::Carry]) -> Vec<u64> {
+    if bits.is_empty() {
+        return Vec::new();
+    }
+    let was = |v: u32| {
+        let t = source[v as usize].tri as usize;
+        bits.get(t >> 6).is_some_and(|x| x >> (t & 63) & 1 == 1) as u8
+    };
+    let out: Vec<u64> = (0..words_for(new_tris.len()))
+        .into_par_iter()
+        .map(|w| {
+            let mut o = 0u64;
+            for (b, t) in new_tris[w * 64..((w + 1) * 64).min(new_tris.len())].iter().enumerate() {
+                if t.iter().map(|&v| was(v)).sum::<u8>() >= 2 {
+                    o |= 1 << b;
+                }
+            }
+            o
+        })
+        .collect();
+    if out.par_iter().all(|&w| w == 0) { Vec::new() } else { out }
+}
+
+/// The bits in another triangle order: triangle `i` of the result takes the bit of triangle `from[i]` (`from` is a permutation).
+pub fn gather_bits(bits: &[u64], from: &[u32]) -> Vec<u64> {
+    if bits.is_empty() {
+        return Vec::new();
+    }
+    let at = |t: u32| bits.get((t >> 6) as usize).is_some_and(|x| x >> (t & 63) & 1 == 1);
+    (0..words_for(from.len())).into_par_iter().map(|w| (0..64).filter(|b| from.get(w * 64 + b).is_some_and(|&t| at(t))).fold(0u64, |o, b| o | 1 << b)).collect()
+}
+
+/// The other way: the bit of triangle `i` goes to triangle `to[i]` (`to` is a permutation, the one `gather_bits` took as `from`'s inverse).
+pub fn scatter_bits(bits: &[u64], to: &[u32]) -> Vec<u64> {
+    if bits.is_empty() {
+        return Vec::new();
+    }
+    let mut out = vec![0u64; words_for(to.len())];
+    for (w, &x) in bits.iter().enumerate() {
+        let mut x = x;
+        while x != 0 {
+            let i = w * 64 + x.trailing_zeros() as usize;
+            x &= x - 1;
+            if let Some(&t) = to.get(i) {
+                out[(t >> 6) as usize] |= 1 << (t & 63);
+            }
+        }
+    }
+    out
+}
+
 /// The next level's bits: each triangle of a level splits in four, numbered `4t` to `4t + 3`.
 pub fn expand(bits: &[u64]) -> Vec<u64> {
     bits.par_iter()
@@ -500,6 +554,42 @@ mod tests {
     }
     use crate::maskops::Eye;
     use glam::{Mat4, Vec2, Vec3};
+
+    #[test]
+    fn a_remesh_keeps_the_cap_hidden_and_the_rest_shown() {
+        use std::sync::atomic::AtomicBool;
+        let mut m = SculptMesh::icosphere(5, 1.0);
+        let cap: Vec<u16> = (0..m.tris.len()).map(|t| u16::from(centre(&m, t).z > 0.6)).collect();
+        m.set_hidden(crate::faceset::hide_bits(&cap, m.tris.len(), &[], 1, false));
+        let cancel = AtomicBool::new(false);
+        let say = |_: f32| {};
+        let out = crate::remesh::remesh(&m.pos, &m.tris, &m.adj, 0.06, &crate::remesh::Ctl { say: &say, cancel: &cancel }).unwrap();
+        let bits = carry_remesh(m.hide.bits(), &out.tris, &out.source);
+        assert_eq!(bits.len(), words_for(out.tris.len()));
+        let (mut hidden, mut wrong) = (0, 0);
+        for t in 0..out.tris.len() {
+            let [x, y, z] = out.tris[t].map(|v| out.pos[v as usize]);
+            let z = ((x + y + z) / 3.0).z;
+            let is = bits[t >> 6] >> (t & 63) & 1 == 1;
+            if z > 0.75 {
+                hidden += 1;
+                wrong += usize::from(!is);
+            } else if z < 0.45 {
+                wrong += usize::from(is);
+            }
+        }
+        assert!(hidden > 20 && wrong * 20 < hidden, "{wrong} of {hidden}");
+        assert!(carry_remesh(&[], &out.tris, &out.source).is_empty());
+        // The reordering helpers the levels use round-trip, and a model with nothing hidden has nothing to move.
+        let n = 200usize;
+        let from: Vec<u32> = (0..n as u32).map(|i| (i * 37 + 11) % n as u32).collect();
+        let bits: Vec<u64> = vec![0x9E37_79B9_7F4A_7C15, 0x1234_5678_9ABC_DEF0, 0xF0F0_F0F0_F0F0_F0F0, 0xFF];
+        let mut clean = bits.clone();
+        clean[3] &= (1 << (n - 192)) - 1;
+        let there = gather_bits(&clean, &from);
+        assert_eq!(scatter_bits(&there, &from), clean);
+        assert!(gather_bits(&[], &from).is_empty() && scatter_bits(&[], &from).is_empty());
+    }
 
     fn run(op: Op, mesh: &mut SculptMesh) -> Change {
         let mut job = Job::start(op, mesh);

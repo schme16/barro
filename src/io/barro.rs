@@ -27,6 +27,10 @@
 //! - `FSET` (some triangle is in a face set, see `faceset.rs`): one `u16` per triangle, its set (0 is none). In a model
 //!   with levels each level above the current one also has `MSET`: the xor of the numbers that differ from the level
 //!   below's, split in four, one `u16` per triangle.
+//! - `mkid` (a level made by subdividing): where each triangle of the level was made, one `u32` each, after a `u32` level number: a
+//!   triangle of the level below splits into `4t` to `4t + 3`, and the new triangles are then sorted into pages, so this is how
+//!   the hidden triangles and the face sets of one level are carried to the next. A level without it has its triangles as they were made
+//!   (a small-letter tag, so a Barro from before it skips it).
 //! - `FEND`: empty. A file without it was cut short.
 //!
 //! **Compatibility.** The version is 1 and changes only when an old chunk changes meaning or a file
@@ -236,6 +240,10 @@ fn write_levels(w: &mut impl Write, m: &Multires, step: &mut impl FnMut(usize)) 
             put_level(w, b"MSET", j, bytemuck::cast_slice(s))?;
             step(s.len() * 2);
         }
+        if let Some(k) = &l.made {
+            put_level(w, b"mkid", j, bytemuck::cast_slice(k))?;
+            step(k.len() * 4);
+        }
     }
     Ok(())
 }
@@ -250,6 +258,7 @@ struct LevelsRead {
     mask: Vec<Option<Vec<f32>>>,
     hide: Vec<Option<Vec<u64>>>,
     sets: Vec<Option<Vec<u16>>>,
+    made: Vec<Option<Vec<u32>>>,
 }
 
 impl LevelsRead {
@@ -263,6 +272,7 @@ impl LevelsRead {
         self.mask = (0..n).map(|_| None).collect();
         self.hide = (0..n).map(|_| None).collect();
         self.sets = (0..n).map(|_| None).collect();
+        self.made = (0..n).map(|_| None).collect();
         self.head = Some(head);
         Ok(())
     }
@@ -282,7 +292,7 @@ impl LevelsRead {
     fn into_multires(self, verts: usize, tris: usize) -> Result<Multires> {
         let head = self.head.context("the subdivision levels are damaged")?;
         let mut levels = Vec::new();
-        for (j, ((((parent, t), (d, k)), h), sets)) in self.parent.into_iter().zip(self.tris).zip(self.detail.into_iter().zip(self.mask)).zip(self.hide).zip(self.sets).enumerate() {
+        for (j, (((((parent, t), (d, k)), h), sets), made)) in self.parent.into_iter().zip(self.tris).zip(self.detail.into_iter().zip(self.mask)).zip(self.hide).zip(self.sets).zip(self.made).enumerate() {
             levels.push(Level {
                 verts: head.verts[j],
                 rule: if head.simple.get(j) == Some(&true) && j > 0 { Rule::Simple } else { Rule::Loop },
@@ -292,6 +302,7 @@ impl LevelsRead {
                 mask: k.map(Arc::new),
                 hide: h.map(Arc::new),
                 sets: sets.map(Arc::new),
+                made: made.map(Arc::new),
             });
         }
         let m = Multires { current: head.current, levels };
@@ -404,6 +415,7 @@ pub fn read(path: &Path, progress: &Progress) -> Result<Scene> {
             b"MMSK" => levels.level(&c, |v| Some(v), |l| &mut l.mask)?,
             b"MHID" => levels.level(&c, |_| None, |l| &mut l.hide)?,
             b"MSET" => levels.level(&c, |_| None, |l| &mut l.sets)?,
+            b"mkid" => levels.level(&c, |_| None, |l| &mut l.made)?,
             b"FSET" => {
                 ensure!(c.data.len() == tn * 2, "the face sets don't match the project's description");
                 sets = vec_from_bytes::<u16>(&c.data);
@@ -490,6 +502,7 @@ mod tests {
         let (scene, mid) = levelled();
         let top = scene.multires.as_ref().unwrap();
         assert_eq!((top.current, top.top()), (1, 2));
+        assert!(top.levels[1].made.is_some() && top.levels[2].made.is_some());
         let mut bytes = Vec::new();
         write(&mut bytes, &scene, &Progress::default()).unwrap();
         assert_eq!(&bytes[8..12], &2u32.to_le_bytes());
@@ -500,7 +513,7 @@ mod tests {
         let (a, b) = (scene.multires.as_ref().unwrap(), back.multires.as_ref().unwrap());
         assert_eq!((a.current, a.levels.len()), (b.current, b.levels.len()));
         for (x, y) in a.levels.iter().zip(&b.levels) {
-            assert_eq!((x.verts, &*x.parent, x.tris.as_deref(), x.detail.as_deref(), x.mask.as_deref()), (y.verts, &*y.parent, y.tris.as_deref(), y.detail.as_deref(), y.mask.as_deref()));
+            assert_eq!((x.verts, &*x.parent, x.tris.as_deref(), x.detail.as_deref(), x.mask.as_deref(), x.made.as_deref()), (y.verts, &*y.parent, y.tris.as_deref(), y.detail.as_deref(), y.mask.as_deref(), y.made.as_deref()));
         }
         // And what opens steps up to where the saved one would.
         let mut opened = crate::mesh::SculptMesh::from_paged(back.pos, (*back.tris).clone());
