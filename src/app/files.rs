@@ -170,7 +170,7 @@ impl BarroApp {
             settings: serde_json::json!({
                 "tool": self.tool.name(),
                 "radius": self.radius,
-                "strength": self.strength,
+                "strengths": Tool::ALL.iter().map(|t| (t.name().to_string(), serde_json::json!(self.strengths[*t as usize]))).collect::<serde_json::Map<_, _>>(),
                 "mirror": self.mirror,
             }),
             origin: self.files.path.as_ref().map(|p| p.to_string_lossy().into_owned()),
@@ -205,8 +205,10 @@ impl BarroApp {
         if let Some(r) = s["radius"].as_f64() {
             self.radius = (r as f32).clamp(4.0, 400.0);
         }
-        if let Some(r) = s["strength"].as_f64() {
-            self.strength = (r as f32).clamp(0.0, 1.0);
+        for t in Tool::ALL {
+            if let Some(v) = s["strengths"][t.name()].as_f64() {
+                self.strengths[t as usize] = (v as f32).clamp(0.0, 1.0);
+            }
         }
         if let Some(m) = s["mirror"].as_bool() {
             self.mirror = m;
