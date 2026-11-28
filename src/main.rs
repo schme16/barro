@@ -5,6 +5,7 @@ mod bench;
 mod brush;
 #[allow(dead_code)]
 mod camera;
+mod mask;
 mod mesh;
 #[allow(dead_code)]
 mod pen;

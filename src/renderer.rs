@@ -16,7 +16,7 @@ const SAMPLES: u32 = 4;
 const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
-/// 20 bytes: position, and the normal as four snorm16 (the fourth spare for a mask later).
+/// 20 bytes: position, and the normal as four snorm16 (the fourth is the mask, 0 to 1).
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct GpuVertex {
@@ -24,9 +24,9 @@ struct GpuVertex {
     nrm: [i16; 4],
 }
 
-fn gpu_vertex(p: glam::Vec3, n: glam::Vec3) -> GpuVertex {
+fn gpu_vertex(p: glam::Vec3, n: glam::Vec3, mask: f32) -> GpuVertex {
     let q = |x: f32| (x.clamp(-1.0, 1.0) * 32767.0).round() as i16;
-    GpuVertex { pos: p.to_array(), nrm: [q(n.x), q(n.y), q(n.z), 0] }
+    GpuVertex { pos: p.to_array(), nrm: [q(n.x), q(n.y), q(n.z), q(mask)] }
 }
 
 #[repr(C)]
@@ -39,6 +39,12 @@ pub struct Globals {
 }
 
 impl Globals {
+    /// Which look the mask has (0 graphite, 1 slate, 2 frost).
+    pub fn with_mask_look(mut self, style: u32) -> Globals {
+        self.look[2] = style as f32;
+        self
+    }
+
     pub fn new(view_proj: Mat4, view: Mat4, clay: [f32; 3], cavity: f32) -> Globals {
         Globals { view_proj: view_proj.to_cols_array_2d(), view: view.to_cols_array_2d(), clay: [clay[0], clay[1], clay[2], 1.0], look: [cavity, 0.6, 0.0, 0.0] }
     }
@@ -149,7 +155,7 @@ impl Renderer {
             let start = pages[i] * PAGE;
             let end = ((pages[j - 1] + 1) * PAGE).min(mesh.pos.len());
             self.scratch.clear();
-            self.scratch.extend((start..end).map(|v| gpu_vertex(mesh.pos[v], mesh.nrm[v])));
+            self.scratch.extend((start..end).map(|v| gpu_vertex(mesh.pos[v], mesh.nrm[v], mesh.mask.get(v))));
             let bytes: &[u8] = bytemuck::cast_slice(&self.scratch);
             queue.write_buffer(vbuf, (start * std::mem::size_of::<GpuVertex>()) as u64, bytes);
             self.last_upload += bytes.len();

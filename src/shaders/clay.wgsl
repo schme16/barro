@@ -6,7 +6,7 @@ struct Globals {
     view: mat4x4<f32>,
     // rgb: clay colour
     clay: vec4<f32>,
-    // x: cavity strength, y: rim strength
+    // x: cavity strength, y: rim strength, z: how the mask looks
     look: vec4<f32>,
 };
 
@@ -16,6 +16,7 @@ struct VsOut {
     @builtin(position) clip: vec4<f32>,
     @location(0) n_view: vec3<f32>,
     @location(1) p_view: vec3<f32>,
+    @location(2) mask: f32,
 };
 
 @vertex
@@ -24,6 +25,7 @@ fn vs_main(@location(0) pos: vec3<f32>, @location(1) nrm: vec4<f32>) -> VsOut {
     o.clip = g.view_proj * vec4<f32>(pos, 1.0);
     o.n_view = (g.view * vec4<f32>(nrm.xyz, 0.0)).xyz;
     o.p_view = (g.view * vec4<f32>(pos, 1.0)).xyz;
+    o.mask = clamp(nrm.w, 0.0, 1.0);
     return o;
 }
 
@@ -50,8 +52,20 @@ fn fs_main(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f
     let curve = length(fwidth(n));
     let cavity = 1.0 - clamp(curve * g.look.x, 0.0, 0.45);
 
-    let base = g.clay.rgb;
+    // Masked clay: the colour moves towards the mask's own and loses its shine, while the shading
+    // stays, so a masked shape still reads as a shape.
+    var base = g.clay.rgb;
+    var shine = 1.0;
+    let m = in.mask;
+    if g.look.z < 0.5 {
+        base = mix(base, vec3<f32>(0.14, 0.14, 0.16), m * 0.92);
+    } else if g.look.z < 1.5 {
+        base = mix(base, vec3<f32>(0.22, 0.34, 0.58), m * 0.88);
+    } else {
+        base = mix(base, vec3<f32>(0.80, 0.82, 0.86), m * 0.85);
+    }
+    shine = 1.0 - 0.7 * m;
     let lit = base * (ambient + key * vec3<f32>(1.0, 0.96, 0.9) * 0.85 + fill * vec3<f32>(0.8, 0.88, 1.0)) * cavity
-        + vec3<f32>(spec) + vec3<f32>(rim * 0.35);
+        + vec3<f32>(spec) * shine + vec3<f32>(rim * 0.35) * shine;
     return vec4<f32>(lit, 1.0);
 }

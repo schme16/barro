@@ -26,10 +26,12 @@ pub enum Tool {
     Pinch,
     /// Drags what was under the brush when the stroke began.
     Grab,
+    /// Paints the mask (inverted, rubs it out); masked clay doesn't move.
+    Mask,
 }
 
 impl Tool {
-    pub const ALL: [Tool; 7] = [Tool::Draw, Tool::Clay, Tool::Inflate, Tool::Smooth, Tool::Flatten, Tool::Pinch, Tool::Grab];
+    pub const ALL: [Tool; 8] = [Tool::Draw, Tool::Clay, Tool::Inflate, Tool::Smooth, Tool::Flatten, Tool::Pinch, Tool::Grab, Tool::Mask];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -40,12 +42,13 @@ impl Tool {
             Tool::Flatten => "Flatten",
             Tool::Pinch => "Pinch",
             Tool::Grab => "Grab",
+            Tool::Mask => "Mask",
         }
     }
 
     pub fn key(self) -> egui::Key {
         use egui::Key::*;
-        [Num1, Num2, Num3, Num4, Num5, Num6, Num7][self as usize]
+        [Num1, Num2, Num3, Num4, Num5, Num6, Num7, Num8][self as usize]
     }
 }
 
@@ -68,6 +71,8 @@ pub struct Dirty {
     stamp: u32,
     pub moved: Vec<u32>,
     pub pages: Vec<usize>,
+    /// Pages whose mask changed: they need sending, but not new normals or bounds.
+    mask_pages: Vec<usize>,
 }
 
 impl Dirty {
@@ -83,6 +88,16 @@ impl Dirty {
         }
         self.moved.clear();
         self.pages.clear();
+        self.mask_pages.clear();
+    }
+
+    /// Vertex `v`'s mask changed. Vertices of a page tend to arrive together, so a repeat of the
+    /// last page isn't listed again.
+    pub fn note_mask(&mut self, v: u32) {
+        let page = v as usize / crate::mesh::PAGE;
+        if self.mask_pages.last() != Some(&page) {
+            self.mask_pages.push(page);
+        }
     }
 
     pub fn note(&mut self, v: u32) {
@@ -95,6 +110,11 @@ impl Dirty {
     /// After the dabs: refresh normals of the moved vertices and their neighbours, refit the
     /// bounds, and list the pages to upload.
     pub fn finish(&mut self, mesh: &mut SculptMesh) {
+        if !self.mask_pages.is_empty() {
+            self.pages.append(&mut self.mask_pages);
+            self.pages.sort_unstable();
+            self.pages.dedup();
+        }
         if self.moved.is_empty() {
             return;
         }
@@ -109,7 +129,7 @@ impl Dirty {
             }
         }
         mesh.refresh_normals(&ring);
-        self.pages = ring.iter().map(|&v| v as usize / crate::mesh::PAGE).collect();
+        self.pages.extend(ring.iter().map(|&v| v as usize / crate::mesh::PAGE));
         self.pages.sort_unstable();
         self.pages.dedup();
         mesh.refit(&self.pages, &moved);
@@ -125,6 +145,9 @@ pub struct Before {
     stamp: u32,
     pub verts: Vec<u32>,
     pub pos: Vec<Vec3>,
+    /// A mask stroke keeps the old mask values here instead of positions (a stroke is one or the
+    /// other, so the two share `seen`).
+    pub mask: Vec<f32>,
 }
 
 impl Before {
@@ -136,6 +159,7 @@ impl Before {
         self.stamp = self.stamp.wrapping_add(1).max(1);
         self.verts.clear();
         self.pos.clear();
+        self.mask.clear();
     }
 
     fn keep(&mut self, v: u32, p: Vec3) {
@@ -143,6 +167,14 @@ impl Before {
             self.seen[v as usize] = self.stamp;
             self.verts.push(v);
             self.pos.push(p);
+        }
+    }
+
+    fn keep_mask(&mut self, v: u32, m: f32) {
+        if self.seen[v as usize] != self.stamp {
+            self.seen[v as usize] = self.stamp;
+            self.verts.push(v);
+            self.mask.push(m);
         }
     }
 }
@@ -177,8 +209,8 @@ impl Stroke {
             for p in mesh.pages_near(centre, dab.radius) {
                 for v in mesh.page_range(p) {
                     let d = mesh.pos[v].distance(centre);
-                    if d < dab.radius && !self.grabbed.iter().any(|g| g.0 == v as u32) {
-                        self.grabbed.push((v as u32, falloff(d, dab.radius), mesh.pos[v]));
+                    if d < dab.radius && mesh.mask.free(v) > 0.0 && !self.grabbed.iter().any(|g| g.0 == v as u32) {
+                        self.grabbed.push((v as u32, falloff(d, dab.radius) * mesh.mask.free(v), mesh.pos[v]));
                     }
                 }
             }
@@ -211,6 +243,10 @@ impl Stroke {
         }
         let r = dab.radius;
         let sign = if dab.invert { -1.0 } else { 1.0 };
+        if self.tool == Tool::Mask {
+            self.paint_mask(mesh, &pages, dab, dirty);
+            return;
+        }
 
         // The surface under the brush: its average normal and point.
         let (nsum, psum, wsum) = pages
@@ -249,7 +285,11 @@ impl Stroke {
                     if d >= r {
                         continue;
                     }
-                    let w = falloff(d, r);
+                    let free = mesh.mask.free(v);
+                    if free <= 0.0 {
+                        continue;
+                    }
+                    let w = falloff(d, r) * free;
                     let new = match tool {
                         Tool::Draw => pos + normal * (reach * w * sign),
                         Tool::Inflate => pos + mesh.nrm[v] * (reach * w * sign),
@@ -269,7 +309,7 @@ impl Stroke {
                             pos + along * (w * dab.strength * 0.25 * sign)
                         }
                         Tool::Smooth => smooth_target(mesh, v as u32, pos, w * dab.strength.max(0.05)),
-                        Tool::Grab => continue,
+                        Tool::Grab | Tool::Mask => continue,
                     };
                     out.push((v as u32, new));
                 }
@@ -280,6 +320,37 @@ impl Stroke {
             self.before.keep(v, mesh.pos[v as usize]);
             mesh.pos[v as usize] = p;
             dirty.note(v);
+        }
+    }
+
+    /// Adds to the mask under the brush, or (inverted) rubs it out. Like the other brushes it
+    /// works out the new values first, a page per core, then writes them.
+    fn paint_mask(&mut self, mesh: &mut SculptMesh, pages: &[usize], dab: Dab, dirty: &mut Dirty) {
+        mesh.mask.ensure(mesh.pos.len());
+        let sign = if dab.invert { -1.0 } else { 1.0 };
+        let amount = dab.strength * crate::mask::RATE * sign;
+        let changes: Vec<(u32, f32)> = pages
+            .par_iter()
+            .flat_map_iter(|&p| {
+                let mut out = Vec::new();
+                for v in mesh.page_range(p) {
+                    let d = mesh.pos[v].distance(dab.centre);
+                    if d >= dab.radius {
+                        continue;
+                    }
+                    let old = mesh.mask.get(v);
+                    let new = (old + amount * falloff(d, dab.radius)).clamp(0.0, 1.0);
+                    if new != old {
+                        out.push((v as u32, new));
+                    }
+                }
+                out.into_iter()
+            })
+            .collect();
+        for (v, m) in changes {
+            self.before.keep_mask(v, mesh.mask.get(v as usize));
+            mesh.mask.set(v as usize, m);
+            dirty.note_mask(v);
         }
     }
 }
@@ -300,10 +371,12 @@ fn mirrored(c: Vec3, mirror: bool) -> impl Iterator<Item = Vec3> {
     std::iter::once(c).chain((mirror && far_enough).then(|| Vec3::new(-c.x, c.y, c.z)))
 }
 
-/// One undo step: positions to put back.
+/// One undo step: positions to put back, or for a mask stroke the mask values.
+#[derive(Default)]
 pub struct Step {
     pub verts: Vec<u32>,
     pub pos: Vec<Vec3>,
+    pub mask: Vec<f32>,
 }
 
 impl Step {
@@ -314,10 +387,19 @@ impl Step {
             std::mem::swap(&mut mesh.pos[*v as usize], p);
             dirty.note(*v);
         }
+        if !self.mask.is_empty() {
+            mesh.mask.ensure(mesh.pos.len());
+            for (v, m) in self.verts.iter().zip(&mut self.mask) {
+                let was = mesh.mask.get(*v as usize);
+                mesh.mask.set(*v as usize, *m);
+                *m = was;
+                dirty.note_mask(*v);
+            }
+        }
     }
 
     pub fn bytes(&self) -> usize {
-        self.verts.len() * 16
+        self.verts.len() * 4 + self.pos.len() * 12 + self.mask.len() * 4
     }
 }
 
@@ -331,7 +413,7 @@ mod tests {
         dirty.begin(mesh.pos.len());
         s.dab(mesh, Dab { centre: Vec3::new(0.0, 0.0, 1.0), radius: 0.3, strength: 1.0, invert }, false, &mut dirty);
         dirty.finish(mesh);
-        (Step { verts: s.before.verts, pos: s.before.pos }, dirty)
+        (Step { verts: s.before.verts, pos: s.before.pos, mask: s.before.mask }, dirty)
     }
 
     #[test]
@@ -367,5 +449,65 @@ mod tests {
             stroke(Tool::Smooth, &mut m, false);
         }
         assert!(m.pos[v as usize].length() < spike - 0.1);
+    }
+
+    #[test]
+    fn mask_paints_under_the_brush_and_undo_clears_it() {
+        let mut m = SculptMesh::icosphere(6, 1.0);
+        let (mut step, dirty) = stroke(Tool::Mask, &mut m, false);
+        assert!(!dirty.pages.is_empty() && dirty.pages.len() < m.pages.len() / 2);
+        let near = m.raycast(Vec3::new(0.0, 0.0, 5.0), -Vec3::Z).map(|(_, t)| m.tris[t as usize][0]).unwrap();
+        assert!(m.mask.get(near as usize) > 0.5, "{}", m.mask.get(near as usize));
+        let far = (0..m.pos.len()).find(|&v| m.pos[v].z < -0.9).unwrap();
+        assert_eq!(m.mask.get(far), 0.0);
+        let mut d = Dirty::default();
+        d.begin(m.pos.len());
+        step.swap(&mut m, &mut d);
+        d.finish(&mut m);
+        assert!(m.mask.values().iter().all(|&x| x == 0.0));
+        assert!(!d.pages.is_empty(), "undo sends the pages again");
+        step.swap(&mut m, &mut d);
+        assert!(m.mask.get(near as usize) > 0.5, "redo paints it back");
+    }
+
+    #[test]
+    fn inverted_mask_rubs_it_out() {
+        let mut m = SculptMesh::icosphere(6, 1.0);
+        stroke(Tool::Mask, &mut m, false);
+        stroke(Tool::Mask, &mut m, true);
+        stroke(Tool::Mask, &mut m, true);
+        assert!(m.mask.values().iter().all(|&x| x == 0.0));
+    }
+
+    #[test]
+    fn masked_clay_stays_put_under_every_brush() {
+        for tool in [Tool::Draw, Tool::Clay, Tool::Inflate, Tool::Smooth, Tool::Flatten, Tool::Pinch] {
+            let mut m = SculptMesh::icosphere(6, 1.0);
+            for _ in 0..3 {
+                stroke(Tool::Mask, &mut m, false);
+            }
+            let start = m.pos.clone();
+            let masked: Vec<usize> = (0..m.pos.len()).filter(|&v| m.mask.get(v) >= 1.0).collect();
+            assert!(!masked.is_empty());
+            stroke(tool, &mut m, false);
+            assert!(masked.iter().all(|&v| m.pos[v] == start[v]), "{:?} moved masked clay", tool);
+            if tool == Tool::Draw {
+                assert!((0..m.pos.len()).any(|v| m.pos[v] != start[v]), "the soft rim of the mask still moves");
+            }
+        }
+    }
+
+    #[test]
+    fn a_half_mask_moves_half_as_far() {
+        let mut free = SculptMesh::icosphere(6, 1.0);
+        let mut half = SculptMesh::icosphere(6, 1.0);
+        half.mask.ensure(half.pos.len());
+        for v in 0..half.pos.len() {
+            half.mask.set(v, 0.5);
+        }
+        stroke(Tool::Draw, &mut free, false);
+        stroke(Tool::Draw, &mut half, false);
+        let rise = |m: &SculptMesh| m.pos.iter().map(|p| p.length()).fold(0.0f32, f32::max) - 1.0;
+        assert!((rise(&half) / rise(&free) - 0.5).abs() < 0.05, "{} {}", rise(&half), rise(&free));
     }
 }

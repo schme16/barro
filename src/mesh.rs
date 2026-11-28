@@ -66,6 +66,8 @@ pub struct SculptMesh {
     vn: Vec<u32>,
     pub pages: Vec<Bounds>,
     pub tri_pages: Vec<Bounds>,
+    /// What's protected from the brushes (see `mask.rs`).
+    pub mask: crate::mask::Mask,
 }
 
 impl SculptMesh {
@@ -168,6 +170,7 @@ impl SculptMesh {
             vn,
             pages: Vec::new(),
             tri_pages: Vec::new(),
+            mask: Default::default(),
         };
         mesh.pages = (0..n.div_ceil(PAGE)).map(|p| mesh.page_bounds(p)).collect();
         mesh.tri_pages = (0..mesh.tris.len().div_ceil(TRI_PAGE)).map(|p| mesh.tri_page_bounds(p)).collect();

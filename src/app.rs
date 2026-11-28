@@ -55,7 +55,10 @@ pub struct BarroApp {
     tool: Tool,
     /// Brush size on screen, in points, as sculpting apps keep it.
     radius: f32,
-    strength: f32,
+    /// Each brush keeps its own strength, so Shift smooths at Smooth's and Ctrl masks at Mask's.
+    strengths: [f32; Tool::ALL.len()],
+    /// How the mask looks on the clay: a choice between three, until one is picked.
+    mask_look: u32,
     mirror: bool,
     active: Option<Active>,
     nav: Option<Nav>,
@@ -99,7 +102,12 @@ impl BarroApp {
             curve: PressureCurve::default(),
             tool: Tool::Draw,
             radius: 60.0,
-            strength: 0.5,
+            strengths: {
+                let mut s = [0.5; Tool::ALL.len()];
+                s[Tool::Mask as usize] = 1.0;
+                s
+            },
+            mask_look: std::env::var("BARRO_MASK_LOOK").ok().and_then(|v| v.parse().ok()).unwrap_or(0),
             mirror: true,
             active: None,
             nav: None,
@@ -140,9 +148,17 @@ impl BarroApp {
         self.mesh.raycast(o, d).map(|(t, _)| o + d * t)
     }
 
-    /// The tool a stroke uses: Shift smooths whatever is picked, as in every sculpting app.
+    /// The tool a stroke uses, fixed when it begins: Ctrl paints the mask and Shift smooths,
+    /// whatever is picked (Ctrl wins when both are down). Alt, which inverts, is read per dab.
     fn stroke_tool(&self, ctx: &egui::Context) -> Tool {
-        if ctx.input(|i| i.modifiers.shift) { Tool::Smooth } else { self.tool }
+        let m = ctx.input(|i| i.modifiers);
+        if m.ctrl {
+            Tool::Mask
+        } else if m.shift {
+            Tool::Smooth
+        } else {
+            self.tool
+        }
     }
 
     fn pressure(&self) -> f32 {
@@ -154,9 +170,10 @@ impl BarroApp {
         let Some(centre) = self.hit(rect, p) else { return };
         let depth = self.cam.depth_of(centre);
         let radius = self.radius * self.cam.world_per_point(depth, rect.height());
-        let dab = Dab { centre, radius, strength: self.strength * self.pressure(), invert };
         let mirror = self.mirror;
+        let pressure = self.pressure();
         if let Some(a) = &mut self.active {
+            let dab = Dab { centre, radius, strength: self.strengths[a.stroke.tool as usize] * pressure, invert };
             a.stroke.dab(&mut self.mesh, dab, mirror, &mut self.dirty);
         }
     }
@@ -175,7 +192,7 @@ impl BarroApp {
         }
         self.active = Some(Active { stroke, last: p, grab_depth });
         if tool != Tool::Grab {
-            let invert = ctx.input(|i| i.modifiers.ctrl || i.modifiers.alt);
+            let invert = ctx.input(|i| i.modifiers.alt);
             self.dab_at(rect, p, invert);
         }
     }
@@ -192,7 +209,7 @@ impl BarroApp {
             }
             v
         });
-        let invert = ctx.input(|i| i.modifiers.ctrl || i.modifiers.alt);
+        let invert = ctx.input(|i| i.modifiers.alt);
         let Some(a) = &self.active else { return };
         if a.stroke.tool == Tool::Grab {
             let Some(&p) = points.last() else { return };
@@ -222,7 +239,7 @@ impl BarroApp {
         let Some(a) = self.active.take() else { return };
         let mut before = a.stroke.before;
         if !before.verts.is_empty() {
-            self.undo.push(Step { verts: std::mem::take(&mut before.verts), pos: std::mem::take(&mut before.pos) });
+            self.undo.push(Step { verts: std::mem::take(&mut before.verts), pos: std::mem::take(&mut before.pos), mask: std::mem::take(&mut before.mask) });
             self.redo.clear();
             let mut total: usize = self.undo.iter().map(Step::bytes).sum();
             while total > UNDO_BUDGET && self.undo.len() > 1 {
@@ -285,7 +302,12 @@ impl BarroApp {
             ui.add_space(16.0);
             for t in Tool::ALL {
                 let on = self.tool == t;
-                let r = ui.selectable_label(on, t.name()).on_hover_text(format!("{} ({})", t.name(), t as usize + 1));
+                let tip = match t {
+                    Tool::Smooth => "Smooth (4). Hold Shift with any brush to smooth".to_string(),
+                    Tool::Mask => "Mask (8). Hold Ctrl with any brush to paint the mask; Ctrl+Alt rubs it out".to_string(),
+                    _ => format!("{} ({}). Hold Alt to work the other way", t.name(), t as usize + 1),
+                };
+                let r = ui.selectable_label(on, t.name()).on_hover_text(tip);
                 if r.clicked() {
                     self.tool = t;
                 }
@@ -294,7 +316,12 @@ impl BarroApp {
             ui.label("Size");
             ui.add(egui::Slider::new(&mut self.radius, 4.0..=400.0).logarithmic(true).show_value(false)).on_hover_text("Brush size on screen ( [ and ] )");
             ui.label("Strength");
-            ui.add(egui::Slider::new(&mut self.strength, 0.0..=1.0).show_value(false));
+            let own = format!("How hard {} works. Every brush keeps its own strength.", self.tool.name());
+            ui.add(egui::Slider::new(&mut self.strengths[self.tool as usize], 0.0..=1.0).show_value(false)).on_hover_text(own);
+            if self.tool != Tool::Smooth {
+                ui.label("Smooth");
+                ui.add(egui::Slider::new(&mut self.strengths[Tool::Smooth as usize], 0.0..=1.0).show_value(false)).on_hover_text("How hard Smooth works, including when you hold Shift");
+            }
             ui.add_space(8.0);
             ui.toggle_value(&mut self.mirror, "Mirror X").on_hover_text("Sculpt both sides at once (X)");
             ui.add_space(8.0);
@@ -396,7 +423,7 @@ impl BarroApp {
             self.dirty.begin(self.mesh.pos.len());
             let aspect = rect.width() / rect.height().max(1.0);
             let view = self.cam.view();
-            let globals = Globals::new(self.cam.projection(aspect) * view, view, [0.50, 0.40, 0.33], 0.8);
+            let globals = Globals::new(self.cam.projection(aspect) * view, view, [0.50, 0.40, 0.33], 0.8).with_mask_look(self.mask_look);
             let bg = egui::Rgba::from(pal().viewport);
             let same = self.drawn.as_ref().is_some_and(|(s, g)| *s == size && g.as_slice() == bytemuck::bytes_of(&globals));
             let id = if same {
@@ -415,7 +442,11 @@ impl BarroApp {
             && self.nav.is_none()
             && (self.active.is_some() || self.hit(rect, p).is_some())
         {
-            let col = if self.stroke_tool(&ctx) == Tool::Smooth { pal().text_2 } else { pal().accent };
+            let col = match self.stroke_tool(&ctx) {
+                Tool::Smooth => pal().text_2,
+                Tool::Mask => pal().text,
+                _ => pal().accent,
+            };
             ui.painter().circle_stroke(p, self.radius, Line::new(1.5, col));
             if self.mirror {
                 // Where the mirrored dab lands, if the model is under it.
@@ -430,6 +461,15 @@ impl BarroApp {
                     }
                 }
             }
+        }
+
+        // The chords, always in view, the held ones lit.
+        let held = ctx.input(|i| i.modifiers);
+        let mut at = rect.right_bottom() + Vec2::new(-14.0, -12.0);
+        for (name, what, on) in [("Shift", "smooth", held.shift), ("Ctrl", "mask", held.ctrl), ("Alt", "invert", held.alt)] {
+            let col = if on { pal().accent } else { pal().text_3 };
+            let r = ui.painter().text(at, egui::Align2::RIGHT_BOTTOM, format!("{name} {what}"), theme::mono(11.0), col);
+            at.x = r.min.x - 14.0;
         }
 
         if self.show_stats {
