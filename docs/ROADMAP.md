@@ -5,7 +5,7 @@ of clay (or a model) and push, pull, smooth and carve it with a pen, up to milli
 triangles, then take it into Blender or a game engine. It's Umber's sister app and shares its
 stack, its look and its lessons (`docs/LESSONS.md`).
 
-## Starting decisions (carried over from Umber, to confirm)
+## Starting decisions (carried over from Umber, confirmed)
 
 - **Platforms:** Linux first (X11 and Wayland). Windows and macOS later.
 - **Licence:** MIT, private for now. Only permissive dependencies (MIT, Apache, BSD, zlib, ISC,
