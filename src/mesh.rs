@@ -275,6 +275,11 @@ pub struct SculptMesh {
     pub mask: crate::mask::Mask,
     /// Which triangles are hidden: out of the view, picking and the brushes' reach (see `hide.rs`).
     pub hide: crate::hide::Hidden,
+    /// Whether dynamic topology has been at this mesh: its triangle slots then include blank ones a stroke can fill, so the card keeps its
+    /// list of triangles slot for slot (hidden ones blanked) instead of packed to what's shown, and a stroke can send just the slots it wrote.
+    pub slack: bool,
+    /// Extra values on each point that follow it through dynamic topology (a colour, say; see `layers.rs`).
+    pub layers: crate::layers::Layers,
     /// Which set each triangle is in, for painting, hiding and masking by parts (see `faceset.rs`).
     pub sets: crate::faceset::FaceSets,
     /// The subdivision levels this mesh is one of, with the detail of the ones above it (see
@@ -351,6 +356,8 @@ impl SculptMesh {
             tri_pages: Vec::new(),
             mask: Default::default(),
             hide: Default::default(),
+            slack: false,
+            layers: Default::default(),
             sets: Default::default(),
             multi: None,
         };
@@ -459,6 +466,7 @@ impl SculptMesh {
             self.pos.resize(n, Vec3::ZERO);
             self.nrm.resize(n, Vec3::Y);
             self.mask.grow(n);
+            self.layers.grow(n);
             Arc::make_mut(&mut self.adj).grow(n);
         }
         let t = self.tris.len().next_multiple_of(TRI_PAGE);
@@ -466,6 +474,7 @@ impl SculptMesh {
             Arc::make_mut(&mut self.tris).resize(t, [0, 0, 0]);
         }
         self.sets.grow(self.tris.len(), self.pos.len());
+        self.hide.grow(self.tris.len());
     }
 
     /// Room kept ready for `n` more pages of each, so the first page a stroke adds doesn't copy every point to make space (the lists
@@ -486,6 +495,7 @@ impl SculptMesh {
         self.pos.resize(n, Vec3::ZERO);
         self.nrm.resize(n, Vec3::Y);
         self.mask.grow(n);
+        self.layers.grow(n);
         self.sets.grow(self.tris.len(), n);
         Arc::make_mut(&mut self.adj).grow(n);
         self.pages.push(Bounds::EMPTY);
@@ -497,6 +507,7 @@ impl SculptMesh {
         let n = self.tris.len() + TRI_PAGE;
         Arc::make_mut(&mut self.tris).resize(n, [0, 0, 0]);
         self.sets.grow(n, self.pos.len());
+        self.hide.grow(n);
         self.tri_pages.push(Bounds::EMPTY);
         self.tri_pages.len() - 1
     }

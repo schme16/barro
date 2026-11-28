@@ -14,6 +14,7 @@ mod io;
 mod camera;
 mod faceset;
 mod hide;
+mod layers;
 #[cfg(test)]
 mod gputests;
 mod camviews;

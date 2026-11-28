@@ -92,6 +92,8 @@ struct Stream {
     ibuf: wgpu::Buffer,
     wire_bind: wgpu::BindGroup,
     index_count: u32,
+    /// Whether the list is slot for slot (see `Buffers::slot_order`).
+    slot_order: bool,
     /// Triangles read from the mesh, visible triangles written, and pages sent.
     tris_done: usize,
     written: usize,
@@ -104,6 +106,8 @@ struct IndexStream {
     ibuf: wgpu::Buffer,
     wire_bind: wgpu::BindGroup,
     index_count: u32,
+    /// Whether the list is slot for slot (see `Buffers::slot_order`).
+    slot_order: bool,
     tris_done: usize,
     written: usize,
 }
@@ -130,6 +134,10 @@ struct Buffers {
     vbuf: Option<wgpu::Buffer>,
     ibuf: Option<wgpu::Buffer>,
     index_count: u32,
+    /// Whether the list on the card is the mesh's triangle slots one for one (a hidden one blanked, when the mesh has been given empty
+    /// slots to work in), so a slot dynamic topology wrote can be sent to where it sits. Otherwise the hidden ones are left out, and the
+    /// list is shorter than the slots.
+    slot_order: bool,
     /// A whole new mesh on its way, and a new list of visible triangles on its way.
     stream: Option<Stream>,
     index_stream: Option<IndexStream>,
@@ -404,7 +412,7 @@ impl Renderer {
 
     /// A buffer for the triangles of the mesh that aren't hidden (room for one at least, so it can always be bound).
     fn make_indices(&self, device: &wgpu::Device, mesh: &SculptMesh) -> wgpu::Buffer {
-        let tris = mesh.hide.visible(mesh.tris.len()).max(1);
+        let tris = drawn_tris(mesh).max(1);
         device.create_buffer(&wgpu::BufferDescriptor { label: Some("indices"), size: (tris * 12) as u64, usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false })
     }
 
@@ -423,6 +431,7 @@ impl Renderer {
         gather(mesh, 0, usize::MAX, &mut self.gathered);
         queue.write_buffer(&ibuf, 0, bytemuck::cast_slice(&self.gathered));
         self.cur.index_count = self.gathered.len() as u32 * 3;
+        self.cur.slot_order = slot_order(mesh);
         self.cur.wire_bind = Some(wire_bind);
         self.cur.vbuf = Some(vbuf);
         self.cur.ibuf = Some(ibuf);
@@ -506,7 +515,7 @@ impl Renderer {
     /// `pump_stream` a slice a frame. The old model stays drawn until the new one is whole.
     pub fn begin_stream(&mut self, device: &wgpu::Device, mesh: &SculptMesh) {
         let (vbuf, ibuf, wire_bind) = self.make_buffers(device, mesh);
-        self.cur.stream = Some(Stream { vbuf, ibuf, wire_bind, index_count: mesh.hide.visible(mesh.tris.len()) as u32 * 3, tris_done: 0, written: 0, pages_done: 0 });
+        self.cur.stream = Some(Stream { vbuf, ibuf, wire_bind, index_count: drawn_tris(mesh) as u32 * 3, slot_order: slot_order(mesh), tris_done: 0, written: 0, pages_done: 0 });
         self.cur.index_stream = None;
     }
 
@@ -516,7 +525,7 @@ impl Renderer {
         let (Some(vbuf), None) = (&self.cur.vbuf, &self.cur.stream) else { return };
         let ibuf = self.make_indices(device, mesh);
         let wire_bind = self.wire_bind_for(device, vbuf, &ibuf);
-        self.cur.index_stream = Some(IndexStream { ibuf, wire_bind, index_count: mesh.hide.visible(mesh.tris.len()) as u32 * 3, tris_done: 0, written: 0 });
+        self.cur.index_stream = Some(IndexStream { ibuf, wire_bind, index_count: drawn_tris(mesh) as u32 * 3, slot_order: slot_order(mesh), tris_done: 0, written: 0 });
     }
 
     pub fn indexing(&self) -> bool {
@@ -541,6 +550,7 @@ impl Renderer {
         self.cur.ibuf = Some(s.ibuf);
         self.cur.wire_bind = Some(s.wire_bind);
         self.cur.index_count = s.index_count;
+        self.cur.slot_order = s.slot_order;
         true
     }
 
@@ -590,36 +600,43 @@ impl Renderer {
         self.cur.ibuf = Some(s.ibuf);
         self.cur.wire_bind = Some(s.wire_bind);
         self.cur.index_count = s.index_count;
+        self.cur.slot_order = s.slot_order;
         true
     }
 
     /// Room on the card for a mesh that grew (dynamic topology added pages of vertices or triangles). The buffers are made again with a
-    /// quarter to spare and the old ones copied across on the card's side, so a stroke that adds detail never sends the whole model.
+    /// quarter to spare and the old ones copied across on the card's side, so a stroke that adds detail never sends the whole model. A
+    /// new list of triangles on its way (a hide or show just now) gets room too, as the list on screen does.
     pub fn make_room(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, mesh: &SculptMesh) {
-        let (Some(vbuf), Some(ibuf), None, None) = (&self.cur.vbuf, &self.cur.ibuf, &self.cur.stream, &self.cur.index_stream) else { return };
+        let (Some(vbuf), Some(ibuf), None) = (&self.cur.vbuf, &self.cur.ibuf, &self.cur.stream) else { return };
         let vsize = std::mem::size_of::<GpuVertex>() as u64;
-        let (vcap, icap) = (vbuf.size() / vsize, ibuf.size() / 12);
-        if mesh.pos.len() as u64 <= vcap && mesh.tris.len() as u64 <= icap {
+        let vcap = vbuf.size() / vsize;
+        let spare = |n: usize, cap: u64, unit: usize| if n as u64 > cap { (n + n / 4).next_multiple_of(unit) as u64 } else { cap };
+        let vcap2 = spare(mesh.pos.len(), vcap, PAGE);
+        let tri_room = |buf: &wgpu::Buffer, in_order: bool| -> Option<u64> {
+            let cap = buf.size() / 12;
+            (in_order && mesh.tris.len() as u64 > cap).then(|| spare(mesh.tris.len(), cap, crate::mesh::TRI_PAGE))
+        };
+        let (live_cap, stream_cap) = (tri_room(ibuf, self.cur.slot_order), self.cur.index_stream.as_ref().and_then(|s| tri_room(&s.ibuf, s.slot_order)));
+        if vcap2 == vcap && live_cap.is_none() && stream_cap.is_none() {
             return;
         }
-        let spare = |n: usize, cap: u64, unit: usize| if n as u64 > cap { (n + n / 4).next_multiple_of(unit) as u64 } else { cap };
-        let (vcap2, icap2) = (spare(mesh.pos.len(), vcap, PAGE), spare(mesh.tris.len(), icap, crate::mesh::TRI_PAGE));
         let make = |label: &str, size: u64, usage: wgpu::BufferUsages| device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage: usage | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false });
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("room") });
-        let new_v = if vcap2 > vcap {
+        let new_v = (vcap2 > vcap).then(|| {
             let b = make("vertices", vcap2 * vsize, wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::STORAGE);
             enc.copy_buffer_to_buffer(vbuf, 0, &b, 0, vbuf.size());
-            Some(b)
-        } else {
-            None
+            b
+        });
+        let mut grown = |old: &wgpu::Buffer, cap: Option<u64>| {
+            cap.map(|cap| {
+                let b = make("indices", cap * 12, wgpu::BufferUsages::INDEX | wgpu::BufferUsages::STORAGE);
+                enc.copy_buffer_to_buffer(old, 0, &b, 0, old.size());
+                b
+            })
         };
-        let new_i = if icap2 > icap {
-            let b = make("indices", icap2 * 12, wgpu::BufferUsages::INDEX | wgpu::BufferUsages::STORAGE);
-            enc.copy_buffer_to_buffer(ibuf, 0, &b, 0, ibuf.size());
-            Some(b)
-        } else {
-            None
-        };
+        let new_i = grown(ibuf, live_cap);
+        let new_si = self.cur.index_stream.as_ref().and_then(|s| grown(&s.ibuf, stream_cap));
         queue.submit([enc.finish()]);
         if let Some(b) = new_v {
             self.cur.vbuf = Some(b);
@@ -628,34 +645,56 @@ impl Renderer {
             self.cur.ibuf = Some(b);
         }
         self.cur.wire_bind = Some(self.wire_bind_for(device, self.cur.vbuf.as_ref().unwrap(), self.cur.ibuf.as_ref().unwrap()));
+        if let Some(mut s) = self.cur.index_stream.take() {
+            if let Some(b) = new_si {
+                s.ibuf = b;
+            }
+            s.wire_bind = self.wire_bind_for(device, self.cur.vbuf.as_ref().unwrap(), &s.ibuf);
+            self.cur.index_stream = Some(s);
+        }
     }
 
-    /// Sends the triangle slots dynamic topology wrote (any order, repeats allowed) and draws the mesh's whole list of slots. Needs
-    /// nothing hidden: the list of what to draw is the mesh's triangles slot for slot.
+    /// Sends the triangle slots dynamic topology wrote (any order, repeats allowed) to where they sit in the list of triangles, when that
+    /// is the mesh's slots one for one: the list on screen, and a new one on its way for the part it has sent already (the rest is sent
+    /// as it comes to it). A hidden slot goes as a blank one.
     pub fn upload_tris(&mut self, queue: &wgpu::Queue, mesh: &SculptMesh, slots: &mut Vec<u32>) {
-        let Some(ibuf) = &self.cur.ibuf else { return };
-        if slots.is_empty() || mesh.hide.any() || self.cur.stream.is_some() || self.cur.index_stream.is_some() {
+        if slots.is_empty() || self.cur.stream.is_some() {
             return;
         }
         slots.sort_unstable();
         slots.dedup();
-        // Slots close together go as one write, the few between them with them.
-        const GAP: u32 = 32;
+        let hidden = mesh.hide.any();
         let mut sent = 0;
-        let mut i = 0;
-        while i < slots.len() {
-            let mut j = i;
-            while j + 1 < slots.len() && slots[j + 1] - slots[j] <= GAP {
-                j += 1;
+        let mut send = |buf: &wgpu::Buffer, upto: usize, scratch: &mut Vec<[u32; 3]>| {
+            // Slots close together go as one write, the few between them with them.
+            const GAP: u32 = 32;
+            let slots = &slots[..slots.partition_point(|&s| (s as usize) < upto)];
+            let mut i = 0;
+            while i < slots.len() {
+                let mut j = i;
+                while j + 1 < slots.len() && slots[j + 1] - slots[j] <= GAP {
+                    j += 1;
+                }
+                let (a, b) = (slots[i] as usize, slots[j] as usize + 1);
+                scratch.clear();
+                scratch.extend((a..b).map(|t| if hidden && mesh.hide.tri(t) { [0, 0, 0] } else { mesh.tris[t] }));
+                let bytes: &[u8] = bytemuck::cast_slice(scratch);
+                queue.write_buffer(buf, (a * 12) as u64, bytes);
+                sent += bytes.len();
+                i = j + 1;
             }
-            let (a, b) = (slots[i] as usize, slots[j] as usize + 1);
-            let bytes: &[u8] = bytemuck::cast_slice(&mesh.tris[a..b]);
-            queue.write_buffer(ibuf, (a * 12) as u64, bytes);
-            sent += bytes.len();
-            i = j + 1;
+        };
+        let mut scratch = std::mem::take(&mut self.gathered);
+        if let (true, Some(ibuf)) = (self.cur.slot_order, &self.cur.ibuf) {
+            send(ibuf, usize::MAX, &mut scratch);
+            self.cur.index_count = mesh.tris.len() as u32 * 3;
         }
+        if let Some(s) = self.cur.index_stream.as_mut().filter(|s| s.slot_order) {
+            send(&s.ibuf, s.tris_done, &mut scratch);
+            s.index_count = mesh.tris.len() as u32 * 3;
+        }
+        self.gathered = scratch;
         self.last_upload += sent;
-        self.cur.index_count = mesh.tris.len() as u32 * 3;
     }
 
     /// Sends these pages (sorted) of the mesh, joined into runs of neighbouring pages.
@@ -949,6 +988,14 @@ fn gather(mesh: &SculptMesh, from: usize, want: usize, out: &mut Vec<[u32; 3]>) 
         return end;
     }
     let bits = mesh.hide.bits();
+    if mesh.slack {
+        // Slot for slot: a hidden triangle is a blank one, so the list is as long as the slots and a slot written later knows where to go.
+        let end = from.saturating_add(want).min(n);
+        for t in from..end {
+            out.push(if bits.get(t >> 6).is_some_and(|w| w >> (t & 63) & 1 == 1) { [0, 0, 0] } else { mesh.tris[t] });
+        }
+        return end;
+    }
     let mut t = from;
     while t < n && out.len() < want {
         let word = bits[t >> 6];
@@ -997,9 +1044,52 @@ fn matcap_texture(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::TextureVi
     texture.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() })
 }
 
+/// Whether the card's list of triangles for this mesh is its slots one for one: when nothing is hidden, or when dynamic topology has
+/// given the mesh slots to fill (and a hidden one is blanked instead of left out).
+fn slot_order(mesh: &SculptMesh) -> bool {
+    mesh.slack || !mesh.hide.any()
+}
+
+/// How many triangles the card's list holds.
+fn drawn_tris(mesh: &SculptMesh) -> usize {
+    if slot_order(mesh) { mesh.tris.len() } else { mesh.hide.visible(mesh.tris.len()) }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::GpuTimer;
+    use super::{GpuTimer, drawn_tris, gather, slot_order};
+    use crate::mesh::SculptMesh;
+
+    #[test]
+    fn a_mesh_with_slots_to_fill_keeps_its_list_slot_for_slot_with_the_hidden_ones_blank() {
+        let mut m = SculptMesh::icosphere(2, 1.0);
+        let n = m.tris.len();
+        let mut bits = vec![0u64; crate::hide::words_for(n)];
+        for t in (0..n).step_by(3) {
+            bits[t >> 6] |= 1 << (t & 63);
+        }
+        m.set_hidden(bits);
+        let shown = n - m.hide.count();
+        let (mut packed, mut slots) = (Vec::new(), Vec::new());
+        assert!(!slot_order(&m));
+        assert_eq!((drawn_tris(&m), gather(&m, 0, usize::MAX, &mut packed)), (shown, n));
+        assert_eq!(packed.len(), shown, "packed to the triangles shown");
+        m.slack = true;
+        assert!(slot_order(&m));
+        assert_eq!((drawn_tris(&m), gather(&m, 0, usize::MAX, &mut slots)), (n, n));
+        assert_eq!(slots.len(), n, "one a slot");
+        for t in 0..n {
+            assert_eq!(slots[t], if m.hide.tri(t) { [0, 0, 0] } else { m.tris[t] }, "slot {t}");
+        }
+        // Sent a few at a time, it comes out the same.
+        let mut again = Vec::new();
+        let mut at = 0;
+        while at < n {
+            at = gather(&m, at, 7, &mut again);
+        }
+        assert_eq!(again, slots);
+    }
+
 
     #[test]
     fn timestamps_become_milliseconds_or_nothing() {

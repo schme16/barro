@@ -41,11 +41,13 @@ pub struct Settings {
     pub edge: f32,
     /// Take away detail the brush's size doesn't ask for, as well as adding it.
     pub collapse: bool,
+    /// Put new points on the curve the edge they split lay on, and smooth them along the surface, so detail added on a round form doesn't sit inside it or bunch up.
+    pub relax: bool,
 }
 
 impl Default for Settings {
     fn default() -> Settings {
-        Settings { on: false, constant: false, detail: 28.0, edge: 0.0, collapse: true }
+        Settings { on: false, constant: false, detail: 28.0, edge: 0.0, collapse: true, relax: true }
     }
 }
 
@@ -78,6 +80,8 @@ const MAX_PER_PASS: usize = 6000;
 /// How long one dab may spend on topology. What it didn't get to is still there for the next dab (the edges still qualify), so a brush
 /// much coarser than the mesh wears the detail away over a few dabs instead of holding one frame for a hundred milliseconds.
 const DAB_BUDGET: std::time::Duration = std::time::Duration::from_micros(300);
+/// How long a dab may spend relaxing the points its splits made, after the splits and turns have had theirs.
+const RELAX_BUDGET: std::time::Duration = std::time::Duration::from_micros(150);
 /// How many times a dab looks again at the edges its own splits made.
 const PASSES: usize = 4;
 
@@ -148,6 +152,8 @@ pub fn compact_layer(values: &[f32], from: &[u32]) -> Vec<f32> {
 pub struct Journal {
     tris: HashMap<u32, [u32; 3]>,
     mask: HashMap<u32, f32>,
+    /// What each point's layers (`layers.rs`) held, as a row, before the stroke wrote them.
+    layers: HashMap<u32, Vec<f32>>,
     /// The face set each triangle slot was in before the stroke wrote it.
     sets: HashMap<u32, u16>,
 }
@@ -173,6 +179,11 @@ impl Journal {
         (slots, old)
     }
 
+    /// What vertex `v`'s layers held before the stroke touched it, if the stroke touched it.
+    pub fn layers_before(&self, v: u32) -> Option<&[f32]> {
+        self.layers.get(&v).map(Vec::as_slice)
+    }
+
     /// What vertex `v`'s mask was before the stroke touched it, if the stroke touched it.
     pub fn mask_before(&self, v: u32) -> Option<f32> {
         self.mask.get(&v).copied()
@@ -194,6 +205,8 @@ pub struct Topo {
     pub splits: usize,
     pub collapses: usize,
     pub flips: usize,
+    /// New points keep to the straight middle of their edge (Settings::relax off; the look hand-off compares the two).
+    pub unrelaxed: bool,
     /// The last dab ran out of its time (`DAB_BUDGET`) before it was done.
     pub spent: bool,
     /// No time limit (the tests ask for it, so a busy machine can't change what they find).
@@ -258,6 +271,7 @@ impl Topo {
             self.fresh = false;
         }
         mesh.reserve_pages(SPARE_PAGES);
+        mesh.slack = true;
         if !self.fresh {
             self.rebuild(mesh);
         }
@@ -313,7 +327,7 @@ impl Topo {
         self.spent = false;
         self.last = (radius, target);
         let budget = if self.unlimited { std::time::Duration::from_secs(3600) } else { DAB_BUDGET };
-        let mut w = Work { topo: self, mesh, before, dirty, centre, radius, touched: Vec::new(), region: Vec::new(), deadline: std::time::Instant::now() + budget, ops: 0 };
+        let mut w = Work { topo: self, mesh, before, dirty, centre, radius, touched: Vec::new(), region: Vec::new(), born: Vec::new(), deadline: std::time::Instant::now() + budget, ops: 0 };
         let mut changed = false;
         for _ in 0..PASSES {
             let n = w.split_pass(target);
@@ -327,6 +341,7 @@ impl Topo {
         }
         if changed {
             w.flip_pass();
+            w.relax_born();
         }
         changed
     }
@@ -344,6 +359,8 @@ struct Work<'a> {
     touched: Vec<u32>,
     /// Every vertex this dab changed round, for the flips that tidy up after it.
     region: Vec<u32>,
+    /// The points this dab's splits made, for relaxing along the surface.
+    born: Vec<u32>,
     /// When this dab's time for topology is up, and how many operations it has done (the clock is read every eight).
     deadline: std::time::Instant,
     ops: usize,
@@ -363,7 +380,7 @@ impl Work<'_> {
         let mut out = Vec::new();
         for p in m.pages_near(self.centre, self.radius) {
             for v in m.page_range(p) {
-                if !m.alive(v) || m.pos[v].distance_squared(self.centre) >= self.radius * self.radius {
+                if !m.alive(v) || m.hide.vert(v) || m.pos[v].distance_squared(self.centre) >= self.radius * self.radius {
                     continue;
                 }
                 for &n in m.neighbours(v as u32) {
@@ -455,6 +472,7 @@ impl Work<'_> {
             if let Some(p) = self.topo.cur_t {
                 while let Some(t) = self.topo.free_t[p].pop() {
                     if is_blank(self.mesh.tris[t as usize]) {
+                        self.mesh.hide.show_slot(t as usize);
                         return t;
                     }
                 }
@@ -491,6 +509,17 @@ impl Work<'_> {
         }
     }
 
+    /// Whether triangle `t` is out of sight: hidden clay is left as it is, so no edge of it is split or joined or turned.
+    #[inline]
+    fn hidden(&self, t: u32) -> bool {
+        self.mesh.hide.tri(t as usize)
+    }
+
+    /// Whether any triangle round `v` is hidden (always false with nothing hidden).
+    fn near_hidden(&self, v: u32) -> bool {
+        self.mesh.hide.any() && self.mesh.tris_of(v).iter().any(|&t| self.hidden(t))
+    }
+
     /// Puts triangle slot `t` in face set `id`, keeping the number it had.
     fn put_set(&mut self, t: u32, id: u16) {
         let old = self.mesh.sets.id(t as usize);
@@ -505,6 +534,14 @@ impl Work<'_> {
         self.before.keep(v, self.mesh.pos[v as usize]);
         if !self.mesh.mask.is_empty() {
             self.topo.journal.mask.entry(v).or_insert(self.mesh.mask.get(v as usize));
+        }
+        if !self.mesh.layers.is_empty() {
+            let mesh = &*self.mesh;
+            self.topo.journal.layers.entry(v).or_insert_with(|| {
+                let mut row = Vec::with_capacity(mesh.layers.width());
+                mesh.layers.read_row(v as usize, &mut row);
+                row
+            });
         }
     }
 
@@ -563,6 +600,10 @@ impl Work<'_> {
         }
         let (t1, t2) = (shared[0], shared[1]);
         let (c, d) = (third(self.mesh.tris[t1 as usize], a, b), third(self.mesh.tris[t2 as usize], a, b));
+        // Next to hidden clay the points' hidden bits would have to follow the turn, so the ring of triangles beside it stays as it is.
+        if self.mesh.hide.any() && [a, b, c, d].iter().any(|&v| self.near_hidden(v)) {
+            return false;
+        }
         // `c` and `d` can't already be joined, or the turn would make a second edge between them.
         if c == d || self.mesh.neighbours(c).contains(&d) {
             return false;
@@ -612,12 +653,13 @@ impl Work<'_> {
             return false;
         }
         let shared = self.sharing(a, b);
-        if shared.is_empty() || shared.len() > 2 {
+        if shared.is_empty() || shared.len() > 2 || shared.iter().any(|&t| self.hidden(t)) {
             return false;
         }
         let (pa, pb) = (self.mesh.pos[a as usize], self.mesh.pos[b as usize]);
-        let mid = (pa + pb) * 0.5;
+        let mid = if self.topo.unrelaxed { (pa + pb) * 0.5 } else { self.on_the_curve(a, b) };
         let m = self.alloc_vert(mid);
+        self.born.push(m);
         self.keep(m);
         let mi = m as usize;
         self.mesh.pos[mi] = mid;
@@ -626,6 +668,9 @@ impl Work<'_> {
             let v = (self.mesh.mask.get(a as usize) + self.mesh.mask.get(b as usize)) * 0.5;
             self.mesh.mask.set(mi, v);
             self.dirty.note_mask(m);
+        }
+        if !self.mesh.layers.is_empty() {
+            self.mesh.layers.mix(mi, a as usize, b as usize);
         }
         {
             let b = &mut self.mesh.pages[mi / PAGE];
@@ -648,6 +693,94 @@ impl Work<'_> {
         true
     }
 
+    /// Where a point splitting the edge `a`-`b` goes to sit on the curve the edge lies along, not on its chord (inside a round form). The middle
+    /// of the cubic through the two ends with the tangents their normals give is the chord's middle lifted by an eighth of the difference of
+    /// the tangents' bends, the sag of a circle exactly. Left on the chord at a crease (the normals far apart), where a curve would overshoot,
+    /// and where the clay is masked, which stays as it is.
+    fn on_the_curve(&self, a: u32, b: u32) -> Vec3 {
+        let m = &*self.mesh;
+        let (pa, pb) = (m.pos[a as usize], m.pos[b as usize]);
+        let mid = (pa + pb) * 0.5;
+        let (na, nb) = (m.nrm[a as usize], m.nrm[b as usize]);
+        if na.dot(nb) < 0.7 {
+            return mid;
+        }
+        let e = pb - pa;
+        let mut lift = (nb * e.dot(nb) - na * e.dot(na)) * 0.125;
+        let cap = e.length() * 0.25;
+        if lift.length() > cap {
+            lift *= cap / lift.length();
+        }
+        mid + lift * (1.0 - (m.mask.get(a as usize) + m.mask.get(b as usize)) * 0.5)
+    }
+
+    /// Moves the points this dab's splits made along the surface towards the middle of their neighbours (keeping what they stand off it),
+    /// twice, so the new points even out between the old and a run of splits doesn't leave a ring of bunched ones. A point stays put
+    /// if the move would turn a triangle over or squash it, and masked clay moves less.
+    fn relax_born(&mut self) {
+        if self.topo.unrelaxed || self.born.is_empty() {
+            return;
+        }
+        self.deadline = std::time::Instant::now() + RELAX_BUDGET;
+        let mut born = std::mem::take(&mut self.born);
+        born.sort_unstable();
+        born.dedup();
+        for _ in 0..2 {
+            for &v in &born {
+                if self.out_of_time() {
+                    return;
+                }
+                self.relax_point(v);
+            }
+        }
+    }
+
+    fn relax_point(&mut self, v: u32) {
+        let m = &*self.mesh;
+        if !m.alive(v as usize) {
+            return;
+        }
+        let ring = m.neighbours(v);
+        if ring.len() < 3 {
+            return;
+        }
+        let p = m.pos[v as usize];
+        let mean = ring.iter().map(|&n| m.pos[n as usize]).sum::<Vec3>() / ring.len() as f32;
+        let tris = m.tris_of(v);
+        let corner = |t: u32, at: Vec3| {
+            let tri = m.tris[t as usize];
+            let q = |i: u32| if i == v { at } else { m.pos[i as usize] };
+            (q(tri[1]) - q(tri[0])).cross(q(tri[2]) - q(tri[0]))
+        };
+        let n = tris.iter().map(|&t| corner(t, p)).sum::<Vec3>().normalize_or_zero();
+        if n == Vec3::ZERO {
+            return;
+        }
+        let d = mean - p;
+        let to = p + (d - n * d.dot(n)) * 0.5 * m.mask.free(v as usize);
+        if to == p || !tris.iter().all(|&t| {
+            let (was, now) = (corner(t, p), corner(t, to));
+            now.dot(was) > 0.3 * was.length_squared()
+        }) {
+            return;
+        }
+        let ring = ring.to_vec();
+        let tris = tris.to_vec();
+        self.mesh.pos[v as usize] = to;
+        self.dirty.note(v);
+        for n in ring {
+            self.dirty.note(n);
+        }
+        let b = &mut self.mesh.pages[v as usize / PAGE];
+        b.min = b.min.min(to);
+        b.max = b.max.max(to);
+        for t in tris {
+            let b = &mut self.mesh.tri_pages[t as usize / TRI_PAGE];
+            b.min = b.min.min(to);
+            b.max = b.max.max(to);
+        }
+    }
+
     /// Whether `v` is on the rim of a hole (some edge of it has one triangle).
     fn on_rim(&self, v: u32) -> bool {
         self.mesh.neighbours(v).iter().any(|&n| self.sharing(v, n).len() != 2)
@@ -666,6 +799,10 @@ impl Work<'_> {
             return false;
         }
         let (c, d) = (third(self.mesh.tris[shared[0] as usize], a, b), third(self.mesh.tris[shared[1] as usize], a, b));
+        // Clay beside the hidden stays as it is: the join would take a triangle from points whose hidden bit counts them.
+        if self.mesh.hide.any() && [a, b, c, d].iter().any(|&v| self.near_hidden(v)) {
+            return false;
+        }
         // The link condition: the two ends share only the corners opposite the edge, or the join pinches the surface.
         let (na, nb) = (self.mesh.neighbours(a), self.mesh.neighbours(b));
         let common = na.iter().filter(|n| nb.contains(n)).count();
@@ -703,6 +840,10 @@ impl Work<'_> {
         if at != pk {
             self.keep(keep);
             self.mesh.pos[keep as usize] = at;
+            // The point that stays moved to the middle, so its layers go to the mean of the two it joins.
+            if !self.mesh.layers.is_empty() {
+                self.mesh.layers.mix(keep as usize, keep as usize, gone as usize);
+            }
         }
         let ring: Vec<u32> = self.mesh.neighbours(gone).to_vec();
         self.touched.extend([keep, gone, c, d]);
@@ -963,6 +1104,148 @@ mod tests {
         d.finish(&mut m);
         check(&m);
         assert_eq!(snapshot(&m), end, "redo puts it all back");
+    }
+
+    /// A colour of three channels and a weight, each a function of where the point is, so a point made or kept halfway can be checked.
+    fn with_layers(m: &mut SculptMesh) {
+        let n = m.pos.len();
+        m.layers.add("colour", 3, n, 0.0);
+        m.layers.add("weight", 1, n, 0.0);
+        for v in 0..n {
+            let p = m.pos[v];
+            m.layers.write_row(v, &[p.x, p.y, p.z, p.x + 2.0 * p.y]);
+        }
+    }
+
+    fn layer_rows(m: &SculptMesh) -> Vec<Vec<f32>> {
+        (0..m.pos.len()).map(|v| {
+            let mut row = Vec::new();
+            m.layers.read_row(v, &mut row);
+            row
+        }).collect()
+    }
+
+    #[test]
+    fn a_layer_of_any_width_follows_splits_and_joins_and_comes_back_with_undo() {
+        let mut m = SculptMesh::icosphere(4, 1.0);
+        with_layers(&mut m);
+        let (start, start_rows) = (snapshot(&m), layer_rows(&m));
+        let (mut topo, mut before, mut dirty) = begin(&mut m);
+        // Straight middles, so a point made or kept halfway holds the mean of two points and the layers stay a function of the place.
+        topo.unrelaxed = true;
+        for i in 0..8 {
+            let c = Vec3::new(0.0, (i as f32 * 0.2).sin(), 1.0).normalize();
+            dab(&mut m, &mut topo, &mut before, &mut dirty, c, 0.3, if i % 2 == 0 { 0.05 } else { 0.14 }, true);
+        }
+        check(&m);
+        assert!(topo.splits > 0 && topo.collapses > 0, "{} splits, {} joins", topo.splits, topo.collapses);
+        for v in (0..m.pos.len()).filter(|&v| m.alive(v)) {
+            let (p, mut row) = (m.pos[v], Vec::new());
+            m.layers.read_row(v, &mut row);
+            for (got, want) in row.iter().zip([p.x, p.y, p.z, p.x + 2.0 * p.y]) {
+                assert!((got - want).abs() < 1e-5, "point {v}: {row:?} against {p:?}");
+            }
+        }
+        let (end, end_rows) = (snapshot(&m), layer_rows(&m));
+        let delta = Delta::from_step(step_of(&mut before, &topo, &m), &m);
+        assert!(!delta.layers.is_empty());
+        let delta = crate::history::PackedStep::pack(delta).unpack().unwrap();
+        let mut d = Dirty::default();
+        d.begin(m.pos.len());
+        delta.apply(&mut m, &mut d);
+        d.finish(&mut m);
+        assert_eq!(&layer_rows(&m)[..start_rows.len()], &start_rows[..], "undo puts every layer back as it was");
+        assert_eq!(&snapshot(&m).0[..start.0.len()], &start.0[..]);
+        d.begin(m.pos.len());
+        delta.apply(&mut m, &mut d);
+        d.finish(&mut m);
+        let after = layer_rows(&m);
+        for v in (0..m.pos.len()).filter(|&v| m.alive(v)) {
+            assert_eq!(after[v], end_rows[v], "redo puts point {v}'s layers back");
+        }
+        assert_eq!(snapshot(&m), end);
+    }
+
+    /// Every point's hidden bit is whether all its triangles are, and the bits are as long as the triangles.
+    fn check_hidden(m: &SculptMesh) {
+        assert_eq!(m.hide.bits().len(), crate::hide::words_for(m.tris.len()), "the bits grew with the slots");
+        for v in (0..m.pos.len()).filter(|&v| m.alive(v)) {
+            let all = m.tris_of(v as u32).iter().all(|&t| m.hide.tri(t as usize));
+            assert_eq!(m.hide.vert(v), all, "point {v}'s hidden bit");
+        }
+    }
+
+    #[test]
+    fn hidden_clay_is_left_alone_and_what_is_made_beside_it_is_shown() {
+        let mut m = SculptMesh::icosphere(4, 1.0);
+        let n = m.tris.len();
+        let mut bits = vec![0u64; crate::hide::words_for(n)];
+        for t in 0..n {
+            let c = m.tris[t].iter().map(|&i| m.pos[i as usize]).sum::<Vec3>() / 3.0;
+            if c.x > 0.3 {
+                bits[t >> 6] |= 1 << (t & 63);
+            }
+        }
+        m.set_hidden(bits);
+        let (hidden, was) = (m.hide.count(), m.tris.to_vec());
+        assert!(hidden > 0 && hidden < n / 2);
+        let start = snapshot(&m);
+        let (mut topo, mut before, mut dirty) = begin(&mut m);
+        assert!(m.slack, "the mesh knows it has slots to fill");
+        check_hidden(&m);
+        // Across the edge of the hidden patch, then right in the middle of it.
+        for i in 0..6 {
+            let c = Vec3::new(0.3 + (i as f32 - 3.0) * 0.05, 0.1 * (i as f32).sin(), 1.0).normalize();
+            dab(&mut m, &mut topo, &mut before, &mut dirty, c, 0.3, if i % 2 == 0 { 0.05 } else { 0.12 }, true);
+        }
+        check(&m);
+        check_hidden(&m);
+        assert!(topo.splits > 0, "the visible clay still gets detail");
+        assert_eq!(m.hide.count(), hidden, "nothing hidden was made or lost");
+        for t in (0..was.len()).filter(|&t| m.hide.tri(t)) {
+            assert_eq!(m.tris[t], was[t], "hidden triangle {t} is as it was");
+        }
+        let splits = topo.splits;
+        for i in 0..4 {
+            let c = Vec3::new(1.0, 0.1 * i as f32, 0.2).normalize();
+            dab(&mut m, &mut topo, &mut before, &mut dirty, c, 0.25, 0.04, true);
+        }
+        assert_eq!(topo.splits, splits, "a dab in the middle of the hidden patch finds nothing to split");
+        let end = snapshot(&m);
+        let delta = Delta::from_step(step_of(&mut before, &topo, &m), &m);
+        let mut d = Dirty::default();
+        d.begin(m.pos.len());
+        delta.apply(&mut m, &mut d);
+        d.finish(&mut m);
+        check(&m);
+        assert_eq!(snapshot(&m).1[..start.1.len()], start.1[..], "undo puts the triangles back, hidden or not");
+        assert_eq!(m.hide.count(), hidden);
+        d.begin(m.pos.len());
+        delta.apply(&mut m, &mut d);
+        d.finish(&mut m);
+        assert_eq!(snapshot(&m).1, end.1);
+    }
+
+    #[test]
+    fn new_points_on_a_round_form_sit_on_it_not_inside() {
+        // How far the points a stroke made are from the sphere they should lie on.
+        let off = |relaxed: bool| {
+            let mut m = SculptMesh::icosphere(3, 1.0);
+            let before_n = m.pos.len();
+            let (mut topo, mut b, mut d) = begin(&mut m);
+            topo.unrelaxed = !relaxed;
+            for _ in 0..2 {
+                dab(&mut m, &mut topo, &mut b, &mut d, Vec3::Z, 0.5, 0.06, false);
+            }
+            check(&m);
+            let made: Vec<f32> = (before_n..m.pos.len()).filter(|&v| m.alive(v)).map(|v| 1.0 - m.pos[v].length()).collect();
+            assert!(made.len() > 50, "{} new points", made.len());
+            made.iter().sum::<f32>() / made.len() as f32
+        };
+        let (plain, relaxed) = (off(false), off(true));
+        println!("new points sit {plain:.5} inside the sphere straight, {relaxed:.5} relaxed");
+        assert!(plain > 0.0005, "a straight middle sits inside a sphere, by {plain}");
+        assert!(relaxed.abs() < plain * 0.4, "relaxed new points are nearer the sphere ({relaxed} against {plain})");
     }
 
     #[test]

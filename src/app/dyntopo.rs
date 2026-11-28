@@ -28,6 +28,7 @@ impl DynTopo {
                 match part {
                     "constant" => d.settings.constant = true,
                     "keep" => d.settings.collapse = false,
+                    "straight" => d.settings.relax = false,
                     n => {
                         if let Ok(n) = n.parse::<f32>() {
                             d.settings.detail = n.clamp(topo::DETAIL.0, topo::DETAIL.1);
@@ -48,9 +49,7 @@ fn edge_text(edge: f32) -> String {
 impl BarroApp {
     /// Why dynamic topology can't be used now, if it can't.
     fn dyntopo_blocked(&self) -> Option<&'static str> {
-        if self.mesh.hide.any() {
-            Some("Part of the model is hidden. Show it all first (Masking menu): the card draws hidden triangles from a shorter list")
-        } else if self.swapping() || self.history.busy() || self.mask_tools.busy() || self.active.is_some() {
+        if self.swapping() || self.history.busy() || self.mask_tools.busy() || self.active.is_some() {
             Some("Wait for what's under way to finish")
         } else {
             None
@@ -85,11 +84,16 @@ impl BarroApp {
     /// slots found), so the first dab of the first stroke costs what a later one does.
     fn dyntopo_ready(&mut self) {
         let s = &self.dyntopo;
-        if !s.settings.on || s.topo.is_fresh() || self.active.is_some() || self.mesh_new || self.swapping() || self.history.busy() || self.mesh.multi.is_some() || self.mesh.hide.any() {
+        if !s.settings.on || s.topo.is_fresh() || self.active.is_some() || self.mesh_new || self.swapping() || self.history.busy() || self.mesh.multi.is_some() || self.renderer.as_ref().is_some_and(|r| r.indexing()) {
             return;
         }
+        let was = self.mesh.slack;
         self.dyntopo.topo.prepare(&mut self.mesh);
         self.dirty.grow(self.mesh.pos.len());
+        // With part of the model hidden the card's list of triangles was packed to the shown ones; it's sent again slot for slot, so a stroke can send just the slots it wrote.
+        if !was && self.mesh.hide.any() {
+            self.dirty.hide_changed = true;
+        }
     }
 
     /// The levels go, as one step undo can bring back (the way a remesh drops them), and dynamic topology goes on.
@@ -105,7 +109,7 @@ impl BarroApp {
 
     /// Starts a stroke with dynamic topology when it's on and the brush works the surface.
     pub(super) fn dyntopo_begin(&mut self, stroke: &mut Stroke, tool: Tool) {
-        if !self.dyntopo.settings.on || matches!(tool, Tool::Mask | Tool::Grab | Tool::ElasticGrab | Tool::FaceSet) || self.mesh.hide.any() || self.mesh.multi.is_some() {
+        if !self.dyntopo.settings.on || matches!(tool, Tool::Mask | Tool::Grab | Tool::ElasticGrab | Tool::FaceSet) || self.mesh.multi.is_some() {
             return;
         }
         let topo = std::mem::take(&mut self.dyntopo.topo);
@@ -143,6 +147,7 @@ impl BarroApp {
                 });
             }
             ui.checkbox(&mut s.constant, "Keep one edge length").on_hover_text("Hold the same edge length in the world, for hard surface work, instead of following the brush");
+            ui.checkbox(&mut s.relax, "Relax new points").on_hover_text("Put the points a split makes on the curve the edge lies along and even them out along the surface, so detail added on a round form doesn't sit inside it. Off, they sit in the middle of the edge");
             ui.checkbox(&mut s.collapse, "Take away detail too").on_hover_text("Join edges much shorter than the detail, so a big brush evens out fine triangles. Off, it only ever adds");
         });
     }
@@ -153,12 +158,12 @@ impl BarroApp {
         s.on.then(|| if s.constant { format!("Dyntopo {}", edge_text(s.edge)) } else { format!("Dyntopo {:.0}", s.detail) })
     }
 
-    /// Once a frame: a new mesh or a changed one means the free slots are looked for again, and it goes off when the model gets levels or hidden parts it can't work with.
+    /// Once a frame: a new mesh or a changed one means the free slots are looked for again, and it goes off when the model gets levels it can't work with.
     pub(super) fn dyntopo_frame(&mut self, ctx: &egui::Context) {
         if self.mesh_new {
             self.dyntopo.topo.stale();
         }
-        if self.dyntopo.settings.on && self.active.is_none() && (self.mesh.multi.is_some() || self.mesh.hide.any()) {
+        if self.dyntopo.settings.on && self.active.is_none() && self.mesh.multi.is_some() {
             self.dyntopo.settings.on = false;
         }
         self.dyntopo_ready();

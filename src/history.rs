@@ -151,10 +151,12 @@ fn words_tris(w: &[u32]) -> Vec<[u32; 3]> {
 }
 
 /// How many triangle slots of a step go in between looks at the clock.
-const SLICE_TRIS: usize = 2048;
+const SLICE_TRIS: usize = 1024;
 
-/// How long the window gives one frame to a step's triangles (a very big stroke of dynamic topology goes in over a few frames).
-const SLICE_MS: u64 = 3;
+/// How long the window gives one frame to a step's triangles, in microseconds (a very big stroke of dynamic topology goes in over a few frames).
+/// The frame also finds the normals of, sends and draws what the slice moved, so a slice of a millisecond or so keeps the whole frame near 8 ms of work
+/// (3 ms slices took it to 17 to 20 ms on 1.3 million triangles); the price is a longer walk for a stroke of a few hundred thousand slots.
+const SLICE_US: u64 = 1000;
 
 /// How far a step has been applied (see [`Delta::apply_until`]).
 #[derive(Clone, Copy, Debug, Default)]
@@ -181,6 +183,8 @@ pub struct Delta {
     /// Triangle slots dynamic topology wrote, in order, and each one's corners old xor new (`topo.rs`).
     pub tris: Vec<u32>,
     pub tri: Vec<[u32; 3]>,
+    /// The points' layers (`layers.rs`), a row a point of `verts`, old xor new.
+    pub layers: Vec<f32>,
 }
 
 fn flip(a: f32, b: f32) -> f32 {
@@ -190,7 +194,7 @@ fn flip(a: f32, b: f32) -> f32 {
 impl Delta {
     /// The step a stroke or mask operation made (old values), against the mesh as it is now (new ones).
     pub fn from_step(step: Step, mesh: &SculptMesh) -> Delta {
-        let Step { verts, mut pos, mut mask, sets_tris, sets_old, tris, mut tri } = step;
+        let Step { verts, mut pos, mut mask, sets_tris, sets_old, tris, mut tri, mut layers } = step;
         for (v, p) in verts.iter().zip(&mut pos) {
             let now = mesh.pos[*v as usize];
             *p = Vec3::new(flip(p.x, now.x), flip(p.y, now.y), flip(p.z, now.z));
@@ -198,13 +202,23 @@ impl Delta {
         for (v, m) in verts.iter().zip(&mut mask) {
             *m = flip(*m, mesh.mask.get(*v as usize));
         }
+        if !layers.is_empty() {
+            let (width, mut now) = (mesh.layers.width(), Vec::new());
+            for (v, row) in verts.iter().zip(layers.chunks_mut(width.max(1))) {
+                now.clear();
+                mesh.layers.read_row(*v as usize, &mut now);
+                for (o, n) in row.iter_mut().zip(&now) {
+                    *o = flip(*o, *n);
+                }
+            }
+        }
         // The numbers a stroke painted over, against what the triangles hold now.
         let xor = sets_tris.iter().zip(&sets_old).map(|(&t, &old)| old ^ mesh.sets.id(t as usize)).collect();
         for (s, t) in tris.iter().zip(&mut tri) {
             let now = mesh.tris[*s as usize];
             *t = [t[0] ^ now[0], t[1] ^ now[1], t[2] ^ now[2]];
         }
-        Delta { verts, pos, mask, hide: Change::default(), sets: crate::faceset::Change { tris: sets_tris, xor }, tris, tri }
+        Delta { verts, pos, mask, hide: Change::default(), sets: crate::faceset::Change { tris: sets_tris, xor }, tris, tri, layers }
     }
 
     /// Takes the mesh to the other side of the step, whole. The changes join this frame's `dirty`.
@@ -239,6 +253,13 @@ impl Delta {
                 if let Some(m) = self.mask.get(i) {
                     mesh.mask.set(v as usize, flip(mesh.mask.get(v as usize), *m));
                     dirty.note_mask(v);
+                }
+                if !self.layers.is_empty() {
+                    let width = mesh.layers.width();
+                    let (mut row, mut now) = (Vec::with_capacity(width), Vec::with_capacity(width));
+                    mesh.layers.read_row(v as usize, &mut now);
+                    row.extend(self.layers[i * width..(i + 1) * width].iter().zip(&now).map(|(&d, &n)| flip(n, d)));
+                    mesh.layers.write_row(v as usize, &row);
                 }
             }
             at.verts = ve;
@@ -297,7 +318,7 @@ impl Delta {
     }
 
     pub fn bytes(&self) -> usize {
-        self.verts.len() * 4 + self.pos.len() * 12 + self.mask.len() * 4 + self.hide.bytes() + self.sets.bytes() + self.tris.len() * 16
+        self.verts.len() * 4 + self.pos.len() * 12 + self.mask.len() * 4 + self.layers.len() * 4 + self.hide.bytes() + self.sets.bytes() + self.tris.len() * 16
     }
 }
 
@@ -313,12 +334,14 @@ pub struct PackedStep {
     sets: Option<(Blob, Blob)>,
     /// Triangle slots (as gaps) and their corners' xor, one plane a corner.
     tris: Option<(Blob, Blob)>,
+    /// The layers' rows, xor'd, and how wide a row is.
+    layers: Option<(usize, Blob)>,
 }
 
 impl PackedStep {
     pub fn pack(step: Delta) -> PackedStep {
         let n = step.verts.len();
-        let Delta { mut verts, mut pos, mut mask, hide, sets, mut tris, mut tri } = step;
+        let Delta { mut verts, mut pos, mut mask, hide, sets, mut tris, mut tri, mut layers } = step;
         if !tris.windows(2).all(|w| w[0] < w[1]) {
             let mut order: Vec<u32> = (0..tris.len() as u32).collect();
             order.sort_unstable_by_key(|&i| tris[i as usize]);
@@ -334,6 +357,10 @@ impl PackedStep {
             }
             if !mask.is_empty() {
                 mask = order.iter().map(|&i| mask[i as usize]).collect();
+            }
+            if !layers.is_empty() {
+                let w = layers.len() / n;
+                layers = order.iter().flat_map(|&i| layers[i as usize * w..(i as usize + 1) * w].iter().copied()).collect();
             }
         }
         let mut prev = 0;
@@ -362,6 +389,7 @@ impl PackedStep {
                 let planes: Vec<u32> = (0..3).flat_map(|k| tri.iter().map(move |t| t[k])).collect();
                 (Blob::pack(&gaps), Blob::pack(&planes))
             }),
+            layers: (!layers.is_empty()).then(|| (layers.len() / n, Blob::pack(&floats(&layers)))),
         }
     }
 
@@ -426,11 +454,21 @@ impl PackedStep {
             }
             None => (Vec::new(), Vec::new()),
         };
-        (verts.len() == self.n).then_some(Delta { verts, pos, mask, hide, sets, tris, tri })
+        let layers = match &self.layers {
+            Some((w, b)) => {
+                let l = unfloats(b.unpack()?);
+                if l.len() != w * self.n {
+                    return None;
+                }
+                l
+            }
+            None => Vec::new(),
+        };
+        (verts.len() == self.n).then_some(Delta { verts, pos, mask, hide, sets, tris, tri, layers })
     }
 
     pub fn bytes(&self) -> usize {
-        self.verts.bytes() + self.pos.as_ref().map_or(0, Blob::bytes) + self.mask.as_ref().map_or(0, Blob::bytes) + self.hide.as_ref().map_or(0, |(a, b)| a.bytes() + b.bytes()) + self.sets.as_ref().map_or(0, |(a, b)| a.bytes() + b.bytes()) + self.tris.as_ref().map_or(0, |(a, b)| a.bytes() + b.bytes()) + 32
+        self.verts.bytes() + self.pos.as_ref().map_or(0, Blob::bytes) + self.mask.as_ref().map_or(0, Blob::bytes) + self.hide.as_ref().map_or(0, |(a, b)| a.bytes() + b.bytes()) + self.sets.as_ref().map_or(0, |(a, b)| a.bytes() + b.bytes()) + self.tris.as_ref().map_or(0, |(a, b)| a.bytes() + b.bytes()) + self.layers.as_ref().map_or(0, |(_, b)| b.bytes()) + 32
     }
 }
 
@@ -831,7 +869,7 @@ impl History {
             undo: VecDeque::new(),
             redo: VecDeque::new(),
             queue: VecDeque::new(),
-            slice: std::time::Duration::from_millis(SLICE_MS),
+            slice: std::time::Duration::from_micros(SLICE_US),
             flight: None,
             built: None,
             target: None,

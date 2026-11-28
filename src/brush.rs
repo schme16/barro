@@ -663,6 +663,7 @@ impl Stroke {
     /// Turns on dynamic topology for the stroke: under each dab (and each symmetry copy of it) edges are split or collapsed to the settings' detail. Set once, as the stroke begins.
     pub fn dyntopo(&mut self, settings: crate::topo::Settings, mut topo: Box<crate::topo::Topo>, mesh: &mut SculptMesh) {
         topo.begin(mesh);
+        topo.unrelaxed = !settings.relax;
         self.topo = Some((settings, topo));
     }
 
@@ -1294,6 +1295,8 @@ pub struct Step {
     /// A stroke with dynamic topology: the triangle slots it wrote, and what each held before.
     pub tris: Vec<u32>,
     pub tri: Vec<[u32; 3]>,
+    /// The points' layers (`layers.rs`) before a stroke with dynamic topology wrote them: a row a point of `verts`, all channels side by side.
+    pub layers: Vec<f32>,
 }
 
 impl Step {
@@ -1307,6 +1310,14 @@ impl Step {
             step.sets_old.extend(old);
             if !mesh.mask.is_empty() && step.mask.is_empty() {
                 step.mask = step.verts.iter().map(|&v| t.journal.mask_before(v).unwrap_or(mesh.mask.get(v as usize))).collect();
+            }
+            if !mesh.layers.is_empty() {
+                for &v in &step.verts {
+                    match t.journal.layers_before(v) {
+                        Some(row) => step.layers.extend_from_slice(row),
+                        None => mesh.layers.read_row(v as usize, &mut step.layers),
+                    }
+                }
             }
         }
         step

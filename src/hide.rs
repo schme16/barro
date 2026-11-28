@@ -103,6 +103,22 @@ impl Hidden {
         n - self.hidden.min(n)
     }
 
+    /// Makes room for `n` triangles (the mesh grew by empty slots, which are shown), so the bits stay as long as the triangles.
+    pub fn grow(&mut self, n: usize) {
+        if self.hidden > 0 && self.tris.len() < words_for(n) {
+            Arc::make_mut(&mut self.tris).resize(words_for(n), 0);
+        }
+    }
+
+    /// Shows slot `t`, for a triangle dynamic topology is about to put in a slot that was empty (a hide that covered the whole model, or
+    /// an invert, hid the empty ones with the rest). The points' bits don't change: an empty slot is round none of them.
+    pub fn show_slot(&mut self, t: usize) {
+        if self.tri(t) {
+            Arc::make_mut(&mut self.tris)[t >> 6] &= !(1u64 << (t & 63));
+            self.hidden -= 1;
+        }
+    }
+
     /// Takes new bits for the triangles (all of them, or none for nothing hidden) and works out the points'.
     /// Bits that don't fit `tris` are dropped, so a file that disagrees with its mesh can't hide the wrong clay.
     pub fn install(&mut self, bits: Vec<u64>, tris: &[[u32; 3]], adj: &Adjacency, n_verts: usize) {

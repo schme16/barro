@@ -34,6 +34,8 @@ pub struct FrameStats {
     pub save_ms: f32,
     /// What undo or redo took the window's thread this frame (0 in a frame with neither).
     pub undo_ms: f32,
+    /// Everything the window's thread did in the frame, from the first key to the last panel (the wall time under a hidden display floors at about 32 ms, this doesn't).
+    pub work_ms: f32,
 }
 
 /// What `tick` wants the app to do next.
@@ -71,6 +73,7 @@ struct Samples {
     undo_frames: Vec<f32>,
     undo_swap: Vec<f32>,
     undo_finish: Vec<f32>,
+    undo_work: Vec<f32>,
     /// The brush's share of those same frames, kept out of the overall `brush ms`.
     undo_brush: Vec<f32>,
     /// The fast zigzags' own: brush and normals ms, and the frame.
@@ -294,6 +297,7 @@ impl Bench {
             }
             self.now.undo_swap.push(s.undo_ms);
             self.now.undo_finish.push(s.finish_ms);
+            self.now.undo_work.push(s.work_ms);
             let at = j - rest;
             if at % UNDO_GAP == 0 && at / UNDO_GAP < UNDOS * 2 {
                 let key = if at / UNDO_GAP < UNDOS { Key::Z } else { Key::Y };
@@ -377,6 +381,7 @@ impl Bench {
         swaps.truncate((UNDOS * 2 * self.runs) as usize);
         println!("    undo ms         {}", line(&swaps));
         println!("    normals ms      {}", line(&a.undo_finish));
+        println!("    window ms       {} (the whole frame's work on the window's thread; the frame ms above floors at about 32 under a hidden display)", line(&a.undo_work));
         println!("    brush ms        {} (not in the overall brush ms)", line(&a.undo_brush));
         println!("  sent              {:.1} MB over {} frames", sent as f64 / 1e6, a.upload.len());
         if self.save {
@@ -417,6 +422,7 @@ impl Samples {
         self.undo_frames.extend(o.undo_frames);
         self.undo_swap.extend(o.undo_swap);
         self.undo_finish.extend(o.undo_finish);
+        self.undo_work.extend(o.undo_work);
         self.undo_brush.extend(o.undo_brush);
         self.fast_brush.extend(o.fast_brush);
         self.fast_finish.extend(o.fast_finish);
@@ -533,7 +539,7 @@ mod tests {
     fn runs_repeat_and_the_strokes_end() {
         let mut b = Bench::new(1, 2, false);
         let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
-        let stats = || FrameStats { brush_ms: 1.0, finish_ms: 1.0, upload_bytes: 0, draw_ms: 1.0, draw_gpu_ms: None, corner_gpu_ms: None, save_ms: 0.0, undo_ms: 0.0 };
+        let stats = || FrameStats { brush_ms: 1.0, finish_ms: 1.0, upload_bytes: 0, draw_ms: 1.0, draw_gpu_ms: None, corner_gpu_ms: None, save_ms: 0.0, undo_ms: 0.0, work_ms: 1.0 };
         let mut frames = 0;
         let (mut moves, mut readings) = (0, 0);
         while b.tick(rect, stats()) == Step::Go {
