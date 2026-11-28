@@ -11,6 +11,7 @@ use eframe::wgpu;
 use glam::Mat4;
 
 use crate::mesh::{PAGE, SculptMesh};
+use crate::view::{Look, MATCAP_SIZE, View, matcap_pixels};
 
 const SAMPLES: u32 = 4;
 const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
@@ -36,6 +37,8 @@ pub struct Globals {
     pub view: [[f32; 4]; 4],
     pub clay: [f32; 4],
     pub look: [f32; 4],
+    /// Shading mode, matcap layer, wireframe on (see `View::shader_numbers`).
+    pub show: [f32; 4],
 }
 
 impl Globals {
@@ -45,8 +48,8 @@ impl Globals {
         self
     }
 
-    pub fn new(view_proj: Mat4, view: Mat4, clay: [f32; 3], cavity: f32) -> Globals {
-        Globals { view_proj: view_proj.to_cols_array_2d(), view: view.to_cols_array_2d(), clay: [clay[0], clay[1], clay[2], 1.0], look: [cavity, 0.6, 0.0, 0.0] }
+    pub fn new(view_proj: Mat4, view: Mat4, clay: [f32; 3], cavity: f32, shown: &View) -> Globals {
+        Globals { view_proj: view_proj.to_cols_array_2d(), view: view.to_cols_array_2d(), clay: [clay[0], clay[1], clay[2], 1.0], look: [cavity, 0.6, 0.0, 0.0], show: shown.shader_numbers() }
     }
 }
 
@@ -60,6 +63,10 @@ struct Targets {
 
 pub struct Renderer {
     pipeline: wgpu::RenderPipeline,
+    /// The wireframe's pipeline: the same look, drawn from the mesh in storage (see `clay.wgsl`).
+    wire_pipeline: wgpu::RenderPipeline,
+    wire_layout: wgpu::BindGroupLayout,
+    wire_bind: Option<wgpu::BindGroup>,
     globals: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
     vbuf: Option<wgpu::Buffer>,
@@ -69,20 +76,42 @@ pub struct Renderer {
     scratch: Vec<GpuVertex>,
     /// Bytes of vertices sent last time `upload_pages` ran.
     pub last_upload: usize,
+    /// Wait for the card after each draw and time it (the bench turns this on).
+    pub time_draws: bool,
+    /// How long the last draw took the card, when `time_draws` is on.
+    pub last_draw_ms: f32,
 }
 
 impl Renderer {
-    pub fn new(device: &wgpu::Device) -> Renderer {
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Renderer {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("clay"), source: wgpu::ShaderSource::Wgsl(include_str!("shaders/clay.wgsl").into()) });
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("globals layout"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
-                count: None,
-            }],
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2Array, multisampled: false },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry { binding: 2, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
+            ],
         });
+        let storage = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::VERTEX,
+            ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None },
+            count: None,
+        };
+        let wire_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("wire layout"), entries: &[storage(0), storage(1)] });
+        let matcaps = matcap_texture(device, queue);
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor { label: Some("matcap sampler"), mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, address_mode_u: wgpu::AddressMode::ClampToEdge, address_mode_v: wgpu::AddressMode::ClampToEdge, ..Default::default() });
         let globals = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("globals"),
             size: std::mem::size_of::<Globals>() as u64,
@@ -92,9 +121,14 @@ impl Renderer {
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("globals"),
             layout: &layout,
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: globals.as_entire_binding() }],
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: globals.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&matcaps) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&sampler) },
+            ],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("clay layout"), bind_group_layouts: &[Some(&layout)], ..Default::default() });
+        let wire_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("wire layout"), bind_group_layouts: &[Some(&layout), Some(&wire_layout)], ..Default::default() });
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("clay"),
             layout: Some(&pipeline_layout),
@@ -126,15 +160,36 @@ impl Renderer {
             multiview_mask: None,
             cache: None,
         });
-        Renderer { pipeline, globals, bind_group, vbuf: None, ibuf: None, index_count: 0, targets: None, scratch: Vec::new(), last_upload: 0 }
+        let wire_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("clay wire"),
+            layout: Some(&wire_pipeline_layout),
+            vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_wire"), compilation_options: Default::default(), buffers: &[] },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_wire"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState { format: COLOR_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+            }),
+            primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, cull_mode: None, ..Default::default() },
+            depth_stencil: Some(wgpu::DepthStencilState { format: DEPTH_FORMAT, depth_write_enabled: Some(true), depth_compare: Some(wgpu::CompareFunction::Less), stencil: Default::default(), bias: Default::default() }),
+            multisample: wgpu::MultisampleState { count: SAMPLES, ..Default::default() },
+            multiview_mask: None,
+            cache: None,
+        });
+        Renderer { pipeline, wire_pipeline, wire_layout, wire_bind: None, globals, bind_group, vbuf: None, ibuf: None, index_count: 0, targets: None, scratch: Vec::new(), last_upload: 0, time_draws: false, last_draw_ms: 0.0 }
     }
 
     /// A new model: fresh buffers for all of it.
     pub fn set_mesh(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, mesh: &SculptMesh) {
         let make = |label: &str, size: u64, usage: wgpu::BufferUsages| device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage: usage | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-        let vbuf = make("vertices", (mesh.pos.len() * std::mem::size_of::<GpuVertex>()) as u64, wgpu::BufferUsages::VERTEX);
-        let ibuf = make("indices", (mesh.tris.len() * 12) as u64, wgpu::BufferUsages::INDEX);
+        let vbuf = make("vertices", (mesh.pos.len() * std::mem::size_of::<GpuVertex>()) as u64, wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::STORAGE);
+        let ibuf = make("indices", (mesh.tris.len() * 12) as u64, wgpu::BufferUsages::INDEX | wgpu::BufferUsages::STORAGE);
         queue.write_buffer(&ibuf, 0, bytemuck::cast_slice(&mesh.tris));
+        self.wire_bind = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("wire mesh"),
+            layout: &self.wire_layout,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: vbuf.as_entire_binding() }, wgpu::BindGroupEntry { binding: 1, resource: ibuf.as_entire_binding() }],
+        }));
         self.vbuf = Some(vbuf);
         self.ibuf = Some(ibuf);
         self.index_count = mesh.tris.len() as u32 * 3;
@@ -204,11 +259,12 @@ impl Renderer {
     }
 
     /// Draws the view at `size` pixels and returns the texture egui shows it with.
-    pub fn render(&mut self, rs: &RenderState, size: [u32; 2], globals: &Globals, background: [f64; 3]) -> egui::TextureId {
+    pub fn render(&mut self, rs: &RenderState, size: [u32; 2], globals: &Globals, background: [f64; 3], wire: bool) -> egui::TextureId {
         let size = [size[0].max(1), size[1].max(1)];
         self.ensure_targets(rs, size);
         let t = self.targets.as_ref().unwrap();
         rs.queue.write_buffer(&self.globals, 0, bytemuck::bytes_of(globals));
+        let started = std::time::Instant::now();
         let mut enc = rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("view") });
         {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -227,14 +283,49 @@ impl Renderer {
                 ..Default::default()
             });
             if let (Some(v), Some(i)) = (&self.vbuf, &self.ibuf) {
-                pass.set_pipeline(&self.pipeline);
                 pass.set_bind_group(0, &self.bind_group, &[]);
-                pass.set_vertex_buffer(0, v.slice(..));
-                pass.set_index_buffer(i.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..self.index_count, 0, 0..1);
+                if let (true, Some(mesh)) = (wire, &self.wire_bind) {
+                    pass.set_pipeline(&self.wire_pipeline);
+                    pass.set_bind_group(1, mesh, &[]);
+                    pass.draw(0..self.index_count, 0..1);
+                } else {
+                    pass.set_pipeline(&self.pipeline);
+                    pass.set_vertex_buffer(0, v.slice(..));
+                    pass.set_index_buffer(i.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..self.index_count, 0, 0..1);
+                }
             }
         }
         rs.queue.submit([enc.finish()]);
+        if self.time_draws {
+            let _ = rs.device.poll(wgpu::PollType::wait_indefinitely());
+            self.last_draw_ms = started.elapsed().as_secs_f32() * 1000.0;
+        }
         t.egui_id
     }
+}
+
+/// The matcaps as one array texture, a layer each, in `Look` order. Made here rather than loaded
+/// from files, so there is nothing to ship (and nothing else's licence to carry).
+fn matcap_texture(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::TextureView {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("matcaps"),
+        size: wgpu::Extent3d { width: MATCAP_SIZE, height: MATCAP_SIZE, depth_or_array_layers: Look::MATCAPS as u32 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    for (layer, look) in Look::ALL.iter().filter(|l| l.is_matcap()).enumerate() {
+        let pixels = matcap_pixels(*look);
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo { texture: &texture, mip_level: 0, origin: wgpu::Origin3d { x: 0, y: 0, z: layer as u32 }, aspect: wgpu::TextureAspect::All },
+            &pixels,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(MATCAP_SIZE * 4), rows_per_image: Some(MATCAP_SIZE) },
+            wgpu::Extent3d { width: MATCAP_SIZE, height: MATCAP_SIZE, depth_or_array_layers: 1 },
+        );
+    }
+    texture.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() })
 }

@@ -11,6 +11,7 @@ use crate::mesh::SculptMesh;
 use crate::pen::{PenInput, PressureCurve};
 use crate::renderer::{Globals, Renderer};
 use crate::theme::{self, pal};
+use crate::view::{Look, SILHOUETTE_GROUND, View};
 
 /// Undo keeps at most this much; the oldest strokes go first.
 const UNDO_BUDGET: usize = 512 << 20;
@@ -40,6 +41,8 @@ struct Stats {
     brush_ms: f32,
     finish_ms: f32,
     upload_bytes: usize,
+    /// What the last draw took the card (only measured by the bench).
+    draw_ms: f32,
     frame_ms: f32,
     last_frame: Option<Instant>,
 }
@@ -60,6 +63,8 @@ pub struct BarroApp {
     /// How the mask looks on the clay: a choice between three, until one is picked.
     mask_look: u32,
     mirror: bool,
+    /// Which look, silhouette and wireframe are on.
+    view: View,
     active: Option<Active>,
     nav: Option<Nav>,
     dirty: Dirty,
@@ -77,18 +82,23 @@ impl BarroApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> BarroApp {
         theme::install(&cc.egui_ctx, false);
         let bench = crate::bench::Bench::from_env();
-        let level = bench.as_ref().map_or(7, |b| b.level);
+        // BARRO_LEVEL picks the detail a window opens at (the captures use it).
+        let level = bench.as_ref().map_or_else(|| std::env::var("BARRO_LEVEL").ok().and_then(|l| l.parse().ok()).unwrap_or(7), |b| b.level);
         let mesh = SculptMesh::icosphere(level, 1.0);
         let mut cam = OrbitCamera::default();
         let b = mesh.bounds();
         cam.frame(b.centre(), b.radius());
-        let renderer = cc.wgpu_render_state.as_ref().map(|rs| Renderer::new(&rs.device));
+        let renderer = cc.wgpu_render_state.as_ref().map(|rs| Renderer::new(&rs.device, &rs.queue));
         if renderer.is_none() {
             log::error!("no wgpu render state: Barro needs the wgpu renderer");
         }
         if let Some(rs) = &cc.wgpu_render_state {
             let info = rs.adapter.get_info();
             log::info!("GPU: {} ({:?}, {:?})", info.name, info.backend, info.device_type);
+        }
+        let mut renderer = renderer;
+        if let Some(r) = &mut renderer {
+            r.time_draws = bench.is_some();
         }
         let mut dirty = Dirty::default();
         dirty.begin(mesh.pos.len());
@@ -109,6 +119,7 @@ impl BarroApp {
             },
             mask_look: std::env::var("BARRO_MASK_LOOK").ok().and_then(|v| v.parse().ok()).unwrap_or(0),
             mirror: true,
+            view: View::from_env(),
             active: None,
             nav: None,
             dirty,
@@ -280,6 +291,15 @@ impl BarroApp {
             if i.key_pressed(egui::Key::X) && i.modifiers.is_none() {
                 self.mirror = !self.mirror;
             }
+            if i.key_pressed(egui::Key::M) && !i.modifiers.command {
+                self.view.look = self.view.look.step(i.modifiers.shift);
+            }
+            if i.key_pressed(egui::Key::W) && i.modifiers.is_none() {
+                self.view.wire = !self.view.wire;
+            }
+            if i.key_pressed(egui::Key::S) && i.modifiers.is_none() {
+                self.view.silhouette = !self.view.silhouette;
+            }
             if i.key_pressed(egui::Key::OpenBracket) {
                 self.radius = (self.radius / 1.15).max(4.0);
             }
@@ -325,6 +345,8 @@ impl BarroApp {
             ui.add_space(8.0);
             ui.toggle_value(&mut self.mirror, "Mirror X").on_hover_text("Sculpt both sides at once (X)");
             ui.add_space(8.0);
+            self.view_menu(ui);
+            ui.add_space(8.0);
             let undo = ui.add_enabled(!self.undo.is_empty(), egui::Button::new("Undo")).on_hover_text("Ctrl+Z");
             let redo = ui.add_enabled(!self.redo.is_empty(), egui::Button::new("Redo")).on_hover_text("Ctrl+Shift+Z");
             if undo.clicked() {
@@ -348,6 +370,17 @@ impl BarroApp {
                 }
             });
         });
+    }
+
+    /// The look picker, with the silhouette and wireframe toggles beside it.
+    fn view_menu(&mut self, ui: &mut egui::Ui) {
+        egui::ComboBox::from_id_salt("look").selected_text(self.view.look.name()).show_ui(ui, |ui| {
+            for look in Look::ALL {
+                ui.selectable_value(&mut self.view.look, look, look.name()).on_hover_text(look.about());
+            }
+        }).response.on_hover_text("How the model is lit (M, Shift+M for the one before)");
+        ui.toggle_value(&mut self.view.silhouette, "Silhouette").on_hover_text("The model pure black against a light ground (S)");
+        ui.toggle_value(&mut self.view.wire, "Wire").on_hover_text("Triangle edges over the model; they fade out where triangles get tiny (W)");
     }
 
     fn viewport(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) {
@@ -423,14 +456,16 @@ impl BarroApp {
             self.dirty.begin(self.mesh.pos.len());
             let aspect = rect.width() / rect.height().max(1.0);
             let view = self.cam.view();
-            let globals = Globals::new(self.cam.projection(aspect) * view, view, [0.50, 0.40, 0.33], 0.8).with_mask_look(self.mask_look);
-            let bg = egui::Rgba::from(pal().viewport);
+            let globals = Globals::new(self.cam.projection(aspect) * view, view, [0.50, 0.40, 0.33], 0.8, &self.view).with_mask_look(self.mask_look);
+            let bg = egui::Rgba::from(if self.view.silhouette { Color32::from_gray(SILHOUETTE_GROUND) } else { pal().viewport });
             let same = self.drawn.as_ref().is_some_and(|(s, g)| *s == size && g.as_slice() == bytemuck::bytes_of(&globals));
             let id = if same {
                 r.texture_id()
             } else {
                 self.drawn = Some((size, bytemuck::bytes_of(&globals).to_vec()));
-                Some(r.render(rs, size, &globals, [bg.r() as f64, bg.g() as f64, bg.b() as f64]))
+                let id = r.render(rs, size, &globals, [bg.r() as f64, bg.g() as f64, bg.b() as f64], self.view.wire);
+                self.stats.draw_ms = r.last_draw_ms;
+                Some(id)
             };
             if let Some(id) = id {
                 ui.painter().image(id, rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
@@ -535,7 +570,7 @@ impl eframe::App for BarroApp {
             .inner;
 
         if let Some(mut bench) = self.bench.take() {
-            let stats = crate::bench::FrameStats { brush_ms: self.stats.brush_ms, finish_ms: self.stats.finish_ms, upload_bytes: self.stats.upload_bytes };
+            let stats = crate::bench::FrameStats { brush_ms: self.stats.brush_ms, finish_ms: self.stats.finish_ms, upload_bytes: self.stats.upload_bytes, draw_ms: self.stats.draw_ms };
             if bench.tick(rect, stats) {
                 self.bench = Some(bench);
                 ctx.request_repaint();

@@ -23,6 +23,12 @@ million), sculpts five strokes through the real input path, prints the median, p
 the frame, brush and normals times and how much went to the GPU, then closes. Check
 `nvidia-smi` first: a game running beside it skews everything. Compare runs taken back to back.
 
+The bench also prints **draw ms**: how long the card took to draw the view, waited for after each
+draw (only while benching, since waiting stalls the frame). That's the number to read for anything
+you add to the shader. `BARRO_LOOK=<look>[+wire]` opens in a look (`studio`, `terracotta`,
+`chavant`, `clay`, `ceramic`, `wax`, `zebra`, `silhouette`), so each can be benched and captured;
+`BARRO_LEVEL=<n>` opens a plain window at that detail (the bench uses its own).
+
 Under Xvfb frames never come faster than about 32 ms (that's the hidden display's presenting),
 so read the brush and normals times there, not the frame rate.
 

@@ -12,6 +12,7 @@ mod pen;
 mod renderer;
 #[allow(dead_code)]
 mod theme;
+mod view;
 
 /// eframe's GPU setup, with Umber's memory and benchmark settings.
 fn wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {

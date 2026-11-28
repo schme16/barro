@@ -10,6 +10,8 @@ pub struct FrameStats {
     pub brush_ms: f32,
     pub finish_ms: f32,
     pub upload_bytes: usize,
+    /// How long the card took to draw the view, waited for.
+    pub draw_ms: f32,
 }
 
 pub struct Bench {
@@ -22,6 +24,7 @@ pub struct Bench {
     brush: Vec<f32>,
     finish: Vec<f32>,
     upload: Vec<usize>,
+    draw: Vec<f32>,
 }
 
 const WARM_UP: u32 = 30;
@@ -31,7 +34,7 @@ const STROKES: u32 = 5;
 impl Bench {
     pub fn from_env() -> Option<Bench> {
         let level = std::env::var("BARRO_BENCH").ok()?.parse().unwrap_or(8);
-        Some(Bench { level, events: Vec::new(), frame: 0, last: None, frames: Vec::new(), brush: Vec::new(), finish: Vec::new(), upload: Vec::new() })
+        Some(Bench { level, events: Vec::new(), frame: 0, last: None, frames: Vec::new(), brush: Vec::new(), finish: Vec::new(), upload: Vec::new(), draw: Vec::new() })
     }
 
     /// Called once a frame with the view's rectangle. False when it's done.
@@ -46,6 +49,7 @@ impl Bench {
             self.brush.push(s.brush_ms);
             self.finish.push(s.finish_ms);
             self.upload.push(s.upload_bytes);
+            self.draw.push(s.draw_ms);
         }
         self.last = Some(now);
         if f < WARM_UP {
@@ -85,6 +89,7 @@ impl Bench {
         println!("  frame ms    {}", stat(&self.frames));
         println!("  brush ms    {}", stat(&self.brush));
         println!("  normals ms  {}", stat(&self.finish));
+        println!("  draw ms     {}", stat(&self.draw));
         println!("  sent        {:.1} MB over {} frames", sent as f64 / 1e6, self.upload.len());
     }
 }

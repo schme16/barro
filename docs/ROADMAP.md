@@ -36,6 +36,8 @@ stack, its look and its lessons (`docs/LESSONS.md`).
   skip masked clay, and the vertex's fourth normal slot carries it to the shader
 - `src/renderer.rs` + `src/shaders/clay.wgsl`: the offscreen MSAA view, page uploads, the clay
   look
+- `src/view.rs`: the looks (studio clay, five matcaps made in code at start-up, zebra), the
+  silhouette and the wireframe; M, S and W, and the top bar's look picker
 - `src/app.rs`: the window, input, top bar, the cost overlay
 - `src/bench.rs`: `BARRO_BENCH=<level>`, scripted strokes through the real input path
 - `src/camera.rs`, `src/pen.rs`, `src/theme.rs`: from Umber, unchanged but for names
