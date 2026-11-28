@@ -1,5 +1,5 @@
 # Ctrl+drag paints a mask across the sphere, then a plain Draw stroke crosses it: the masked
-# clay stays flat, the rest builds up. Pick the mask's look with BARRO_MASK_LOOK=0, 1 or 2.
+# clay stays flat, the rest builds up.
 xdotool windowfocus --sync "$WIN" 2>/dev/null || true
 xdotool keydown ctrl
 drag 640 470 960 440 30

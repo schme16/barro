@@ -42,12 +42,6 @@ pub struct Globals {
 }
 
 impl Globals {
-    /// Which look the mask has (0 graphite, 1 slate, 2 frost).
-    pub fn with_mask_look(mut self, style: u32) -> Globals {
-        self.look[2] = style as f32;
-        self
-    }
-
     pub fn new(view_proj: Mat4, view: Mat4, clay: [f32; 3], cavity: f32, shown: &View) -> Globals {
         Globals { view_proj: view_proj.to_cols_array_2d(), view: view.to_cols_array_2d(), clay: [clay[0], clay[1], clay[2], 1.0], look: [cavity, 0.6, 0.0, 0.0], show: shown.shader_numbers() }
     }

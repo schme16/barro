@@ -26,7 +26,6 @@ stack, its look and its lessons (`docs/LESSONS.md`).
 | UI | egui 0.37 via eframe | Same as Umber, its theme and widgets come across |
 | Pen | `src/pen.rs` from Umber | XInput2 raw events on X11, octotablet on Wayland |
 | Threads | rayon | Brushes, normals and picking a page per core |
-| Icon | resvg, from `assets/icon/*.svg` | One vector source; the window icon is drawn at start, never a committed raster |
 
 ## Code map
 
@@ -35,6 +34,9 @@ stack, its look and its lessons (`docs/LESSONS.md`).
 - `src/brush.rs`: the brushes, strokes, the dirty set and undo steps
 - `src/mask.rs`: the per-vertex mask (0 free, 1 protected), allocated on the first mask stroke; brushes
   skip masked clay, and the vertex's fourth normal slot carries it to the shader
+- `src/maskops.rs`: whole-mask operations (invert, blur, sharpen, grow, shrink, by cavity or peaks,
+  box and lasso) as jobs that work a pass at a time on a copy, so a dense mesh never holds a frame
+- `src/mask_ui.rs`: the **Masking** menu, the box and lasso you drag, and the job that's running
 - `src/renderer.rs` + `src/shaders/clay.wgsl`: the offscreen MSAA view, page uploads, the clay
   look
 - `src/view.rs`: the looks (studio clay, five matcaps made in code at start-up, zebra), the
@@ -49,9 +51,6 @@ stack, its look and its lessons (`docs/LESSONS.md`).
 - `src/app/files.rs`: the window's side of it: the **File** menu, Ctrl+O, Ctrl+S and
   Ctrl+Shift+S, the worker jobs, autosave, the unsaved-changes and recovery windows
 - `src/camera.rs`, `src/pen.rs`, `src/theme.rs`: from Umber, unchanged but for names
-- `src/icon.rs`: the window icon, rendered from `assets/icon/barro.svg` (the bolder `barro-small.svg` at 32 px and under);
-  `scripts/render-icons.sh <dir>` writes the .ico, .icns and PNGs for the release, `scripts/install-linux.sh <binary>`
-  installs the .desktop entry and the scalable SVG into hicolor
 - `scripts/capture.sh`: screenshots and video on a hidden display (see `docs/TESTING.md`)
 
 ## Brush chords
@@ -61,6 +60,22 @@ out), Shift smooths. They match ZBrush and Blender. Ctrl and Shift pick the tool
 begins; Alt is read on every dab. Each brush keeps its own strength, so Shift smooths at Smooth's
 and Ctrl masks at Mask's, whatever brush is picked. Under some window managers Alt+drag moves the
 window, so turn that off there.
+
+## Masking
+
+The **Masking** menu in the top bar holds the whole-mask tools. **Invert** (Ctrl+I) swaps masked and
+free; **Clear** (Ctrl+Shift+I) frees everything; **Grow**, **Shrink** and **Blur** reach as far as
+the **Reach** slider says, set against the size of the model, so they do the same on 20 thousand
+triangles and on five million; **Sharpen** firms soft edges up; **By cavity** masks hollows and
+creases and **By peaks** masks ridges (both add to what's masked). **Paint with** picks what a Ctrl
+drag does: the brush, a **Box**, or a **Lasso**. Ctrl+Shift+drag draws a box from any brush, and Alt
+at the end of a box or lasso frees what it covers instead. Boxes and lassos take only what the
+camera can see, not what's behind it.
+
+Every operation is one undo step. Each runs as a job (`maskops::Job`) on its own copy of the mask,
+a pass or a ring at a time within about 6 ms a frame, and the mask on screen changes once, when
+it's done; only the vertices that changed go to the GPU and into undo. While one runs, the mask
+can't be painted. Not done yet: hiding parts of the model.
 
 ## How sculpting works now
 

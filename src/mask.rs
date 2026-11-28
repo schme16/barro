@@ -49,7 +49,29 @@ impl Mask {
     pub fn values(&self) -> &[f32] {
         &self.v
     }
+
+    /// The mask as the layers a saved file holds: one named `mask`, or none when nothing is masked.
+    pub fn to_layers(&self) -> Vec<crate::io::Layer> {
+        if self.v.is_empty() { Vec::new() } else { vec![crate::io::Layer { name: LAYER.into(), values: self.v.clone() }] }
+    }
+
+    /// Takes the `mask` layer of a loaded file, if there is one that fits a mesh of `n` vertices.
+    pub fn from_layers(layers: Vec<crate::io::Layer>, n: usize) -> Mask {
+        let mut mask = Mask::default();
+        if let Some(l) = layers.into_iter().find(|l| l.name == LAYER && l.values.len() == n) {
+            mask.install(l.values);
+        }
+        mask
+    }
+
+    /// Takes a whole new mask (from a finished operation): all of the mesh's vertices, or nothing.
+    pub fn install(&mut self, values: Vec<f32>) {
+        self.v = if values.iter().any(|&m| m > 0.0) { values } else { Vec::new() };
+    }
 }
+
+/// What the mask is called among a saved file's layers.
+pub const LAYER: &str = "mask";
 
 /// How much one full-strength dab adds to the mask at the brush's centre.
 pub const RATE: f32 = 0.6;
@@ -64,6 +86,30 @@ mod tests {
         assert!(m.is_empty());
         assert_eq!(m.get(123), 0.0);
         assert_eq!(m.free(123), 1.0);
+    }
+
+    #[test]
+    fn a_saved_mask_comes_back_on_the_same_vertices() {
+        use crate::io;
+        let dir = io::tests::temp_dir("mask-round-trip");
+        let path = dir.join("m.barro");
+        let mut scene = io::tests::sample();
+        let n = scene.pos.len();
+        let mut m = Mask::default();
+        m.ensure(n);
+        for v in (0..n).step_by(3) {
+            m.set(v, 0.25 + (v % 4) as f32 * 0.25);
+        }
+        scene.layers = m.to_layers();
+        io::save(&path, &scene, false, &io::Progress::default()).unwrap();
+        let opened = io::open(&path, &io::Progress::default()).unwrap();
+        let back = Mask::from_layers(opened.scene.layers, opened.scene.pos.len());
+        assert_eq!(back.values(), m.values());
+        // Nothing masked, nothing saved; a layer for a different mesh is left alone.
+        assert!(Mask::default().to_layers().is_empty());
+        let wrong = vec![io::Layer { name: LAYER.into(), values: vec![1.0; n + 1] }];
+        assert!(Mask::from_layers(wrong, n).is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

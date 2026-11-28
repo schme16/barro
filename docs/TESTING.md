@@ -52,4 +52,5 @@ didn't use the GPU. Use `BIN=target/release/barro` for anything that has to keep
 pointer.
 
 `scripts/captures/mask.sh` shows the mask: Ctrl+drag paints it, then a Draw stroke crosses it.
-`BARRO_MASK_LOOK=0|1|2` picks graphite, slate or frost while the look is being decided.
+`cargo test --release timing -- --ignored --nocapture` times each mask operation on a 5.2 million
+triangle sphere (`BARRO_BENCH=8` for a smaller one).

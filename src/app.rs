@@ -7,6 +7,7 @@ use glam::Vec3;
 
 use crate::brush::{Before, Dab, Dirty, Step, Stroke, Tool};
 use crate::camera::{OrbitCamera, Turning};
+use crate::mask_ui::{Ask, MaskTools, Pick};
 use crate::mesh::SculptMesh;
 use crate::pen::{PenInput, PressureCurve};
 use crate::renderer::{Globals, Renderer};
@@ -62,11 +63,10 @@ pub struct BarroApp {
     radius: f32,
     /// Each brush keeps its own strength, so Shift smooths at Smooth's and Ctrl masks at Mask's.
     strengths: [f32; Tool::ALL.len()],
-    /// How the mask looks on the clay: a choice between three, until one is picked.
-    mask_look: u32,
     mirror: bool,
     /// Which look, silhouette and wireframe are on.
     view: View,
+    mask_tools: MaskTools,
     active: Option<Active>,
     nav: Option<Nav>,
     dirty: Dirty,
@@ -121,9 +121,9 @@ impl BarroApp {
                 s[Tool::Mask as usize] = 1.0;
                 s
             },
-            mask_look: std::env::var("BARRO_MASK_LOOK").ok().and_then(|v| v.parse().ok()).unwrap_or(0),
             mirror: true,
             view: View::from_env(),
+            mask_tools: MaskTools::default(),
             active: None,
             nav: None,
             dirty,
@@ -148,6 +148,7 @@ impl BarroApp {
         self.undo.clear();
         self.redo.clear();
         self.active = None;
+        self.mask_tools.reset();
     }
 
     /// A ray through a point of the view.
@@ -257,15 +258,31 @@ impl BarroApp {
         let Some(a) = self.active.take() else { return };
         let mut before = a.stroke.before;
         if !before.verts.is_empty() {
-            self.undo.push(Step { verts: std::mem::take(&mut before.verts), pos: std::mem::take(&mut before.pos), mask: std::mem::take(&mut before.mask) });
-            self.redo.clear();
-            self.files.changed();
-            let mut total: usize = self.undo.iter().map(Step::bytes).sum();
-            while total > UNDO_BUDGET && self.undo.len() > 1 {
-                total -= self.undo.remove(0).bytes();
-            }
+            self.keep_step(Step { verts: std::mem::take(&mut before.verts), pos: std::mem::take(&mut before.pos), mask: std::mem::take(&mut before.mask) });
         }
         self.spare = before;
+    }
+
+    /// Adds an undo step, and lets the oldest go when the budget is spent.
+    fn keep_step(&mut self, step: Step) {
+        self.undo.push(step);
+        self.redo.clear();
+        self.files.changed();
+        let mut total: usize = self.undo.iter().map(Step::bytes).sum();
+        while total > UNDO_BUDGET && self.undo.len() > 1 {
+            total -= self.undo.remove(0).bytes();
+        }
+    }
+
+    /// Something from the Mask menu or a shortcut.
+    fn mask_ask(&mut self, ask: Ask) {
+        if ask == Ask::Clear {
+            if let Some(step) = self.mask_tools.clear(&mut self.mesh, &mut self.dirty) {
+                self.keep_step(step);
+            }
+        } else {
+            self.mask_tools.begin(&self.mesh, ask);
+        }
     }
 
     fn undo(&mut self, redo: bool) {
@@ -290,6 +307,14 @@ impl BarroApp {
         }
         if redo {
             self.undo(true);
+        }
+        // Clear first: a key press with Shift also matches Ctrl+I as far as egui can tell.
+        let (clear, invert) = ctx.input_mut(|i| (i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::I), i.consume_key(egui::Modifiers::COMMAND, egui::Key::I)));
+        if invert {
+            self.mask_ask(Ask::Invert);
+        }
+        if clear {
+            self.mask_ask(Ask::Clear);
         }
         ctx.input(|i| {
             for t in Tool::ALL {
@@ -354,6 +379,14 @@ impl BarroApp {
             }
             ui.add_space(8.0);
             ui.toggle_value(&mut self.mirror, "Mirror X").on_hover_text("Sculpt both sides at once (X)");
+            let masked = !self.mesh.mask.is_empty();
+            let menu = ui.menu_button(if masked || self.mask_tools.busy() { "Masking \u{2022}" } else { "Masking" }, |ui| {
+                if let Some(ask) = self.mask_tools.menu(ui, !masked) {
+                    self.mask_ask(ask);
+                    ui.close();
+                }
+            });
+            menu.response.on_hover_text("Protect parts of the model from the brushes: invert, grow, blur, box and lasso");
             ui.add_space(8.0);
             self.view_menu(ui);
             ui.add_space(8.0);
@@ -402,17 +435,32 @@ impl BarroApp {
         // Start: sculpt on the model, move the view off it (so a pen alone can do both).
         let (pressed, down, space) = ctx.input(|i| (i.pointer.button_pressed(egui::PointerButton::Primary), i.pointer.button_down(egui::PointerButton::Primary), i.key_down(egui::Key::Space)));
         let started = Instant::now();
+        let mods = ctx.input(|i| i.modifiers);
+        // Painting the mask with a box or lasso: Ctrl and the Mask menu's pick, or Ctrl+Shift for a box from anywhere.
+        let masking = mods.ctrl || self.tool == Tool::Mask;
+        let selecting = masking && (self.mask_tools.pick != Pick::Brush || (mods.ctrl && mods.shift));
         if pressed && resp.hovered()
             && let Some(p) = hover
         {
-            let mods = ctx.input(|i| i.modifiers);
-            if !space && self.hit(rect, p).is_some() {
+            if masking && self.mask_tools.busy() {
+                // The mask is being worked on; wait for it.
+            } else if selecting && !space {
+                self.mask_tools.press(p, self.mask_tools.pick == Pick::Lasso && !(mods.ctrl && mods.shift));
+            } else if !space && self.hit(rect, p).is_some() {
                 self.begin_stroke(&ctx, rect, p);
             } else {
                 self.nav = Some(if mods.shift { Nav::Pan } else if mods.ctrl { Nav::Zoom } else { Nav::Orbit });
             }
         } else if down && self.active.is_some() {
             self.continue_stroke(&ctx, rect);
+        }
+        if self.mask_tools.dragging() {
+            if let Some(p) = ctx.input(|i| i.pointer.latest_pos()) {
+                self.mask_tools.drag_to(p);
+            }
+            if !down {
+                self.mask_tools.release(&self.mesh, &self.cam, rect, mods.alt);
+            }
         }
         if !down {
             self.end_stroke();
@@ -447,6 +495,13 @@ impl BarroApp {
         }
 
         // What this frame's dabs changed: normals, bounds, then the GPU.
+        let (more, step) = self.mask_tools.tick(&mut self.mesh, &mut self.dirty);
+        if let Some(step) = step {
+            self.keep_step(step);
+        }
+        if more {
+            ctx.request_repaint();
+        }
         let finish = Instant::now();
         self.dirty.finish(&mut self.mesh);
         self.stats.finish_ms = finish.elapsed().as_secs_f32() * 1000.0;
@@ -466,7 +521,7 @@ impl BarroApp {
             self.dirty.begin(self.mesh.pos.len());
             let aspect = rect.width() / rect.height().max(1.0);
             let view = self.cam.view();
-            let globals = Globals::new(self.cam.projection(aspect) * view, view, [0.50, 0.40, 0.33], 0.8, &self.view).with_mask_look(self.mask_look);
+            let globals = Globals::new(self.cam.projection(aspect) * view, view, [0.50, 0.40, 0.33], 0.8, &self.view);
             let bg = egui::Rgba::from(if self.view.silhouette { Color32::from_gray(SILHOUETTE_GROUND) } else { pal().viewport });
             let same = self.drawn.as_ref().is_some_and(|(s, g)| *s == size && g.as_slice() == bytemuck::bytes_of(&globals));
             let id = if same {
@@ -485,6 +540,7 @@ impl BarroApp {
         // The brush ring, where it would land.
         if let Some(p) = hover
             && self.nav.is_none()
+            && !self.mask_tools.dragging()
             && (self.active.is_some() || self.hit(rect, p).is_some())
         {
             let col = match self.stroke_tool(&ctx) {
@@ -507,6 +563,8 @@ impl BarroApp {
                 }
             }
         }
+
+        self.mask_tools.paint(ui.painter(), mods.alt);
 
         // The chords, always in view, the held ones lit.
         let held = ctx.input(|i| i.modifiers);

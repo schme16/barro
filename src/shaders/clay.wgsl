@@ -6,7 +6,7 @@ struct Globals {
     view: mat4x4<f32>,
     // rgb: clay colour
     clay: vec4<f32>,
-    // x: cavity strength, y: rim strength, z: how the mask looks
+    // x: cavity strength, y: rim strength
     look: vec4<f32>,
     // x: shading (0 studio, 1 matcap, 2 silhouette, 3 zebra), y: matcap layer, z: wireframe on
     show: vec4<f32>,
@@ -38,14 +38,9 @@ fn vs_main(@location(0) pos: vec3<f32>, @location(1) nrm: vec4<f32>) -> VsOut {
     return o;
 }
 
-// The colour a masked patch moves towards, by the mask look in the settings.
+// The colour a masked patch moves towards: graphite.
 fn mask_colour() -> vec3<f32> {
-    if g.look.z < 0.5 {
-        return vec3<f32>(0.14, 0.14, 0.16);
-    } else if g.look.z < 1.5 {
-        return vec3<f32>(0.22, 0.34, 0.58);
-    }
-    return vec3<f32>(0.80, 0.82, 0.86);
+    return vec3<f32>(0.14, 0.14, 0.16);
 }
 
 // The colour of the surface at a pixel, for whichever look is on.
@@ -104,13 +99,7 @@ fn shade(n_in: vec3<f32>, p_view: vec3<f32>, mask: f32, front: bool) -> vec3<f32
     // stays, so a masked shape still reads as a shape.
     var base = g.clay.rgb;
     let m = mask;
-    if g.look.z < 0.5 {
-        base = mix(base, vec3<f32>(0.14, 0.14, 0.16), m * 0.92);
-    } else if g.look.z < 1.5 {
-        base = mix(base, vec3<f32>(0.22, 0.34, 0.58), m * 0.88);
-    } else {
-        base = mix(base, vec3<f32>(0.80, 0.82, 0.86), m * 0.85);
-    }
+    base = mix(base, mask_colour(), m * 0.92);
     let shine = 1.0 - 0.7 * m;
     return base * (ambient + key * vec3<f32>(1.0, 0.96, 0.9) * 0.85 + fill * vec3<f32>(0.8, 0.88, 1.0)) * cavity
         + vec3<f32>(spec) * shine + vec3<f32>(rim * 0.35) * shine;

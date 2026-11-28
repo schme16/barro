@@ -165,7 +165,7 @@ impl BarroApp {
             pos: self.mesh.pos.clone(),
             tris: self.mesh.tris.clone(),
             // Per-vertex layers (the mask, later paint) go here, in the mesh's vertex order.
-            layers: Vec::new(),
+            layers: self.mesh.mask.to_layers(),
             view: Some(View { target: c.target.to_array(), distance: c.distance, rot: c.rot.to_array(), fov_y: c.fov_y, ortho: c.ortho }),
             settings: serde_json::json!({
                 "tool": self.tool.name(),
@@ -185,8 +185,9 @@ impl BarroApp {
         self.undo.clear();
         self.redo.clear();
         self.active = None;
-        // Layers (the mask, later paint) are applied here, once something holds them.
-        let _ = &l.layers;
+        // Layers (the mask, later paint) are applied here, in the mesh's vertex order.
+        self.mesh.mask = crate::mask::Mask::from_layers(l.layers, self.mesh.pos.len());
+        self.mask_tools.reset();
         let b = self.mesh.bounds();
         match &l.view {
             Some(v) => {
