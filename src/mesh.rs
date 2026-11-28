@@ -468,6 +468,18 @@ impl SculptMesh {
         self.sets.grow(self.tris.len(), self.pos.len());
     }
 
+    /// Room kept ready for `n` more pages of each, so the first page a stroke adds doesn't copy every point to make space (the lists
+    /// grow by doubling after that). Nothing is added to the mesh itself.
+    pub fn reserve_pages(&mut self, n: usize) {
+        self.pos.reserve(n * PAGE);
+        self.nrm.reserve(n * PAGE);
+        if let Some(t) = Arc::get_mut(&mut self.tris) {
+            t.reserve(n * TRI_PAGE);
+        }
+        self.mask.reserve(n * PAGE);
+        self.sets.reserve(n * TRI_PAGE, n * PAGE);
+    }
+
     /// One more page of empty vertex slots, at the end: room for dynamic topology to put new vertices near where it works. Returns its number.
     pub fn grow_page(&mut self) -> usize {
         let n = self.pos.len() + PAGE;

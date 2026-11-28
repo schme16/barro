@@ -60,7 +60,9 @@ bumpy mesh at `BARRO_BENCH`'s level. `BARRO_LEVEL=<n>` opens a plain window at t
 `BARRO_DYNTOPO=<detail>` (add `+constant` for one edge length, `+keep` to only add detail) opens with dynamic topology on at that
 detail, so the bench and the captures cover it. A stroke ends with a log line of its splits, collapses and the dab's radius and
 edge. `cargo test --release dyntopo_timing -- --ignored --nocapture` times a dab of splits, of nothing to do and of collapses at
-330 thousand and 1.3 million triangles, and `dyntopo_stroke_timing` a whole Draw stroke with it off and at three details
+330 thousand and 1.3 million triangles, and `dyntopo_first_dab` the start of a stroke and its first dab against a later one (`PREPARE=1` gets the mesh ready first, as the window
+does), `dyntopo_undo_timing` the frames an undo and redo of a big stroke take (`FRAMES=1` lists them), `tidy_open_timing` a worked
+file put in order against as worked (open, a dab, a pick), and `dyntopo_stroke_timing` a whole Draw stroke with it off and at three details
 (`BARRO_BENCH` sets the level). `DYNTOPO_SVG=<dir> cargo test --release dyntopo_svg -- --ignored` writes wireframes of the
 triangles a stroke makes, for a look without a window. `scripts/captures/dyntopo.sh` is the capture (its first lines say how).
 

@@ -347,7 +347,11 @@ impl BarroApp {
         let p = path.clone();
         self.start_job(ctx, Kind::Open { path, recovered }, move |progress| {
             let opened = io::open(&p, progress)?;
-            let io::Opened { scene, format, notes } = opened;
+            let io::Opened { mut scene, format, notes } = opened;
+            // A file saved before it was put in order (a recovery copy, an older save) of a model worked with dynamic topology: closed up and sorted now.
+            if format == Format::Barro {
+                crate::tidy::tidy_scene(&mut scene);
+            }
             let Scene { name, pos, tris, layers, view, settings, origin, multires, hidden, sets } = scene;
             // Read fresh, so nothing else holds the triangles yet.
             let tris = Arc::try_unwrap(tris).unwrap_or_else(|shared| (*shared).clone());
@@ -365,6 +369,11 @@ impl BarroApp {
     }
 
     fn start_save(&mut self, ctx: &Context, path: PathBuf, after: Option<After>) {
+        // A big undo going in over a few frames leaves the model half way; a copy taken now would keep it so.
+        if self.history.busy() {
+            self.files.say("Wait a moment: the undo is still going in");
+            return;
+        }
         let t = Instant::now();
         let mut snap = self.snapshot();
         snap.scene.name = stem(&path);
@@ -372,12 +381,19 @@ impl BarroApp {
         let count = self.files.edits.count();
         let p = path.clone();
         self.start_job(ctx, Kind::Save { path, after, count }, move |progress| {
-            io::save(&p, &snap.into_scene(), true, progress)?;
+            // A model worked with dynamic topology goes to the file with its empty slots closed up and its pages tight again (here, on the worker, not in the window).
+            let mut scene = snap.into_scene();
+            crate::tidy::tidy_scene(&mut scene);
+            io::save(&p, &scene, true, progress)?;
             Ok(Output::Wrote)
         });
     }
 
     fn start_export(&mut self, ctx: &Context, path: PathBuf) {
+        if self.history.busy() {
+            self.files.say("Wait a moment: the undo is still going in");
+            return;
+        }
         let snap = self.snapshot();
         let p = path.clone();
         self.start_job(ctx, Kind::Export { path }, move |progress| {
@@ -387,6 +403,9 @@ impl BarroApp {
     }
 
     fn start_autosave(&mut self, ctx: &Context) {
+        if self.history.busy() {
+            return;
+        }
         let Some(path) = self.files.recovery.clone().or_else(|| session::new_recovery_path(&self.files.name)) else { return };
         self.files.recovery = Some(path.clone());
         self.files.saves += 1;
@@ -600,7 +619,7 @@ impl BarroApp {
         }
 
         // Keep the work safe while you sculpt: a copy in the recovery folder once the pen rests.
-        let idle = self.active.is_none() && !ctx.input(|i| i.pointer.any_down());
+        let idle = self.active.is_none() && !ctx.input(|i| i.pointer.any_down()) && !self.history.busy();
         if idle {
             // A little of the next save's copying at a time, so none of it lands on one frame.
             self.files.pos_cache.top_up(&self.mesh.pos, 64);

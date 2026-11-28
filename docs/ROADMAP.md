@@ -35,6 +35,8 @@ stack, its look and its lessons (`docs/LESSONS.md`).
 - `src/topo.rs`: dynamic topology: under each dab edges longer than the detail are split and much shorter ones collapsed, then
   edges turned for valence; empty slots (a vertex nothing uses, a triangle with a corner twice) are reused, so nothing is
   renumbered; GPU-free, with its own tests (see **Dynamic topology**)
+- `src/tidy.rs`: a worked model put in order for the file: empty slots closed up, pages sorted tight again, every layer (mask,
+  hidden bits, face sets) carried through the permutation; runs on the worker at a save and on an open of an unordered file
 - `src/brush.rs`: the brushes, strokes, the dirty set and the plain before picture of a stroke
 - `src/history.rs`: undo and redo (see **Undo** below): packed steps on a worker, a memory budget, and
   whole-mesh steps for topology changes, the timeline you scrub and the pin the History brush paints from
@@ -505,7 +507,17 @@ the brush, so a bigger brush leaves bigger triangles), or one **Edge** length in
   and not the mesh. Undo never shrinks the arrays: undone clay is empty slots again.
 - **Levels and hiding.** Turning it on with subdivision levels asks first, and drops them as an undoable topology step (as a
   remesh does). It turns itself off when the model gets levels or hidden parts (the card draws hidden triangles from a
-  shorter list than the mesh's slots). Subdivide and export close the empty slots up first (`topo::compact`); a save keeps them.
-- **Not done yet:** a save and open keep the slots (and the page order of a stroke's new pages), so a model that's been
-  worked a lot wants a re-sort on open; face sets and colour layers; hiding while it's on; relaxing new points along the
-  surface; Grab and Mask strokes skip it.
+  shorter list than the mesh's slots). Subdivide and export close the empty slots up first (`topo::compact`).
+- **Ready before the first dab** (`Topo::prepare`). Padding the last pages, room for 16 more pages in every list a stroke grows
+  (`SculptMesh::reserve_pages`, and the spare room in `Dirty` and `Before`), and finding the free slots (a page a core) are
+  done when it's turned on or a mesh comes in, not under the first dab: the first dab of a stroke costs 1.1 ms against 0.76 later
+  at 1.3M (it was 7.6 ms, 4.7 of them the scan). Undo and redo don't make the free lists stale any more; `Topo::patch` mends the
+  pages of the slots a step wrote.
+- **A big undo goes in over frames.** `Delta::apply_until` applies a step's points and triangle slots a slice at a time (3 ms a
+  frame, `SLICE_MS`; the points in the same share as the slots), `History` keeps the step in hand as `slicing` and `busy()` is
+  true meanwhile, so sculpting, saves and autosaves wait. A stroke of 330 thousand slots at 1.3M went back in one frame of 74 ms
+  (95 with the normals), now it takes about 30 frames of at most 10 ms. The card is sent only the pages and slots each slice wrote.
+- **A save puts the model in order** (`tidy.rs`, on the worker) and an open does it for a file that isn't (a recovery copy):
+  empty slots closed up, the points sorted into tight pages again, the triangles after them, and the mask and any other layer
+  with the points and the hidden bits and face sets with the triangles. The window's own mesh keeps its slots.
+- **Not done yet:** colour layers; hiding while it's on; relaxing new points along the surface; Grab and Mask strokes skip it.

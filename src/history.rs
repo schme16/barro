@@ -145,6 +145,19 @@ fn words_tris(w: &[u32]) -> Vec<[u32; 3]> {
     out
 }
 
+/// How many triangle slots of a step go in between looks at the clock.
+const SLICE_TRIS: usize = 2048;
+
+/// How long the window gives one frame to a step's triangles (a very big stroke of dynamic topology goes in over a few frames).
+const SLICE_MS: u64 = 3;
+
+/// How far a step has been applied (see [`Delta::apply_until`]).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Cursor {
+    verts: usize,
+    tris: usize,
+}
+
 /// A step as the history keeps it: for each vertex it changed, the bits of the old value xor the
 /// bits of the new. Applying it to either side gives the other, exactly, so one list serves undo
 /// and redo and nothing is written back but the mesh. The two values share their sign, their
@@ -189,22 +202,47 @@ impl Delta {
         Delta { verts, pos, mask, hide: Change::default(), sets: crate::faceset::Change { tris: sets_tris, xor }, tris, tri }
     }
 
-    /// Takes the mesh to the other side of the step. The changes join this frame's `dirty`.
+    /// Takes the mesh to the other side of the step, whole. The changes join this frame's `dirty`.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn apply(&self, mesh: &mut SculptMesh, dirty: &mut Dirty) {
-        for (v, d) in self.verts.iter().zip(&self.pos) {
-            let p = &mut mesh.pos[*v as usize];
-            *p = Vec3::new(flip(p.x, d.x), flip(p.y, d.y), flip(p.z, d.z));
-            dirty.note(*v);
-        }
+        self.apply_until(mesh, dirty, &mut Cursor::default(), None);
+    }
+
+    /// The same, a slice at a time: carries on from `at` until `until` has passed (it's looked at after each slice of the triangles, and at least one goes in each call)
+    /// and says whether the step is wholly applied. Between calls the mesh is sound (every triangle slot is
+    /// whole and its points' lists follow it) but part way between the two sides, so the window finishes each frame's changes as usual.
+    pub fn apply_until(&self, mesh: &mut SculptMesh, dirty: &mut Dirty, at: &mut Cursor, until: Option<std::time::Instant>) -> bool {
         if !self.mask.is_empty() {
             mesh.mask.ensure(mesh.pos.len());
-            for (v, d) in self.verts.iter().zip(&self.mask) {
-                mesh.mask.set(*v as usize, flip(mesh.mask.get(*v as usize), *d));
-                dirty.note_mask(*v);
-            }
         }
-        if !self.tris.is_empty() {
-            mesh.flip_tris(&self.tris, &self.tri, dirty);
+        // The points go in alongside the triangles, in the same share of each, so every frame's normals and bounds are about as much work.
+        loop {
+            let sliced = until.is_some() && !self.tris.is_empty();
+            let te = if sliced { (at.tris + SLICE_TRIS).min(self.tris.len()) } else { self.tris.len() };
+            let ve = if te == self.tris.len() { self.verts.len() } else { self.verts.len() * te / self.tris.len() };
+            for i in at.verts..ve {
+                let v = self.verts[i];
+                if let Some(d) = self.pos.get(i) {
+                    let p = &mut mesh.pos[v as usize];
+                    *p = Vec3::new(flip(p.x, d.x), flip(p.y, d.y), flip(p.z, d.z));
+                    dirty.note(v);
+                }
+                if let Some(m) = self.mask.get(i) {
+                    mesh.mask.set(v as usize, flip(mesh.mask.get(v as usize), *m));
+                    dirty.note_mask(v);
+                }
+            }
+            at.verts = ve;
+            if te > at.tris {
+                mesh.flip_tris(&self.tris[at.tris..te], &self.tri[at.tris..te], dirty);
+                at.tris = te;
+            }
+            if at.tris >= self.tris.len() {
+                break;
+            }
+            if until.is_some_and(|t| std::time::Instant::now() >= t) {
+                return false;
+            }
         }
         if !self.hide.is_empty() {
             mesh.apply_hidden(&self.hide);
@@ -215,6 +253,7 @@ impl Delta {
                 dirty.note_set(v);
             }
         }
+        true
     }
 
     pub fn bytes(&self) -> usize {
@@ -574,6 +613,13 @@ struct Flight {
     redo: bool,
 }
 
+/// A step of dynamic topology so big that it is going in over several frames.
+struct Slicing {
+    entry: Entry,
+    redo: bool,
+    at: Cursor,
+}
+
 /// What a frame's [`History::update`] did.
 #[derive(Default)]
 pub struct Update {
@@ -639,7 +685,10 @@ pub struct History {
     redo: VecDeque<Entry>,
     /// Undo (false) and redo (true) asked for and not yet done.
     queue: VecDeque<bool>,
+    /// How long a frame gives a big step's triangles.
+    slice: std::time::Duration,
     flight: Option<Flight>,
+    slicing: Option<Slicing>,
     built: Option<Box<Built>>,
     /// Where the timeline is being walked to, when it is (see [`History::goto`]).
     target: Option<usize>,
@@ -680,7 +729,9 @@ impl History {
             undo: VecDeque::new(),
             redo: VecDeque::new(),
             queue: VecDeque::new(),
+            slice: std::time::Duration::from_millis(SLICE_MS),
             flight: None,
+            slicing: None,
             built: None,
             target: None,
             topo: 1,
@@ -694,6 +745,12 @@ impl History {
             to_worker,
             from_worker,
         }
+    }
+
+    /// Gives a frame this long for a big step's triangles (the tests make it nothing, so every slice is the smallest).
+    #[cfg(test)]
+    pub fn set_slice(&mut self, slice: std::time::Duration) {
+        self.slice = slice;
     }
 
     pub fn set_budget(&mut self, bytes: usize) {
@@ -713,15 +770,15 @@ impl History {
         !self.redo.is_empty()
     }
 
-    /// A topology step is being built: leave the model alone until it lands.
+    /// A topology step is being built, or a big one is going in a slice a frame: leave the model alone until it lands.
     pub fn busy(&self) -> bool {
-        self.flight.is_some()
+        self.flight.is_some() || self.slicing.is_some()
     }
 
     /// Nothing is with the worker and nothing is waiting (the tests wait on it).
     #[allow(dead_code)]
     pub fn idle(&self) -> bool {
-        self.jobs == 0 && self.flight.is_none() && self.queue.is_empty() && self.target.is_none()
+        self.jobs == 0 && !self.busy() && self.queue.is_empty() && self.target.is_none()
     }
 
     /// Forgets everything (a new or opened model).
@@ -730,6 +787,7 @@ impl History {
         self.redo.clear();
         self.queue.clear();
         self.flight = None;
+        self.slicing = None;
         self.built = None;
         self.target = None;
         self.pin = None;
@@ -740,7 +798,7 @@ impl History {
     }
 
     fn used(&self) -> usize {
-        self.undo.iter().chain(&self.redo).map(|e| e.bytes).sum::<usize>() + self.flight.as_ref().map_or(0, |f| f.entry.bytes) + self.pin.as_ref().map_or(0, |p| p.bytes)
+        self.undo.iter().chain(&self.redo).map(|e| e.bytes).sum::<usize>() + self.flight.as_ref().map_or(0, |f| f.entry.bytes) + self.slicing.as_ref().map_or(0, |s| s.entry.bytes) + self.pin.as_ref().map_or(0, |p| p.bytes)
     }
 
     fn send(&mut self, job: Job) {
@@ -890,9 +948,24 @@ impl History {
         self.collect();
         let mut out = Update { rebuilt: self.built.take(), ..Update::default() };
         let started = Instant::now();
+        // The rest of a big step that is going in over frames, as much as this frame has room for.
+        let mut carried = false;
+        if let Some(mut s) = self.slicing.take() {
+            carried = true;
+            if let Body::Hot(step) = &s.entry.body {
+                let done = step.apply_until(mesh, dirty, &mut s.at, Some(Instant::now() + self.slice));
+                out.moved = true;
+                if !done {
+                    self.slicing = Some(s);
+                    out.more = true;
+                    return out;
+                }
+            }
+            (if s.redo { &mut self.undo } else { &mut self.redo }).push_back(s.entry);
+        }
         // A mesh just landed takes the model's place first; what comes after is done on it, next frame.
         let landed = out.rebuilt.is_some();
-        while self.flight.is_none() && !landed {
+        while self.flight.is_none() && !landed && !carried {
             if self.queue.is_empty()
                 && let Some(t) = self.target
             {
@@ -910,15 +983,23 @@ impl History {
                 }
                 Some(Body::Hot(_)) => {
                     let e = stack.pop_back().unwrap();
-                    if let Body::Hot(step) = &e.body {
-                        step.apply(mesh, dirty);
-                    }
                     if e.flips {
                         self.topo = if redo { e.id } else { e.topo_prev };
                     }
-                    (if redo { &mut self.undo } else { &mut self.redo }).push_back(e);
                     self.queue.pop_front();
                     out.moved = true;
+                    let mut at = Cursor::default();
+                    let done = match &e.body {
+                        Body::Hot(step) => step.apply_until(mesh, dirty, &mut at, Some(Instant::now() + self.slice)),
+                        _ => true,
+                    };
+                    if !done {
+                        // A very big stroke of dynamic topology: the rest goes in over the next frames, and the model waits.
+                        self.slicing = Some(Slicing { entry: e, redo, at });
+                        out.more = true;
+                        return out;
+                    }
+                    (if redo { &mut self.undo } else { &mut self.redo }).push_back(e);
                     self.tidy();
                     // A held key does one a frame, as it always did; walking to a place takes what it can.
                     if self.target.is_none() || dirty.moved.len() >= WALK_VERTS || started.elapsed().as_secs_f32() * 1000.0 > WALK_MS {
@@ -940,7 +1021,7 @@ impl History {
         }
         self.tidy();
         self.enforce();
-        out.more = self.flight.is_none() && self.way().is_some() && (landed || self.queue_ready());
+        out.more = self.flight.is_none() && self.way().is_some() && (landed || carried || self.queue_ready());
         out
     }
 

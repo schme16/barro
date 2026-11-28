@@ -18,7 +18,10 @@ impl BarroApp {
         let _ = self.history.pin_points(self.tool == crate::brush::Tool::History, &self.mesh);
         let update = self.history.update(&mut self.mesh, &mut self.dirty);
         if update.moved {
-            self.dyntopo.topo.stale();
+            // A step that wrote triangles leaves its free slots where the page lists can be mended; one that only moved points leaves them be.
+            if !self.dirty.tri_slots.is_empty() {
+                self.dyntopo.topo.patch(&self.mesh, &self.dirty.tri_slots, &self.dirty.moved);
+            }
             self.files.changed();
         }
         if let Some(built) = update.rebuilt {

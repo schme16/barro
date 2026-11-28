@@ -46,6 +46,13 @@ impl Mask {
         }
     }
 
+    /// Room for `n` more values when a mask is kept.
+    pub fn reserve(&mut self, n: usize) {
+        if !self.v.is_empty() {
+            self.v.reserve(n);
+        }
+    }
+
     pub fn set(&mut self, i: usize, value: f32) {
         self.v[i] = value.clamp(0.0, 1.0);
     }

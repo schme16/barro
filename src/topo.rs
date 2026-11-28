@@ -204,6 +204,20 @@ pub struct Topo {
     fresh: bool,
 }
 
+/// How many pages of room a mesh keeps ready for the ones a stroke adds.
+const SPARE_PAGES: usize = 16;
+
+/// The empty vertex slots of page `p`, lowest first.
+fn free_verts(mesh: &SculptMesh, p: usize) -> Vec<u32> {
+    mesh.page_range(p).filter(|&v| !mesh.alive(v)).map(|v| v as u32).collect()
+}
+
+/// The empty triangle slots of page `p`, lowest first.
+fn free_tris(mesh: &SculptMesh, p: usize) -> Vec<u32> {
+    let tris = &mesh.tris;
+    (p * TRI_PAGE..((p + 1) * TRI_PAGE).min(tris.len())).filter(|&t| is_blank(tris[t])).map(|t| t as u32).collect()
+}
+
 /// Replaces corner `from` of a triangle with `to`.
 fn swap_corner(t: [u32; 3], from: u32, to: u32) -> [u32; 3] {
     t.map(|c| if c == from { to } else { c })
@@ -215,30 +229,75 @@ fn third(t: [u32; 3], a: u32, b: u32) -> u32 {
 }
 
 impl Topo {
-    /// Says the mesh changed under the free lists (a new mesh, an undo): they're made again before the next stroke.
+    /// Says the mesh changed under the free lists (a new mesh): they're made again before the next stroke.
     pub fn stale(&mut self) {
         self.fresh = false;
     }
 
-    /// Finds the free vertex and triangle slots of the mesh, a page at a time.
+    /// Whether the free lists describe the mesh as it is.
+    pub fn is_fresh(&self) -> bool {
+        self.fresh
+    }
+
+    /// Finds the free vertex and triangle slots of the mesh, a page at a time (a page a core).
     pub fn rebuild(&mut self, mesh: &SculptMesh) {
-        self.free_v = (0..mesh.pages.len()).map(|p| mesh.page_range(p).filter(|&v| !mesh.alive(v)).map(|v| v as u32).collect()).collect();
-        let tris = &mesh.tris;
-        self.free_t = (0..mesh.tri_pages.len()).map(|p| (p * TRI_PAGE..((p + 1) * TRI_PAGE).min(tris.len())).filter(|&t| is_blank(tris[t])).map(|t| t as u32).collect()).collect();
+        use rayon::prelude::*;
+        self.free_v = (0..mesh.pages.len()).into_par_iter().map(|p| free_verts(mesh, p)).collect();
+        self.free_t = (0..mesh.tri_pages.len()).into_par_iter().map(|p| free_tris(mesh, p)).collect();
         self.cur_v = None;
         self.cur_t = None;
         self.fresh = true;
     }
 
-    /// Starts a stroke's record.
-    pub fn begin(&mut self, mesh: &mut SculptMesh) {
+    /// Everything a stroke needs from the mesh before its first dab, done when dynamic topology goes on or a mesh comes in rather than
+    /// under the first dab: the last pages filled out to full ones, room for the pages a stroke adds (so the first of them doesn't copy
+    /// every point), and the free slots found.
+    pub fn prepare(&mut self, mesh: &mut SculptMesh) {
         if mesh.pos.len() % PAGE != 0 || mesh.tris.len() % TRI_PAGE != 0 {
             mesh.pad_pages();
             self.fresh = false;
         }
+        mesh.reserve_pages(SPARE_PAGES);
         if !self.fresh {
             self.rebuild(mesh);
         }
+    }
+
+    /// An undo or a redo wrote these triangle slots and these vertices changed their triangles: the free lists of the pages they are in are
+    /// made again, so nothing else is looked at (a scan of the whole mesh is what the next stroke would otherwise start with).
+    pub fn patch(&mut self, mesh: &SculptMesh, slots: &[u32], verts: &[u32]) {
+        if !self.fresh {
+            return;
+        }
+        let mut pages_t: Vec<usize> = slots.iter().map(|&s| s as usize / TRI_PAGE).collect();
+        pages_t.sort_unstable();
+        pages_t.dedup();
+        let mut pages_v: Vec<usize> = verts.iter().map(|&v| v as usize / PAGE).collect();
+        pages_v.sort_unstable();
+        pages_v.dedup();
+        // Pages the mesh gained since are looked at whole.
+        let (old_v, old_t) = (self.free_v.len(), self.free_t.len());
+        self.free_v.resize_with(mesh.pages.len(), Vec::new);
+        self.free_t.resize_with(mesh.tri_pages.len(), Vec::new);
+        pages_v.extend(old_v..mesh.pages.len());
+        pages_t.extend(old_t..mesh.tri_pages.len());
+        for p in pages_t {
+            if p < self.free_t.len() {
+                self.free_t[p] = free_tris(mesh, p);
+            }
+        }
+        for p in pages_v {
+            if p < self.free_v.len() {
+                self.free_v[p] = free_verts(mesh, p);
+            }
+        }
+        self.cur_v = None;
+        self.cur_t = None;
+    }
+
+    /// Starts a stroke's record.
+    pub fn begin(&mut self, mesh: &mut SculptMesh) {
+        self.prepare(mesh);
         self.journal = Journal::default();
         self.splits = 0;
         self.collapses = 0;
@@ -906,6 +965,70 @@ mod tests {
         assert_eq!(snapshot(&m), end, "redo puts it all back");
     }
 
+    #[test]
+    fn a_big_stroke_goes_back_over_several_frames_and_the_free_slots_follow() {
+        use crate::history::History;
+        let mut m = SculptMesh::icosphere(5, 1.0);
+        m.mask.ensure(m.pos.len());
+        for v in 0..m.pos.len() {
+            m.mask.set(v, (m.pos[v].x * 0.5 + 0.5).clamp(0.0, 1.0));
+        }
+        let start = snapshot(&m);
+        let (mut topo, mut before, mut dirty) = begin(&mut m);
+        for i in 0..6 {
+            let c = Vec3::new((i as f32 * 0.3).sin() * 0.5, 0.0, 1.0).normalize();
+            dab(&mut m, &mut topo, &mut before, &mut dirty, c, 0.5, 0.03, i % 2 == 1);
+        }
+        check(&m);
+        let end = snapshot(&m);
+        let step = step_of(&mut before, &topo, &m);
+        assert!(step.tris.len() > 3 * 2048, "{} slots is enough to need several slices", step.tris.len());
+        let mut h = History::new(1 << 30, || {});
+        h.set_slice(std::time::Duration::ZERO);
+        h.push(step, &m);
+        let mut d = Dirty::default();
+        d.begin(m.pos.len());
+        // Free slots as the stroke left them; the undo patches them rather than looking at every page.
+        for redo in [false, true, false] {
+            h.request(redo);
+            let mut frames = 0;
+            let mut slots = 0;
+            loop {
+                let u = h.update(&mut m, &mut d);
+                if u.moved {
+                    topo.patch(&m, &d.tri_slots, &d.moved);
+                    slots += d.tri_slots.len();
+                }
+                d.finish(&mut m);
+                d.begin(m.pos.len());
+                frames += 1;
+                if h.idle() && !u.more {
+                    break;
+                }
+                assert!(frames < 1000);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            assert!(frames > 3, "{frames} frames for {slots} slots");
+            check(&m);
+            // Nothing can be asked for in the middle: the step was whole when it finished.
+            assert!(!h.busy());
+            let mut fresh = Topo::default();
+            fresh.rebuild(&m);
+            let sorted = |l: &[Vec<u32>]| l.iter().map(|p| { let mut p = p.clone(); p.sort_unstable(); p }).collect::<Vec<_>>();
+            assert_eq!(sorted(&topo.free_t), sorted(&fresh.free_t), "the free triangle slots");
+            assert_eq!(sorted(&topo.free_v), sorted(&fresh.free_v), "the free vertex slots");
+            let now = snapshot(&m);
+            if redo {
+                assert_eq!(now, end, "redo puts it all back");
+            } else {
+                assert_eq!(now.1[..start.1.len()], start.1[..], "the triangles are as they were");
+                assert!(now.1[start.1.len()..].iter().all(|t| is_blank(*t)), "and the slots beyond are empty");
+                assert_eq!(now.0[..start.0.len()], start.0[..], "the points");
+                assert_eq!(now.2[..start.2.len()], start.2[..], "and the mask");
+            }
+        }
+    }
+
     /// The face sets are sound: a number a triangle slot, the count of those in a set right, empty slots in none, and the point tints as a fresh install would have them.
     fn check_sets(m: &SculptMesh) {
         if !m.sets.any() {
@@ -1097,6 +1220,101 @@ mod tests {
             let ms = t.elapsed().as_secs_f32() * 1000.0 / n as f32;
             let grown = alive_tris(&m);
             println!("level {level}, {name}: {ms:.2} ms a dab, {tris0} to {grown} triangles");
+        }
+    }
+
+    /// What undoing and redoing a big stroke costs the window
+    /// (`BARRO_BENCH=<level> cargo test --release dyntopo_undo_timing -- --ignored --nocapture`).
+    #[test]
+    #[ignore]
+    fn dyntopo_undo_timing() {
+        use std::time::Instant;
+        let level: u32 = std::env::var("BARRO_BENCH").ok().and_then(|v| v.parse().ok()).unwrap_or(7);
+        let mut m = SculptMesh::icosphere(level, 1.0);
+        let edge = (4.0 * std::f32::consts::PI / m.tris.len() as f32 * 2.309).sqrt();
+        let (mut topo, mut before, mut dirty) = begin(&mut m);
+        let tris0 = alive_tris(&m);
+        for i in 0..6 {
+            let a = i as f32 * 0.15;
+            dab(&mut m, &mut topo, &mut before, &mut dirty, Vec3::new(a.sin() * 0.3, a.cos() * 0.1, 1.0).normalize(), 0.3, edge * 0.5, false);
+        }
+        let grown = alive_tris(&m);
+        let step = step_of(&mut before, &topo, &m);
+        println!("level {level}: a stroke from {tris0} to {grown} triangles, {} slots written, {} points kept", step.tris.len(), step.verts.len());
+        let mut h = crate::history::History::new(1 << 33, || {});
+        h.push(step, &m);
+        let mut d = Dirty::default();
+        d.begin(m.pos.len());
+        for (name, redo) in [("undo", false), ("redo", true), ("undo", false), ("redo", true)] {
+            h.request(redo);
+            let mut frames = Vec::new();
+            loop {
+                let t = Instant::now();
+                let u = h.update(&mut m, &mut d);
+                let t1 = t.elapsed().as_secs_f32() * 1000.0;
+                if u.moved {
+                    topo.patch(&m, &d.tri_slots, &d.moved);
+                }
+                let t2 = t.elapsed().as_secs_f32() * 1000.0;
+                let (nm, ns) = (d.moved.len(), d.tri_slots.len());
+                d.finish(&mut m);
+                d.begin(m.pos.len());
+                frames.push(t.elapsed().as_secs_f32() * 1000.0);
+                if std::env::var_os("FRAMES").is_some() {
+                    println!("    update {t1:.1} patch {:.1} finish {:.1} ({nm} moved, {ns} slots)", t2 - t1, frames.last().unwrap() - t2);
+                }
+                if h.idle() && !u.more {
+                    break;
+                }
+            }
+            let worst = frames.iter().copied().fold(0.0, f32::max);
+            println!("  {name}: {} frames, worst {worst:.1} ms, together {:.1} ms", frames.len(), frames.iter().sum::<f32>());
+        }
+        check_light(&m);
+    }
+
+    /// What the first dab of a stroke costs against a later one, and what starting the stroke costs
+    /// (`BARRO_BENCH=<level> cargo test --release dyntopo_first_dab -- --ignored --nocapture`).
+    #[test]
+    #[ignore]
+    fn dyntopo_first_dab() {
+        use crate::brush::{Dab, Stroke, Tool};
+        use std::time::Instant;
+        let level: u32 = std::env::var("BARRO_BENCH").ok().and_then(|v| v.parse().ok()).unwrap_or(7);
+        let mut m = SculptMesh::icosphere(level, 1.0);
+        let mut dirty = Dirty::default();
+        dirty.begin(m.pos.len());
+        let mut topo: Box<Topo> = Box::default();
+        let mut spare = Before::default();
+        for round in 0..4 {
+            let t = Instant::now();
+            if std::env::var_os("PREPARE").is_some() {
+                topo.prepare(&mut m);
+                println!("  prepare {:.2} ms", t.elapsed().as_secs_f32() * 1000.0);
+                dirty.begin(m.pos.len());
+            }
+            let t = Instant::now();
+            let mut stroke = Stroke::begin(Tool::Draw, &m, std::mem::take(&mut spare));
+            let t_begin = t.elapsed().as_secs_f32() * 1000.0;
+            let t = Instant::now();
+            stroke.dyntopo(Settings { on: true, detail: 60.0, ..Settings::default() }, std::mem::take(&mut topo), &mut m);
+            let t_topo = t.elapsed().as_secs_f32() * 1000.0;
+            dirty.begin(m.pos.len());
+            let mut ms = Vec::new();
+            for i in 0..40 {
+                let a = i as f32 * 0.02 + round as f32 * 0.9;
+                let c = Vec3::new(a.sin() * 0.5, a.cos() * 0.15, 1.0).normalize();
+                let t = Instant::now();
+                stroke.dab(&mut m, Dab { centre: c, radius: 0.15, strength: 0.5, invert: false }, &mut dirty);
+                dirty.finish(&mut m);
+                ms.push(t.elapsed().as_secs_f32() * 1000.0);
+                dirty.begin(m.pos.len());
+            }
+            let mut later = ms[1..].to_vec();
+            later.sort_by(f32::total_cmp);
+            println!("level {level}, stroke {round}: begin {t_begin:.2} ms, dyntopo start {t_topo:.2} ms, first dab {:.2} ms, later dabs median {:.2} ms", ms[0], later[later.len() / 2]);
+            topo = stroke.take_topo().unwrap();
+            spare = stroke.before;
         }
     }
 

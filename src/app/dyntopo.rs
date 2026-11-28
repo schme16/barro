@@ -78,6 +78,18 @@ impl BarroApp {
         }
         self.dyntopo.settings.on = true;
         self.dyntopo.topo.stale();
+        self.dyntopo_ready();
+    }
+
+    /// With it on and nothing in the way, gets the mesh ready for a stroke now (the last pages filled out, room for new ones, the free
+    /// slots found), so the first dab of the first stroke costs what a later one does.
+    fn dyntopo_ready(&mut self) {
+        let s = &self.dyntopo;
+        if !s.settings.on || s.topo.is_fresh() || self.active.is_some() || self.mesh_new || self.swapping() || self.history.busy() || self.mesh.multi.is_some() || self.mesh.hide.any() {
+            return;
+        }
+        self.dyntopo.topo.prepare(&mut self.mesh);
+        self.dirty.grow(self.mesh.pos.len());
     }
 
     /// The levels go, as one step undo can bring back (the way a remesh drops them), and dynamic topology goes on.
@@ -148,6 +160,7 @@ impl BarroApp {
         if self.dyntopo.settings.on && self.active.is_none() && (self.mesh.multi.is_some() || self.mesh.hide.any()) {
             self.dyntopo.settings.on = false;
         }
+        self.dyntopo_ready();
         self.dyntopo_ui(ctx);
     }
 

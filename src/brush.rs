@@ -120,6 +120,13 @@ pub struct Dab {
     pub invert: bool,
 }
 
+/// `n` zeros, with room kept for the pages dynamic topology adds mid-stroke, so the first of them doesn't copy the list.
+fn with_spare(n: usize) -> Vec<u32> {
+    let mut v = Vec::with_capacity(n + 16 * crate::mesh::PAGE);
+    v.resize(n, 0);
+    v
+}
+
 /// What changed this frame, for normals, bounds and upload.
 #[derive(Default)]
 pub struct Dirty {
@@ -139,7 +146,7 @@ pub struct Dirty {
 impl Dirty {
     pub fn begin(&mut self, verts: usize) {
         if self.seen.len() != verts {
-            self.seen = vec![0; verts];
+            self.seen = with_spare(verts);
             self.stamp = 0;
         }
         self.stamp = self.stamp.wrapping_add(1);
@@ -251,10 +258,10 @@ impl Before {
     pub(crate) fn begin(&mut self, verts: usize, indexed: bool) {
         self.indexed = indexed;
         if indexed && self.slot.len() != verts {
-            self.slot = vec![0; verts];
+            self.slot = with_spare(verts);
         }
         if self.seen.len() != verts {
-            self.seen = vec![0; verts];
+            self.seen = with_spare(verts);
             self.stamp = 0;
         }
         self.stamp = self.stamp.wrapping_add(1).max(1);

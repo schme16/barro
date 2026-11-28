@@ -178,6 +178,17 @@ impl FaceSets {
         }
     }
 
+    /// Room for more triangles and points, so growing doesn't copy (nothing while no triangle is in a set).
+    pub fn reserve(&mut self, n_tris: usize, n_verts: usize) {
+        if self.ids.is_empty() {
+            return;
+        }
+        if let Some(ids) = Arc::get_mut(&mut self.ids) {
+            ids.reserve(n_tris);
+        }
+        self.verts.reserve(n_verts);
+    }
+
     /// Puts triangle `t` in set `id`. The points round it are told apart by `refresh` once the dab is done.
     #[inline]
     pub fn put(&mut self, t: usize, id: u16) {
