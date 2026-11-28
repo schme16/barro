@@ -254,13 +254,7 @@ impl Delta {
                     mesh.mask.set(v as usize, flip(mesh.mask.get(v as usize), *m));
                     dirty.note_mask(v);
                 }
-                if !self.layers.is_empty() {
-                    let width = mesh.layers.width();
-                    let (mut row, mut now) = (Vec::with_capacity(width), Vec::with_capacity(width));
-                    mesh.layers.read_row(v as usize, &mut now);
-                    row.extend(self.layers[i * width..(i + 1) * width].iter().zip(&now).map(|(&d, &n)| flip(n, d)));
-                    mesh.layers.write_row(v as usize, &row);
-                }
+                self.flip_layers(mesh, i, v);
             }
             at.verts = ve;
             if te > at.tris {
@@ -295,6 +289,18 @@ impl Delta {
         self.apply_range(mesh, dirty, 0..at.verts, 0..at.tris);
     }
 
+    /// Point `v` (the step's `i`th) takes its other side in every layer (`layers.rs`).
+    fn flip_layers(&self, mesh: &mut SculptMesh, i: usize, v: u32) {
+        if self.layers.is_empty() {
+            return;
+        }
+        let width = mesh.layers.width();
+        let (mut row, mut now) = (Vec::with_capacity(width), Vec::with_capacity(width));
+        mesh.layers.read_row(v as usize, &mut now);
+        row.extend(self.layers[i * width..(i + 1) * width].iter().zip(&now).map(|(&d, &n)| flip(n, d)));
+        mesh.layers.write_row(v as usize, &row);
+    }
+
     /// The points and triangles in these ranges, and nothing else.
     fn apply_range(&self, mesh: &mut SculptMesh, dirty: &mut Dirty, verts: std::ops::Range<usize>, tris: std::ops::Range<usize>) {
         if !self.mask.is_empty() {
@@ -311,6 +317,7 @@ impl Delta {
                 mesh.mask.set(v as usize, flip(mesh.mask.get(v as usize), *m));
                 dirty.note_mask(v);
             }
+            self.flip_layers(mesh, i, v);
         }
         if !tris.is_empty() {
             mesh.flip_tris(&self.tris[tris.clone()], &self.tri[tris], dirty);

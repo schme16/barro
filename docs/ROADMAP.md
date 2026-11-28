@@ -596,32 +596,44 @@ the brush, so a bigger brush leaves bigger triangles), or one **Edge** length in
 - **The card.** `Renderer::make_room` grows the buffers by a quarter when the mesh outgrows them (copied on the card's side),
   and `upload_tris` sends the changed triangle slots, a few hundred bytes a dab, with the vertex pages as before.
 - **Layers follow.** A new vertex takes the mask halfway between the two it splits; a collapse keeps the more masked of the
-  two, and doesn't move it; wholly masked edges are left alone. A new triangle's per-triangle layers (face sets, when they
-  land) have to be copied from the triangle it was split from in `Work::split`.
+  two, and doesn't move it; wholly masked edges are left alone. A new triangle is in the face set of the one it was split from.
+  Any other per-point layer (`layers.rs`: a colour of three channels, a weight, channels of any width side by side) takes the
+  mean at a split and at a join that moves the point, is kept in the stroke's undo step (`Step::layers`, `Delta::layers`, packed
+  with the rest) and comes back with it; a colour brush adds a channel and nothing in `topo.rs` changes (tested with a colour
+  and a weight). A saved colour still needs its own file chunk (the layers go through `tidy.rs` as they are).
 - **Undo is a local step.** The stroke's `Step` carries the triangle slots it wrote (what each held before) beside the points
   and masks it changed; `Delta` keeps them as xors and `PackedStep` packs them like the rest, so a stroke costs what it touched
   and not the mesh. Undo never shrinks the arrays: undone clay is empty slots again.
-- **Levels and hiding.** Turning it on with subdivision levels asks first, and drops them as an undoable topology step (as a
-  remesh does). It turns itself off when the model gets levels or hidden parts (the card draws hidden triangles from a
-  shorter list than the mesh's slots). Subdivide and export close the empty slots up first (`topo::compact`).
+- **Levels.** Turning it on with subdivision levels asks first, and drops them as an undoable topology step (as a
+  remesh does). It turns itself off when the model gets levels. Subdivide and export close the empty slots up first (`topo::compact`).
+- **Hiding.** Hidden clay is left as it is: no edge with a hidden triangle beside it, or a point of one, is split, joined or turned,
+  so the points' hidden bits stay true, and what is made beside it is shown (`Hidden::show_slot`; the bits grow with the slots,
+  `Hidden::grow`). Once a mesh has been worked (`SculptMesh::slack`) the card keeps its list of triangles slot for slot with a
+  hidden one blanked, instead of packed to the shown ones (`Renderer::slot_order`), so `upload_tris` sends the slots a stroke or
+  an undo wrote to where they sit, in the list on screen and in a new one still on its way (`make_room` grows both).
 - **Ready before the first dab** (`Topo::prepare`). Padding the last pages, room for 16 more pages in every list a stroke grows
   (`SculptMesh::reserve_pages`, and the spare room in `Dirty` and `Before`), and finding the free slots (a page a core) are
   done when it's turned on or a mesh comes in, not under the first dab: the first dab of a stroke costs 1.1 ms against 0.76 later
   at 1.3M (it was 7.6 ms, 4.7 of them the scan). Undo and redo don't make the free lists stale any more; `Topo::patch` mends the
   pages of the slots a step wrote.
-- **A big undo goes in over frames.** `Delta::apply_until` applies a step's points and triangle slots a slice at a time (3 ms a
-  frame, `SLICE_MS`; the points in the same share as the slots), `History` keeps the step in hand as `slicing` and `busy()` is
+- **A big undo goes in over frames.** `Delta::apply_until` applies a step's points and triangle slots a slice at a time (1024 slots and
+  1 ms a frame, `SLICE_TRIS` and `SLICE_US`; the points in the same share as the slots), `History` keeps the step in hand as `slicing` and `busy()` is
   true meanwhile, so sculpting, saves and autosaves wait. A stroke of 330 thousand slots at 1.3M went back in one frame of 74 ms
-  (95 with the normals), now it takes about 30 frames of at most 10 ms. The card is sent only the pages and slots each slice wrote.
+  (95 with the normals), now it takes a few dozen frames. The slice was 3 ms at first, which left the window's whole frame (the slice, its normals,
+  the upload, the draw) at 17 to 20 ms median on a 1.3M model; at 1 ms it is 8.5 to 9.5 (the bench's new **window ms** row; the
+  bench's frame ms floors at about 32 under a hidden display, so it can't show this). The card is sent only the pages and slots each slice wrote.
 - **A save puts the model in order** (`tidy.rs`, on the worker) and an open does it for a file that isn't (a recovery copy):
   empty slots closed up, the points sorted into tight pages again, the triangles after them, and the mask and any other layer
   with the points and the hidden bits and face sets with the triangles. The window's own mesh keeps its slots.
-- **Not done yet:** colour layers; hiding while it's on; relaxing new points along the surface; Grab and Mask strokes skip it.
-
-  shorter list than the mesh's slots). Subdivide and export close the empty slots up first (`topo::compact`); a save keeps them.
-- **Not done yet:** a save and open keep the slots (and the page order of a stroke's new pages), so a model that's been
-  worked a lot wants a re-sort on open; face sets and colour layers; hiding while it's on; relaxing new points along the
-  surface; Grab and Mask strokes skip it.
+- **Relax new points** (`Settings::relax`, on by default; **Relax new points** in the menu, `BARRO_DYNTOPO=..+straight` off). A
+  split puts its point on the cubic through the edge's ends with their normals as tangents (the chord's middle lifted by an eighth of
+  the difference of the tangents' bends, a circle's sag exactly; left on the chord at a crease, and where it's masked), and the
+  dab then smooths the points its splits made along the surface, twice, half way to the middle of their neighbours, keeping what
+  they stand off it and never turning a triangle over (150 microseconds of its own). On a sphere the new points sit 0.003 inside
+  it straight and 0.00006 relaxed.
+- **Not done yet:** a colour layer's own brush and file chunk; Grab and Mask strokes skip it (Grab moves the points it took at
+  the press, so points made mid-stroke wouldn't follow; Mask paints values, it wants no new detail). Snake hook and Elastic grab
+  take it from task 9.
 
 ## Snake hook, Elastic grab, falloff and tips
 

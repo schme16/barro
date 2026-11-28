@@ -1634,6 +1634,47 @@ mod tests {
         }
     }
 
+    /// Writes, for new points relaxed and left in the middle of their edge, a wireframe of the top of a sphere that topology alone
+    /// has refined, and how far the points on a slice through its middle stand off the sphere (above the line is outside it), as SVG (`DYNTOPO_SVG=<dir> cargo test --release dyntopo_relax_svg -- --ignored`).
+    #[test]
+    #[ignore]
+    fn dyntopo_relax_svg() {
+        use crate::brush::{Dab, Stroke, Tool};
+        let Some(dir) = std::env::var_os("DYNTOPO_SVG") else { return };
+        for (name, relax) in [("relaxed", true), ("straight", false)] {
+            let mut m = SculptMesh::icosphere(3, 1.0);
+            let mut stroke = Stroke::begin(Tool::Draw, &m, Before::default());
+            stroke.dyntopo(Settings { on: true, detail: 14.0, relax, ..Settings::default() }, Box::default(), &mut m);
+            let mut dirty = Dirty::default();
+            dirty.begin(m.pos.len());
+            for i in 0..30 {
+                let a = i as f32 * 0.04 - 0.6;
+                let c = Vec3::new(a, 0.0, 1.0).normalize();
+                // No strength: the brush moves nothing, so every point's place is down to where the topology put it.
+                stroke.dab(&mut m, Dab { centre: c, radius: 0.5, strength: 0.0, invert: false }, &mut dirty);
+                dirty.finish(&mut m);
+                dirty.begin(m.pos.len());
+            }
+            check(&m);
+            let mut front = String::from("<svg xmlns='http://www.w3.org/2000/svg' width='1100' height='700' viewBox='-0.85 -0.5 1.7 1.0'><rect x='-1' y='-1' width='3' height='3' fill='#1d1f24'/><g stroke='#9fb4d0' stroke-width='0.0014' fill='none'>");
+            // How far each point on a slice through the middle stands off the sphere (the line), exaggerated: above it is outside, below inside.
+            let mut slice = String::from("<svg xmlns='http://www.w3.org/2000/svg' width='1100' height='360' viewBox='-0.55 -0.012 1.1 0.024'><rect x='-1' y='-1' width='3' height='3' fill='#1d1f24'/><path d='M-0.55 0H0.55' stroke='#e0a060' stroke-width='0.0004'/><g fill='#9fb4d0'>");
+            for t in m.tris.iter().filter(|t| !is_blank(**t)) {
+                let p: Vec<Vec3> = t.iter().map(|&c| m.pos[c as usize]).collect();
+                if p.iter().all(|q| q.z > 0.3) && (p[1] - p[0]).cross(p[2] - p[0]).z > 0.0 {
+                    front.push_str(&format!("<path d='M{} {}L{} {}L{} {}Z'/>", p[0].x, -p[0].y, p[1].x, -p[1].y, p[2].x, -p[2].y));
+                }
+            }
+            for v in (0..m.pos.len()).filter(|&v| m.alive(v) && m.pos[v].y.abs() < 0.01 && m.pos[v].z > 0.8) {
+                slice.push_str(&format!("<circle cx='{}' cy='{}' r='0.0006'/>", m.pos[v].x, -(m.pos[v].length() - 1.0)));
+            }
+            front.push_str("</g></svg>");
+            slice.push_str("</g></svg>");
+            std::fs::write(std::path::Path::new(&dir).join(format!("relax_{name}_front.svg")), front).unwrap();
+            std::fs::write(std::path::Path::new(&dir).join(format!("relax_{name}_slice.svg")), slice).unwrap();
+        }
+    }
+
     fn check_light(m: &SculptMesh) {
         let tris = alive_tris(m);
         let verts = (0..m.pos.len()).filter(|&v| m.alive(v)).count();

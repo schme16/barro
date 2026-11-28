@@ -43,7 +43,7 @@ BARRO_BENCH=8 WGPU_BACKEND=vulkan xvfb-run -a -s "-screen 0 1600x1000x24" ./targ
 
 It starts a sphere at that level (7 is 330 thousand triangles, 8 is 1.3 million, 9 is 5.2
 million), sculpts five strokes through the real input path, then undoes them one by one and redoes them (how long the undo or redo itself takes on the UI thread, and what those frames cost), prints the median, p95 and worst of
-the frame, brush and normals times and how much went to the GPU, then closes. Check
+the frame, brush and normals times (and, for the undo and redo frames, **window ms**: all the work the window's thread did that frame, which unlike the frame ms doesn't floor at about 32 under a hidden display) and how much went to the GPU, then closes. Check
 `nvidia-smi` first: a game running beside it skews everything. Compare runs taken back to back.
 
 The bench prints two **draw ms** lines. **Waited** is wall time: the window waits for the card
@@ -57,14 +57,14 @@ and captured; `BARRO_TOOL=<brush>` opens with that brush picked (`clay`, `"clay 
 cover them; `cargo test --release walk_timing -- --ignored --nocapture` times one Topological walk at a few radii (it skips the open-ground shortcut, so it's the worst case; `GEO_SERIAL=1` walks on the one thread, to compare); `cargo test --release grab_timing -- --ignored --nocapture` times Grab's press on the same rough mesh at radius 0.3, Topological off and on; `cargo test --release frame_timing -- --ignored --nocapture` times a frame of sixteen Draw dabs on a rough mesh with Topological off, walking as it goes and walked ahead (`FRAME_AMP`, `FRAME_FREQ` and `FRAME_RADIUS` set the roughness and the brush; try `FRAME_AMP=0.05 FRAME_FREQ=25`); `BARRO_AUTO=topological` benches the brushes with it on; `cargo test --release auto_mask_timing -- --ignored --nocapture` times a dab with each on a
 bumpy mesh at `BARRO_BENCH`'s level. `BARRO_LEVEL=<n>` opens a plain window at that detail (the bench uses its own).
 
-`BARRO_DYNTOPO=<detail>` (add `+constant` for one edge length, `+keep` to only add detail) opens with dynamic topology on at that
+`BARRO_DYNTOPO=<detail>` (add `+constant` for one edge length, `+keep` to only add detail, `+straight` to put new points in the middle of their edge instead of relaxing them) opens with dynamic topology on at that
 detail, so the bench and the captures cover it. A stroke ends with a log line of its splits, collapses and the dab's radius and
 edge. `cargo test --release dyntopo_timing -- --ignored --nocapture` times a dab of splits, of nothing to do and of collapses at
 330 thousand and 1.3 million triangles, and `dyntopo_first_dab` the start of a stroke and its first dab against a later one (`PREPARE=1` gets the mesh ready first, as the window
 does), `dyntopo_undo_timing` the frames an undo and redo of a big stroke take (`FRAMES=1` lists them), `tidy_open_timing` a worked
 file put in order against as worked (open, a dab, a pick), and `dyntopo_stroke_timing` a whole Draw stroke with it off and at three details
 (`BARRO_BENCH` sets the level). `DYNTOPO_SVG=<dir> cargo test --release dyntopo_svg -- --ignored` writes wireframes of the
-triangles a stroke makes, for a look without a window. `scripts/captures/dyntopo.sh` is the capture (its first lines say how).
+triangles a stroke makes, for a look without a window. `dyntopo_relax_svg` (same variable) writes a front wireframe and a slice of how far the new points stand off the sphere, relaxed and straight. `scripts/captures/dyntopo.sh` is the capture (its first lines say how), and `dyntopo_hide.sh` the same with the right half hidden.
 
 `BARRO_BENCH_LEVELS=<n>` (with `BARRO_BENCH`) first subdivides n times, steps down n levels and back up n, and
 prints for each step what the worker took, what the window spent swapping the mesh in, and the window's
