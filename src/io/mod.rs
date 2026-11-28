@@ -1,0 +1,211 @@
+//! Opening and saving: Barro's own `.barro` project, and OBJ, STL and glTF in and out.
+//!
+//! Nothing here touches the window or the GPU, and nothing here runs on the UI thread: the app
+//! takes a [`Scene`] (a copy of the mesh and what goes with it), hands it to a worker, and the
+//! worker calls [`save`], [`export`] or [`open`]. Every file written goes through
+//! [`atomic::write`], so a crash or a full disk never leaves half a file where your work was.
+//!
+//! A project is always a plain 3D scene: there is no format here that holds a flat picture.
+
+pub mod atomic;
+pub mod barro;
+pub mod glb;
+pub mod obj;
+pub mod session;
+pub mod stl;
+pub mod weld;
+
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use anyhow::{Context, Result, bail};
+use glam::Vec3;
+use serde::{Deserialize, Serialize};
+
+/// A mesh and what is saved beside it. Vertices are in the order the sculpt mesh holds them, so a
+/// per-vertex layer lines up with `pos` by index.
+#[derive(Clone, Default)]
+pub struct Scene {
+    /// What the model is called (the file name without its extension).
+    pub name: String,
+    pub pos: Vec<Vec3>,
+    pub tris: Vec<[u32; 3]>,
+    /// Per-vertex layers (a mask, later paint): a name and one `f32` per vertex.
+    pub layers: Vec<Layer>,
+    pub view: Option<View>,
+    /// Brush and tool settings, as loose JSON so a new setting never breaks an old file.
+    pub settings: serde_json::Value,
+    /// Only in a recovery file: the project it is unsaved work on, if it was ever saved.
+    pub origin: Option<String>,
+}
+
+#[derive(Clone)]
+pub struct Layer {
+    pub name: String,
+    pub values: Vec<f32>,
+}
+
+/// The camera, as saved.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct View {
+    pub target: [f32; 3],
+    pub distance: f32,
+    pub rot: [f32; 4],
+    pub fov_y: f32,
+    pub ortho: bool,
+}
+
+/// A whole-number share of a job's work done, for the line that says how far along it is.
+#[derive(Clone, Default)]
+pub struct Progress(Arc<AtomicU32>);
+
+impl Progress {
+    pub fn set(&self, fraction: f32) {
+        self.0.store((fraction.clamp(0.0, 1.0) * 1000.0) as u32, Ordering::Relaxed);
+    }
+
+    pub fn get(&self) -> f32 {
+        self.0.load(Ordering::Relaxed) as f32 / 1000.0
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Format {
+    Barro,
+    Obj,
+    Stl,
+    Gltf,
+}
+
+impl Format {
+    pub fn from_path(path: &Path) -> Option<Format> {
+        match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+            "barro" => Some(Format::Barro),
+            "obj" => Some(Format::Obj),
+            "stl" => Some(Format::Stl),
+            "glb" | "gltf" => Some(Format::Gltf),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Format::Barro => "Barro project",
+            Format::Obj => "OBJ",
+            Format::Stl => "STL",
+            Format::Gltf => "glTF",
+        }
+    }
+}
+
+/// What came in, and what was tidied on the way (so the app can say so).
+pub struct Opened {
+    pub scene: Scene,
+    pub format: Format,
+    pub notes: Vec<String>,
+}
+
+/// Opens any file Barro reads. A `.barro` comes back as it was saved; the others are welded and
+/// cleaned (see [`weld`]) and carry no camera or settings.
+pub fn open(path: &Path, progress: &Progress) -> Result<Opened> {
+    let Some(format) = Format::from_path(path) else {
+        bail!("Barro opens .barro, .obj, .stl, .glb and .gltf files, and this isn't one of them");
+    };
+    let name = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "Untitled".into());
+    let mut notes = Vec::new();
+    let scene = match format {
+        Format::Barro => barro::read(path, progress).with_context(|| format!("couldn't open {}", path.display()))?,
+        Format::Obj | Format::Stl | Format::Gltf => {
+            let (pos, tris) = match format {
+                Format::Obj => obj::read(path, progress)?,
+                Format::Stl => stl::read(path, progress)?,
+                _ => glb::read(path, progress)?,
+            };
+            progress.set(0.7);
+            let (pos, tris, report) = weld::clean(pos, tris)?;
+            notes.extend(report.notes());
+            Scene { name, pos, tris, ..Scene::default() }
+        }
+    };
+    progress.set(1.0);
+    Ok(Opened { scene, format, notes })
+}
+
+/// Saves the project to a `.barro`, keeping the file it replaces as `name.barro~` when `backup`.
+pub fn save(path: &Path, scene: &Scene, backup: bool, progress: &Progress) -> Result<()> {
+    atomic::write(path, backup, |w| barro::write(w, scene, progress)).with_context(|| format!("couldn't save {}", path.display()))
+}
+
+/// Writes the mesh to an OBJ, STL or glTF (a `.glb`) file for another program.
+pub fn export(path: &Path, scene: &Scene, progress: &Progress) -> Result<()> {
+    let Some(format) = Format::from_path(path) else {
+        bail!("Barro writes .obj, .stl and .glb files, and this isn't one of them");
+    };
+    atomic::write(path, false, |w| match format {
+        Format::Obj => obj::write(w, scene, progress),
+        Format::Stl => stl::write(w, scene, progress),
+        Format::Gltf => glb::write(w, scene, progress),
+        Format::Barro => barro::write(w, scene, progress),
+    })
+    .with_context(|| format!("couldn't write {}", path.display()))
+}
+
+/// 1234567 as "1,234,567".
+pub fn group_digits(n: usize) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Smooth vertex normals, each triangle weighted by its area.
+pub fn vertex_normals(pos: &[Vec3], tris: &[[u32; 3]]) -> Vec<Vec3> {
+    let mut n = vec![Vec3::ZERO; pos.len()];
+    for t in tris {
+        let [a, b, c] = t.map(|i| pos[i as usize]);
+        let face = (b - a).cross(c - a);
+        for &i in t {
+            n[i as usize] += face;
+        }
+    }
+    for v in &mut n {
+        *v = v.try_normalize().unwrap_or(Vec3::Y);
+    }
+    n
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    /// A small closed mesh with some bumps, in the order the sculpt mesh would hold it.
+    pub fn sample() -> Scene {
+        let m = crate::mesh::SculptMesh::icosphere(3, 1.5);
+        let pos: Vec<Vec3> = m.pos.iter().enumerate().map(|(i, p)| *p * (1.0 + 0.01 * (i % 7) as f32)).collect();
+        let mask: Vec<f32> = (0..pos.len()).map(|i| (i % 5) as f32 / 4.0).collect();
+        Scene {
+            name: "ball".into(),
+            pos,
+            tris: m.tris.clone(),
+            layers: vec![Layer { name: "mask".into(), values: mask }],
+            view: Some(View { target: [0.5, 1.0, -2.0], distance: 7.0, rot: [0.0, 0.0, 0.0, 1.0], fov_y: 0.6, ortho: true }),
+            settings: serde_json::json!({ "tool": "Clay", "radius": 80.0, "mirror": false }),
+            origin: None,
+        }
+    }
+
+    pub fn temp_dir(name: &str) -> std::path::PathBuf {
+        static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = COUNT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("barro-test-{name}-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+}

@@ -3,6 +3,7 @@
 mod app;
 mod bench;
 mod brush;
+mod io;
 #[allow(dead_code)]
 mod camera;
 mod mask;

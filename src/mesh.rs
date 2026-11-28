@@ -116,6 +116,13 @@ impl SculptMesh {
     /// Takes any triangle mesh: sorts it into pages and builds what the brushes need.
     pub fn new(pos: Vec<Vec3>, tris: Vec<[u32; 3]>) -> SculptMesh {
         let (pos, tris) = spatial_sort(pos, tris);
+        SculptMesh::from_paged(pos, tris)
+    }
+
+    /// Takes a mesh that is already in page order (a saved `.barro`, which stores the vertices
+    /// as they sit in memory, so per-vertex layers saved beside them still line up). Builds the
+    /// adjacency, page bounds and normals without sorting again. Every index must be in range.
+    pub fn from_paged(pos: Vec<Vec3>, tris: Vec<[u32; 3]>) -> SculptMesh {
         let n = pos.len();
 
         // Vertex to triangles, as compressed rows.

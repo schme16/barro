@@ -7,16 +7,24 @@ repository = "https://github.com/schme16/barro"
 
 [dependencies]
 anyhow = "1"
+base64 = "0.22"
 bytemuck = { version = "1.25", features = ["derive"] }
 eframe = { version = "0.37", default-features = false, features = ["wgpu", "x11", "wayland", "default_fonts", "accesskit"] }
 egui = "0.37"
+crc32fast = "1"
 env_logger = "0.11"
+# glTF in: the reader only (accessors, strides, node transforms); no images, so none of `image`.
+gltf = { version = "1.4", default-features = false, features = ["utils"] }
 glam = { version = "0.30", features = ["bytemuck"] }
 log = "0.4"
+# Meshes in .barro files are packed with lz4 (fast to write on the autosave worker).
+lz4_flex = { version = "0.11", default-features = false, features = ["safe-encode", "safe-decode", "std"] }
 raw-window-handle = "0.6"
+rfd = "0.18"
 # Brush dabs, normals and picking run a page of the mesh per core.
 rayon = "1"
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 x11rb = { version = "0.13", features = ["xinput"] }
 
 # Pen pressure and tilt on Wayland, where X11's input extension isn't there to listen to.
