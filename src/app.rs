@@ -5,6 +5,7 @@ use std::time::Instant;
 use egui::{Color32, Margin, Pos2, Rect, Sense, Stroke as Line, Vec2};
 use glam::{Affine3A, Vec3};
 
+use crate::adjust::{self, Adjust};
 use crate::automask::{Auto, Curve};
 use crate::history::{self, History};
 use crate::brush::{Before, Dab, Dirty, Step, Stroke, Tool};
@@ -122,6 +123,8 @@ pub struct BarroApp {
     brushes: crate::toolpanel::Panel,
     /// Brush size on screen, in points, as sculpting apps keep it.
     radius: f32,
+    /// Hold Q and drag to change the size and strength on the model (`adjust.rs`).
+    adjust: Adjust,
     /// Each brush keeps its own strength, so Shift smooths at Smooth's and Ctrl masks at Mask's.
     strengths: [f32; Tool::ALL.len()],
     /// Which copies each dab lands as (mirror planes, radial), and the guides drawn for them.
@@ -209,6 +212,7 @@ impl BarroApp {
             // BARRO_LOCK_PLANE=1 opens with Scrape's plane locked.
             lock_plane: std::env::var("BARRO_LOCK_PLANE").is_ok(),
             radius: 60.0,
+            adjust: Adjust::default(),
             strengths: {
                 let mut s = [0.5; Tool::ALL.len()];
                 s[Tool::Mask as usize] = 1.0;
@@ -586,9 +590,9 @@ impl BarroApp {
             self.view_menu(ui);
             ui.add_space(16.0);
             ui.label("Size");
-            ui.add(egui::Slider::new(&mut self.radius, 4.0..=400.0).logarithmic(true).show_value(false)).on_hover_text("Brush size on screen ( [ and ] )");
+            ui.add(egui::Slider::new(&mut self.radius, 4.0..=400.0).logarithmic(true).show_value(false)).on_hover_text("Brush size on screen ( [ and ] , or hold Q and drag across on the model)");
             ui.label("Strength");
-            let own = format!("How hard {} works. Every brush keeps its own strength.", self.tool.name());
+            let own = format!("How hard {} works. Every brush keeps its own strength. Hold Q and drag up and down on the model to change it.", self.tool.name());
             ui.add(egui::Slider::new(&mut self.strengths[self.tool as usize], 0.0..=1.0).show_value(false)).on_hover_text(own);
             // Pen settings: pressure curves, tilt, the stabiliser, and a check that the pen works. The dot says something is set.
             let set = self.prefs != PenPrefs::default();
@@ -705,6 +709,19 @@ impl BarroApp {
         let (pressed, down, space) = ctx.input(|i| (i.pointer.button_pressed(egui::PointerButton::Primary), i.pointer.button_down(egui::PointerButton::Primary), i.key_down(egui::Key::Space)));
         let started = Instant::now();
         let mods = ctx.input(|i| i.modifiers);
+        // Hold Q and move: size across, strength up and down. The stroke and the view's turning stand aside while it's held.
+        let held = adjust::Frame {
+            key_down: ctx.input(|i| i.key_down(adjust::KEY)) && !ctx.egui_wants_keyboard_input(),
+            pointer: ctx.input(|i| i.pointer.latest_pos()),
+            may_begin: hover.filter(|_| mods.is_none() && !self.brushes.over && self.active.is_none() && self.nav.is_none() && !self.mask_tools.dragging() && !self.history.busy() && !self.swapping()),
+            cancel: ctx.input(|i| i.key_pressed(egui::Key::Escape) || i.pointer.button_pressed(egui::PointerButton::Secondary)),
+        };
+        if let Some((size, strength)) = self.adjust.update(&held, self.radius, self.strengths[self.tool as usize]) {
+            self.radius = size;
+            self.strengths[self.tool as usize] = strength;
+        }
+        let adjusting = self.adjust.active();
+        let pressed = pressed && !adjusting;
         // Painting the mask with a box or lasso: Ctrl and the Mask menu's pick, or Ctrl+Shift for a box from anywhere.
         let masking = mods.ctrl || self.tool == Tool::Mask;
         let selecting = masking && (self.mask_tools.pick != Pick::Brush || (mods.ctrl && mods.shift));
@@ -745,7 +762,9 @@ impl BarroApp {
         let delta = ctx.input(|i| i.pointer.delta());
         let pivot = self.mesh.bounds().centre();
         let depth = self.cam.depth_of(pivot);
-        let nav = if resp.dragged_by(egui::PointerButton::Secondary) {
+        let nav = if adjusting {
+            None
+        } else if resp.dragged_by(egui::PointerButton::Secondary) {
             Some(Nav::Orbit)
         } else if resp.dragged_by(egui::PointerButton::Middle) {
             Some(Nav::Pan)
@@ -835,6 +854,7 @@ impl BarroApp {
             && !self.brushes.over
             && self.nav.is_none()
             && !self.mask_tools.dragging()
+            && !self.adjust.live()
             && (self.active.is_some() || self.hit(rect, p).is_some())
         {
             let col = match self.stroke_tool(&ctx) {
@@ -845,8 +865,18 @@ impl BarroApp {
             self.brush_ring(ui, p, col);
         }
 
+        if self.adjust.live() {
+            ctx.set_cursor_icon(egui::CursorIcon::None);
+            let col = match self.tool {
+                Tool::Smooth => pal().text_2,
+                Tool::Mask => pal().text,
+                _ => pal().accent,
+            };
+            self.adjust.paint(&ui.painter().with_clip_rect(rect), rect, self.radius, self.strengths[self.tool as usize], col);
+        }
+
         // The mirror planes, and a ghost ring where each copy of the brush lands.
-        let aiming = hover.filter(|_| self.sym.is_on() && self.nav.is_none() && !self.mask_tools.dragging());
+        let aiming = self.adjust.anchor().or(hover).filter(|_| self.sym.is_on() && self.nav.is_none() && !self.mask_tools.dragging());
         let hit = aiming.and_then(|p| self.hit(rect, p)).map(|h| (h, self.radius * self.cam.world_per_point(self.cam.depth_of(h), rect.height())));
         self.guides.paint(&ui.painter().with_clip_rect(rect), rect, &self.cam, &self.mesh, &self.sym, self.object, self.rev, self.active.is_some(), hit);
 
@@ -883,7 +913,7 @@ impl BarroApp {
         // The chords, always in view, the held ones lit.
         let held = ctx.input(|i| i.modifiers);
         let mut at = rect.right_bottom() + Vec2::new(-14.0, -12.0);
-        for (name, what, on) in [("Shift", "smooth", held.shift), ("Ctrl", "mask", held.ctrl), ("Alt", "invert", held.alt)] {
+        for (name, what, on) in [("Shift", "smooth", held.shift), ("Ctrl", "mask", held.ctrl), ("Alt", "invert", held.alt), ("Q", "size, strength", self.adjust.active())] {
             let col = if on { pal().accent } else { pal().text_3 };
             let r = ui.painter().text(at, egui::Align2::RIGHT_BOTTOM, format!("{name} {what}"), theme::mono(11.0), col);
             at.x = r.min.x - 14.0;

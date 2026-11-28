@@ -3,6 +3,7 @@
 // A release build on Windows opens no console window beside the app.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod adjust;
 mod app;
 mod automask;
 mod bench;

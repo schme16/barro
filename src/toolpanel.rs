@@ -206,7 +206,7 @@ mod tests {
             let Some(k) = t.key() else { continue };
             assert!(numbers.contains(&k) || k.name().len() == 1 && k.name().chars().all(|c| c.is_ascii_uppercase()), "{} has an odd key {k:?}", t.name());
             // The keys the view and the file already use are not a brush's.
-            assert!(!matches!(k, X | M | S | W | F | D | F3 | Z | Y | I | O | N), "{} takes {k:?}", t.name());
+            assert!(!matches!(k, X | M | S | W | F | D | F3 | Z | Y | I | O | N | Q), "{} takes {k:?}", t.name());
         }
     }
 

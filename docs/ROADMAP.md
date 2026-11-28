@@ -105,8 +105,17 @@ most, in the panel's order: Draw 1, Clay 2, Clay buildup 3, Inflate 4, Smooth 5,
 Grab 8, Dam standard 9, Mask 0. Every other brush takes a letter that says its name (Crease is **C**, Scrape **R**, Polish **P**).
 A new brush takes the nearest free letter; the letters already spoken for are **X** (the X mirror plane), **M**,
 **S**, **W** (look, silhouette, wireframe), **F** (frame), **D** (levels), **I** (invert, with Ctrl),
-**N**, **O**, **Z** and **Y**. A test in `toolpanel.rs` fails when two brushes share a key or one takes a
+**N**, **O**, **Z**, **Y**, **V** (voxel size) and **Q** (size and strength). A test in `toolpanel.rs` fails when two brushes share a key or one takes a
 reserved letter. The key editor (task 48) is where people change them.
+
+**Size and strength on the model** (`adjust.rs`). Hold **Q** over the model and move the pointer: the first
+10 points of travel pick the axis (across is size, up and down is strength) and it holds to that one until you
+let go, so a wobble never changes the other. The ring stays where Q went down, at the new size with the old one
+faint behind it, and the readout sits under it. Size scales by the same share for each point (600 points cover
+4 to 400), strength takes 260 points for none to full. The value follows the pointer's place and never the pen's
+pressure, so a pen hovering or pressing gives what a mouse does. Escape or a right click puts both back and the
+ring goes until Q is let go; the stroke, the view's turning and the usual ring stand aside while Q is held. F is the frame, so
+the key is Q (V is the voxel size).
 
 ## Brush chords
 
