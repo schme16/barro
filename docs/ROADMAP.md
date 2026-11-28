@@ -32,6 +32,9 @@ stack, its look and its lessons (`docs/LESSONS.md`).
 
 - `src/mesh.rs`: the mesh in spatial pages: median-split vertex order, adjacency, page bounds,
   picking
+- `src/topo.rs`: dynamic topology: under each dab edges longer than the detail are split and much shorter ones collapsed, then
+  edges turned for valence; empty slots (a vertex nothing uses, a triangle with a corner twice) are reused, so nothing is
+  renumbered; GPU-free, with its own tests (see **Dynamic topology**)
 - `src/brush.rs`: the brushes, strokes, the dirty set and the plain before picture of a stroke
 - `src/history.rs`: undo and redo (see **Undo** below): packed steps on a worker, a memory budget, and
   whole-mesh steps for topology changes
@@ -90,6 +93,8 @@ stack, its look and its lessons (`docs/LESSONS.md`).
   (`BARRO_BENCH_OPEN`, `BARRO_BENCH_NEW`)
 - `src/app/remesh.rs`: the **Remesh** menu, V held and dragged, Ctrl+R, the worker, the progress pill with Cancel and
   the question about dropping levels; `remesh_bench.rs` is its bench (`BARRO_BENCH_REMESH`)
+- `src/app/dyntopo.rs`: the **Dynamic topology** switch and its detail in the **Remesh** menu, the pill, the question about
+  levels, and the hook that starts a stroke with it
 - `src/app/files.rs`: the window's side of it: the **File** menu, Ctrl+O, Ctrl+S and
   Ctrl+Shift+S, the worker jobs, autosave, the unsaved-changes and recovery windows
 - `src/update.rs` and `src/app/updater.rs`: the updater. `update.rs` is the work (versions, picking the
@@ -426,7 +431,7 @@ Start a ball, sculpt it with a pen, add detail, save, open again, export to Blen
   Pinch, Scrape (optional locked plane), Polish (edge-keeping, volume-keeping), Dam standard, Crease, Grab, Mask (done, first pass; Scrape is R, Polish is P); Snake hook, Move; falloff curves; brush alphas.
 - Pressure for size and strength, a stabiliser, sub-frame pen samples, tilt (done: per brush curves are not).
 - Detail: multiresolution subdivision (done, Loop levels you can step between, see **Levels**), then dynamic
-  topology (local subdivide and collapse under the brush, Nomad and Sculptris style).
+  topology (done, first pass: local split, collapse and flip under the brush, Nomad and Sculptris style; see **Dynamic topology**).
 - Voxel remesh, for an even mesh after heavy pulling (done, see **Remesh**).
 - Masking and hiding: paint a mask, invert, hide parts (done), face sets to work on one part at a time (done, see **Face sets**).
 - Symmetry on any axis, radial symmetry (done: see below).
@@ -442,3 +447,34 @@ Start a ball, sculpt it with a pen, add detail, save, open again, export to Blen
 - Retopology helpers, decimation for game export, baking normal maps to a low-poly (Umber's
   baker could do this).
 - Send to Umber: sculpt, then paint, in one trip.
+
+## Dynamic topology
+
+Turn it on under **Remesh > Dynamic topology**; a pill on the view says it's on (click it to turn it off). Under each dab
+(and each symmetry copy of it) edges longer than the target are split at their middle, edges shorter than 0.4 of it are
+joined, and edges are turned where that evens the valences. The target is the brush's width over **Detail** (edges across
+the brush, so a bigger brush leaves bigger triangles), or one **Edge** length in model units with **Keep one edge length**.
+**Take away detail too** off makes it add only.
+
+- **Time.** One dab gets 0.3 ms for topology (`DAB_BUDGET`); what it didn't reach is still there for the next dab, so a brush much coarser than the mesh wears detail away over a few dabs and never holds a frame (168 ms brush frames in the zigzag bench before, 15 to 17 ms after). Bench, 330k and 1.3M triangles, off against detail 28: brush ms median 0.33 and 0.61 off, 0.60 and 2.37 on.
+- **Slots, not renumbering** (`topo.rs`). A split takes a free vertex slot and a free triangle slot; a collapse gives its
+  slots back. A free vertex is one no triangle uses; a free triangle has a corner twice (`mesh::is_blank`, `[0,0,0]`). Every
+  brush loop, page bound and picking page skips them. No index moves, so the mask, the undo steps and the card's buffers stay
+  valid. The mesh is padded to whole pages when it starts (`SculptMesh::pad_pages`).
+- **Pages patched, never resorted.** New vertices go to a page near the dab that has free slots (a collapse leaves some),
+  else to a new page at the end (`grow_page`), whose bounds grow as it fills; triangles the same (`grow_tri_page`). The
+  adjacency is patched a row at a time (`Adjacency::set_tri`, `rebuild_nbrs`; the compressed rows stay for the rest).
+- **The card.** `Renderer::make_room` grows the buffers by a quarter when the mesh outgrows them (copied on the card's side),
+  and `upload_tris` sends the changed triangle slots, a few hundred bytes a dab, with the vertex pages as before.
+- **Layers follow.** A new vertex takes the mask halfway between the two it splits; a collapse keeps the more masked of the
+  two, and doesn't move it; wholly masked edges are left alone. A new triangle's per-triangle layers (face sets, when they
+  land) have to be copied from the triangle it was split from in `Work::split`.
+- **Undo is a local step.** The stroke's `Step` carries the triangle slots it wrote (what each held before) beside the points
+  and masks it changed; `Delta` keeps them as xors and `PackedStep` packs them like the rest, so a stroke costs what it touched
+  and not the mesh. Undo never shrinks the arrays: undone clay is empty slots again.
+- **Levels and hiding.** Turning it on with subdivision levels asks first, and drops them as an undoable topology step (as a
+  remesh does). It turns itself off when the model gets levels or hidden parts (the card draws hidden triangles from a
+  shorter list than the mesh's slots). Subdivide and export close the empty slots up first (`topo::compact`); a save keeps them.
+- **Not done yet:** a save and open keep the slots (and the page order of a stroke's new pages), so a model that's been
+  worked a lot wants a re-sort on open; face sets and colour layers; hiding while it's on; relaxing new points along the
+  surface; Grab and Mask strokes skip it.

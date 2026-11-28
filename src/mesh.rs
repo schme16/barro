@@ -69,7 +69,33 @@ impl Bounds {
     }
 }
 
+/// Whether a triangle has a corner twice. Those are the empty slots dynamic topology leaves
+/// behind: they cover nothing, belong to nobody and are skipped everywhere.
+#[inline]
+pub fn is_blank(t: [u32; 3]) -> bool {
+    t[0] == t[1] || t[1] == t[2] || t[0] == t[2]
+}
+
+/// A vertex's row after dynamic topology changed it, held outside the compressed rows.
+#[derive(Clone, Default)]
+struct Row {
+    tris: Vec<u32>,
+    nbrs: Vec<u32>,
+}
+
+/// The rows dynamic topology has changed or added: `slot[v]` is where vertex `v`'s row is kept, or `NONE` while the compressed rows still hold it.
+#[derive(Clone, Default)]
+struct Patch {
+    slot: Vec<u32>,
+    rows: Vec<Row>,
+}
+
+const NONE: u32 = u32::MAX;
+
 /// Which triangles use each vertex, and which vertices each is joined to, as compressed rows.
+/// Dynamic topology patches single rows (see `Patch`) instead of rebuilding them, and a vertex
+/// with no triangle is an empty slot, free to be used again.
+#[derive(Clone)]
 pub struct Adjacency {
     /// Per vertex, the triangles that use it (`vt_start[v]..vt_start[v + 1]` in `vt`).
     vt_start: Vec<u32>,
@@ -77,14 +103,17 @@ pub struct Adjacency {
     /// Per vertex, the vertices joined to it by an edge.
     vn_start: Vec<u32>,
     vn: Vec<u32>,
+    /// How many vertices there are now (the compressed rows hold the first `vt_start.len() - 1`).
+    n: usize,
+    patch: Option<Box<Patch>>,
 }
 
 impl Adjacency {
     pub fn build(tris: &[[u32; 3]], n: usize) -> Adjacency {
         // Vertex to triangles, as compressed rows.
         let mut vt_start = vec![0u32; n + 1];
-        for t in tris {
-            for &v in t {
+        for &t in tris.iter().filter(|t| !is_blank(**t)) {
+            for v in t {
                 vt_start[v as usize + 1] += 1;
             }
         }
@@ -92,9 +121,9 @@ impl Adjacency {
             vt_start[i + 1] += vt_start[i];
         }
         let mut fill = vt_start.clone();
-        let mut vt = vec![0u32; tris.len() * 3];
-        for (ti, t) in tris.iter().enumerate() {
-            for &v in t {
+        let mut vt = vec![0u32; vt_start[n] as usize];
+        for (ti, &t) in tris.iter().enumerate().filter(|(_, t)| !is_blank(**t)) {
+            for v in t {
                 vt[fill[v as usize] as usize] = ti as u32;
                 fill[v as usize] += 1;
             }
@@ -122,15 +151,114 @@ impl Adjacency {
             vn.extend_from_slice(&row);
             vn_start.push(vn.len() as u32);
         }
-        Adjacency { vt_start, vt, vn_start, vn }
+        Adjacency { vt_start, vt, vn_start, vn, n, patch: None }
+    }
+
+    /// Where `v`'s changed row is kept, if it has one.
+    #[inline]
+    fn patched(&self, v: u32) -> Option<&Row> {
+        let p = self.patch.as_ref()?;
+        match p.slot.get(v as usize) {
+            Some(&s) if s != NONE => Some(&p.rows[s as usize]),
+            _ => None,
+        }
+    }
+
+    /// Whether `v` is in the compressed rows (a vertex made since isn't).
+    #[inline]
+    fn compressed(&self, v: u32) -> bool {
+        (v as usize) < self.vt_start.len() - 1
     }
 
     pub fn neighbours(&self, v: u32) -> &[u32] {
+        if let Some(r) = self.patched(v) {
+            return &r.nbrs;
+        }
+        if !self.compressed(v) {
+            return &[];
+        }
         &self.vn[self.vn_start[v as usize] as usize..self.vn_start[v as usize + 1] as usize]
     }
 
     pub fn tris_of(&self, v: u32) -> &[u32] {
+        if let Some(r) = self.patched(v) {
+            return &r.tris;
+        }
+        if !self.compressed(v) {
+            return &[];
+        }
         &self.vt[self.vt_start[v as usize] as usize..self.vt_start[v as usize + 1] as usize]
+    }
+
+    /// Whether a triangle uses `v`. A vertex none uses is an empty slot.
+    #[inline]
+    pub fn alive(&self, v: u32) -> bool {
+        !self.tris_of(v).is_empty()
+    }
+
+    /// Room for `n` vertices (never fewer than it has). The new ones have no triangles.
+    pub fn grow(&mut self, n: usize) {
+        if n > self.n {
+            self.n = n;
+            if let Some(p) = &mut self.patch {
+                p.slot.resize(n, NONE);
+            }
+        }
+    }
+
+    /// `v`'s row, made a changed one if it isn't yet (a copy of the compressed row it was).
+    fn row_mut(&mut self, v: u32) -> &mut Row {
+        let n = self.n;
+        if self.patch.as_ref().is_none_or(|p| p.slot.len() != n) {
+            let p = self.patch.get_or_insert_with(Default::default);
+            p.slot.resize(n, NONE);
+        }
+        let have = self.patch.as_ref().unwrap().slot[v as usize];
+        if have == NONE {
+            let row = Row { tris: self.tris_of(v).to_vec(), nbrs: self.neighbours(v).to_vec() };
+            let p = self.patch.as_mut().unwrap();
+            p.rows.push(row);
+            p.slot[v as usize] = p.rows.len() as u32 - 1;
+        }
+        let p = self.patch.as_mut().unwrap();
+        &mut p.rows[p.slot[v as usize] as usize]
+    }
+
+    /// Triangle slot `slot` changes from `old` to `new`: the vertices' lists of triangles follow. The
+    /// neighbour lists of the corners are made again by `rebuild_nbrs`, once a batch is done.
+    pub fn set_tri(&mut self, slot: u32, old: [u32; 3], new: [u32; 3]) {
+        if !is_blank(old) {
+            for v in old {
+                let r = self.row_mut(v);
+                if let Some(i) = r.tris.iter().position(|&t| t == slot) {
+                    r.tris.swap_remove(i);
+                }
+            }
+        }
+        if !is_blank(new) {
+            for v in new {
+                self.row_mut(v).tris.push(slot);
+            }
+        }
+    }
+
+    /// Makes `v`'s neighbours again from its triangles.
+    pub fn rebuild_nbrs(&mut self, tris: &[[u32; 3]], v: u32) {
+        let mut row: Vec<u32> = Vec::with_capacity(8);
+        for &ti in self.tris_of(v) {
+            for &o in &tris[ti as usize] {
+                if o != v && !row.contains(&o) {
+                    row.push(o);
+                }
+            }
+        }
+        self.row_mut(v).nbrs = row;
+    }
+
+    /// How many vertices have a row kept apart (the bench and the tests look at it).
+    #[allow(dead_code)]
+    pub fn patched_rows(&self) -> usize {
+        self.patch.as_ref().map_or(0, |p| p.rows.len())
     }
 }
 
@@ -277,13 +405,88 @@ impl SculptMesh {
         page * PAGE..((page + 1) * PAGE).min(self.pos.len())
     }
 
+    /// The box round a page's vertices. An empty slot (no triangle uses it) isn't in it, so the places dynamic topology left behind don't stretch a page.
     fn page_bounds(&self, page: usize) -> Bounds {
-        Bounds::of(self.pos[self.page_range(page)].iter().copied())
+        let r = self.page_range(page);
+        Bounds::of(r.filter(|&v| self.adj.alive(v as u32)).map(|v| self.pos[v]))
     }
 
     fn tri_page_bounds(&self, page: usize) -> Bounds {
         let r = page * TRI_PAGE..((page + 1) * TRI_PAGE).min(self.tris.len());
-        Bounds::of(self.tris[r].iter().flat_map(|t| t.iter().map(|&v| self.pos[v as usize])))
+        Bounds::of(self.tris[r].iter().filter(|t| !is_blank(**t)).flat_map(|t| t.iter().map(|&v| self.pos[v as usize])))
+    }
+
+    /// Whether a triangle uses vertex `v` (an empty slot is left by dynamic topology and is skipped by the brushes).
+    #[inline]
+    pub fn alive(&self, v: usize) -> bool {
+        self.adj.alive(v as u32)
+    }
+
+    /// Writes triangle slots through an xor (an undo or redo of dynamic topology): each slot's corners change by `xor`, and the vertices' lists
+    /// of triangles, neighbours and normals follow. The vertices and slots are noted in `dirty`.
+    pub fn flip_tris(&mut self, slots: &[u32], xor: &[[u32; 3]], dirty: &mut crate::brush::Dirty) {
+        let need = slots.iter().max().map_or(0, |&s| s as usize + 1);
+        while self.tris.len() < need {
+            self.grow_tri_page();
+        }
+        let mut touched: Vec<u32> = Vec::with_capacity(slots.len() * 6);
+        let tris = Arc::make_mut(&mut self.tris);
+        let adj = Arc::make_mut(&mut self.adj);
+        for (&s, x) in slots.iter().zip(xor) {
+            let old = tris[s as usize];
+            let new = [old[0] ^ x[0], old[1] ^ x[1], old[2] ^ x[2]];
+            tris[s as usize] = new;
+            adj.set_tri(s, old, new);
+            touched.extend(old.into_iter().chain(new));
+            dirty.note_tri(s);
+        }
+        touched.sort_unstable();
+        touched.dedup();
+        for &v in &touched {
+            adj.rebuild_nbrs(tris, v);
+            dirty.note(v);
+            if self.sets.any() {
+                self.sets.refresh(v as usize, adj);
+            }
+        }
+    }
+
+    /// Fills the last pages out to their full size with empty slots (the last page of a model is usually part full), so dynamic topology
+    /// can use the room. The number of pages doesn't change.
+    pub fn pad_pages(&mut self) {
+        let n = self.pos.len().next_multiple_of(PAGE);
+        if n > self.pos.len() {
+            self.pos.resize(n, Vec3::ZERO);
+            self.nrm.resize(n, Vec3::Y);
+            self.mask.grow(n);
+            Arc::make_mut(&mut self.adj).grow(n);
+        }
+        let t = self.tris.len().next_multiple_of(TRI_PAGE);
+        if t > self.tris.len() {
+            Arc::make_mut(&mut self.tris).resize(t, [0, 0, 0]);
+        }
+        self.sets.grow(self.tris.len(), self.pos.len());
+    }
+
+    /// One more page of empty vertex slots, at the end: room for dynamic topology to put new vertices near where it works. Returns its number.
+    pub fn grow_page(&mut self) -> usize {
+        let n = self.pos.len() + PAGE;
+        self.pos.resize(n, Vec3::ZERO);
+        self.nrm.resize(n, Vec3::Y);
+        self.mask.grow(n);
+        self.sets.grow(self.tris.len(), n);
+        Arc::make_mut(&mut self.adj).grow(n);
+        self.pages.push(Bounds::EMPTY);
+        self.pages.len() - 1
+    }
+
+    /// One more page of empty triangle slots, at the end. Returns its number.
+    pub fn grow_tri_page(&mut self) -> usize {
+        let n = self.tris.len() + TRI_PAGE;
+        Arc::make_mut(&mut self.tris).resize(n, [0, 0, 0]);
+        self.sets.grow(n, self.pos.len());
+        self.tri_pages.push(Bounds::EMPTY);
+        self.tri_pages.len() - 1
     }
 
     /// Recomputes the normals of these vertices from the triangles round them (area weighted).

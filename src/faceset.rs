@@ -165,6 +165,19 @@ impl FaceSets {
         }
     }
 
+    /// Room for more triangles and points when dynamic topology adds pages of them (the new ones are in no set). Nothing to do while no triangle is in a set.
+    pub fn grow(&mut self, n_tris: usize, n_verts: usize) {
+        if self.ids.is_empty() {
+            return;
+        }
+        if self.ids.len() < n_tris {
+            Arc::make_mut(&mut self.ids).resize(n_tris, 0);
+        }
+        if self.verts.len() < n_verts {
+            self.verts.resize(n_verts, 0);
+        }
+    }
+
     /// Puts triangle `t` in set `id`. The points round it are told apart by `refresh` once the dab is done.
     #[inline]
     pub fn put(&mut self, t: usize, id: u16) {

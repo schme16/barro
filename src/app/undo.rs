@@ -16,6 +16,7 @@ impl BarroApp {
         let started = Instant::now();
         let update = self.history.update(&mut self.mesh, &mut self.dirty);
         if update.moved {
+            self.dyntopo.topo.stale();
             self.files.changed();
         }
         if let Some(built) = update.rebuilt {

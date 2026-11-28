@@ -141,6 +141,16 @@ pub fn export(path: &Path, scene: &Scene, progress: &Progress) -> Result<()> {
     let Some(format) = Format::from_path(path) else {
         bail!("Barro writes .obj, .stl and .glb files, and this isn't one of them");
     };
+    // The empty slots dynamic topology leaves aren't part of the model: a file for another program gets only the surface.
+    let tidy = if format == Format::Barro || scene.multires.is_some() { None } else { crate::topo::compact(&scene.pos, &scene.tris, &scene.hidden, &scene.sets) }.map(|c| Scene {
+        pos: c.pos,
+        tris: c.tris,
+        layers: scene.layers.iter().map(|l| Layer { name: l.name.clone(), values: crate::topo::compact_layer(&l.values, &c.from) }).collect(),
+        hidden: Arc::new(c.hidden),
+        sets: Arc::new(c.sets),
+        ..scene.clone()
+    });
+    let scene = tidy.as_ref().unwrap_or(scene);
     atomic::write(path, false, |w| match format {
         Format::Obj => obj::write(w, scene, progress),
         Format::Stl => stl::write(w, scene, progress),

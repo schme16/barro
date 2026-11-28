@@ -307,7 +307,7 @@ impl Renderer {
     /// Fresh buffers for a mesh, and the bind group the wireframe reads them through. Nothing is sent yet.
     fn make_buffers(&self, device: &wgpu::Device, mesh: &SculptMesh) -> (wgpu::Buffer, wgpu::Buffer, wgpu::BindGroup) {
         let make = |label: &str, size: u64, usage: wgpu::BufferUsages| device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage: usage | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-        let vbuf = make("vertices", (mesh.pos.len() * std::mem::size_of::<GpuVertex>()) as u64, wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::STORAGE);
+        let vbuf = make("vertices", (mesh.pos.len() * std::mem::size_of::<GpuVertex>()) as u64, wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC);
         let ibuf = self.make_indices(device, mesh);
         let wire_bind = self.wire_bind_for(device, &vbuf, &ibuf);
         (vbuf, ibuf, wire_bind)
@@ -316,7 +316,7 @@ impl Renderer {
     /// A buffer for the triangles of the mesh that aren't hidden (room for one at least, so it can always be bound).
     fn make_indices(&self, device: &wgpu::Device, mesh: &SculptMesh) -> wgpu::Buffer {
         let tris = mesh.hide.visible(mesh.tris.len()).max(1);
-        device.create_buffer(&wgpu::BufferDescriptor { label: Some("indices"), size: (tris * 12) as u64, usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false })
+        device.create_buffer(&wgpu::BufferDescriptor { label: Some("indices"), size: (tris * 12) as u64, usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false })
     }
 
     fn wire_bind_for(&self, device: &wgpu::Device, vbuf: &wgpu::Buffer, ibuf: &wgpu::Buffer) -> wgpu::BindGroup {
@@ -437,6 +437,71 @@ impl Renderer {
         self.wire_bind = Some(s.wire_bind);
         self.index_count = s.index_count;
         true
+    }
+
+    /// Room on the card for a mesh that grew (dynamic topology added pages of vertices or triangles). The buffers are made again with a
+    /// quarter to spare and the old ones copied across on the card's side, so a stroke that adds detail never sends the whole model.
+    pub fn make_room(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, mesh: &SculptMesh) {
+        let (Some(vbuf), Some(ibuf), None, None) = (&self.vbuf, &self.ibuf, &self.stream, &self.index_stream) else { return };
+        let vsize = std::mem::size_of::<GpuVertex>() as u64;
+        let (vcap, icap) = (vbuf.size() / vsize, ibuf.size() / 12);
+        if mesh.pos.len() as u64 <= vcap && mesh.tris.len() as u64 <= icap {
+            return;
+        }
+        let spare = |n: usize, cap: u64, unit: usize| if n as u64 > cap { (n + n / 4).next_multiple_of(unit) as u64 } else { cap };
+        let (vcap2, icap2) = (spare(mesh.pos.len(), vcap, PAGE), spare(mesh.tris.len(), icap, crate::mesh::TRI_PAGE));
+        let make = |label: &str, size: u64, usage: wgpu::BufferUsages| device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage: usage | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false });
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("room") });
+        let new_v = if vcap2 > vcap {
+            let b = make("vertices", vcap2 * vsize, wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::STORAGE);
+            enc.copy_buffer_to_buffer(vbuf, 0, &b, 0, vbuf.size());
+            Some(b)
+        } else {
+            None
+        };
+        let new_i = if icap2 > icap {
+            let b = make("indices", icap2 * 12, wgpu::BufferUsages::INDEX | wgpu::BufferUsages::STORAGE);
+            enc.copy_buffer_to_buffer(ibuf, 0, &b, 0, ibuf.size());
+            Some(b)
+        } else {
+            None
+        };
+        queue.submit([enc.finish()]);
+        if let Some(b) = new_v {
+            self.vbuf = Some(b);
+        }
+        if let Some(b) = new_i {
+            self.ibuf = Some(b);
+        }
+        self.wire_bind = Some(self.wire_bind_for(device, self.vbuf.as_ref().unwrap(), self.ibuf.as_ref().unwrap()));
+    }
+
+    /// Sends the triangle slots dynamic topology wrote (any order, repeats allowed) and draws the mesh's whole list of slots. Needs
+    /// nothing hidden: the list of what to draw is the mesh's triangles slot for slot.
+    pub fn upload_tris(&mut self, queue: &wgpu::Queue, mesh: &SculptMesh, slots: &mut Vec<u32>) {
+        let Some(ibuf) = &self.ibuf else { return };
+        if slots.is_empty() || mesh.hide.any() || self.stream.is_some() || self.index_stream.is_some() {
+            return;
+        }
+        slots.sort_unstable();
+        slots.dedup();
+        // Slots close together go as one write, the few between them with them.
+        const GAP: u32 = 32;
+        let mut sent = 0;
+        let mut i = 0;
+        while i < slots.len() {
+            let mut j = i;
+            while j + 1 < slots.len() && slots[j + 1] - slots[j] <= GAP {
+                j += 1;
+            }
+            let (a, b) = (slots[i] as usize, slots[j] as usize + 1);
+            let bytes: &[u8] = bytemuck::cast_slice(&mesh.tris[a..b]);
+            queue.write_buffer(ibuf, (a * 12) as u64, bytes);
+            sent += bytes.len();
+            i = j + 1;
+        }
+        self.last_upload += sent;
+        self.index_count = mesh.tris.len() as u32 * 3;
     }
 
     /// Sends these pages (sorted) of the mesh, joined into runs of neighbouring pages.

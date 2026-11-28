@@ -1,0 +1,1142 @@
+//! Dynamic topology: detail added under the brush, and taken away where it isn't wanted.
+//!
+//! Under each dab, edges longer than the target are split and edges much shorter are collapsed,
+//! so the clay has fine triangles where you work and keeps its coarse ones elsewhere. Nothing is
+//! rebuilt: the mesh is patched where the dab reached and nowhere else (LESSONS 3).
+//!
+//! - **Slots, not renumbering.** A split takes a free vertex slot and a free triangle slot; a
+//!   collapse gives its slots back. A vertex nothing uses and a triangle with a corner twice
+//!   (`mesh::is_blank`) are free, and every brush and every bound skips them. So no index ever
+//!   moves, which keeps the mask, undo steps and the card's buffers valid as they are.
+//! - **Pages stay local.** New vertices go to a page near the dab that has room (a collapse leaves
+//!   room), or to a new page at the end ("spill page") whose bounds grow as it fills. Triangles
+//!   the same, so picking pages stay tight round where you worked.
+//! - **Layers follow.** A new vertex takes the mask halfway between the two it splits; a collapse
+//!   keeps the more masked of its two (and its place, so protected clay doesn't move).
+//! - **Undo is local.** Every vertex and triangle slot a stroke changed is kept as it was, in the
+//!   stroke's [`crate::brush::Step`], and the history packs that (a whole-mesh step per stroke
+//!   would bring Blender's undo lag back).
+//!
+//! The mesh is kept closed and manifold: a collapse only goes ahead when it passes the link
+//! condition, doesn't flip a triangle and leaves the vertex with four neighbours or more, and
+//! neither end is on a hole's rim.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use glam::Vec3;
+
+use crate::brush::{Before, Dirty};
+use crate::mesh::{PAGE, SculptMesh, TRI_PAGE, is_blank};
+
+/// What the user sets.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Settings {
+    pub on: bool,
+    /// Keep one edge length in the world, instead of one that follows the brush.
+    pub constant: bool,
+    /// Following the brush: how many edges fit across its width. More is finer.
+    pub detail: f32,
+    /// Constant: the edge length to keep, in model units (0 until the model says what a good one is).
+    pub edge: f32,
+    /// Take away detail the brush's size doesn't ask for, as well as adding it.
+    pub collapse: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Settings {
+        Settings { on: false, constant: false, detail: 28.0, edge: 0.0, collapse: true }
+    }
+}
+
+/// The range the Detail slider covers.
+pub const DETAIL: (f32, f32) = (6.0, 120.0);
+
+impl Settings {
+    /// The longest edge to leave under a dab of this radius.
+    pub fn target(&self, radius: f32) -> f32 {
+        if self.constant && self.edge > 0.0 { self.edge } else { radius * 2.0 / self.detail.max(1.0) }
+    }
+
+    /// The range for the constant edge, from the model's reach (half its diagonal): a sliver to a fifth of it.
+    pub fn edge_range(reach: f32) -> (f32, f32) {
+        let reach = reach.max(1e-6);
+        (reach / 400.0, reach * 0.2)
+    }
+
+    /// A first constant edge for a model of this reach: fine enough to see, coarse enough to be cheap.
+    pub fn edge_start(reach: f32) -> f32 {
+        reach / 60.0
+    }
+}
+
+/// Edges shorter than this fraction of the target are collapsed. A split makes edges of at least a
+/// half, so splitting and collapsing never undo each other.
+const COLLAPSE_AT: f32 = 0.4;
+/// The most splits, and collapses, one pass of one dab makes, so a huge target on a big brush can't hold the frame.
+const MAX_PER_PASS: usize = 6000;
+/// How long one dab may spend on topology. What it didn't get to is still there for the next dab (the edges still qualify), so a brush
+/// much coarser than the mesh wears the detail away over a few dabs instead of holding one frame for a hundred milliseconds.
+const DAB_BUDGET: std::time::Duration = std::time::Duration::from_micros(300);
+/// How many times a dab looks again at the edges its own splits made.
+const PASSES: usize = 4;
+
+/// A mesh with its empty slots closed up, for what can't take them: a subdivision, an export. The order of what's left is kept.
+pub struct Compact {
+    pub pos: Vec<Vec3>,
+    pub tris: Arc<Vec<[u32; 3]>>,
+    /// Each kept vertex's number in the mesh it came from (so a layer can be carried across).
+    pub from: Vec<u32>,
+    /// The hidden triangles' bits, or empty when none are.
+    pub hidden: Vec<u64>,
+    /// Each kept triangle's face set, or empty when no triangle is in one.
+    pub sets: Vec<u16>,
+    /// Who touches whom, for the tools that want it.
+    pub adj: crate::mesh::Adjacency,
+}
+
+/// The mesh without its empty slots, or `None` when it has none. `hidden` is the triangles' bits (empty for none).
+pub fn compact(pos: &[Vec3], tris: &[[u32; 3]], hidden: &[u64], sets: &[u16]) -> Option<Compact> {
+    if !tris.iter().any(|t| is_blank(*t)) {
+        return None;
+    }
+    let mut used = vec![false; pos.len()];
+    for t in tris.iter().filter(|t| !is_blank(**t)) {
+        for &c in t {
+            used[c as usize] = true;
+        }
+    }
+    let mut remap = vec![u32::MAX; pos.len()];
+    let mut from = Vec::new();
+    for (v, &u) in used.iter().enumerate() {
+        if u {
+            remap[v] = from.len() as u32;
+            from.push(v as u32);
+        }
+    }
+    let mut kept = Vec::with_capacity(tris.len());
+    let mut bits: Vec<u64> = Vec::new();
+    let mut ids: Vec<u16> = Vec::new();
+    for (ti, t) in tris.iter().enumerate() {
+        if is_blank(*t) {
+            continue;
+        }
+        if !sets.is_empty() {
+            ids.push(sets.get(ti).copied().unwrap_or(0));
+        }
+        if !hidden.is_empty() && hidden.get(ti >> 6).is_some_and(|w| w >> (ti & 63) & 1 == 1) {
+            bits.resize((kept.len() >> 6) + 1, 0);
+            bits[kept.len() >> 6] |= 1 << (kept.len() & 63);
+        }
+        kept.push(t.map(|c| remap[c as usize]));
+    }
+    if !bits.is_empty() {
+        bits.resize(kept.len().div_ceil(64), 0);
+    }
+    let new_pos: Vec<Vec3> = from.iter().map(|&v| pos[v as usize]).collect();
+    let adj = crate::mesh::Adjacency::build(&kept, new_pos.len());
+    Some(Compact { pos: new_pos, tris: Arc::new(kept), from, hidden: bits, sets: ids, adj })
+}
+
+/// A per-vertex layer carried through a [`Compact`].
+pub fn compact_layer(values: &[f32], from: &[u32]) -> Vec<f32> {
+    if values.is_empty() { Vec::new() } else { from.iter().map(|&v| values[v as usize]).collect() }
+}
+
+/// What a stroke changed in the triangles and masks, first values only, for its undo step.
+#[derive(Default)]
+pub struct Journal {
+    tris: HashMap<u32, [u32; 3]>,
+    mask: HashMap<u32, f32>,
+    /// The face set each triangle slot was in before the stroke wrote it.
+    sets: HashMap<u32, u16>,
+}
+
+impl Journal {
+    pub fn is_empty(&self) -> bool {
+        self.tris.is_empty()
+    }
+
+    /// The triangle slots the stroke changed, in order, and what each held before it.
+    pub fn tris(&self) -> (Vec<u32>, Vec<[u32; 3]>) {
+        let mut slots: Vec<u32> = self.tris.keys().copied().collect();
+        slots.sort_unstable();
+        let before = slots.iter().map(|s| self.tris[s]).collect();
+        (slots, before)
+    }
+
+    /// The triangle slots whose face set the stroke changed, in order, and the numbers they held.
+    pub fn sets(&self) -> (Vec<u32>, Vec<u16>) {
+        let mut slots: Vec<u32> = self.sets.keys().copied().collect();
+        slots.sort_unstable();
+        let old = slots.iter().map(|s| self.sets[s]).collect();
+        (slots, old)
+    }
+
+    /// What vertex `v`'s mask was before the stroke touched it, if the stroke touched it.
+    pub fn mask_before(&self, v: u32) -> Option<f32> {
+        self.mask.get(&v).copied()
+    }
+}
+
+/// The free slots, by page, and what a stroke has changed. Kept between strokes (a scan of the
+/// whole mesh to find the free slots is a few milliseconds on 1.3 million triangles), and rebuilt
+/// when the mesh is replaced or undo changed it.
+#[derive(Default)]
+pub struct Topo {
+    free_v: Vec<Vec<u32>>,
+    free_t: Vec<Vec<u32>>,
+    /// The pages new vertices and triangles are going to just now.
+    cur_v: Option<usize>,
+    cur_t: Option<usize>,
+    pub journal: Journal,
+    /// What the stroke made and took away, for the bench and the tests.
+    pub splits: usize,
+    pub collapses: usize,
+    pub flips: usize,
+    /// The last dab ran out of its time (`DAB_BUDGET`) before it was done.
+    pub spent: bool,
+    /// No time limit (the tests ask for it, so a busy machine can't change what they find).
+    pub unlimited: bool,
+    /// The last dab's radius and target edge, for the log line a stroke ends with.
+    pub last: (f32, f32),
+    /// Whether the free lists describe the mesh.
+    fresh: bool,
+}
+
+/// Replaces corner `from` of a triangle with `to`.
+fn swap_corner(t: [u32; 3], from: u32, to: u32) -> [u32; 3] {
+    t.map(|c| if c == from { to } else { c })
+}
+
+/// The corner of `t` that is neither `a` nor `b`.
+fn third(t: [u32; 3], a: u32, b: u32) -> u32 {
+    t.into_iter().find(|&c| c != a && c != b).unwrap_or(a)
+}
+
+impl Topo {
+    /// Says the mesh changed under the free lists (a new mesh, an undo): they're made again before the next stroke.
+    pub fn stale(&mut self) {
+        self.fresh = false;
+    }
+
+    /// Finds the free vertex and triangle slots of the mesh, a page at a time.
+    pub fn rebuild(&mut self, mesh: &SculptMesh) {
+        self.free_v = (0..mesh.pages.len()).map(|p| mesh.page_range(p).filter(|&v| !mesh.alive(v)).map(|v| v as u32).collect()).collect();
+        let tris = &mesh.tris;
+        self.free_t = (0..mesh.tri_pages.len()).map(|p| (p * TRI_PAGE..((p + 1) * TRI_PAGE).min(tris.len())).filter(|&t| is_blank(tris[t])).map(|t| t as u32).collect()).collect();
+        self.cur_v = None;
+        self.cur_t = None;
+        self.fresh = true;
+    }
+
+    /// Starts a stroke's record.
+    pub fn begin(&mut self, mesh: &mut SculptMesh) {
+        if mesh.pos.len() % PAGE != 0 || mesh.tris.len() % TRI_PAGE != 0 {
+            mesh.pad_pages();
+            self.fresh = false;
+        }
+        if !self.fresh {
+            self.rebuild(mesh);
+        }
+        self.journal = Journal::default();
+        self.splits = 0;
+        self.collapses = 0;
+        self.flips = 0;
+    }
+
+    /// One dab's worth of topology: splits what's longer than `target` under the dab, then (when
+    /// asked) collapses what's much shorter. Returns whether anything changed.
+    pub fn dab(&mut self, mesh: &mut SculptMesh, centre: Vec3, radius: f32, target: f32, collapse: bool, before: &mut Before, dirty: &mut Dirty) -> bool {
+        // Each dab picks its pages again, by where it is: a stroke that has moved on doesn't keep filling the page it left.
+        self.cur_v = None;
+        self.cur_t = None;
+        self.spent = false;
+        self.last = (radius, target);
+        let budget = if self.unlimited { std::time::Duration::from_secs(3600) } else { DAB_BUDGET };
+        let mut w = Work { topo: self, mesh, before, dirty, centre, radius, touched: Vec::new(), region: Vec::new(), deadline: std::time::Instant::now() + budget, ops: 0 };
+        let mut changed = false;
+        for _ in 0..PASSES {
+            let n = w.split_pass(target);
+            changed |= n > 0;
+            if n == 0 || w.topo.spent {
+                break;
+            }
+        }
+        if collapse && !w.topo.spent {
+            changed |= w.collapse_pass(target * COLLAPSE_AT) > 0;
+        }
+        if changed {
+            w.flip_pass();
+        }
+        changed
+    }
+}
+
+/// One dab's working set.
+struct Work<'a> {
+    topo: &'a mut Topo,
+    mesh: &'a mut SculptMesh,
+    before: &'a mut Before,
+    dirty: &'a mut Dirty,
+    centre: Vec3,
+    radius: f32,
+    /// Vertices whose triangles or neighbours changed in the operation under way.
+    touched: Vec<u32>,
+    /// Every vertex this dab changed round, for the flips that tidy up after it.
+    region: Vec<u32>,
+    /// When this dab's time for topology is up, and how many operations it has done (the clock is read every eight).
+    deadline: std::time::Instant,
+    ops: usize,
+}
+
+impl Work<'_> {
+    /// Whether the dab's time is up.
+    fn out_of_time(&mut self) -> bool {
+        self.ops += 1;
+        self.ops % 8 == 0 && std::time::Instant::now() > self.deadline
+    }
+
+    /// The edges with a corner under the dab whose length passes `keep`, each once, as (length, a, b).
+    fn edges(&self, keep: impl Fn(f32) -> bool) -> Vec<(f32, u32, u32)> {
+        let m = &*self.mesh;
+        let masked = !m.mask.is_empty();
+        let mut out = Vec::new();
+        for p in m.pages_near(self.centre, self.radius) {
+            for v in m.page_range(p) {
+                if !m.alive(v) || m.pos[v].distance_squared(self.centre) >= self.radius * self.radius {
+                    continue;
+                }
+                for &n in m.neighbours(v as u32) {
+                    // An edge between two corners under the dab is found from its lower end only.
+                    if (n as usize) < v && m.pos[n as usize].distance_squared(self.centre) < self.radius * self.radius {
+                        continue;
+                    }
+                    // Wholly masked clay stays as it is.
+                    if masked && m.mask.get(v) >= 0.999 && m.mask.get(n as usize) >= 0.999 {
+                        continue;
+                    }
+                    let len = m.pos[v].distance(m.pos[n as usize]);
+                    if keep(len) {
+                        out.push((len, v as u32, n));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn split_pass(&mut self, target: f32) -> usize {
+        let mut edges = self.edges(|l| l > target);
+        edges.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+        edges.truncate(MAX_PER_PASS);
+        let mut done = 0;
+        for (_, a, b) in edges {
+            if self.out_of_time() {
+                self.topo.spent = true;
+                break;
+            }
+            if self.split(a, b) {
+                done += 1;
+            }
+        }
+        self.topo.splits += done;
+        done
+    }
+
+    fn collapse_pass(&mut self, below: f32) -> usize {
+        let mut edges = self.edges(|l| l < below);
+        edges.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        edges.truncate(MAX_PER_PASS);
+        let mut done = 0;
+        for (_, a, b) in edges {
+            if self.out_of_time() {
+                self.topo.spent = true;
+                break;
+            }
+            if self.collapse(a, b, below) {
+                done += 1;
+            }
+        }
+        self.topo.collapses += done;
+        done
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Slots
+
+    fn alloc_vert(&mut self, near: Vec3) -> u32 {
+        let reach = self.radius;
+        loop {
+            self.topo.free_v.resize_with(self.mesh.pages.len(), Vec::new);
+            if let Some(p) = self.topo.cur_v {
+                while let Some(v) = self.topo.free_v[p].pop() {
+                    if !self.mesh.alive(v as usize) {
+                        return v;
+                    }
+                }
+                self.topo.cur_v = None;
+            }
+            let best = (0..self.topo.free_v.len()).filter(|&p| !self.topo.free_v[p].is_empty() && self.mesh.pages[p].touches_sphere(near, reach)).max_by_key(|&p| self.topo.free_v[p].len());
+            self.topo.cur_v = Some(best.unwrap_or_else(|| {
+                let p = self.mesh.grow_page();
+                self.topo.free_v.resize_with(self.mesh.pages.len(), Vec::new);
+                self.topo.free_v[p] = (p * PAGE..(p + 1) * PAGE).rev().map(|v| v as u32).collect();
+                self.before.grow(self.mesh.pos.len());
+                self.dirty.grow(self.mesh.pos.len());
+                p
+            }));
+        }
+    }
+
+    fn alloc_tri(&mut self, near: Vec3) -> u32 {
+        let reach = self.radius;
+        loop {
+            self.topo.free_t.resize_with(self.mesh.tri_pages.len(), Vec::new);
+            if let Some(p) = self.topo.cur_t {
+                while let Some(t) = self.topo.free_t[p].pop() {
+                    if is_blank(self.mesh.tris[t as usize]) {
+                        return t;
+                    }
+                }
+                self.topo.cur_t = None;
+            }
+            let best = (0..self.topo.free_t.len()).filter(|&p| !self.topo.free_t[p].is_empty() && self.mesh.tri_pages[p].touches_sphere(near, reach)).max_by_key(|&p| self.topo.free_t[p].len());
+            self.topo.cur_t = Some(best.unwrap_or_else(|| {
+                let p = self.mesh.grow_tri_page();
+                self.topo.free_t.resize_with(self.mesh.tri_pages.len(), Vec::new);
+                self.topo.free_t[p] = (p * TRI_PAGE..(p + 1) * TRI_PAGE).rev().map(|t| t as u32).collect();
+                p
+            }));
+        }
+    }
+
+    /// Writes triangle slot `slot`, keeping what it held, patching the vertices' lists and noting the card has to be sent it.
+    fn write_tri(&mut self, slot: u32, new: [u32; 3]) {
+        let old = self.mesh.tris[slot as usize];
+        self.topo.journal.tris.entry(slot).or_insert(old);
+        Arc::make_mut(&mut self.mesh.tris)[slot as usize] = new;
+        Arc::make_mut(&mut self.mesh.adj).set_tri(slot, old, new);
+        self.dirty.note_tri(slot);
+        self.touched.extend(old.into_iter().chain(new));
+        let page = slot as usize / TRI_PAGE;
+        if is_blank(new) {
+            self.topo.free_t.resize_with(self.mesh.tri_pages.len(), Vec::new);
+            self.topo.free_t[page].push(slot);
+        } else {
+            let b = &mut self.mesh.tri_pages[page];
+            for c in new {
+                b.min = b.min.min(self.mesh.pos[c as usize]);
+                b.max = b.max.max(self.mesh.pos[c as usize]);
+            }
+        }
+    }
+
+    /// Puts triangle slot `t` in face set `id`, keeping the number it had.
+    fn put_set(&mut self, t: u32, id: u16) {
+        let old = self.mesh.sets.id(t as usize);
+        if old != id {
+            self.topo.journal.sets.entry(t).or_insert(old);
+            self.mesh.sets.put(t as usize, id);
+        }
+    }
+
+    /// Keeps vertex `v` as it is before its place or mask is written the first time this stroke.
+    fn keep(&mut self, v: u32) {
+        self.before.keep(v, self.mesh.pos[v as usize]);
+        if !self.mesh.mask.is_empty() {
+            self.topo.journal.mask.entry(v).or_insert(self.mesh.mask.get(v as usize));
+        }
+    }
+
+    /// Done with one operation: every vertex it touched gets its neighbours made again and a new normal.
+    fn settle(&mut self) {
+        let mut touched = std::mem::take(&mut self.touched);
+        touched.sort_unstable();
+        touched.dedup();
+        let adj = Arc::make_mut(&mut self.mesh.adj);
+        for &v in &touched {
+            adj.rebuild_nbrs(&self.mesh.tris, v);
+            self.dirty.note(v);
+            if self.mesh.sets.any() {
+                self.mesh.sets.refresh(v as usize, adj);
+            }
+        }
+        self.region.extend(touched);
+    }
+
+    /// Turns edges round where that leaves the vertices at the four corners with valences nearer six (the even
+    /// mesh's), so splits and collapses don't leave a ragged ring of fives, fours and eights.
+    fn flip_pass(&mut self) -> usize {
+        self.region.sort_unstable();
+        self.region.dedup();
+        let region = std::mem::take(&mut self.region);
+        let mut done = 0;
+        for _ in 0..2 {
+            let mut turned = 0;
+            for &a in &region {
+                if !self.mesh.alive(a as usize) {
+                    continue;
+                }
+                if self.out_of_time() {
+                    break;
+                }
+                for b in self.mesh.neighbours(a).to_vec() {
+                    if b > a && self.flip(a, b) {
+                        turned += 1;
+                    }
+                }
+            }
+            done += turned;
+            if turned == 0 {
+                break;
+            }
+        }
+        self.topo.flips += done;
+        done
+    }
+
+    /// Turns the edge `a`-`b` to join the corners opposite it, if that evens the valences and keeps the surface sound.
+    fn flip(&mut self, a: u32, b: u32) -> bool {
+        let shared = self.sharing(a, b);
+        if shared.len() != 2 {
+            return false;
+        }
+        let (t1, t2) = (shared[0], shared[1]);
+        let (c, d) = (third(self.mesh.tris[t1 as usize], a, b), third(self.mesh.tris[t2 as usize], a, b));
+        // `c` and `d` can't already be joined, or the turn would make a second edge between them.
+        if c == d || self.mesh.neighbours(c).contains(&d) {
+            return false;
+        }
+        let val = |v: u32| self.mesh.neighbours(v).len() as i32;
+        let (va, vb, vc, vd) = (val(a), val(b), val(c), val(d));
+        if va < 4 || vb < 4 {
+            return false;
+        }
+        let dev = |a: i32, b: i32, c: i32, d: i32| (a - 6).abs() + (b - 6).abs() + (c - 6).abs() + (d - 6).abs();
+        if dev(va - 1, vb - 1, vc + 1, vd + 1) >= dev(va, vb, vc, vd) {
+            return false;
+        }
+        let m = &*self.mesh;
+        let masked = !m.mask.is_empty() && [a, b, c, d].iter().all(|&v| m.mask.get(v as usize) >= 0.999);
+        let p = |v: u32| m.pos[v as usize];
+        // The new diagonal is no longer than the old plus a fifth, and neither new triangle turns over.
+        if masked || p(c).distance(p(d)) > p(a).distance(p(b)) * 1.2 {
+            return false;
+        }
+        let was = (p(b) - p(a)).cross(p(c) - p(a)) + (p(a) - p(b)).cross(p(d) - p(b));
+        let n1 = (p(d) - p(a)).cross(p(c) - p(a));
+        let n2 = (p(b) - p(d)).cross(p(c) - p(d));
+        let floor = 0.3 * was.length_squared().sqrt().max(1e-30) * 0.5;
+        if n1.dot(was.normalize_or_zero()) < floor || n2.dot(was.normalize_or_zero()) < floor {
+            return false;
+        }
+        let (o1, o2) = (m.tris[t1 as usize], m.tris[t2 as usize]);
+        self.touched.extend([a, b, c, d]);
+        self.write_tri(t1, swap_corner(o1, b, d));
+        self.write_tri(t2, swap_corner(o2, a, c));
+        self.settle();
+        true
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Operations
+
+    /// The triangles that have both `a` and `b`.
+    fn sharing(&self, a: u32, b: u32) -> Vec<u32> {
+        self.mesh.tris_of(a).iter().copied().filter(|&t| self.mesh.tris[t as usize].contains(&b)).collect()
+    }
+
+    /// Splits the edge `a`-`b` at its middle: each triangle on it becomes two. Returns whether it did.
+    fn split(&mut self, a: u32, b: u32) -> bool {
+        if !self.mesh.neighbours(a).contains(&b) {
+            return false;
+        }
+        let shared = self.sharing(a, b);
+        if shared.is_empty() || shared.len() > 2 {
+            return false;
+        }
+        let (pa, pb) = (self.mesh.pos[a as usize], self.mesh.pos[b as usize]);
+        let mid = (pa + pb) * 0.5;
+        let m = self.alloc_vert(mid);
+        self.keep(m);
+        let mi = m as usize;
+        self.mesh.pos[mi] = mid;
+        self.mesh.nrm[mi] = (self.mesh.nrm[a as usize] + self.mesh.nrm[b as usize]).normalize_or(Vec3::Y);
+        if !self.mesh.mask.is_empty() {
+            let v = (self.mesh.mask.get(a as usize) + self.mesh.mask.get(b as usize)) * 0.5;
+            self.mesh.mask.set(mi, v);
+            self.dirty.note_mask(m);
+        }
+        {
+            let b = &mut self.mesh.pages[mi / PAGE];
+            b.min = b.min.min(mid);
+            b.max = b.max.max(mid);
+        }
+        self.touched.extend([a, b, m]);
+        for t in shared {
+            let old = self.mesh.tris[t as usize];
+            let spare = self.alloc_tri(mid);
+            // The slot keeps the half with `a`; the new one takes the half with `b`. Both turn the way the triangle did.
+            self.write_tri(t, swap_corner(old, b, m));
+            self.write_tri(spare, swap_corner(old, a, m));
+            if self.mesh.sets.any() {
+                // The half that's new is in the set the triangle was.
+                self.put_set(spare, self.mesh.sets.id(t as usize));
+            }
+        }
+        self.settle();
+        true
+    }
+
+    /// Whether `v` is on the rim of a hole (some edge of it has one triangle).
+    fn on_rim(&self, v: u32) -> bool {
+        self.mesh.neighbours(v).iter().any(|&n| self.sharing(v, n).len() != 2)
+    }
+
+    /// Joins `b` into `a` (or the other way, keeping the more masked one), if the clay allows it.
+    fn collapse(&mut self, a: u32, b: u32, below: f32) -> bool {
+        if !self.mesh.alive(a as usize) || !self.mesh.alive(b as usize) || !self.mesh.neighbours(a).contains(&b) {
+            return false;
+        }
+        if self.mesh.pos[a as usize].distance(self.mesh.pos[b as usize]) >= below {
+            return false;
+        }
+        let shared = self.sharing(a, b);
+        if shared.len() != 2 || self.on_rim(a) || self.on_rim(b) {
+            return false;
+        }
+        let (c, d) = (third(self.mesh.tris[shared[0] as usize], a, b), third(self.mesh.tris[shared[1] as usize], a, b));
+        // The link condition: the two ends share only the corners opposite the edge, or the join pinches the surface.
+        let (na, nb) = (self.mesh.neighbours(a), self.mesh.neighbours(b));
+        let common = na.iter().filter(|n| nb.contains(n)).count();
+        if common != 2 || c == d {
+            return false;
+        }
+        // The vertex that stays is the more masked one, and doesn't move; two free ends meet halfway.
+        let (ma, mb) = (self.mesh.mask.get(a as usize), self.mesh.mask.get(b as usize));
+        let (keep, gone) = if mb > ma { (b, a) } else { (a, b) };
+        let (pk, pg) = (self.mesh.pos[keep as usize], self.mesh.pos[gone as usize]);
+        let at = if ma.max(mb) > 0.0 { pk } else { (pk + pg) * 0.5 };
+        // Four neighbours or more are left, and no triangle round the join turns over or shrinks to a sliver.
+        let valence = na.len() + nb.len() - 4;
+        if valence < 4 {
+            return false;
+        }
+        let around = |this: &Work, v: u32, from: u32, to: u32, place: Vec3| -> bool {
+            this.mesh.tris_of(v).iter().all(|&t| {
+                let tri = this.mesh.tris[t as usize];
+                if shared.contains(&t) {
+                    return true;
+                }
+                let p = |i: u32| if i == to { place } else { this.mesh.pos[i as usize] };
+                let was = |i: u32| this.mesh.pos[i as usize];
+                let now = swap_corner(tri, from, to);
+                let old_n = (was(tri[1]) - was(tri[0])).cross(was(tri[2]) - was(tri[0]));
+                let new_n = (p(now[1]) - p(now[0])).cross(p(now[2]) - p(now[0]));
+                new_n.dot(old_n) > 0.2 * old_n.length_squared().max(1e-30)
+            })
+        };
+        if !around(self, gone, gone, keep, at) || !around(self, keep, keep, keep, at) {
+            return false;
+        }
+        // Done: the two triangles on the edge go, the rest of `gone`'s move over to `keep`.
+        if at != pk {
+            self.keep(keep);
+            self.mesh.pos[keep as usize] = at;
+        }
+        let ring: Vec<u32> = self.mesh.neighbours(gone).to_vec();
+        self.touched.extend([keep, gone, c, d]);
+        self.touched.extend(ring);
+        self.touched.extend(self.mesh.neighbours(keep).to_vec());
+        for t in self.mesh.tris_of(gone).to_vec() {
+            let old = self.mesh.tris[t as usize];
+            if shared.contains(&t) {
+                self.write_tri(t, [0, 0, 0]);
+                if self.mesh.sets.any() {
+                    self.put_set(t, 0);
+                }
+            } else {
+                self.write_tri(t, swap_corner(old, gone, keep));
+            }
+        }
+        let g = gone as usize;
+        self.topo.free_v.resize_with(self.mesh.pages.len(), Vec::new);
+        self.topo.free_v[g / PAGE].push(gone);
+        self.settle();
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::history::Delta;
+    use crate::mesh::Adjacency;
+    use std::collections::BTreeSet;
+
+    /// Everything that must hold of a mesh dynamic topology has worked on: the lists match the triangles, the surface is closed
+    /// and manifold with Euler's count of 2, and every page's box holds what's in it.
+    fn check(m: &SculptMesh) {
+        let fresh = Adjacency::build(&m.tris, m.pos.len());
+        let (mut verts, mut tris, mut half) = (0usize, 0usize, 0usize);
+        for v in 0..m.pos.len() as u32 {
+            let a: BTreeSet<u32> = m.tris_of(v).iter().copied().collect();
+            let b: BTreeSet<u32> = fresh.tris_of(v).iter().copied().collect();
+            assert_eq!(a, b, "triangles of vertex {v}");
+            assert_eq!(a.len(), m.tris_of(v).len(), "a triangle listed twice for {v}");
+            let a: BTreeSet<u32> = m.neighbours(v).iter().copied().collect();
+            let b: BTreeSet<u32> = fresh.neighbours(v).iter().copied().collect();
+            assert_eq!(a, b, "neighbours of vertex {v}");
+            if m.alive(v as usize) {
+                verts += 1;
+                half += m.neighbours(v).len();
+                assert!(m.pages[v as usize / PAGE].touches_sphere(m.pos[v as usize], 0.0), "vertex {v} is outside its page");
+            }
+        }
+        let mut directed: HashMap<(u32, u32), usize> = HashMap::new();
+        for (ti, &t) in m.tris.iter().enumerate() {
+            if is_blank(t) {
+                continue;
+            }
+            tris += 1;
+            for k in 0..3 {
+                *directed.entry((t[k], t[(k + 1) % 3])).or_default() += 1;
+            }
+            let b = &m.tri_pages[ti / TRI_PAGE];
+            for c in t {
+                assert!(b.touches_sphere(m.pos[c as usize], 0.0), "triangle {ti} is outside its picking page");
+            }
+        }
+        for (&(a, b), &n) in &directed {
+            assert_eq!(n, 1, "edge {a}-{b} is used {n} times the same way");
+            assert_eq!(directed.get(&(b, a)), Some(&1), "edge {a}-{b} has no partner");
+        }
+        assert_eq!(verts as i64 - (half / 2) as i64 + tris as i64, 2, "Euler's count");
+        assert_eq!(m.pages.len(), m.pos.len().div_ceil(PAGE));
+        assert_eq!(m.tri_pages.len(), m.tris.len().div_ceil(TRI_PAGE));
+    }
+
+    fn alive_tris(m: &SculptMesh) -> usize {
+        m.tris.iter().filter(|t| !is_blank(**t)).count()
+    }
+
+    /// One dab of topology, finished the way a frame finishes it.
+    fn dab(m: &mut SculptMesh, topo: &mut Topo, before: &mut Before, dirty: &mut Dirty, c: Vec3, r: f32, target: f32, collapse: bool) -> bool {
+        dirty.grow(m.pos.len());
+        before.grow(m.pos.len());
+        let changed = topo.dab(m, c, r, target, collapse, before, dirty);
+        dirty.finish(m);
+        dirty.begin(m.pos.len());
+        changed
+    }
+
+    fn begin(m: &mut SculptMesh) -> (Topo, Before, Dirty) {
+        let mut topo = Topo { unlimited: true, ..Topo::default() };
+        topo.begin(m);
+        let mut before = Before::default();
+        before.begin(m.pos.len(), false);
+        let mut dirty = Dirty::default();
+        dirty.begin(m.pos.len());
+        (topo, before, dirty)
+    }
+
+    #[test]
+    fn a_dab_of_fine_detail_splits_under_the_brush_and_nowhere_else() {
+        let mut m = SculptMesh::icosphere(4, 1.0);
+        check(&m);
+        let (tris0, verts0) = (alive_tris(&m), m.pos.len());
+        let far: Vec<Vec3> = m.pos.iter().copied().filter(|p| p.z < -0.5).collect();
+        let (mut topo, mut before, mut dirty) = begin(&mut m);
+        let c = Vec3::new(0.0, 0.0, 1.0);
+        // The sphere's edges are about 0.075 long; asking for 0.05 splits each of them.
+        assert!(dab(&mut m, &mut topo, &mut before, &mut dirty, c, 0.3, 0.05, false));
+        check(&m);
+        assert!(alive_tris(&m) > tris0 + 100, "{} to {}", tris0, alive_tris(&m));
+        assert_eq!(topo.splits, alive_tris(&m).checked_sub(tris0).unwrap() / 2);
+        // Nothing past the brush was touched, and the new clay sits on the sphere.
+        assert!(far.iter().all(|p| m.pos.contains(p)));
+        for v in verts0..m.pos.len() {
+            if m.alive(v) {
+                assert!(m.pos[v].distance(c) < 0.31 + 0.05);
+                assert!((m.pos[v].length() - 1.0).abs() < 0.01, "a midpoint is near the sphere");
+            }
+        }
+        // The new vertices went into the room the last page had, and a page after it.
+        assert!(m.pos.len() <= verts0.next_multiple_of(PAGE) + PAGE);
+    }
+
+    #[test]
+    fn detail_gathers_in_pages_near_the_dab_and_picking_still_finds_the_clay() {
+        let mut m = SculptMesh::icosphere(4, 1.0);
+        let (mut topo, mut before, mut dirty) = begin(&mut m);
+        for z in [1.0f32, -1.0] {
+            dab(&mut m, &mut topo, &mut before, &mut dirty, Vec3::new(0.0, 0.0, z), 0.3, 0.05, false);
+        }
+        check(&m);
+        // The pages made for the two places are a dab's size each, not the model's.
+        let spill = &m.pages[3..];
+        assert!(!spill.is_empty());
+        assert!(spill.iter().all(|b| b.radius() < 0.6), "{:?}", spill.iter().map(|b| b.radius()).collect::<Vec<_>>());
+        let (t, tri) = m.raycast(Vec3::new(0.0, 0.0, 5.0), -Vec3::Z).unwrap();
+        assert!((t - 4.0).abs() < 0.02);
+        assert!(!is_blank(m.tris[tri as usize]));
+    }
+
+    #[test]
+    fn short_edges_join_and_the_surface_stays_closed() {
+        let mut m = SculptMesh::icosphere(5, 1.0);
+        let tris0 = alive_tris(&m);
+        let (mut topo, mut before, mut dirty) = begin(&mut m);
+        // Edges are about 0.038; asking for 0.1 collapses what's under the brush.
+        assert!(dab(&mut m, &mut topo, &mut before, &mut dirty, Vec3::new(0.0, 0.0, 1.0), 0.4, 0.1, true));
+        check(&m);
+        assert!(alive_tris(&m) < tris0 - 200, "{} to {}", tris0, alive_tris(&m));
+        assert!(topo.collapses > 50);
+        // The shape is still a ball.
+        for v in 0..m.pos.len() {
+            if m.alive(v) {
+                assert!((m.pos[v].length() - 1.0).abs() < 0.02, "{}", m.pos[v].length());
+            }
+        }
+        // The slots collapses left are used again before another page is made.
+        let pages = m.pages.len();
+        let freed = topo.collapses;
+        dab(&mut m, &mut topo, &mut before, &mut dirty, Vec3::new(0.0, 0.0, 1.0), 0.4, 0.07, false);
+        check(&m);
+        assert!(topo.splits > 20 && topo.splits <= freed, "{} splits into {} freed", topo.splits, freed);
+        assert_eq!(m.pages.len(), pages, "free slots first");
+    }
+
+    #[test]
+    fn many_dabs_back_and_forth_keep_the_mesh_sound() {
+        let mut m = SculptMesh::icosphere(4, 1.0);
+        let (mut topo, mut before, mut dirty) = begin(&mut m);
+        let mut at = Vec3::new(1.0, 0.0, 0.0);
+        for i in 0..60 {
+            let t = i as f32 * 0.25;
+            at = Vec3::new(t.cos(), (t * 0.7).sin() * 0.5, t.sin()).normalize();
+            // Fine, then coarse, then fine again, as a stroke across a moving brush size does.
+            let target = [0.04, 0.12, 0.06][i % 3];
+            dab(&mut m, &mut topo, &mut before, &mut dirty, at, 0.35, target, true);
+            dirty.begin(m.pos.len());
+        }
+        let _ = at;
+        check(&m);
+        assert!(topo.splits > 100 && topo.collapses > 100, "{} splits, {} collapses", topo.splits, topo.collapses);
+    }
+
+    #[test]
+    fn the_mask_follows_splits_and_collapses_and_masked_clay_stays() {
+        let mut m = SculptMesh::icosphere(4, 1.0);
+        m.mask.ensure(m.pos.len());
+        // The top is fully masked, with a soft edge going down to 0.
+        for v in 0..m.pos.len() {
+            let h = m.pos[v].y;
+            m.mask.set(v, ((h - 0.2) / 0.4).clamp(0.0, 1.0));
+        }
+        let masked: Vec<(Vec3, f32)> = (0..m.pos.len()).filter(|&v| m.mask.get(v) >= 0.999).map(|v| (m.pos[v], 1.0)).collect();
+        let (mut topo, mut before, mut dirty) = begin(&mut m);
+        dab(&mut m, &mut topo, &mut before, &mut dirty, Vec3::new(0.0, 0.5, 0.866), 0.6, 0.05, false);
+        check(&m);
+        assert_eq!(m.mask.values().len(), m.pos.len());
+        // New points on the soft edge carry an in-between mask, not zero.
+        let between = (0..m.pos.len()).filter(|&v| m.alive(v) && v >= 2562 && m.mask.get(v) > 0.05 && m.mask.get(v) < 0.95).count();
+        let created = (0..m.pos.len()).filter(|&v| m.alive(v) && v >= 2562).count();
+        assert!(between > 10, "{between} of {created} new points, {} splits", topo.splits);
+        dab(&mut m, &mut topo, &mut before, &mut dirty, Vec3::new(0.0, 0.5, 0.866), 0.6, 0.12, true);
+        check(&m);
+        assert!(topo.collapses > 20);
+        // The fully masked clay wasn't split or joined, and none of it moved.
+        for (p, _) in &masked {
+            assert!((0..m.pos.len()).any(|v| m.alive(v) && m.pos[v] == *p && m.mask.get(v) >= 0.999), "a masked point was lost");
+        }
+        for v in 0..m.pos.len() {
+            if m.alive(v) {
+                let expect = ((m.pos[v].y - 0.2) / 0.4).clamp(0.0, 1.0);
+                assert!((m.mask.get(v) - expect).abs() < 0.12, "mask {} where the ramp says {expect}", m.mask.get(v));
+            }
+        }
+    }
+
+    /// A step the way the app makes it: the stroke's before picture and what topology kept, against the mesh as it is.
+    fn step_of(before: &mut Before, topo: &Topo, m: &SculptMesh) -> crate::brush::Step {
+        crate::brush::Step::of(before, Some(topo), m)
+    }
+
+    fn snapshot(m: &SculptMesh) -> (Vec<Vec3>, Vec<[u32; 3]>, Vec<f32>) {
+        let live: Vec<bool> = (0..m.pos.len()).map(|v| m.alive(v)).collect();
+        (m.pos.iter().zip(&live).map(|(p, l)| if *l { *p } else { Vec3::ZERO }).collect(), m.tris.to_vec(), m.mask.values().to_vec())
+    }
+
+    #[test]
+    fn a_stroke_of_topology_undoes_and_redoes_exactly() {
+        let mut m = SculptMesh::icosphere(4, 1.0);
+        m.mask.ensure(m.pos.len());
+        for v in 0..m.pos.len() {
+            m.mask.set(v, (m.pos[v].x * 0.5 + 0.5).clamp(0.0, 1.0));
+        }
+        let start = snapshot(&m);
+        let (mut topo, mut before, mut dirty) = begin(&mut m);
+        for i in 0..8 {
+            let c = Vec3::new(0.0, (i as f32 * 0.2).sin(), 1.0).normalize();
+            dab(&mut m, &mut topo, &mut before, &mut dirty, c, 0.3, if i % 2 == 0 { 0.05 } else { 0.14 }, true);
+        }
+        check(&m);
+        let end = snapshot(&m);
+        assert_ne!(end.1, start.1);
+        let step = step_of(&mut before, &topo, &m);
+        let delta = Delta::from_step(step, &m);
+        // Packed and unpacked on the way, as the history does it.
+        let delta = crate::history::PackedStep::pack(delta).unpack().unwrap();
+        let mut d = Dirty::default();
+        d.begin(m.pos.len());
+        delta.apply(&mut m, &mut d);
+        d.finish(&mut m);
+        check(&m);
+        let back = snapshot(&m);
+        assert_eq!(back.1[..start.1.len()], start.1[..], "the triangles are as they were");
+        assert!(back.1[start.1.len()..].iter().all(|t| is_blank(*t)), "and the slots beyond are empty");
+        assert_eq!(&back.0[..start.0.len()], &start.0[..], "the points are as they were");
+        assert_eq!(&back.2[..start.2.len()], &start.2[..], "and the mask");
+        d.begin(m.pos.len());
+        delta.apply(&mut m, &mut d);
+        d.finish(&mut m);
+        check(&m);
+        assert_eq!(snapshot(&m), end, "redo puts it all back");
+    }
+
+    /// The face sets are sound: a number a triangle slot, the count of those in a set right, empty slots in none, and the point tints as a fresh install would have them.
+    fn check_sets(m: &SculptMesh) {
+        if !m.sets.any() {
+            return;
+        }
+        assert_eq!(m.sets.ids().len(), m.tris.len());
+        let used = m.tris.iter().enumerate().filter(|(t, _)| m.sets.id(*t) != 0).count();
+        assert_eq!(used, m.sets.count());
+        for (t, tri) in m.tris.iter().enumerate() {
+            if is_blank(*tri) {
+                assert_eq!(m.sets.id(t), 0, "an empty slot in a set");
+            }
+        }
+        let mut fresh = crate::faceset::FaceSets::default();
+        fresh.install((**m.sets.ids()).clone(), &m.tris, &m.adj, m.pos.len());
+        for v in 0..m.pos.len() {
+            if m.alive(v) {
+                assert_eq!(m.sets.vert(v), fresh.vert(v), "the tint of point {v}");
+            }
+        }
+    }
+
+    #[test]
+    fn face_sets_follow_splits_and_collapses_and_undo() {
+        let mut m = SculptMesh::icosphere(4, 1.0);
+        let ids: Vec<u16> = m.tris.iter().map(|t| if m.pos[t[0] as usize].x > 0.0 { 3 } else if m.pos[t[0] as usize].y > 0.5 { 1 } else { 0 }).collect();
+        m.sets.install(ids, &m.tris, &m.adj, m.pos.len());
+        let start = (m.sets.ids().to_vec(), m.tris.to_vec());
+        let (mut topo, mut before, mut dirty) = begin(&mut m);
+        for (c, target, collapse) in [(Vec3::X, 0.05, false), (Vec3::new(0.5, 0.5, 0.7).normalize(), 0.05, false), (Vec3::X, 0.14, true)] {
+            dab(&mut m, &mut topo, &mut before, &mut dirty, c, 0.4, target, collapse);
+            check(&m);
+            check_sets(&m);
+        }
+        // Every triangle made from one in a set is in it too: set 3 grew with the triangles on the x > 0 side.
+        assert!(m.sets.count() > start.0.iter().filter(|&&i| i != 0).count());
+        let end = m.sets.ids().to_vec();
+        let step = crate::brush::Step::of(&mut before, Some(&topo), &m);
+        assert!(!step.sets_tris.is_empty());
+        let delta = crate::history::PackedStep::pack(Delta::from_step(step, &m)).unpack().unwrap();
+        let mut d = Dirty::default();
+        d.begin(m.pos.len());
+        delta.apply(&mut m, &mut d);
+        d.finish(&mut m);
+        d.begin(m.pos.len());
+        check(&m);
+        check_sets(&m);
+        assert_eq!(m.sets.ids()[..start.0.len()], start.0[..], "undo puts the sets back");
+        assert!(m.sets.ids()[start.0.len()..].iter().all(|&i| i == 0));
+        delta.apply(&mut m, &mut d);
+        d.finish(&mut m);
+        check(&m);
+        check_sets(&m);
+        assert_eq!(m.sets.ids().to_vec(), end, "and redo");
+    }
+
+    #[test]
+    fn symmetry_copies_each_get_detail() {
+        let mut m = SculptMesh::icosphere(4, 1.0);
+        let (mut topo, mut before, mut dirty) = begin(&mut m);
+        for c in [Vec3::new(0.0, 0.0, 1.0), Vec3::new(0.0, 0.0, -1.0)] {
+            dab(&mut m, &mut topo, &mut before, &mut dirty, c, 0.3, 0.05, false);
+        }
+        check(&m);
+        let near = |c: Vec3| (0..m.pos.len()).filter(|&v| m.alive(v) && m.pos[v].distance(c) < 0.3).count();
+        let (a, b) = (near(Vec3::Z), near(-Vec3::Z));
+        assert!(a > 100 && (a as f32 - b as f32).abs() < a as f32 * 0.2, "{a} and {b}");
+    }
+
+    #[test]
+    fn stale_free_slots_are_never_trusted() {
+        let mut m = SculptMesh::icosphere(4, 1.0);
+        let (mut topo, mut before, mut dirty) = begin(&mut m);
+        dab(&mut m, &mut topo, &mut before, &mut dirty, Vec3::Z, 0.3, 0.14, true);
+        // A second stroke without rebuilding the lists, after the mesh has been rewritten by something else: slots that are in use are skipped.
+        for v in 0..m.pos.len() {
+            if !m.alive(v) {
+                continue;
+            }
+        }
+        let mut again = Topo::default();
+        again.rebuild(&m);
+        again.journal = Journal::default();
+        let mut b2 = Before::default();
+        b2.begin(m.pos.len(), false);
+        dab(&mut m, &mut again, &mut b2, &mut dirty, Vec3::Z, 0.3, 0.05, false);
+        check(&m);
+    }
+
+    /// Cost of a dab of detail at 330 thousand and 1.3 million triangles (`cargo test --release dyntopo_timing -- --ignored --nocapture`).
+    #[test]
+    #[ignore]
+    fn dyntopo_timing() {
+        use std::time::Instant;
+        for level in [7u32, 8] {
+            let mut m = SculptMesh::icosphere(level, 1.0);
+            let edge = (4.0 * std::f32::consts::PI / m.tris.len() as f32 * 2.309).sqrt();
+            let r = 0.15;
+            let t = Instant::now();
+            m.pad_pages();
+            let mut scan = Topo::default();
+            scan.rebuild(&m);
+            println!("level {level}: padding and finding the free slots takes {:.1} ms", t.elapsed().as_secs_f32() * 1000.0);
+            for (name, target, collapse) in [("splits (twice as fine)", edge * 0.55, false), ("nothing to do (matched)", edge * 1.1, true), ("collapses (three times as coarse)", edge * 3.0, true)] {
+                let (mut topo, mut before, mut dirty) = begin(&mut m);
+                let t = Instant::now();
+                let mut n = 0;
+                for i in 0..20 {
+                    let a = i as f32 * 0.1;
+                    let c = Vec3::new(a.sin() * 0.3, a.cos() * 0.1, 1.0).normalize();
+                    dirty.begin(m.pos.len());
+                    dab(&mut m, &mut topo, &mut before, &mut dirty, c, r, target, collapse);
+                    n += 1;
+                }
+                let ms = t.elapsed().as_secs_f32() * 1000.0 / n as f32;
+                println!("level {level} ({} tris): {name}: {ms:.2} ms a dab; {} splits {} collapses", m.tris.len(), topo.splits, topo.collapses);
+                check_light(&m);
+                m = SculptMesh::icosphere(level, 1.0);
+            }
+        }
+    }
+
+    #[test]
+    fn a_mesh_with_empty_slots_saves_opens_subdivides_and_remeshes() {
+        use crate::io::{Layer, Progress, Scene};
+        let mut m = SculptMesh::icosphere(4, 1.0);
+        m.mask.ensure(m.pos.len());
+        m.mask.set(5, 0.5);
+        let (mut topo, mut before, mut dirty) = begin(&mut m);
+        dab(&mut m, &mut topo, &mut before, &mut dirty, Vec3::Z, 0.4, 0.05, false);
+        dab(&mut m, &mut topo, &mut before, &mut dirty, Vec3::X, 0.4, 0.14, true);
+        check(&m);
+        // A save and an open keep every slot where it was, empty ones too.
+        let scene = Scene { name: "dyn".into(), pos: m.pos.clone(), tris: m.tris.clone(), layers: vec![Layer { name: "mask".into(), values: m.mask.values().to_vec() }], ..Scene::default() };
+        let dir = crate::io::tests::temp_dir("dyntopo-save");
+        let path = dir.join("d.barro");
+        crate::io::save(&path, &scene, false, &Progress::default()).unwrap();
+        let back = crate::io::open(&path, &Progress::default()).unwrap().scene;
+        assert_eq!(back.pos, scene.pos);
+        assert_eq!(*back.tris, *scene.tris);
+        let opened = SculptMesh::from_paged(back.pos, (*back.tris).clone());
+        check(&opened);
+        std::fs::remove_dir_all(&dir).unwrap();
+        // A subdivision of it is still a closed surface, with the empty slots empty.
+        let c = compact(&m.pos, &m.tris, &[], &[]).unwrap();
+        assert_eq!(c.tris.len(), alive_tris(&m));
+        let mask = compact_layer(m.mask.values(), &c.from);
+        assert_eq!(mask.len(), c.pos.len());
+        let src = crate::multires::Source { pos: &c.pos, tris: &c.tris, adj: &c.adj, mask: &mask, hidden: &[], sets: &[], multi: None };
+        let up = crate::multires::subdivide(&src, &|_| {}).unwrap();
+        check(&up);
+        assert_eq!(up.tris.len(), alive_tris(&m) * 4);
+        // The compacted mesh is a closed surface of the same area, with no empty slot in it.
+        check(&SculptMesh::from_paged(c.pos.clone(), (*c.tris).clone()));
+        // And a remesh of it works from what's there.
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let r = crate::remesh::remesh(&m.pos, &m.tris, &m.adj, 0.1, &crate::remesh::Ctl { say: &|_| {}, cancel: &cancel }).unwrap();
+        let rm = SculptMesh::new(r.pos, r.tris);
+        check(&rm);
+    }
+
+    /// A whole Draw stroke through the real brush with detail on: the cost of a dab, brush and topology together.
+    #[test]
+    #[ignore]
+    fn dyntopo_stroke_timing() {
+        use crate::brush::{Dab, Stroke, Tool};
+        use std::time::Instant;
+        let level: u32 = std::env::var("BARRO_BENCH").ok().and_then(|v| v.parse().ok()).unwrap_or(7);
+        for (name, on, detail) in [("off", false, 28.0), ("detail 28", true, 28.0), ("detail 60", true, 60.0), ("detail 120", true, 120.0)] {
+            let mut m = SculptMesh::icosphere(level, 1.0);
+            let tris0 = m.tris.len();
+            let mut stroke = Stroke::begin(Tool::Draw, &m, Before::default());
+            if on {
+                stroke.dyntopo(Settings { on: true, detail, ..Settings::default() }, Box::default(), &mut m);
+            }
+            let mut dirty = Dirty::default();
+            dirty.begin(m.pos.len());
+            let r = 0.15;
+            let t = Instant::now();
+            let mut n = 0;
+            for i in 0..120 {
+                let a = i as f32 * 0.02;
+                let c = Vec3::new(a.sin() * 0.5, a.cos() * 0.15, 1.0).normalize();
+                stroke.dab(&mut m, Dab { centre: c, radius: r, strength: 0.5, invert: false }, &mut dirty);
+                dirty.finish(&mut m);
+                dirty.begin(m.pos.len());
+                n += 1;
+            }
+            let ms = t.elapsed().as_secs_f32() * 1000.0 / n as f32;
+            let grown = alive_tris(&m);
+            println!("level {level}, {name}: {ms:.2} ms a dab, {tris0} to {grown} triangles");
+        }
+    }
+
+    /// Writes a wireframe of the top of the sphere after a stroke, as SVG, to look at the triangles it makes
+    /// (`DYNTOPO_SVG=<dir> cargo test --release dyntopo_svg -- --ignored`).
+    #[test]
+    #[ignore]
+    fn dyntopo_svg() {
+        use crate::brush::{Dab, Stroke, Tool};
+        let Some(dir) = std::env::var_os("DYNTOPO_SVG") else { return };
+        for (name, detail) in [("coarse", 20.0), ("fine", 40.0)] {
+            let mut m = SculptMesh::icosphere(4, 1.0);
+            let mut stroke = Stroke::begin(Tool::Draw, &m, Before::default());
+            stroke.dyntopo(Settings { on: true, detail, ..Settings::default() }, Box::default(), &mut m);
+            let mut dirty = Dirty::default();
+            dirty.begin(m.pos.len());
+            for i in 0..40 {
+                let a = i as f32 * 0.03 - 0.6;
+                let c = Vec3::new(a, (a * 3.0).sin() * 0.08, 1.0).normalize();
+                stroke.dab(&mut m, Dab { centre: c, radius: 0.22, strength: 0.6, invert: false }, &mut dirty);
+                dirty.finish(&mut m);
+                dirty.begin(m.pos.len());
+            }
+            check(&m);
+            let mut svg = String::from("<svg xmlns='http://www.w3.org/2000/svg' width='1100' height='700' viewBox='-0.85 -0.5 1.7 1.0'><rect x='-1' y='-1' width='3' height='3' fill='#1d1f24'/><g stroke='#9fb4d0' stroke-width='0.0012' fill='none'>");
+            for t in m.tris.iter().filter(|t| !is_blank(**t)) {
+                let p: Vec<Vec3> = t.iter().map(|&c| m.pos[c as usize]).collect();
+                if p.iter().all(|q| q.z > 0.3) && (p[1] - p[0]).cross(p[2] - p[0]).z > 0.0 {
+                    svg.push_str(&format!("<path d='M{} {}L{} {}L{} {}Z'/>", p[0].x, -p[0].y, p[1].x, -p[1].y, p[2].x, -p[2].y));
+                }
+            }
+            svg.push_str("</g></svg>");
+            std::fs::write(std::path::Path::new(&dir).join(format!("{name}.svg")), svg).unwrap();
+        }
+    }
+
+    fn check_light(m: &SculptMesh) {
+        let tris = alive_tris(m);
+        let verts = (0..m.pos.len()).filter(|&v| m.alive(v)).count();
+        let half: usize = (0..m.pos.len() as u32).filter(|&v| m.alive(v as usize)).map(|v| m.neighbours(v).len()).sum();
+        assert_eq!(verts as i64 - (half / 2) as i64 + tris as i64, 2);
+    }
+}

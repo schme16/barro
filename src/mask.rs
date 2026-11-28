@@ -39,6 +39,13 @@ impl Mask {
         }
     }
 
+    /// Room for `n` vertices when a mask is kept: the new ones are free. (Without a mask there's nothing to keep room for.)
+    pub fn grow(&mut self, n: usize) {
+        if !self.v.is_empty() && self.v.len() < n {
+            self.v.resize(n, 0.0);
+        }
+    }
+
     pub fn set(&mut self, i: usize, value: f32) {
         self.v[i] = value.clamp(0.0, 1.0);
     }

@@ -36,6 +36,7 @@ mod strokepath;
 mod sym_ui;
 mod sizemode;
 mod symmetry;
+mod topo;
 mod renderer;
 mod stabiliser;
 mod surfring;

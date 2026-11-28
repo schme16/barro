@@ -127,6 +127,8 @@ pub struct Dirty {
     mask_pages: Vec<usize>,
     /// Which triangles are hidden changed: the card's list of what to draw is made again.
     pub hide_changed: bool,
+    /// Triangle slots dynamic topology wrote this frame (repeats and all): the card is sent just those.
+    pub tri_slots: Vec<u32>,
 }
 
 impl Dirty {
@@ -144,6 +146,19 @@ impl Dirty {
         self.pages.clear();
         self.mask_pages.clear();
         self.hide_changed = false;
+        self.tri_slots.clear();
+    }
+
+    /// Room for `verts` vertices, mid-frame, when dynamic topology adds a page of them.
+    pub fn grow(&mut self, verts: usize) {
+        if self.seen.len() < verts {
+            self.seen.resize(verts, 0);
+        }
+    }
+
+    /// Triangle slot `t` was written.
+    pub fn note_tri(&mut self, t: u32) {
+        self.tri_slots.push(t);
     }
 
     /// Triangles were hidden or shown.
@@ -228,7 +243,7 @@ pub struct Before {
 }
 
 impl Before {
-    fn begin(&mut self, verts: usize, indexed: bool) {
+    pub(crate) fn begin(&mut self, verts: usize, indexed: bool) {
         self.indexed = indexed;
         if indexed && self.slot.len() != verts {
             self.slot = vec![0; verts];
@@ -245,7 +260,20 @@ impl Before {
         self.sets_old.clear();
     }
 
-    fn keep(&mut self, v: u32, p: Vec3) {
+    /// Room for `verts` vertices, mid-stroke, when dynamic topology adds a page of them.
+    pub fn grow(&mut self, verts: usize) {
+        if self.seen.len() < verts {
+            self.seen.resize(verts, 0);
+        }
+        if self.indexed && self.slot.len() < verts {
+            self.slot.resize(verts, 0);
+        }
+        if !self.curve.is_empty() && self.curve.len() < verts {
+            self.curve.resize(verts, f32::NAN);
+        }
+    }
+
+    pub fn keep(&mut self, v: u32, p: Vec3) {
         if self.seen[v as usize] != self.stamp {
             self.seen[v as usize] = self.stamp;
             if self.indexed {
@@ -299,6 +327,8 @@ pub struct Stroke {
     copies: Vec<Affine3A>,
     /// What Topological's walk keeps between dabs (empty until a walk needs it).
     scratch: std::sync::Mutex<Scratch>,
+    /// Dynamic topology for this stroke: what it was asked for, and its working lists.
+    topo: Option<(crate::topo::Settings, Box<crate::topo::Topo>)>,
 }
 
 /// One vertex a dab asks to change, kept as a change (not a place) so the copies of a dab that
@@ -538,7 +568,18 @@ impl Stroke {
     pub fn begin(tool: Tool, mesh: &SculptMesh, before: Before) -> Stroke {
         let mut before = before;
         before.begin(mesh.pos.len(), matches!(tool, Tool::Clay | Tool::ClayBuildup | Tool::Scrape));
-        Stroke { tool, before, grabbed: Vec::new(), grab_origin: Vec3::ZERO, heading: Vec3::ZERO, last_centre: None, lean: None, lock_plane: false, set_id: 0, locked: None, auto: Auto::default(), size: 1.0, copies: vec![Affine3A::IDENTITY], scratch: Default::default() }
+        Stroke { tool, before, grabbed: Vec::new(), grab_origin: Vec3::ZERO, heading: Vec3::ZERO, last_centre: None, lean: None, lock_plane: false, set_id: 0, locked: None, auto: Auto::default(), size: 1.0, copies: vec![Affine3A::IDENTITY], scratch: Default::default(), topo: None }
+    }
+
+    /// Turns on dynamic topology for the stroke: under each dab (and each symmetry copy of it) edges are split or collapsed to the settings' detail. Set once, as the stroke begins.
+    pub fn dyntopo(&mut self, settings: crate::topo::Settings, mut topo: Box<crate::topo::Topo>, mesh: &mut SculptMesh) {
+        topo.begin(mesh);
+        self.topo = Some((settings, topo));
+    }
+
+    /// Gives back the topology lists when the stroke is over (they're kept for the next stroke), with the record of what it changed.
+    pub fn take_topo(&mut self) -> Option<Box<crate::topo::Topo>> {
+        self.topo.take().map(|(_, t)| t)
     }
 
     /// Sets where each dab of the stroke lands (see `Symmetry::copies`). Set once, as the stroke begins.
@@ -588,7 +629,7 @@ impl Stroke {
                     let mut out = Vec::new();
                     for v in mesh.page_range(p) {
                         let free = mesh.free(v);
-                        if free <= 0.0 {
+                        if free <= 0.0 || !mesh.alive(v) {
                             continue;
                         }
                         let pos = mesh.pos[v];
@@ -665,6 +706,19 @@ impl Stroke {
             mesh.mask.ensure(mesh.pos.len());
         }
         let landings = self.landings(dab.centre, dab.radius);
+        // Detail first, so the brush works the finer clay it just made.
+        if let Some((settings, topo)) = &mut self.topo
+            && !matches!(self.tool, Tool::Mask | Tool::Grab | Tool::FaceSet)
+        {
+            let target = settings.target(dab.radius);
+            self.before.grow(mesh.pos.len());
+            dirty.grow(mesh.pos.len());
+            for &(_, at) in &landings {
+                topo.dab(mesh, at, dab.radius, target, settings.collapse, &mut self.before, dirty);
+            }
+            self.before.grow(mesh.pos.len());
+            dirty.grow(mesh.pos.len());
+        }
         // Scrape's locked plane is taken at the stroke's first contact and carried through each copy's symmetry.
         if self.tool == Tool::Scrape && self.lock_plane && self.locked.is_none() {
             let pages = mesh.pages_near(dab.centre, dab.radius);
@@ -773,7 +827,7 @@ impl Stroke {
                     continue;
                 }
                 let free = mesh.free(v);
-                if free <= 0.0 {
+                if free <= 0.0 || !mesh.alive(v) {
                     continue;
                 }
                 // The auto-masks work this out per dab and never touch the painted mask. Curvature is
@@ -864,7 +918,7 @@ impl Stroke {
     fn surface(&self, mesh: &SculptMesh, pages: &[usize], dab: Dab, reach: Option<&Reach>) -> Option<(Vec3, Vec3)> {
         let r = dab.radius;
         let reference = self.auto.backface.then(|| {
-            let nearest = par_collect(pages, DAB_PAR, |&p| mesh.page_range(p).map(|v| (mesh.pos[v].distance_squared(dab.centre), v)).fold((f32::MAX, 0), |a, b| if b.0 < a.0 { b } else { a }));
+            let nearest = par_collect(pages, DAB_PAR, |&p| mesh.page_range(p).filter(|&v| mesh.alive(v)).map(|v| (mesh.pos[v].distance_squared(dab.centre), v)).fold((f32::MAX, 0), |a, b| if b.0 < a.0 { b } else { a }));
             mesh.nrm[nearest.into_iter().fold((f32::MAX, 0), |a, b| if b.0 < a.0 { b } else { a }).1]
         });
         let before = &self.before;
@@ -874,7 +928,7 @@ impl Stroke {
             for v in mesh.page_range(p) {
                 let d = mesh.pos[v].distance(dab.centre);
                 let Some(d) = reach.map_or(Some(d), |reach| if d < r { reach.reach_of(v, d) } else { None }) else { continue };
-                if d < r {
+                if d < r && mesh.alive(v) {
                     let w = falloff(d, r) * reference.map_or(1.0, |n| crate::automask::facing(mesh.nrm[v].dot(n)));
                     acc.0 += mesh.nrm[v] * w;
                     acc.1 += if from_start { before.start(v, mesh.pos[v]) } else { mesh.pos[v] } * w;
@@ -928,7 +982,7 @@ impl Stroke {
             let mut out = Vec::new();
             for v in mesh.page_range(p) {
                 let d = mesh.pos[v].distance(dab.centre);
-                if d >= dab.radius {
+                if d >= dab.radius || !mesh.alive(v) {
                     continue;
                 }
                 if mesh.hide.vert(v) {
@@ -970,9 +1024,27 @@ pub struct Step {
     /// A face set stroke: the triangles it changed and the numbers they had.
     pub sets_tris: Vec<u32>,
     pub sets_old: Vec<u16>,
+    /// A stroke with dynamic topology: the triangle slots it wrote, and what each held before.
+    pub tris: Vec<u32>,
+    pub tri: Vec<[u32; 3]>,
 }
 
 impl Step {
+    /// A stroke's before picture: its points, and (with dynamic topology) the triangles and masks it changed.
+    pub fn of(before: &mut Before, topo: Option<&crate::topo::Topo>, mesh: &SculptMesh) -> Step {
+        let mut step = Step { verts: std::mem::take(&mut before.verts), pos: std::mem::take(&mut before.pos), mask: std::mem::take(&mut before.mask), ..Step::default() };
+        if let Some(t) = topo.filter(|t| !t.journal.is_empty()) {
+            (step.tris, step.tri) = t.journal.tris();
+            let (slots, old) = t.journal.sets();
+            step.sets_tris.extend(slots);
+            step.sets_old.extend(old);
+            if !mesh.mask.is_empty() && step.mask.is_empty() {
+                step.mask = step.verts.iter().map(|&v| t.journal.mask_before(v).unwrap_or(mesh.mask.get(v as usize))).collect();
+            }
+        }
+        step
+    }
+
     /// Swaps the kept positions with the mesh's, so the same step serves undo and redo. The changes
     /// join this frame's `dirty`, to be finished with the frame's dabs. The history packs steps
     /// differently now (`history::Delta`); this stays as the plain form the tests read.

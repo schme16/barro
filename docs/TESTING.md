@@ -57,6 +57,13 @@ and captured; `BARRO_TOOL=<brush>` opens with that brush picked (`clay`, `"clay 
 cover them; `cargo test --release walk_timing -- --ignored --nocapture` times one Topological walk at a few radii (it skips the open-ground shortcut, so it's the worst case); `BARRO_AUTO=topological` benches the brushes with it on; `cargo test --release auto_mask_timing -- --ignored --nocapture` times a dab with each on a
 bumpy mesh at `BARRO_BENCH`'s level. `BARRO_LEVEL=<n>` opens a plain window at that detail (the bench uses its own).
 
+`BARRO_DYNTOPO=<detail>` (add `+constant` for one edge length, `+keep` to only add detail) opens with dynamic topology on at that
+detail, so the bench and the captures cover it. A stroke ends with a log line of its splits, collapses and the dab's radius and
+edge. `cargo test --release dyntopo_timing -- --ignored --nocapture` times a dab of splits, of nothing to do and of collapses at
+330 thousand and 1.3 million triangles, and `dyntopo_stroke_timing` a whole Draw stroke with it off and at three details
+(`BARRO_BENCH` sets the level). `DYNTOPO_SVG=<dir> cargo test --release dyntopo_svg -- --ignored` writes wireframes of the
+triangles a stroke makes, for a look without a window. `scripts/captures/dyntopo.sh` is the capture (its first lines say how).
+
 `BARRO_BENCH_LEVELS=<n>` (with `BARRO_BENCH`) first subdivides n times, steps down n levels and back up n, and
 prints for each step what the worker took, what the window spent swapping the mesh in, and the window's
 frame cost (its own thread's time, since under the hidden display frames never come faster than 32 ms) while the worker ran

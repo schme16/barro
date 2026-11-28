@@ -27,6 +27,7 @@ use crate::view::{Look, SILHOUETTE_GROUND, View};
 
 mod bench_step;
 mod cameraview;
+mod dyntopo;
 mod files;
 mod levels;
 mod levels_bench;
@@ -66,6 +67,7 @@ enum Switch {
     /// Puts the hide box or lasso away.
     HideArm,
     WorldSize,
+    Dyntopo,
 }
 
 struct Active {
@@ -152,6 +154,8 @@ pub struct BarroApp {
     radius: f32,
     /// Keep the size in the world rather than on the screen. A pill over the view says so while it's on.
     world_size: bool,
+    /// Detail added and taken away under the brush (`topo.rs`).
+    dyntopo: dyntopo::DynTopo,
     /// Where the view was last drawn, for the size switch in the top bar to read the zoom from.
     view_rect: Rect,
     /// Hold Q and drag to change the size and strength on the model (`adjust.rs`).
@@ -269,6 +273,7 @@ impl BarroApp {
             lock_plane: std::env::var("BARRO_LOCK_PLANE").is_ok(),
             // BARRO_WORLD_SIZE=1 opens with the size kept in the world, at a tenth of the model's reach (the captures use it).
             world_size: std::env::var_os("BARRO_WORLD_SIZE").is_some(),
+            dyntopo: dyntopo::DynTopo::from_env(),
             radius: if std::env::var_os("BARRO_WORLD_SIZE").is_some() { b.radius() * 0.12 } else { 60.0 },
             view_rect: Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 700.0)),
             adjust: Adjust::default(),
@@ -497,6 +502,7 @@ impl BarroApp {
             }
             stroke.set_id = self.sets.current;
         }
+        self.dyntopo_begin(&mut stroke, tool);
         let mut grab_depth = 0.0;
         if tool == Tool::Grab
             && let Some(centre) = self.hit(rect, p)
@@ -606,9 +612,18 @@ impl BarroApp {
 
     fn end_stroke(&mut self) {
         let Some(a) = self.active.take() else { return };
-        let mut before = a.stroke.before;
+        let mut stroke = a.stroke;
+        let topo = stroke.take_topo();
+        let mut before = stroke.before;
         if !before.verts.is_empty() || !before.sets_tris.is_empty() {
-            self.keep_step(Step { verts: std::mem::take(&mut before.verts), pos: std::mem::take(&mut before.pos), mask: std::mem::take(&mut before.mask), sets_tris: std::mem::take(&mut before.sets_tris), sets_old: std::mem::take(&mut before.sets_old) });
+            let step = Step::of(&mut before, topo.as_deref(), &self.mesh);
+            self.keep_step(step);
+        }
+        if let Some(t) = topo {
+            if t.splits + t.collapses + t.flips > 0 {
+                log::info!("dyntopo: {} splits, {} collapses and {} flips; last dab radius {:.4}, edge {:.4}; {} triangles", t.splits, t.collapses, t.flips, t.last.0, t.last.1, self.mesh.tris.len());
+            }
+            self.dyntopo.topo = t;
         }
         self.spare = before;
     }
@@ -828,6 +843,10 @@ impl BarroApp {
             pills.push(Pill { label: "World size".into(), tip: "The brush stays the same size on the clay as you zoom, not on the screen. Click to keep it on the screen instead" });
             which.push(Switch::WorldSize);
         }
+        if let Some(label) = self.dyntopo_pill() {
+            pills.push(Pill { label, tip: "Triangles are added under the brush where you work, and taken away where they're smaller than they need to be. Click to turn it off" });
+            which.push(Switch::Dyntopo);
+        }
         (pills, which)
     }
 
@@ -1039,7 +1058,7 @@ impl BarroApp {
             ctx.request_repaint();
         }
         let finish = Instant::now();
-        if !self.dirty.pages.is_empty() || self.mesh_new || self.dirty.hide_changed {
+        if !self.dirty.pages.is_empty() || !self.dirty.tri_slots.is_empty() || self.mesh_new || self.dirty.hide_changed {
             self.rev += 1;
         }
         self.dirty.finish(&mut self.mesh);
@@ -1076,8 +1095,11 @@ impl BarroApp {
                     ctx.request_repaint();
                 }
                 self.stats.upload_bytes = r.last_upload;
-            } else if !self.dirty.pages.is_empty() {
+            } else if !self.dirty.pages.is_empty() || !self.dirty.tri_slots.is_empty() {
+                // Dynamic topology may have grown the mesh: the card gets room first, then the pages and triangles that changed.
+                r.make_room(&rs.device, &rs.queue, &self.mesh);
                 r.upload_pages(&rs.queue, &self.mesh, &self.dirty.pages);
+                r.upload_tris(&rs.queue, &self.mesh, &mut self.dirty.tri_slots);
                 self.stats.upload_bytes = r.last_upload;
                 self.drawn = None;
             }
@@ -1215,6 +1237,7 @@ impl BarroApp {
             Some(Switch::Hidden) => self.mask_ask(Ask::ShowAll),
             Some(Switch::HideArm) => self.mask_tools.hide_arm = None,
             Some(Switch::WorldSize) => self.set_world_size(false),
+            Some(Switch::Dyntopo) => self.dyntopo_set(false),
             None => {}
         }
 
@@ -1308,6 +1331,7 @@ impl eframe::App for BarroApp {
         self.levels_ui(&ctx);
         self.remesh_frame(&ctx);
         self.sets_frame(&ctx);
+        self.dyntopo_frame(&ctx);
         let saving = Instant::now();
         self.files_frame(&ctx);
         self.stats.save_ms = saving.elapsed().as_secs_f32() * 1000.0;

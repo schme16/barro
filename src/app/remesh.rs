@@ -252,7 +252,7 @@ impl BarroApp {
 
     /// The **Remesh** menu in the top bar.
     pub(super) fn remesh_menu(&mut self, ui: &mut egui::Ui) {
-        let menu = ui.menu_button(if self.remesh.busy() { "Remesh \u{2022}" } else { "Remesh" }, |ui| {
+        let menu = ui.menu_button(if self.remesh.busy() || self.dyntopo.settings.on { "Remesh \u{2022}" } else { "Remesh" }, |ui| {
             self.remesh_area();
             let (finest, widest) = self.remesh_range();
             ui.set_min_width(280.0);
@@ -286,6 +286,7 @@ impl BarroApp {
                 self.remesh_ask(&ui.ctx().clone());
                 ui.close();
             }
+            self.dyntopo_menu(ui);
         });
         menu.response.on_hover_text("Rebuild the model as one even mesh of voxels: after big changes, or to fix a stretched one");
     }

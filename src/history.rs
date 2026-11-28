@@ -155,6 +155,9 @@ pub struct Delta {
     pub hide: Change,
     /// Triangles put in a set (or out of one): the triangles that changed and the xor of their numbers (`faceset.rs`).
     pub sets: crate::faceset::Change,
+    /// Triangle slots dynamic topology wrote, in order, and each one's corners old xor new (`topo.rs`).
+    pub tris: Vec<u32>,
+    pub tri: Vec<[u32; 3]>,
 }
 
 fn flip(a: f32, b: f32) -> f32 {
@@ -164,7 +167,7 @@ fn flip(a: f32, b: f32) -> f32 {
 impl Delta {
     /// The step a stroke or mask operation made (old values), against the mesh as it is now (new ones).
     pub fn from_step(step: Step, mesh: &SculptMesh) -> Delta {
-        let Step { verts, mut pos, mut mask, sets_tris, sets_old } = step;
+        let Step { verts, mut pos, mut mask, sets_tris, sets_old, tris, mut tri } = step;
         for (v, p) in verts.iter().zip(&mut pos) {
             let now = mesh.pos[*v as usize];
             *p = Vec3::new(flip(p.x, now.x), flip(p.y, now.y), flip(p.z, now.z));
@@ -174,7 +177,11 @@ impl Delta {
         }
         // The numbers a stroke painted over, against what the triangles hold now.
         let xor = sets_tris.iter().zip(&sets_old).map(|(&t, &old)| old ^ mesh.sets.id(t as usize)).collect();
-        Delta { verts, pos, mask, hide: Change::default(), sets: crate::faceset::Change { tris: sets_tris, xor } }
+        for (s, t) in tris.iter().zip(&mut tri) {
+            let now = mesh.tris[*s as usize];
+            *t = [t[0] ^ now[0], t[1] ^ now[1], t[2] ^ now[2]];
+        }
+        Delta { verts, pos, mask, hide: Change::default(), sets: crate::faceset::Change { tris: sets_tris, xor }, tris, tri }
     }
 
     /// Takes the mesh to the other side of the step. The changes join this frame's `dirty`.
@@ -191,6 +198,9 @@ impl Delta {
                 dirty.note_mask(*v);
             }
         }
+        if !self.tris.is_empty() {
+            mesh.flip_tris(&self.tris, &self.tri, dirty);
+        }
         if !self.hide.is_empty() {
             mesh.apply_hidden(&self.hide);
             dirty.note_hide();
@@ -203,7 +213,7 @@ impl Delta {
     }
 
     pub fn bytes(&self) -> usize {
-        self.verts.len() * 4 + self.pos.len() * 12 + self.mask.len() * 4 + self.hide.bytes() + self.sets.bytes()
+        self.verts.len() * 4 + self.pos.len() * 12 + self.mask.len() * 4 + self.hide.bytes() + self.sets.bytes() + self.tris.len() * 16
     }
 }
 
@@ -217,12 +227,20 @@ pub struct PackedStep {
     hide: Option<(Blob, Blob)>,
     /// The triangles whose face set changed (as gaps), and the xor of their numbers.
     sets: Option<(Blob, Blob)>,
+    /// Triangle slots (as gaps) and their corners' xor, one plane a corner.
+    tris: Option<(Blob, Blob)>,
 }
 
 impl PackedStep {
     pub fn pack(step: Delta) -> PackedStep {
         let n = step.verts.len();
-        let Delta { mut verts, mut pos, mut mask, hide, sets } = step;
+        let Delta { mut verts, mut pos, mut mask, hide, sets, mut tris, mut tri } = step;
+        if !tris.windows(2).all(|w| w[0] < w[1]) {
+            let mut order: Vec<u32> = (0..tris.len() as u32).collect();
+            order.sort_unstable_by_key(|&i| tris[i as usize]);
+            tris = order.iter().map(|&i| tris[i as usize]).collect();
+            tri = order.iter().map(|&i| tri[i as usize]).collect();
+        }
         if !verts.windows(2).all(|w| w[0] < w[1]) {
             let mut order: Vec<u32> = (0..n as u32).collect();
             order.sort_unstable_by_key(|&i| verts[i as usize]);
@@ -253,6 +271,12 @@ impl PackedStep {
                 let gaps: Vec<u32> = pairs.iter().map(|&(t, _)| t - std::mem::replace(&mut prev, t)).collect();
                 let xor: Vec<u32> = pairs.iter().map(|&(_, x)| x as u32).collect();
                 (Blob::pack(&gaps), Blob::pack(&xor))
+            }),
+            tris: (!tris.is_empty()).then(|| {
+                let mut prev = 0;
+                let gaps: Vec<u32> = tris.iter().map(|&t| t - std::mem::replace(&mut prev, t)).collect();
+                let planes: Vec<u32> = (0..3).flat_map(|k| tri.iter().map(move |t| t[k])).collect();
+                (Blob::pack(&gaps), Blob::pack(&planes))
             }),
         }
     }
@@ -301,11 +325,28 @@ impl PackedStep {
             }
             None => crate::faceset::Change::default(),
         };
-        (verts.len() == self.n).then_some(Delta { verts, pos, mask, hide, sets })
+        let (tris, tri) = match &self.tris {
+            Some((slots, planes)) => {
+                let mut at = 0u32;
+                let slots: Vec<u32> = slots.unpack()?.into_iter().map(|g| {
+                    at += g;
+                    at
+                }).collect();
+                let planes = planes.unpack()?;
+                let n = slots.len();
+                if planes.len() != n * 3 {
+                    return None;
+                }
+                let tri = (0..n).map(|i| [planes[i], planes[n + i], planes[2 * n + i]]).collect();
+                (slots, tri)
+            }
+            None => (Vec::new(), Vec::new()),
+        };
+        (verts.len() == self.n).then_some(Delta { verts, pos, mask, hide, sets, tris, tri })
     }
 
     pub fn bytes(&self) -> usize {
-        self.verts.bytes() + self.pos.as_ref().map_or(0, Blob::bytes) + self.mask.as_ref().map_or(0, Blob::bytes) + self.hide.as_ref().map_or(0, |(a, b)| a.bytes() + b.bytes()) + self.sets.as_ref().map_or(0, |(a, b)| a.bytes() + b.bytes()) + 32
+        self.verts.bytes() + self.pos.as_ref().map_or(0, Blob::bytes) + self.mask.as_ref().map_or(0, Blob::bytes) + self.hide.as_ref().map_or(0, |(a, b)| a.bytes() + b.bytes()) + self.sets.as_ref().map_or(0, |(a, b)| a.bytes() + b.bytes()) + self.tris.as_ref().map_or(0, |(a, b)| a.bytes() + b.bytes()) + 32
     }
 }
 
@@ -1056,7 +1097,7 @@ mod tests {
 
     #[test]
     fn packing_keeps_odd_floats_and_a_stroke_in_order() {
-        let step = Delta { verts: vec![9, 2, 5], pos: vec![Vec3::new(f32::MIN_POSITIVE, -0.0, 1e30), Vec3::new(f32::NAN, f32::INFINITY, 0.0), Vec3::new(1.0, 2.0, 3.0)], mask: Vec::new(), hide: Change::default(), sets: Default::default() };
+        let step = Delta { verts: vec![9, 2, 5], pos: vec![Vec3::new(f32::MIN_POSITIVE, -0.0, 1e30), Vec3::new(f32::NAN, f32::INFINITY, 0.0), Vec3::new(1.0, 2.0, 3.0)], mask: Vec::new(), ..Delta::default() };
         let want = as_map(&step);
         assert_eq!(as_map(&PackedStep::pack(step).unpack().unwrap()), want);
     }
@@ -1472,10 +1513,10 @@ mod tests {
         let n = 1_000_000;
         let verts: Vec<u32> = (0..n as u32).map(|i| i * 5).collect();
         let pos: Vec<Vec3> = verts.iter().map(|&v| Vec3::new((v as f32 * 1e-3).sin(), (v as f32 * 1e-3).cos(), v as f32 * 1e-7)).collect();
-        let step = Delta { verts, pos, mask: Vec::new(), hide: Change::default(), sets: Default::default() };
+        let step = Delta { verts, pos, mask: Vec::new(), ..Delta::default() };
         let raw = step.bytes();
         let t = Instant::now();
-        let packed = PackedStep::pack(Delta { verts: step.verts.clone(), pos: step.pos.clone(), mask: Vec::new(), hide: Change::default(), sets: Default::default() });
+        let packed = PackedStep::pack(Delta { verts: step.verts.clone(), pos: step.pos.clone(), mask: Vec::new(), ..Delta::default() });
         let pack_ms = t.elapsed().as_secs_f32() * 1000.0;
         let t = Instant::now();
         let back = packed.unpack().unwrap();

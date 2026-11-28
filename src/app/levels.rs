@@ -209,7 +209,13 @@ impl BarroApp {
                         let after = MeshData { pos: scene.pos, tris: scene.tris.clone(), mask, hidden: scene.hidden.clone(), sets: scene.sets.clone(), multi: cut.clone() };
                         return Ok(Done { made: Made::Levels(cut), before, after, worker_ms: t.elapsed().as_secs_f32() * 1000.0 });
                     }
-                    let src = Source { pos: &scene.pos, tris: &scene.tris, adj: &adj, mask: &mask, hidden: &scene.hidden, sets: &scene.sets, multi: multi.as_ref() };
+                    // Empty slots dynamic topology left are closed up first: a subdivision can't take a triangle with a corner twice.
+                    let tidy = if multi.is_none() && op.subdivides() { crate::topo::compact(&scene.pos, &scene.tris, &scene.hidden, &scene.sets) } else { None };
+                    let tidy_mask = tidy.as_ref().map(|c| crate::topo::compact_layer(&mask, &c.from)).unwrap_or_default();
+                    let src = match &tidy {
+                        Some(c) => Source { pos: &c.pos, tris: &c.tris, adj: &c.adj, mask: &tidy_mask, hidden: &c.hidden, sets: &c.sets, multi: None },
+                        None => Source { pos: &scene.pos, tris: &scene.tris, adj: &adj, mask: &mask, hidden: &scene.hidden, sets: &scene.sets, multi: multi.as_ref() },
+                    };
                     let say = |f: f32| {
                         p.set(f);
                         ctx2.request_repaint();
