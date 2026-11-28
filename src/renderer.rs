@@ -72,8 +72,60 @@ pub struct Renderer {
     pub last_upload: usize,
     /// Wait for the card after each draw and time it (the bench turns this on).
     pub time_draws: bool,
-    /// How long the last draw took the card, when `time_draws` is on.
+    /// How long the last draw took the card, waited for from the window's side, so it swings with
+    /// whatever else the machine is doing (when `time_draws` is on).
     pub last_draw_ms: f32,
+    /// What the card says the last render pass took, from its own clock; steady however busy the
+    /// machine is. Only when `time_draws` is on and the card has timestamp queries.
+    pub last_gpu_ms: Option<f32>,
+    timer: Option<GpuTimer>,
+}
+
+/// Two timestamps around the render pass, and the buffers that bring them back.
+struct GpuTimer {
+    set: wgpu::QuerySet,
+    resolve: wgpu::Buffer,
+    read: wgpu::Buffer,
+    /// Milliseconds a timestamp tick is worth.
+    tick_ms: f32,
+}
+
+impl GpuTimer {
+    fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> GpuTimer {
+        let set = device.create_query_set(&wgpu::QuerySetDescriptor { label: Some("draw timer"), ty: wgpu::QueryType::Timestamp, count: 2 });
+        let buffer = |label, usage| device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size: 16, usage, mapped_at_creation: false });
+        GpuTimer {
+            set,
+            resolve: buffer("draw timer resolve", wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC),
+            read: buffer("draw timer read", wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST),
+            tick_ms: queue.get_timestamp_period() / 1.0e6,
+        }
+    }
+
+    /// The two timestamps as milliseconds between them, or nothing if the card gave nonsense (a
+    /// clock that wrapped or never wrote).
+    fn span_ms(begin: u64, end: u64, tick_ms: f32) -> Option<f32> {
+        (begin != 0 && end > begin).then(|| (end - begin) as f32 * tick_ms)
+    }
+
+    /// Call after the pass was submitted: waits for the card, then reads what it wrote.
+    fn read_ms(&self, device: &wgpu::Device) -> Option<f32> {
+        let slice = self.read.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        let ms = match rx.try_recv() {
+            Ok(Ok(())) => slice.get_mapped_range().ok().and_then(|data| {
+                let t: &[u64] = bytemuck::cast_slice(&data);
+                GpuTimer::span_ms(t[0], t[1], self.tick_ms)
+            }),
+            _ => None,
+        };
+        self.read.unmap();
+        ms
+    }
 }
 
 impl Renderer {
@@ -170,7 +222,7 @@ impl Renderer {
             multiview_mask: None,
             cache: None,
         });
-        Renderer { pipeline, wire_pipeline, wire_layout, wire_bind: None, globals, bind_group, vbuf: None, ibuf: None, index_count: 0, targets: None, scratch: Vec::new(), last_upload: 0, time_draws: false, last_draw_ms: 0.0 }
+        Renderer { pipeline, wire_pipeline, wire_layout, wire_bind: None, globals, bind_group, vbuf: None, ibuf: None, index_count: 0, targets: None, scratch: Vec::new(), last_upload: 0, time_draws: false, last_draw_ms: 0.0, last_gpu_ms: None, timer: device.features().contains(wgpu::Features::TIMESTAMP_QUERY).then(|| GpuTimer::new(device, queue)) }
     }
 
     /// A new model: fresh buffers for all of it.
@@ -259,10 +311,12 @@ impl Renderer {
         let t = self.targets.as_ref().unwrap();
         rs.queue.write_buffer(&self.globals, 0, bytemuck::bytes_of(globals));
         let started = std::time::Instant::now();
+        let timer = self.timer.as_ref().filter(|_| self.time_draws);
         let mut enc = rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("view") });
         {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("clay"),
+                timestamp_writes: timer.map(|t| wgpu::RenderPassTimestampWrites { query_set: &t.set, beginning_of_pass_write_index: Some(0), end_of_pass_write_index: Some(1) }),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &t.msaa,
                     depth_slice: None,
@@ -290,10 +344,15 @@ impl Renderer {
                 }
             }
         }
+        if let Some(t) = timer {
+            enc.resolve_query_set(&t.set, 0..2, &t.resolve, 0);
+            enc.copy_buffer_to_buffer(&t.resolve, 0, &t.read, 0, 16);
+        }
         rs.queue.submit([enc.finish()]);
         if self.time_draws {
             let _ = rs.device.poll(wgpu::PollType::wait_indefinitely());
             self.last_draw_ms = started.elapsed().as_secs_f32() * 1000.0;
+            self.last_gpu_ms = timer.and_then(|t| t.read_ms(&rs.device));
         }
         t.egui_id
     }
@@ -322,4 +381,18 @@ fn matcap_texture(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::TextureVi
         );
     }
     texture.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::GpuTimer;
+
+    #[test]
+    fn timestamps_become_milliseconds_or_nothing() {
+        // 1,000 ticks of 1,000 ns each (a tick of 0.001 ms) is a millisecond.
+        assert_eq!(GpuTimer::span_ms(5_000, 6_000, 0.001), Some(1.0));
+        assert_eq!(GpuTimer::span_ms(0, 6_000, 0.001), None, "never written");
+        assert_eq!(GpuTimer::span_ms(6_000, 5_000, 0.001), None, "the clock wrapped");
+        assert_eq!(GpuTimer::span_ms(6_000, 6_000, 0.001), None);
+    }
 }

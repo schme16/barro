@@ -33,8 +33,13 @@ fn wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
     }
     if let WgpuSetup::CreateNew(setup) = &mut options.wgpu_setup {
         let base = setup.device_descriptor.clone();
+        let bench = std::env::var_os("BARRO_BENCH").is_some();
         setup.device_descriptor = std::sync::Arc::new(move |adapter| {
             let mut desc = base(adapter);
+            // The bench times the render pass on the card's own clock when it can.
+            if bench && adapter.features().contains(eframe::wgpu::Features::TIMESTAMP_QUERY) {
+                desc.required_features |= eframe::wgpu::Features::TIMESTAMP_QUERY;
+            }
             // Big buffers (a dense mesh) get memory of their own and the many small things share
             // small blocks: wgpu's default 128 to 256 MB blocks wasted about 600 MB in Umber.
             desc.memory_hints = eframe::wgpu::MemoryHints::Manual { suballocated_device_memory_block_size: (4 << 20)..(16 << 20) };
@@ -48,6 +53,7 @@ fn wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
 }
 
 fn main() -> eframe::Result {
+    bench::prepare_env();
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("barro=info,wgpu=warn")).init();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_title("Barro").with_app_id("barro").with_icon(icon::window_icon()).with_inner_size([1600.0, 1000.0]).with_min_inner_size([800.0, 560.0]),

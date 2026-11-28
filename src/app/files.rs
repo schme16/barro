@@ -113,8 +113,11 @@ pub struct Files {
     /// The same for the mask, and the mask's `epoch` it was copied at.
     pub mask_cache: PageCache<f32>,
     mask_epoch: u32,
-    /// Off for the bench, which closes itself and shouldn't write to your recovery folder.
+    /// Off for the bench, which closes itself and shouldn't write to your recovery folder (unless
+    /// it's asked to bench autosave, and then it writes to a folder of its own).
     on: bool,
+    /// Autosaves started this session, which the bench counts.
+    pub saves: u32,
 }
 
 impl Files {
@@ -138,6 +141,7 @@ impl Files {
             mask_cache: PageCache::default(),
             mask_epoch: 0,
             on,
+            saves: 0,
         }
     }
 
@@ -155,6 +159,23 @@ impl Files {
 
     fn busy(&self) -> bool {
         self.job.is_some() || self.picking.is_some()
+    }
+
+    /// For the bench: no job in flight and nothing left for an autosave to catch up on, so the
+    /// recovery file is the work as it stands.
+    pub fn quiet(&self) -> bool {
+        self.job.is_none() && self.edits.next_autosave(Instant::now(), true).is_none()
+    }
+
+    /// For the bench: this session's recovery file.
+    pub fn recovery_file(&self) -> Option<&Path> {
+        self.recovery.as_deref()
+    }
+
+    /// For the bench, which is done: the work and its recovery copy are let go, so closing doesn't ask.
+    pub fn let_go(&mut self) {
+        self.drop_recovery();
+        self.edits.reset();
     }
 
     fn drop_recovery(&mut self) {
@@ -335,6 +356,7 @@ impl BarroApp {
     fn start_autosave(&mut self, ctx: &Context) {
         let Some(path) = self.files.recovery.clone().or_else(|| session::new_recovery_path(&self.files.name)) else { return };
         self.files.recovery = Some(path.clone());
+        self.files.saves += 1;
         let t = Instant::now();
         let snap = self.snapshot();
         log::info!("took the mesh for the recovery file in {:.2} ms", t.elapsed().as_secs_f32() * 1000.0);

@@ -1,0 +1,64 @@
+//! The bench's side of a frame: handing it the frame's numbers, and between its runs (or at the
+//! end) waiting for autosave to go quiet and checking the file it wrote against the mesh.
+
+use std::time::{Duration, Instant};
+
+use egui::{Context, Rect};
+
+use super::BarroApp;
+use crate::bench::{FrameStats, SaveCheck, Step, compare_saved};
+use crate::io::{Progress, barro};
+
+/// A save that hasn't settled in this long is stuck.
+const SETTLE: Duration = Duration::from_secs(60);
+
+impl BarroApp {
+    pub(super) fn bench_step(&mut self, ctx: &Context, rect: Rect) {
+        let Some(mut bench) = self.bench.take() else { return };
+        let s = &self.stats;
+        let stats = FrameStats { brush_ms: s.brush_ms, finish_ms: s.finish_ms, upload_bytes: s.upload_bytes, draw_ms: s.draw_ms, draw_gpu_ms: s.draw_gpu_ms, save_ms: s.save_ms };
+        if bench.tick(rect, stats) == Step::Go {
+            self.bench = Some(bench);
+            ctx.request_repaint();
+            return;
+        }
+        // The strokes are over. With autosave on, the last copy has to land before it's checked.
+        let check = if bench.save {
+            let waited = *self.bench_wait.get_or_insert_with(Instant::now);
+            if !self.files.quiet() && waited.elapsed() < SETTLE {
+                self.bench = Some(bench);
+                ctx.request_repaint_after(Duration::from_millis(5));
+                return;
+            }
+            Some(self.bench_check())
+        } else {
+            None
+        };
+        self.bench_wait = None;
+        if bench.end_run(check) {
+            self.new_sphere(bench.level);
+            self.bench = Some(bench);
+            ctx.request_repaint();
+            return;
+        }
+        self.files.let_go();
+        bench.clean_up();
+        if !bench.passed() {
+            std::process::exit(1);
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    /// Reads the recovery file back and compares it with the mesh.
+    fn bench_check(&mut self) -> SaveCheck {
+        let saves = std::mem::take(&mut self.files.saves);
+        let problem = match self.files.recovery_file() {
+            None => Some("there is no recovery file".to_string()),
+            Some(path) => match barro::read(path, &Progress::default()) {
+                Err(e) => Some(format!("couldn't read the recovery file back: {e:#}")),
+                Ok(file) => compare_saved(&file, &self.mesh.pos, &self.mesh.tris, self.mesh.mask.values()),
+            },
+        };
+        SaveCheck { saves, problem }
+    }
+}

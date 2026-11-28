@@ -14,6 +14,7 @@ use crate::renderer::{Globals, Renderer};
 use crate::theme::{self, pal};
 use crate::view::{Look, SILHOUETTE_GROUND, View};
 
+mod bench_step;
 mod files;
 mod updater;
 
@@ -47,6 +48,10 @@ struct Stats {
     upload_bytes: usize,
     /// What the last draw took the card (only measured by the bench).
     draw_ms: f32,
+    /// The same by the card's own clock, where it has timestamp queries.
+    draw_gpu_ms: Option<f32>,
+    /// What the window's thread spent on saving this frame (only measured by the bench).
+    save_ms: f32,
     frame_ms: f32,
     last_frame: Option<Instant>,
 }
@@ -79,6 +84,8 @@ pub struct BarroApp {
     /// The last view drawn, so a frame where nothing moved doesn't draw it again.
     drawn: Option<([u32; 2], Vec<u8>)>,
     bench: Option<crate::bench::Bench>,
+    /// When the bench started waiting for autosave to go quiet.
+    bench_wait: Option<Instant>,
     files: files::Files,
     updater: updater::Updater,
 }
@@ -108,7 +115,7 @@ impl BarroApp {
         let mut dirty = Dirty::default();
         dirty.begin(mesh.pos.len());
         let on = bench.is_none();
-        let files = files::Files::new(on);
+        let files = files::Files::new(on || bench.as_ref().is_some_and(|b| b.save));
         let mut app = BarroApp {
             mesh,
             level,
@@ -138,6 +145,7 @@ impl BarroApp {
             show_stats: true,
             drawn: None,
             bench,
+            bench_wait: None,
             files,
             updater: updater::Updater::new(on),
         };
@@ -541,6 +549,7 @@ impl BarroApp {
                 self.drawn = Some((size, bytemuck::bytes_of(&globals).to_vec()));
                 let id = r.render(rs, size, &globals, [bg.r() as f64, bg.g() as f64, bg.b() as f64], self.view.wire);
                 self.stats.draw_ms = r.last_draw_ms;
+                self.stats.draw_gpu_ms = r.last_gpu_ms;
                 Some(id)
             };
             if let Some(id) = id {
@@ -634,7 +643,9 @@ impl eframe::App for BarroApp {
         let ctx = ui.ctx().clone();
         self.pen.feed_touches(&ctx);
         self.shortcuts(&ctx);
+        let saving = Instant::now();
         self.files_frame(&ctx);
+        self.stats.save_ms = saving.elapsed().as_secs_f32() * 1000.0;
         self.update_frame(&ctx);
 
         egui::Panel::top("top_bar")
@@ -650,15 +661,7 @@ impl eframe::App for BarroApp {
             })
             .inner;
 
-        if let Some(mut bench) = self.bench.take() {
-            let stats = crate::bench::FrameStats { brush_ms: self.stats.brush_ms, finish_ms: self.stats.finish_ms, upload_bytes: self.stats.upload_bytes, draw_ms: self.stats.draw_ms };
-            if bench.tick(rect, stats) {
-                self.bench = Some(bench);
-                ctx.request_repaint();
-            } else {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            }
-        }
+        self.bench_step(&ctx, rect);
         // Idle costs nothing: nothing here asks for another frame unless the bench runs, so
         // egui draws only when there's input.
     }

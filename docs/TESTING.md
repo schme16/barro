@@ -31,12 +31,29 @@ million), sculpts five strokes through the real input path, prints the median, p
 the frame, brush and normals times and how much went to the GPU, then closes. Check
 `nvidia-smi` first: a game running beside it skews everything. Compare runs taken back to back.
 
-The bench also prints **draw ms**: how long the card took to draw the view, waited for after each
-draw (only while benching, since waiting stalls the frame). That's the number to read for anything
-you add to the shader. `BARRO_LOOK=<look>[+wire]` opens in a look (`studio`, `terracotta`,
-`chavant`, `clay`, `ceramic`, `wax`, `zebra`, `silhouette`), so each can be benched and captured;
-`BARRO_TOOL=<brush>` opens with that brush picked (`clay`, `"clay buildup"`), so each can be benched;
-`BARRO_LEVEL=<n>` opens a plain window at that detail (the bench uses its own).
+The bench prints two **draw ms** lines. **Waited** is wall time: the window waits for the card
+after each draw (only while benching, since waiting stalls the frame), so it swings with whatever
+else the machine is doing (0.8 to 6 ms for the same look). **Card** is the card's own clock, from
+timestamp queries around the render pass, and stays put when the machine is busy; read that one
+for anything you add to the shader. Where the card or driver has no timestamp queries it says so
+and the waited line is all there is. `BARRO_LOOK=<look>[+wire]` opens in a look (`studio`,
+`terracotta`, `chavant`, `clay`, `ceramic`, `wax`, `zebra`, `silhouette`), so each can be benched
+and captured; `BARRO_TOOL=<brush>` opens with that brush picked (`clay`, `"clay buildup"`), so each can be benched; `BARRO_LEVEL=<n>` opens a plain window at that detail (the bench uses its own).
+
+The machine is shared, so one run is a guess. `BARRO_BENCH_RUNS=5` sculpts a fresh sphere five
+times in one go; the usual lines then pool every frame, and a spread below them gives, for each
+number, the min, median, p95 and worst of the runs' medians and again of their p95s. Quote the
+spread, not the best run. Use at least five runs for the p95 column to mean anything.
+
+`BARRO_BENCH_SAVE=1` runs the bench with autosave on (off by default, since a save worker running
+beside the strokes moves the brush times and would break comparisons with older runs). Autosave
+is quick (every 0.05 s of idle, 0.2 s at most) and writes to a scratch recovery folder that's
+removed at the end, never yours. It adds **save ms (window)**: what the window's thread spent on
+saving each frame (taking the mesh, collecting finished jobs). When the strokes end and the last
+autosave lands, the bench reads that file back and compares every point, triangle and mask value
+with the mesh, run by run. A mismatch (or no autosave happening at all) prints `THE SAVED FILE
+IS WRONG` and exits 1. That's what checks the dirty-page hook in `app.rs` (the `note` calls after
+`dirty.finish`) in the real frame loop: leave one out and it fails.
 
 Under Xvfb frames never come faster than about 32 ms (that's the hidden display's presenting),
 so read the brush and normals times there, not the frame rate.
