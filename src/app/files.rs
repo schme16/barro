@@ -45,14 +45,14 @@ enum Kind {
 }
 
 /// A scene waiting for its points to be stitched together, which the worker does.
-struct Snapshot {
-    scene: Scene,
+pub(super) struct Snapshot {
+    pub(super) scene: Scene,
     pos: PageSnap<Vec3>,
     mask: Option<PageSnap<f32>>,
 }
 
 impl Snapshot {
-    fn into_scene(self) -> Scene {
+    pub(super) fn into_scene(self) -> Scene {
         let Snapshot { mut scene, pos, mask } = self;
         scene.pos = pos.flatten();
         if let Some(m) = mask {
@@ -102,7 +102,7 @@ pub struct Files {
     /// Unsaved work stands between you and this.
     ask: Option<After>,
     toast: Option<(String, Instant)>,
-    problem: Option<String>,
+    pub(super) problem: Option<String>,
     /// The folder the last file dialog was in.
     dir: Option<PathBuf>,
     title: String,
@@ -184,7 +184,7 @@ impl Files {
         }
     }
 
-    fn say(&mut self, text: impl Into<String>) {
+    pub(super) fn say(&mut self, text: impl Into<String>) {
         self.toast = Some((text.into(), Instant::now()));
     }
 }
@@ -218,7 +218,7 @@ impl BarroApp {
     /// The scene as it stands, for a worker to write. The triangles are shared and only the pages
     /// of points that moved since the last one are copied, so this costs the window next to nothing
     /// (the worker stitches the points into one list; see `io::snapshot`).
-    fn snapshot(&mut self) -> Snapshot {
+    pub(super) fn snapshot(&mut self) -> Snapshot {
         let pos = self.files.pos_cache.snapshot(&self.mesh.pos);
         // The mask only has a layer once something is masked; a whole new mask starts its copy over.
         let mask = if self.mesh.mask.is_empty() {
@@ -247,6 +247,7 @@ impl BarroApp {
                 "auto": serde_json::json!({ "backface": self.auto.backface, "curve": self.auto.curve_name() }),
             }),
             origin: self.files.path.as_ref().map(|p| p.to_string_lossy().into_owned()),
+            multires: self.mesh.multi.clone(),
         };
         Snapshot { scene, pos, mask }
     }
@@ -257,6 +258,7 @@ impl BarroApp {
         self.files.mask_cache = PageCache::default();
         self.level = 0;
         self.mesh_new = true;
+        self.levels.cancel();
         self.dirty.begin(self.mesh.pos.len());
         self.history.clear();
         self.active = None;
@@ -325,10 +327,11 @@ impl BarroApp {
         self.start_job(ctx, Kind::Open { path, recovered }, move |progress| {
             let opened = io::open(&p, progress)?;
             let io::Opened { scene, format, notes } = opened;
-            let Scene { name, pos, tris, layers, view, settings, origin } = scene;
+            let Scene { name, pos, tris, layers, view, settings, origin, multires } = scene;
             // Read fresh, so nothing else holds the triangles yet.
             let tris = Arc::try_unwrap(tris).unwrap_or_else(|shared| (*shared).clone());
-            let mesh = if format == Format::Barro { SculptMesh::from_paged(pos, tris) } else { SculptMesh::new(pos, tris) };
+            let mut mesh = if format == Format::Barro { SculptMesh::from_paged(pos, tris) } else { SculptMesh::new(pos, tris) };
+            mesh.multi = multires;
             let pos_cache = PageCache::build(&mesh.pos);
             Ok(Output::Opened(Box::new(Loaded { mesh, pos_cache, name, layers, view, settings, origin, format, notes })))
         });

@@ -20,6 +20,8 @@ use crate::view::{Look, SILHOUETTE_GROUND, View};
 
 mod bench_step;
 mod files;
+mod levels;
+mod levels_bench;
 mod undo;
 mod updater;
 
@@ -68,6 +70,8 @@ struct Stats {
     /// What the window's thread spent on saving this frame (only measured by the bench).
     save_ms: f32,
     frame_ms: f32,
+    /// What the window's thread spent on the whole frame, from the start of `ui` to its end (the level bench reads it).
+    work_ms: f32,
     last_frame: Option<Instant>,
 }
 
@@ -76,6 +80,11 @@ pub struct BarroApp {
     level: u32,
     renderer: Option<Renderer>,
     mesh_new: bool,
+    /// The new mesh replaces one on the card, so it's sent a slice a frame instead of at once.
+    stream_new: bool,
+    /// Subdivision levels: a step under way on a worker (`app/levels.rs`).
+    levels: levels::Levels,
+    levels_bench: Option<levels_bench::LevelsBench>,
     cam: OrbitCamera,
     pen: PenInput,
     /// What the pen reported since the frame before, as the strength each reading presses with.
@@ -144,6 +153,9 @@ impl BarroApp {
             level,
             renderer,
             mesh_new: true,
+            stream_new: false,
+            levels: Default::default(),
+            levels_bench: None,
             cam,
             pen: PenInput::start(cc.egui_ctx.clone()),
             readings: Vec::new(),
@@ -178,6 +190,7 @@ impl BarroApp {
             files,
             updater: updater::Updater::new(on),
         };
+        app.levels_bench = app.bench.as_ref().and_then(|_| levels_bench::LevelsBench::from_env());
         app.files_start(&cc.egui_ctx);
         app.update_start(&cc.egui_ctx);
         app
@@ -189,6 +202,7 @@ impl BarroApp {
         self.files.mask_cache = Default::default();
         self.level = level;
         self.mesh_new = true;
+        self.levels.cancel();
         self.dirty.begin(self.mesh.pos.len());
         self.history.clear();
         self.active = None;
@@ -329,7 +343,7 @@ impl BarroApp {
 
     /// Something from the Mask menu or a shortcut.
     fn mask_ask(&mut self, ask: Ask) {
-        if self.history.busy() {
+        if self.history.busy() || self.swapping() {
             return;
         }
         if ask == Ask::Clear {
@@ -343,7 +357,7 @@ impl BarroApp {
 
     /// Asks for an undo or a redo; `history_frame` does it this frame, or when the step is ready.
     fn undo(&mut self, redo: bool) {
-        if self.active.is_none() {
+        if self.active.is_none() && !self.swapping() {
             self.history.request(redo);
         }
     }
@@ -352,6 +366,7 @@ impl BarroApp {
         if ctx.egui_wants_keyboard_input() {
             return;
         }
+        self.levels_keys(ctx);
         let (undo, redo) = ctx.input_mut(|i| {
             let redo = i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::Z) || i.consume_key(egui::Modifiers::COMMAND, egui::Key::Y);
             (i.consume_key(egui::Modifiers::COMMAND, egui::Key::Z), redo)
@@ -445,6 +460,7 @@ impl BarroApp {
             menu.response.on_hover_text("Protect parts of the model from the brushes: invert, grow, blur, box and lasso");
             let auto = ui.menu_button(if self.auto.is_on() { "Auto-mask \u{2022}" } else { "Auto-mask" }, |ui| self.auto_menu(ui));
             auto.response.on_hover_text("Let each stroke protect what it shouldn't touch, without painting the mask");
+            self.levels_menu(ui);
             ui.add_space(8.0);
             self.view_menu(ui);
             ui.add_space(8.0);
@@ -538,7 +554,7 @@ impl BarroApp {
         if pressed && resp.hovered()
             && let Some(p) = hover
         {
-            if (masking && self.mask_tools.busy()) || self.history.busy() {
+            if (masking && self.mask_tools.busy()) || self.history.busy() || self.swapping() {
                 // The mask is being worked on, or undo is rebuilding the model; wait for it.
             } else if selecting && !space {
                 self.mask_tools.press(p, self.mask_tools.pick == Pick::Lasso && !(mods.ctrl && mods.shift));
@@ -609,9 +625,22 @@ impl BarroApp {
         let size = [(rect.width() * ppp).round() as u32, (rect.height() * ppp).round() as u32];
         if let (Some(rs), Some(r)) = (frame.wgpu_render_state(), self.renderer.as_mut()) {
             if std::mem::take(&mut self.mesh_new) {
-                r.set_mesh(&rs.device, &rs.queue, &self.mesh);
+                if std::mem::take(&mut self.stream_new) && r.has_mesh() {
+                    r.begin_stream(&rs.device, &self.mesh);
+                } else {
+                    r.set_mesh(&rs.device, &rs.queue, &self.mesh);
+                }
                 self.dirty = Dirty::default();
                 self.drawn = None;
+            }
+            if r.streaming() {
+                // A new level or an undone remesh comes over a slice a frame; the old one stays on screen until it's whole.
+                if r.pump_stream(&rs.queue, &self.mesh, crate::renderer::STREAM_BYTES) {
+                    self.drawn = None;
+                } else {
+                    ctx.request_repaint();
+                }
+                self.stats.upload_bytes = r.last_upload;
             } else if !self.dirty.pages.is_empty() {
                 r.upload_pages(&rs.queue, &self.mesh, &self.dirty.pages);
                 self.stats.upload_bytes = r.last_upload;
@@ -732,6 +761,7 @@ impl eframe::App for BarroApp {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        let frame_start = Instant::now();
         self.pen.attach_window(&*frame);
         self.pen.pump();
         let ctx = ui.ctx().clone();
@@ -740,6 +770,8 @@ impl eframe::App for BarroApp {
         self.take_readings();
         self.shortcuts(&ctx);
         self.history_frame(&ctx);
+        self.levels_frame(&ctx);
+        self.levels_ui(&ctx);
         let saving = Instant::now();
         self.files_frame(&ctx);
         self.stats.save_ms = saving.elapsed().as_secs_f32() * 1000.0;
@@ -758,6 +790,7 @@ impl eframe::App for BarroApp {
             })
             .inner;
 
+        self.stats.work_ms = frame_start.elapsed().as_secs_f32() * 1000.0;
         self.bench_step(&ctx, rect);
         // Idle costs nothing: nothing here asks for another frame unless the bench runs, so
         // egui draws only when there's input.

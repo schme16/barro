@@ -55,6 +55,23 @@ struct Targets {
     egui_id: egui::TextureId,
 }
 
+/// A whole new mesh on its way to the card: its buffers are made up front and filled a slice a frame,
+/// then swapped in for the old ones in one go, so a topology change never costs the frame that
+/// shows it a 100 MB upload (see `Renderer::pump_stream`).
+struct Stream {
+    vbuf: wgpu::Buffer,
+    ibuf: wgpu::Buffer,
+    wire_bind: wgpu::BindGroup,
+    index_count: u32,
+    /// Triangles and pages already sent.
+    tris_done: usize,
+    pages_done: usize,
+}
+
+/// How much of a new model one frame sends (indices and vertices together). 8 MB of copying is a
+/// couple of milliseconds, so a 5 million triangle model comes over in 14 frames.
+pub const STREAM_BYTES: usize = 8 << 20;
+
 pub struct Renderer {
     pipeline: wgpu::RenderPipeline,
     /// The wireframe's pipeline: the same look, drawn from the mesh in storage (see `clay.wgsl`).
@@ -68,6 +85,8 @@ pub struct Renderer {
     index_count: u32,
     targets: Option<Targets>,
     scratch: Vec<GpuVertex>,
+    /// A new model being sent over a few frames, while the old one stays on screen.
+    stream: Option<Stream>,
     /// Bytes of vertices sent last time `upload_pages` ran.
     pub last_upload: usize,
     /// Wait for the card after each draw and time it (the bench turns this on).
@@ -222,25 +241,86 @@ impl Renderer {
             multiview_mask: None,
             cache: None,
         });
-        Renderer { pipeline, wire_pipeline, wire_layout, wire_bind: None, globals, bind_group, vbuf: None, ibuf: None, index_count: 0, targets: None, scratch: Vec::new(), last_upload: 0, time_draws: false, last_draw_ms: 0.0, last_gpu_ms: None, timer: device.features().contains(wgpu::Features::TIMESTAMP_QUERY).then(|| GpuTimer::new(device, queue)) }
+        Renderer { pipeline, wire_pipeline, wire_layout, wire_bind: None, globals, bind_group, vbuf: None, ibuf: None, index_count: 0, targets: None, scratch: Vec::new(), stream: None, last_upload: 0, time_draws: false, last_draw_ms: 0.0, last_gpu_ms: None, timer: device.features().contains(wgpu::Features::TIMESTAMP_QUERY).then(|| GpuTimer::new(device, queue)) }
     }
 
-    /// A new model: fresh buffers for all of it.
-    pub fn set_mesh(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, mesh: &SculptMesh) {
+    /// Fresh buffers for a mesh, and the bind group the wireframe reads them through. Nothing is sent yet.
+    fn make_buffers(&self, device: &wgpu::Device, mesh: &SculptMesh) -> (wgpu::Buffer, wgpu::Buffer, wgpu::BindGroup) {
         let make = |label: &str, size: u64, usage: wgpu::BufferUsages| device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage: usage | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         let vbuf = make("vertices", (mesh.pos.len() * std::mem::size_of::<GpuVertex>()) as u64, wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::STORAGE);
         let ibuf = make("indices", (mesh.tris.len() * 12) as u64, wgpu::BufferUsages::INDEX | wgpu::BufferUsages::STORAGE);
-        queue.write_buffer(&ibuf, 0, bytemuck::cast_slice(&mesh.tris));
-        self.wire_bind = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let wire_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("wire mesh"),
             layout: &self.wire_layout,
             entries: &[wgpu::BindGroupEntry { binding: 0, resource: vbuf.as_entire_binding() }, wgpu::BindGroupEntry { binding: 1, resource: ibuf.as_entire_binding() }],
-        }));
+        });
+        (vbuf, ibuf, wire_bind)
+    }
+
+    /// A new model: fresh buffers for all of it, sent at once. (A mesh that replaces one on screen goes through `begin_stream`.)
+    pub fn set_mesh(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, mesh: &SculptMesh) {
+        let (vbuf, ibuf, wire_bind) = self.make_buffers(device, mesh);
+        queue.write_buffer(&ibuf, 0, bytemuck::cast_slice(&mesh.tris));
+        self.wire_bind = Some(wire_bind);
         self.vbuf = Some(vbuf);
         self.ibuf = Some(ibuf);
         self.index_count = mesh.tris.len() as u32 * 3;
+        self.stream = None;
         let all: Vec<usize> = (0..mesh.pages.len()).collect();
         self.upload_pages(queue, mesh, &all);
+    }
+
+    /// Whether there's a model on the card to keep showing while a new one comes over.
+    pub fn has_mesh(&self) -> bool {
+        self.vbuf.is_some()
+    }
+
+    /// Starts sending a mesh that replaces the one on screen: its buffers are made now and filled by
+    /// `pump_stream` a slice a frame. The old model stays drawn until the new one is whole.
+    pub fn begin_stream(&mut self, device: &wgpu::Device, mesh: &SculptMesh) {
+        let (vbuf, ibuf, wire_bind) = self.make_buffers(device, mesh);
+        self.stream = Some(Stream { vbuf, ibuf, wire_bind, index_count: mesh.tris.len() as u32 * 3, tris_done: 0, pages_done: 0 });
+    }
+
+    pub fn streaming(&self) -> bool {
+        self.stream.is_some()
+    }
+
+    /// Sends the next `budget` bytes of the mesh that `begin_stream` started on, and once it's all
+    /// there makes it the one on screen. True when that happened (or nothing was streaming).
+    pub fn pump_stream(&mut self, queue: &wgpu::Queue, mesh: &SculptMesh, budget: usize) -> bool {
+        let Some(s) = &mut self.stream else { return true };
+        self.last_upload = 0;
+        let mut left = budget;
+        while left > 0 && s.tris_done < mesh.tris.len() {
+            let n = (left / 12).clamp(1, mesh.tris.len() - s.tris_done);
+            queue.write_buffer(&s.ibuf, (s.tris_done * 12) as u64, bytemuck::cast_slice(&mesh.tris[s.tris_done..s.tris_done + n]));
+            s.tris_done += n;
+            left = left.saturating_sub(n * 12);
+            self.last_upload += n * 12;
+        }
+        let page_bytes = PAGE * std::mem::size_of::<GpuVertex>();
+        while left > 0 && s.pages_done < mesh.pages.len() {
+            let pages = (left / page_bytes).clamp(1, mesh.pages.len() - s.pages_done);
+            let start = s.pages_done * PAGE;
+            let end = ((s.pages_done + pages) * PAGE).min(mesh.pos.len());
+            self.scratch.clear();
+            self.scratch.extend((start..end).map(|v| gpu_vertex(mesh.pos[v], mesh.nrm[v], mesh.mask.get(v))));
+            let bytes: &[u8] = bytemuck::cast_slice(&self.scratch);
+            queue.write_buffer(&s.vbuf, (start * std::mem::size_of::<GpuVertex>()) as u64, bytes);
+            s.pages_done += pages;
+            left = left.saturating_sub(bytes.len());
+            self.last_upload += bytes.len();
+        }
+        if s.tris_done < mesh.tris.len() || s.pages_done < mesh.pages.len() {
+            return false;
+        }
+        let s = self.stream.take().unwrap();
+        self.vbuf = Some(s.vbuf);
+        self.ibuf = Some(s.ibuf);
+        self.wire_bind = Some(s.wire_bind);
+        self.index_count = s.index_count;
+        true
     }
 
     /// Sends these pages (sorted) of the mesh, joined into runs of neighbouring pages.

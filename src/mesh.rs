@@ -69,21 +69,85 @@ impl Bounds {
     }
 }
 
-pub struct SculptMesh {
-    pub pos: Vec<Vec3>,
-    pub nrm: Vec<Vec3>,
-    /// Shared, not copied, so a save can hand the same triangles to its worker (they don't change while you sculpt).
-    pub tris: Arc<Vec<[u32; 3]>>,
-    /// Per vertex, the triangles that use it (compressed rows: `vt_start[v]..vt_start[v + 1]`).
+/// Which triangles use each vertex, and which vertices each is joined to, as compressed rows.
+pub struct Adjacency {
+    /// Per vertex, the triangles that use it (`vt_start[v]..vt_start[v + 1]` in `vt`).
     vt_start: Vec<u32>,
     vt: Vec<u32>,
     /// Per vertex, the vertices joined to it by an edge.
     vn_start: Vec<u32>,
     vn: Vec<u32>,
+}
+
+impl Adjacency {
+    pub fn build(tris: &[[u32; 3]], n: usize) -> Adjacency {
+        // Vertex to triangles, as compressed rows.
+        let mut vt_start = vec![0u32; n + 1];
+        for t in tris {
+            for &v in t {
+                vt_start[v as usize + 1] += 1;
+            }
+        }
+        for i in 0..n {
+            vt_start[i + 1] += vt_start[i];
+        }
+        let mut fill = vt_start.clone();
+        let mut vt = vec![0u32; tris.len() * 3];
+        for (ti, t) in tris.iter().enumerate() {
+            for &v in t {
+                vt[fill[v as usize] as usize] = ti as u32;
+                fill[v as usize] += 1;
+            }
+        }
+
+        // Vertex to neighbours: the other corners of its triangles, without repeats.
+        let rows: Vec<Vec<u32>> = (0..n)
+            .into_par_iter()
+            .map(|v| {
+                let mut row: Vec<u32> = Vec::with_capacity(8);
+                for &ti in &vt[vt_start[v] as usize..vt_start[v + 1] as usize] {
+                    for &o in &tris[ti as usize] {
+                        if o as usize != v && !row.contains(&o) {
+                            row.push(o);
+                        }
+                    }
+                }
+                row
+            })
+            .collect();
+        let mut vn_start = Vec::with_capacity(n + 1);
+        let mut vn = Vec::with_capacity(n * 6);
+        vn_start.push(0);
+        for row in rows {
+            vn.extend_from_slice(&row);
+            vn_start.push(vn.len() as u32);
+        }
+        Adjacency { vt_start, vt, vn_start, vn }
+    }
+
+    pub fn neighbours(&self, v: u32) -> &[u32] {
+        &self.vn[self.vn_start[v as usize] as usize..self.vn_start[v as usize + 1] as usize]
+    }
+
+    pub fn tris_of(&self, v: u32) -> &[u32] {
+        &self.vt[self.vt_start[v as usize] as usize..self.vt_start[v as usize + 1] as usize]
+    }
+}
+
+pub struct SculptMesh {
+    pub pos: Vec<Vec3>,
+    pub nrm: Vec<Vec3>,
+    /// Shared, not copied, so a save can hand the same triangles to its worker (they don't change while you sculpt).
+    pub tris: Arc<Vec<[u32; 3]>>,
+    /// Who touches whom, shared (it never changes while you sculpt, so a worker can hold it too).
+    pub adj: Arc<Adjacency>,
     pub pages: Vec<Bounds>,
     pub tri_pages: Vec<Bounds>,
     /// What's protected from the brushes (see `mask.rs`).
     pub mask: crate::mask::Mask,
+    /// The subdivision levels this mesh is one of, with the detail of the ones above it (see
+    /// `multires.rs`). Nothing until the model is first subdivided; a remesh leaves it empty.
+    pub multi: Option<Arc<crate::multires::Multires>>,
 }
 
 impl SculptMesh {
@@ -139,67 +203,48 @@ impl SculptMesh {
     /// as they sit in memory, so per-vertex layers saved beside them still line up). Builds the
     /// adjacency, page bounds and normals without sorting again. Every index must be in range.
     pub fn from_paged(pos: Vec<Vec3>, tris: Vec<[u32; 3]>) -> SculptMesh {
+        SculptMesh::from_shared(pos, Arc::new(tris))
+    }
+
+    /// The same, for triangles that are already shared (the levels of a multiresolution model hand the same list round).
+    pub fn from_shared(pos: Vec<Vec3>, tris: Arc<Vec<[u32; 3]>>) -> SculptMesh {
         let n = pos.len();
-
-        // Vertex to triangles, as compressed rows.
-        let mut vt_start = vec![0u32; n + 1];
-        for t in &tris {
-            for &v in t {
-                vt_start[v as usize + 1] += 1;
-            }
-        }
-        for i in 0..n {
-            vt_start[i + 1] += vt_start[i];
-        }
-        let mut fill = vt_start.clone();
-        let mut vt = vec![0u32; tris.len() * 3];
-        for (ti, t) in tris.iter().enumerate() {
-            for &v in t {
-                vt[fill[v as usize] as usize] = ti as u32;
-                fill[v as usize] += 1;
-            }
-        }
-
-        // Vertex to neighbours: the other corners of its triangles, without repeats.
-        let rows: Vec<Vec<u32>> = (0..n)
-            .into_par_iter()
-            .map(|v| {
-                let mut row: Vec<u32> = Vec::with_capacity(8);
-                for &ti in &vt[vt_start[v] as usize..vt_start[v + 1] as usize] {
-                    for &o in &tris[ti as usize] {
-                        if o as usize != v && !row.contains(&o) {
-                            row.push(o);
-                        }
-                    }
-                }
-                row
-            })
-            .collect();
-        let mut vn_start = Vec::with_capacity(n + 1);
-        let mut vn = Vec::with_capacity(n * 6);
-        vn_start.push(0);
-        for row in rows {
-            vn.extend_from_slice(&row);
-            vn_start.push(vn.len() as u32);
-        }
-
+        let adj = Arc::new(Adjacency::build(&tris, n));
         let mut mesh = SculptMesh {
             nrm: vec![Vec3::Y; n],
             pos,
-            tris: Arc::new(tris),
-            vt_start,
-            vt,
-            vn_start,
-            vn,
+            tris,
+            adj,
             pages: Vec::new(),
             tri_pages: Vec::new(),
             mask: Default::default(),
+            multi: None,
         };
-        mesh.pages = (0..n.div_ceil(PAGE)).map(|p| mesh.page_bounds(p)).collect();
-        mesh.tri_pages = (0..mesh.tris.len().div_ceil(TRI_PAGE)).map(|p| mesh.tri_page_bounds(p)).collect();
+        let (pages, tri_pages) = {
+            let m = &mesh;
+            let pages: Vec<Bounds> = (0..n.div_ceil(PAGE)).into_par_iter().map(|p| m.page_bounds(p)).collect();
+            let tri_pages: Vec<Bounds> = (0..m.tris.len().div_ceil(TRI_PAGE)).into_par_iter().map(|p| m.tri_page_bounds(p)).collect();
+            (pages, tri_pages)
+        };
+        mesh.pages = pages;
+        mesh.tri_pages = tri_pages;
         let all: Vec<u32> = (0..n as u32).collect();
         mesh.refresh_normals(&all);
         mesh
+    }
+
+    /// Takes new places for every point (a level stepped to, with its detail put back): refits every
+    /// page and refreshes every normal. A worker's job on a dense mesh.
+    pub fn set_positions(&mut self, pos: Vec<Vec3>) {
+        assert_eq!(pos.len(), self.pos.len());
+        self.pos = pos;
+        let this = &*self;
+        let pages: Vec<Bounds> = (0..this.pos.len().div_ceil(PAGE)).into_par_iter().map(|p| this.page_bounds(p)).collect();
+        let tri_pages: Vec<Bounds> = (0..this.tris.len().div_ceil(TRI_PAGE)).into_par_iter().map(|p| this.tri_page_bounds(p)).collect();
+        self.pages = pages;
+        self.tri_pages = tri_pages;
+        let all: Vec<u32> = (0..self.pos.len() as u32).collect();
+        self.refresh_normals(&all);
     }
 
     pub fn bounds(&self) -> Bounds {
@@ -207,11 +252,11 @@ impl SculptMesh {
     }
 
     pub fn neighbours(&self, v: u32) -> &[u32] {
-        &self.vn[self.vn_start[v as usize] as usize..self.vn_start[v as usize + 1] as usize]
+        self.adj.neighbours(v)
     }
 
     pub fn tris_of(&self, v: u32) -> &[u32] {
-        &self.vt[self.vt_start[v as usize] as usize..self.vt_start[v as usize + 1] as usize]
+        self.adj.tris_of(v)
     }
 
     pub fn page_range(&self, page: usize) -> std::ops::Range<usize> {
@@ -315,6 +360,17 @@ fn ray_triangle(o: Vec3, d: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Option<f32> {
 /// vertex, so both come in tight spatial runs. (A Z-order curve was tried first: its runs jump
 /// between octants, and pages came out twice as big.)
 fn spatial_sort(pos: Vec<Vec3>, tris: Vec<[u32; 3]>) -> (Vec<Vec3>, Vec<[u32; 3]>) {
+    let order = paged_order(&pos);
+    let mut remap = vec![0u32; pos.len()];
+    for (new, &old) in order.iter().enumerate() {
+        remap[old as usize] = new as u32;
+    }
+    let sorted: Vec<Vec3> = order.iter().map(|&old| pos[old as usize]).collect();
+    (sorted, renumbered(tris, &remap))
+}
+
+/// The page order of a set of points: `order[new]` is the point that goes there (see `spatial_sort`).
+pub fn paged_order(pos: &[Vec3]) -> Vec<u32> {
     fn split(idx: &mut [u32], pos: &[Vec3]) {
         if idx.len() <= PAGE {
             return;
@@ -330,15 +386,16 @@ fn spatial_sort(pos: Vec<Vec3>, tris: Vec<[u32; 3]>) -> (Vec<Vec3>, Vec<[u32; 3]
         rayon::join(|| split(l, pos), || split(r, pos));
     }
     let mut order: Vec<u32> = (0..pos.len() as u32).collect();
-    split(&mut order, &pos);
-    let mut remap = vec![0u32; pos.len()];
-    for (new, &old) in order.iter().enumerate() {
-        remap[old as usize] = new as u32;
-    }
-    let sorted: Vec<Vec3> = order.iter().map(|&old| pos[old as usize]).collect();
-    let mut tris: Vec<[u32; 3]> = tris.into_iter().map(|t| t.map(|v| remap[v as usize])).collect();
+    split(&mut order, pos);
+    order
+}
+
+/// The triangles with their corners renumbered through `remap` (old index to new), in the order the
+/// pages want: by lowest corner.
+pub fn renumbered(tris: Vec<[u32; 3]>, remap: &[u32]) -> Vec<[u32; 3]> {
+    let mut tris: Vec<[u32; 3]> = tris.into_par_iter().map(|t| t.map(|v| remap[v as usize])).collect();
     tris.par_sort_unstable_by_key(|t| t[0].min(t[1]).min(t[2]));
-    (sorted, tris)
+    tris
 }
 
 #[cfg(test)]

@@ -35,6 +35,8 @@ stack, its look and its lessons (`docs/LESSONS.md`).
 - `src/brush.rs`: the brushes, strokes, the dirty set and the plain before picture of a stroke
 - `src/history.rs`: undo and redo (see **Undo** below): packed steps on a worker, a memory budget, and
   whole-mesh steps for topology changes
+- `src/multires.rs`: subdivision levels: Loop subdivision of the whole model, and stepping between levels with the
+  detail kept as offsets in each point's own frame (see **Levels**); GPU-free, run on a worker
 - `src/mask.rs`: the per-vertex mask (0 free, 1 protected), allocated on the first mask stroke; brushes
   skip masked clay, and the vertex's fourth normal slot carries it to the shader
 - `src/maskops.rs`: whole-mask operations (invert, blur, sharpen, grow, shrink, by cavity or peaks,
@@ -57,6 +59,8 @@ stack, its look and its lessons (`docs/LESSONS.md`).
   triangles are one shared `Arc`; the points are kept in pages and only the pages a brush
   touched are copied again, so a save costs the window well under a millisecond at 5.2 million
   triangles, not 45)
+- `src/app/levels.rs`: the **Levels** menu, D, Shift+D and Ctrl+D, the worker, the swap into the window;
+  `levels_bench.rs` is its bench (`BARRO_BENCH_LEVELS`)
 - `src/app/files.rs`: the window's side of it: the **File** menu, Ctrl+O, Ctrl+S and
   Ctrl+Shift+S, the worker jobs, autosave, the unsaved-changes and recovery windows
 - `src/update.rs` and `src/app/updater.rs`: the updater. `update.rs` is the work (versions, picking the
@@ -168,6 +172,47 @@ older Barro refuses the file rather than lose it); a small letter is skippable.
   (`History::busy`) sculpting waits and the model stays as it is. Any per-vertex layer a tool adds
   has to travel in `MeshData` too.
 
+## Levels
+
+**Levels** in the top bar subdivides the whole model (Ctrl+D) and steps between the levels (D up, Shift+D
+down). Work big at a low level and fine at a high one: what you did high up rides along when you step up
+again, turned and stretched with the surface, so a change made below never spikes the detail above.
+
+- **Loop, not Catmull-Clark.** Every brush, the pages, picking and the files are triangles, and Loop keeps
+  them (four to a triangle, so a level is one step of the sphere's own detail, 20 * 4^n). Catmull-Clark on
+  triangles makes quads that would have to be split back. Loop gives the same smooth limit surface where the
+  mesh is regular and has an open-edge rule, so an imported mesh with holes subdivides too. A mesh with an
+  edge shared by three triangles, or a point where the surface pinches, is refused with that reason.
+- **What's kept.** The window always holds one level as an ordinary mesh, so the brushes, the pages and the GPU
+  path are as before. The levels above it are kept as detail: each point's offset from where the smoothed
+  level below puts it, in the point's own frame (a direction along the surface, one across it, the normal),
+  taken from the smoothed level below. Stepping up smooths the level you're on, then puts the offsets on in the
+  frame that surface has now. Stepping down reduces the level to the one below (eight rounds of correcting the
+  lower points until their smoothed surface runs through the higher ones, which converges, so a big change made
+  up high shows below too) and writes the offsets from the points that were on screen, so down and back up is
+  exact to rounding (about 1e-6 of the model's size).
+- **Memory.** A level takes memory only when made. Per level above the one on screen: 12 bytes a point of
+  detail, 16 of parent, and the triangles; the mask adds 4 where anything was masked. 5.2 million triangles
+  held as levels cost about 80 MB beside the mesh.
+- **Per-point layers.** The mask is the only one today: it goes up with `multires::prolong` (kept points copy,
+  new ones average their edge) plus a stored difference, and down by keeping the kept points', so it's exact
+  too. Another layer needs the same two lines, a `MeshData` field and a layer in `BarroApp::snapshot`.
+- **Where it runs.** `multires::subdivide`, `raise` and `lower` take a `Source` (a copy of the points, the
+  shared triangles and adjacency, the mask) and give back a finished `SculptMesh` carrying the new stack
+  (`mesh.multi`). `app/levels.rs` runs them on a worker with half the cores (its own rayon pool, so the brush's
+  never waits behind it), takes the model the way a save does (shared pages, nothing copied on the window's
+  thread), and hands the finished mesh and both sides to `History::push_topology`, so a step undoes and redoes.
+  `MeshData` carries the stack too, so undoing a step brings the levels back with the mesh.
+- **Getting it to the card.** A topology swap used to upload the whole mesh in the frame that swapped it in.
+  `Renderer::begin_stream` and `pump_stream` make the new buffers up front and fill them 8 MB a frame while the
+  old level stays on screen, then swap them in together. Sculpting and undo wait for the worker and for the
+  stream (`BarroApp::swapping`). Undoing or redoing a remesh uses the same path.
+- **Saved.** Levels are in the `.barro` (`MRES`, `MPAR`, `MTRI`, `MDET`, `MMSK`, see `io/barro.rs`); a file with
+  levels is version 2, a plain one is still version 1. Exports are the level on screen.
+- **Not done yet:** deleting the levels above (or below), a crease-keeping or simple (shape-keeping) subdivide,
+  and a quad pipeline. The reduce of a lower level from a higher one is the same fixed matrix throughout, so a
+  sharp crease sculpted high softens a little when you step down, then comes back from the detail.
+
 ## Research
 
 `docs/SCULPTING_RESEARCH.md` surveys ZBrush, Nomad, Blender, 3DCoat and the SDF tools: what
@@ -182,7 +227,7 @@ Start a ball, sculpt it with a pen, add detail, save, open again, export to Blen
 - Brushes: Draw, Clay (builds to a height and stops), Clay buildup (square soft tip), Inflate, Smooth, Flatten,
   Pinch, Dam standard, Crease, Grab, Mask (done, first pass); Snake hook, Move; falloff curves; brush alphas.
 - Pressure for size and strength, a stabiliser, sub-frame pen samples, tilt.
-- Detail: multiresolution subdivision (Catmull-Clark levels you can step between), then dynamic
+- Detail: multiresolution subdivision (done, Loop levels you can step between, see **Levels**), then dynamic
   topology (local subdivide and collapse under the brush, Nomad and Sculptris style).
 - Voxel remesh, for an even mesh after heavy pulling.
 - Masking and hiding: paint a mask, invert, hide parts.

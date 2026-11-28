@@ -42,6 +42,14 @@ and captured; `BARRO_TOOL=<brush>` opens with that brush picked (`clay`, `"clay 
 cover them; `cargo test --release auto_mask_timing -- --ignored --nocapture` times a dab with each on a
 bumpy mesh at `BARRO_BENCH`'s level. `BARRO_LEVEL=<n>` opens a plain window at that detail (the bench uses its own).
 
+`BARRO_BENCH_LEVELS=<n>` (with `BARRO_BENCH`) first subdivides n times, steps down n levels and back up n, and
+prints for each step what the worker took, what the window spent swapping the mesh in, and the window's
+frame cost (its own thread's time, since under the hidden display frames never come faster than 32 ms) while the worker ran
+and while the card was being sent the new level; the strokes then run on the top level. `BARRO_NO_STREAM=1`
+sends the whole new level in the swap frame, as a topology swap used to. `cargo test --release multires_timing --
+--ignored --nocapture` times the three steps without a window. Run it as `BARRO_BENCH=7 BARRO_BENCH_LEVELS=2` for
+level 7 to 9, beside `BARRO_BENCH=9` for the same sphere with no levels.
+
 The machine is shared, so one run is a guess. `BARRO_BENCH_RUNS=5` sculpts a fresh sphere five
 times in one go; the usual lines then pool every frame, and a spread below them gives, for each
 number, the min, median, p95 and worst of the runs' medians and again of their p95s. Quote the
@@ -87,6 +95,9 @@ didn't use the GPU. Use `BIN=target/release/barro` for anything that has to keep
 pointer.
 
 `scripts/captures/grab.sh` pulls horns with Grab (`BARRO_TOOL=grab`), several from near the mirror line, where Grab once tore. `scripts/captures/carve.sh` runs the same strokes through Dam standard or Crease (`BARRO_TOOL="dam standard"`, `BARRO_TOOL=crease`).
+
+`scripts/captures/levels.sh` (with `BARRO_LEVEL=5`) subdivides three times, scribbles on the top level, steps down level by level,
+changes the lowest, and steps back up, with a shot at each stop and a video of the walk.
 
 `scripts/captures/mask.sh` shows the mask: Ctrl+drag paints it, then a Draw stroke crosses it.
 `cargo test --release timing -- --ignored --nocapture` times each mask operation on a 5.2 million

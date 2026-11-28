@@ -29,6 +29,7 @@ use serde::{Deserialize, Serialize};
 use crate::brush::{Dirty, Step};
 use crate::io::snapshot::PageCache;
 use crate::mesh::SculptMesh;
+use crate::multires::Multires;
 
 /// Points, triangles or mask values per packed chunk of a whole mesh.
 const CHUNK: usize = 1 << 16;
@@ -247,29 +248,28 @@ pub struct MeshData {
     pub tris: Arc<Vec<[u32; 3]>>,
     /// One value a point, or empty when nothing was masked.
     pub mask: Vec<f32>,
+    /// The subdivision levels the mesh belongs to, shared (they're already compact, so they aren't packed).
+    pub multi: Option<Arc<Multires>>,
 }
 
 impl MeshData {
-    /// A copy of a mesh's data (the points and mask are copied; the triangles are shared). The
-    /// topology tools (remesh, multires, dynamic topology) are its callers, when they arrive.
-    #[allow(dead_code)]
+    /// A copy of a mesh's data (the points and mask are copied; the triangles and levels are shared).
     pub fn of(mesh: &SculptMesh) -> MeshData {
-        MeshData { pos: mesh.pos.clone(), tris: mesh.tris.clone(), mask: mesh.mask.values().to_vec() }
+        MeshData { pos: mesh.pos.clone(), tris: mesh.tris.clone(), mask: mesh.mask.values().to_vec(), multi: mesh.multi.clone() }
     }
 
     /// The mesh itself, with its adjacency and bounds built (slow on a dense one: a worker's job).
     pub fn into_mesh(self) -> SculptMesh {
-        let tris = Arc::try_unwrap(self.tris).unwrap_or_else(|a| (*a).clone());
-        let mut mesh = SculptMesh::from_paged(self.pos, tris);
+        let mut mesh = SculptMesh::from_shared(self.pos, self.tris);
         if !self.mask.is_empty() {
             mesh.mask.install(self.mask);
         }
+        mesh.multi = self.multi;
         mesh
     }
 
-    #[allow(dead_code)]
     fn raw_bytes(&self) -> usize {
-        self.pos.len() * 12 + self.tris.len() * 12 + self.mask.len() * 4
+        self.pos.len() * 12 + self.tris.len() * 12 + self.mask.len() * 4 + self.multi.as_ref().map_or(0, |m| m.bytes())
     }
 }
 
@@ -278,6 +278,7 @@ pub struct PackedMesh {
     verts: usize,
     tris: usize,
     masked: bool,
+    multi: Option<Arc<Multires>>,
     pos: Vec<Arc<Blob>>,
     tri: Vec<Arc<Blob>>,
     mask: Vec<Arc<Blob>>,
@@ -297,7 +298,7 @@ impl PackedMesh {
         let pos = data.pos.chunks(CHUNK).enumerate().map(|(i, c)| share(Blob::pack(&vec3_words(c)), like.and_then(|l| l.pos.get(i)))).collect();
         let tri = data.tris.chunks(CHUNK).enumerate().map(|(i, c)| share(Blob::pack(&tri_words(c)), like.and_then(|l| l.tri.get(i)))).collect();
         let mask = data.mask.chunks(CHUNK).enumerate().map(|(i, c)| share(Blob::pack(&floats(c)), like.and_then(|l| l.mask.get(i)))).collect();
-        PackedMesh { verts: data.pos.len(), tris: data.tris.len(), masked: !data.mask.is_empty(), pos, tri, mask }
+        PackedMesh { verts: data.pos.len(), tris: data.tris.len(), masked: !data.mask.is_empty(), multi: data.multi.clone(), pos, tri, mask }
     }
 
     pub fn unpack(&self) -> Option<MeshData> {
@@ -313,7 +314,7 @@ impl PackedMesh {
         for b in &self.mask {
             mask.extend(unfloats(b.unpack()?));
         }
-        (pos.len() == self.verts && tris.len() == self.tris && (mask.len() == self.verts || !self.masked)).then(|| MeshData { pos, tris: Arc::new(tris), mask })
+        (pos.len() == self.verts && tris.len() == self.tris && (mask.len() == self.verts || !self.masked)).then(|| MeshData { pos, tris: Arc::new(tris), mask, multi: self.multi.clone() })
     }
 
     fn chunks(&self) -> impl Iterator<Item = &Arc<Blob>> {
@@ -335,7 +336,11 @@ impl TopoStep {
     /// What the two sides weigh together, counting a shared chunk once.
     fn bytes(&self) -> usize {
         let shared: usize = self.after.chunks().filter(|a| self.before.chunks().any(|b| Arc::ptr_eq(a, b))).map(|b| b.bytes()).sum();
-        self.before.bytes() + self.after.bytes() - shared
+        // The levels of the two sides share most of what they hold, so each allocation counts once.
+        let mut levels: Vec<(usize, usize)> = self.before.multi.iter().chain(&self.after.multi).flat_map(|m| m.parts()).collect();
+        levels.sort_unstable_by_key(|p| p.0);
+        levels.dedup_by_key(|p| p.0);
+        self.before.bytes() + self.after.bytes() - shared + levels.iter().map(|p| p.1).sum::<usize>()
     }
 }
 
@@ -351,7 +356,6 @@ pub struct Built {
 enum Job {
     Pack(u64, Delta),
     Unpack(u64, PackedStep),
-    #[allow(dead_code)]
     PackTopo(u64, MeshData, MeshData),
     Build(u64, Arc<PackedMesh>),
 }
@@ -543,8 +547,6 @@ impl History {
 
     /// A change of topology, `before` and `after` whole. They are packed on the worker, so the call
     /// costs the window nothing, and it can't be undone until that's done (a fraction of a second).
-    /// The topology tools are its callers, when they arrive.
-    #[allow(dead_code)]
     pub fn push_topology(&mut self, before: MeshData, after: MeshData) {
         self.new_work();
         let bytes = before.raw_bytes() + after.raw_bytes();
@@ -1055,7 +1057,7 @@ mod tests {
         let s1 = nudge(&mut mesh, &mut dirty, Tool::Draw, Vec3::Z, 0.5);
         h.push(s1, &mesh);
         let after_stroke = MeshData::of(&mesh);
-        h.push_topology(MeshData::of(&mesh), MeshData { pos: data_b.pos.clone(), tris: data_b.tris.clone(), mask: data_b.mask.clone() });
+        h.push_topology(MeshData::of(&mesh), MeshData { pos: data_b.pos.clone(), tris: data_b.tris.clone(), mask: data_b.mask.clone(), multi: None });
         mesh = data_b.into_mesh();
         dirty.begin(mesh.pos.len());
         let s2 = nudge(&mut mesh, &mut dirty, Tool::Draw, Vec3::X * 0.7, 0.3);
@@ -1115,6 +1117,31 @@ mod tests {
         let seen = settle(&mut h, &mut mesh, &mut dirty);
         assert!(seen.iter().any(|u| u.rebuilt.is_some()));
         assert!(!h.busy());
+    }
+
+    #[test]
+    fn undoing_a_level_step_brings_back_the_levels_with_the_mesh() {
+        use crate::multires::{Source, lower, subdivide};
+        fn src(m: &SculptMesh) -> Source<'_> {
+            Source { pos: &m.pos, tris: &m.tris, adj: &m.adj, mask: m.mask.values(), multi: m.multi.as_ref() }
+        }
+        let say = |_: f32| {};
+        let base = SculptMesh::icosphere(3, 1.0);
+        let top = subdivide(&src(&base), &say).unwrap();
+        let down = lower(&src(&top), &say).unwrap();
+        let mut h = history(1 << 30);
+        h.push_topology(MeshData::of(&top), MeshData::of(&down));
+        let mut mesh = lower(&src(&top), &say).unwrap();
+        let mut dirty = Dirty::default();
+        dirty.begin(mesh.pos.len());
+        h.request(false);
+        let seen = settle(&mut h, &mut mesh, &mut dirty);
+        let built = seen.into_iter().find_map(|u| u.rebuilt).expect("the level above is rebuilt");
+        let back = built.mesh;
+        assert_eq!(back.pos, top.pos);
+        let m = back.multi.as_ref().expect("the levels come back with it");
+        assert_eq!(m.current, 1);
+        m.check(back.pos.len(), back.tris.len()).unwrap();
     }
 
     #[test]

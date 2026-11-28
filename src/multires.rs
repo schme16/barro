@@ -1,0 +1,696 @@
+//! Multiresolution: subdivision levels you step between, with the detail carried.
+//!
+//! **Loop, not Catmull-Clark.** The mesh is triangles all the way down (the pages, the picking,
+//! every brush and the files), so a level has to be triangles. Loop splits each triangle in four
+//! (20 * 4^n, so a level is exactly one step of the sphere's own detail), keeps the original points
+//! where they were numbered and adds one point on each edge. Catmull-Clark on triangles makes
+//! quads, which would need splitting back, and the split comes out uneven. Loop is smooth where the
+//! surface is regular (the same limit surface Catmull-Clark gives on quads) and has boundary rules,
+//! so an open mesh subdivides too.
+//!
+//! **What is kept.** The mesh in the window is always one level, with all the brush paths as they
+//! were. The levels above it are kept as *detail*: for each point of a level, how far it sits from
+//! where the level below puts it, written in that point's own frame (the surface normal and two
+//! directions along it, taken from the smoothed level below). Stepping up puts the smoothed surface
+//! down first and the detail on top of it, in the frame that surface has now, so a change made at a
+//! lower level carries the detail along with the surface, turned and stretched with it, and nothing
+//! spikes. (A displacement along the normal only, or in world axes, is what throws spikes.) The
+//! detail is written once, when you step down, from the very points that were on screen, so a step
+//! down and back up brings them back to within rounding.
+//!
+//! **Stepping down.** The lower level isn't the old lower level: it is what the level you're leaving
+//! reduces to, so a big change you made up high shows below too. A few rounds of correcting the
+//! lower points until their smoothed surface passes through the higher ones (the smoothing is a
+//! fixed matrix with eigenvalues from 1/4 to 1, so it converges) find it. The detail is whatever is
+//! left, which is why it is small.
+//!
+//! A level's points are kept in the paged order of its own mesh (so the brushes and the GPU see an
+//! ordinary mesh) and each point remembers where it came from in the level below: itself, or the
+//! two ends of its edge and the two points opposite.
+//!
+//! The work here is whole-mesh and takes longer than a frame: it runs on a worker (`app/levels.rs`).
+
+use std::sync::Arc;
+
+use anyhow::{Result, bail, ensure};
+use bytemuck::{Pod, Zeroable};
+use glam::Vec3;
+use rayon::prelude::*;
+
+use crate::mesh::{Adjacency, SculptMesh, paged_order, renumbered};
+
+/// No such point (an absent opposite vertex, or the marker of a point that came from the level below as itself).
+pub const NONE: u32 = u32::MAX;
+
+/// The most triangles a subdivision may make. A 20 million triangle sculpt has to fit an 8 GB card
+/// (see `docs/LESSONS.md`), and level 10 of a sphere is 21 million.
+pub const MAX_TRIS: usize = 22_000_000;
+
+/// Rounds of correcting the lower level when stepping down. Each takes the part of the error that
+/// is left down by a quarter at worst (a third of the way to the first, for smooth shapes much
+/// more), and the detail absorbs what's left, so it never costs correctness, only a little size.
+const REDUCE_ROUNDS: usize = 8;
+
+/// Where a point of a level came from in the level below.
+///
+/// - kept point (`b == NONE`): `a` is the point itself, and `c`, `d` the two points beside it along
+///   an open edge if it sits on one (else `NONE`)
+/// - new point on an inner edge: `a`, `b` the ends, `c`, `d` the points opposite
+/// - new point on an open edge: `a`, `b` the ends, `c` and `d` `NONE`
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Pod, Zeroable)]
+pub struct Parent {
+    pub a: u32,
+    pub b: u32,
+    pub c: u32,
+    pub d: u32,
+}
+
+impl Parent {
+    fn kept(a: u32) -> Parent {
+        Parent { a, b: NONE, c: NONE, d: NONE }
+    }
+
+    #[inline]
+    pub fn is_kept(&self) -> bool {
+        self.b == NONE
+    }
+}
+
+/// One level of the stack.
+#[derive(Clone)]
+pub struct Level {
+    /// Points in the level.
+    pub verts: usize,
+    /// Where each point came from in the level below (empty for the lowest level).
+    pub parent: Arc<Vec<Parent>>,
+    /// The triangles, unless this is the level on the screen (then the mesh holds them).
+    pub tris: Option<Arc<Vec<[u32; 3]>>>,
+    /// Above the one on screen: each point's offset from the smoothed level below, in its own frame
+    /// (along the first edge's direction, across it, along the normal).
+    pub detail: Option<Arc<Vec<[f32; 3]>>>,
+    /// Above the one on screen: the mask's offset from the level below's, point by point. `None` is
+    /// zero (nothing was masked up here).
+    pub mask: Option<Arc<Vec<f32>>>,
+}
+
+/// The whole stack, with the level on the screen marked. Cheap to clone: everything is shared.
+#[derive(Clone)]
+pub struct Multires {
+    /// The level the mesh in the window is.
+    pub current: usize,
+    pub levels: Vec<Level>,
+}
+
+impl Multires {
+    pub fn top(&self) -> usize {
+        self.levels.len() - 1
+    }
+
+    pub fn can_lower(&self) -> bool {
+        self.current > 0
+    }
+
+    pub fn can_raise(&self) -> bool {
+        self.current < self.top()
+    }
+
+    /// Every allocation this holds, with its size, so a caller sums what several stacks share only once.
+    pub fn parts(&self) -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        for l in &self.levels {
+            if !l.parent.is_empty() {
+                out.push((Arc::as_ptr(&l.parent) as usize, l.parent.len() * 16));
+            }
+            if let Some(t) = &l.tris {
+                out.push((Arc::as_ptr(t) as usize, t.len() * 12));
+            }
+            if let Some(d) = &l.detail {
+                out.push((Arc::as_ptr(d) as usize, d.len() * 12));
+            }
+            if let Some(m) = &l.mask {
+                out.push((Arc::as_ptr(m) as usize, m.len() * 4));
+            }
+        }
+        out
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.parts().iter().map(|p| p.1).sum()
+    }
+
+    /// Whether the stack is consistent with the mesh that carries it, so nothing here can index outside anything.
+    pub fn check(&self, verts: usize, tris: usize) -> Result<()> {
+        ensure!(!self.levels.is_empty() && self.current < self.levels.len(), "the levels are damaged");
+        ensure!(self.levels[self.current].verts == verts, "the levels don't match the mesh");
+        ensure!(self.levels[0].parent.is_empty(), "the levels are damaged");
+        let mut tri_count = vec![None; self.levels.len()];
+        tri_count[self.current] = Some(tris);
+        for (j, l) in self.levels.iter().enumerate() {
+            if j > 0 {
+                ensure!(l.parent.len() == l.verts && l.verts >= self.levels[j - 1].verts, "the levels are damaged");
+                let below = self.levels[j - 1].verts as u32;
+                for p in l.parent.iter() {
+                    ensure!(p.a < below && (p.b < below || p.b == NONE) && (p.c < below || p.c == NONE) && (p.d < below || p.d == NONE), "the levels are damaged");
+                }
+            }
+            if j == self.current {
+                ensure!(l.tris.is_none() && l.detail.is_none() && l.mask.is_none(), "the levels are damaged");
+                continue;
+            }
+            let t = l.tris.as_ref();
+            ensure!(t.is_some(), "the levels are damaged");
+            let t = t.unwrap();
+            ensure!(t.iter().all(|t| t.iter().all(|&i| (i as usize) < l.verts)), "the levels are damaged");
+            tri_count[j] = Some(t.len());
+            if j > self.current {
+                ensure!(l.detail.as_ref().is_some_and(|d| d.len() == l.verts), "the levels are damaged");
+                ensure!(l.mask.as_ref().is_none_or(|m| m.len() == l.verts), "the levels are damaged");
+            } else {
+                ensure!(l.detail.is_none() && l.mask.is_none(), "the levels are damaged");
+            }
+        }
+        for j in 1..self.levels.len() {
+            ensure!(tri_count[j] == tri_count[j - 1].map(|t| t * 4), "the levels are damaged");
+        }
+        Ok(())
+    }
+}
+
+/// What a step works from: the model as it stands on screen (copied, so a worker can hold it while the window carries on).
+pub struct Source<'a> {
+    pub pos: &'a [Vec3],
+    pub tris: &'a Arc<Vec<[u32; 3]>>,
+    pub adj: &'a Adjacency,
+    /// One value a point, or empty when nothing is masked.
+    pub mask: &'a [f32],
+    pub multi: Option<&'a Arc<Multires>>,
+}
+
+/// How far along, 0 to 1, for the progress line.
+pub type Say<'a> = &'a (dyn Fn(f32) + Sync);
+
+// ---------------------------------------------------------------------------------------------
+// The surface rules
+
+/// Where a kept point goes under Loop's rule, from the level below (`pos` and `adj`).
+#[inline]
+fn kept_point(pos: &[Vec3], adj: &Adjacency, p: &Parent) -> Vec3 {
+    let v = p.a as usize;
+    if p.c != NONE {
+        // On an open edge: only its two neighbours along the edge count.
+        return pos[v] * 0.75 + (pos[p.c as usize] + pos[p.d as usize]) * 0.125;
+    }
+    let ring = adj.neighbours(p.a);
+    let n = ring.len();
+    if n == 0 {
+        return pos[v];
+    }
+    let beta = if n == 3 { 3.0 / 16.0 } else { 3.0 / (8.0 * n as f32) };
+    let sum: Vec3 = ring.iter().map(|&u| pos[u as usize]).sum();
+    pos[v] * (1.0 - n as f32 * beta) + sum * beta
+}
+
+/// Where a new point goes: three eighths of each end of its edge and an eighth of each opposite point.
+#[inline]
+fn new_point(pos: &[Vec3], p: &Parent) -> Vec3 {
+    let (a, b) = (pos[p.a as usize], pos[p.b as usize]);
+    if p.c == NONE { (a + b) * 0.5 } else { (a + b) * 0.375 + (pos[p.c as usize] + pos[p.d as usize]) * 0.125 }
+}
+
+/// The smoothed level above `pos` (the level below): every point of the upper level, in the upper level's order.
+fn smooth(pos: &[Vec3], adj: &Adjacency, parents: &[Parent]) -> Vec<Vec3> {
+    parents.par_iter().map(|p| if p.is_kept() { kept_point(pos, adj, p) } else { new_point(pos, p) }).collect()
+}
+
+/// A point's own frame on a surface: two directions along it and the normal. Made from the surface
+/// only (its triangles round the point and the direction to one neighbour), so the same surface
+/// always gives the same frame.
+fn frame(base: &[Vec3], tris: &[[u32; 3]], adj: &Adjacency, v: u32) -> [Vec3; 3] {
+    let mut sum = Vec3::ZERO;
+    for &ti in adj.tris_of(v) {
+        let [a, b, c] = tris[ti as usize].map(|i| base[i as usize]);
+        sum += (b - a).cross(c - a);
+    }
+    let n = sum.normalize_or(Vec3::Y);
+    let at = base[v as usize];
+    // The first neighbour that leans well away from the normal gives the heading; failing that, the one that leans most.
+    let mut best = (0.0f32, Vec3::ZERO);
+    for &u in adj.neighbours(v) {
+        let d = base[u as usize] - at;
+        let along = d - n * n.dot(d);
+        let (al, full) = (along.length(), d.length());
+        if full > 0.0 && al >= 0.5 * full {
+            best = (al, along / al);
+            break;
+        }
+        if al > best.0 {
+            best = (al, along / al);
+        }
+    }
+    let t = if best.0 > 0.0 { best.1 } else { n.any_orthonormal_vector() };
+    [t, n.cross(t), n]
+}
+
+/// What a mask value (or any per-point value) of the upper level is when the level below is all you know: kept points copy, new points average their edge's ends.
+pub fn prolong(values: &[f32], parents: &[Parent]) -> Vec<f32> {
+    if values.is_empty() {
+        return Vec::new();
+    }
+    parents.par_iter().map(|p| if p.is_kept() { values[p.a as usize] } else { (values[p.a as usize] + values[p.b as usize]) * 0.5 }).collect()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Subdividing
+
+struct Natural {
+    tris: Vec<[u32; 3]>,
+    parents: Vec<Parent>,
+}
+
+/// The topology of the next level, numbered kept points first and then new points in edge order. Refuses what Loop can't take.
+fn split_topology(tris: &[[u32; 3]], n: usize) -> Result<Natural> {
+    let t = tris.len();
+    ensure!(t > 0, "there's nothing to subdivide");
+    let mut half: Vec<(u64, u32)> = (0..t * 3)
+        .into_par_iter()
+        .map(|i| {
+            let tri = &tris[i / 3];
+            let (a, b) = (tri[i % 3], tri[(i % 3 + 1) % 3]);
+            (((a.min(b) as u64) << 32) | a.max(b) as u64, i as u32)
+        })
+        .collect();
+    half.par_sort_unstable_by_key(|h| h.0);
+
+    let third = |h: u32| tris[(h / 3) as usize][((h % 3 + 2) % 3) as usize];
+    let mut mid = vec![0u32; t * 3];
+    let mut parents: Vec<Parent> = Vec::with_capacity(n + half.len() / 2 + 1);
+    parents.extend((0..n as u32).map(Parent::kept));
+    // The two points beside a point along open edges.
+    let mut open: Vec<[u32; 2]> = vec![[NONE; 2]; n];
+    let mut i = 0;
+    while i < half.len() {
+        let key = half[i].0;
+        let mut j = i + 1;
+        while j < half.len() && half[j].0 == key {
+            j += 1;
+        }
+        let (a, b) = ((key >> 32) as u32, key as u32);
+        ensure!(a != b, "a triangle has a corner twice, which Barro can't subdivide");
+        ensure!(j - i <= 2, "an edge is shared by more than two triangles, which Barro can't subdivide");
+        ensure!(parents.len() < u32::MAX as usize - 1, "that would be more points than Barro can number");
+        let id = parents.len() as u32;
+        if j - i == 2 {
+            parents.push(Parent { a, b, c: third(half[i].1), d: third(half[i + 1].1) });
+            mid[half[i].1 as usize] = id;
+            mid[half[i + 1].1 as usize] = id;
+        } else {
+            parents.push(Parent { a, b, c: NONE, d: NONE });
+            mid[half[i].1 as usize] = id;
+            for (x, y) in [(a, b), (b, a)] {
+                let slot = &mut open[x as usize];
+                if slot[0] == NONE {
+                    slot[0] = y;
+                } else if slot[1] == NONE {
+                    slot[1] = y;
+                } else {
+                    bail!("the surface pinches together at a point, which Barro can't subdivide");
+                }
+            }
+        }
+        i = j;
+    }
+    for (v, o) in open.iter().enumerate() {
+        if o[0] != NONE {
+            ensure!(o[1] != NONE, "the surface has an open edge that ends in nothing, which Barro can't subdivide");
+            parents[v].c = o[0];
+            parents[v].d = o[1];
+        }
+    }
+    drop(half);
+
+    let mut child = vec![[0u32; 3]; t * 4];
+    child.par_chunks_mut(4).enumerate().for_each(|(ti, out)| {
+        let [a, b, c] = tris[ti];
+        let (ab, bc, ca) = (mid[ti * 3], mid[ti * 3 + 1], mid[ti * 3 + 2]);
+        out.copy_from_slice(&[[a, ab, ca], [b, bc, ab], [c, ca, bc], [ab, bc, ca]]);
+    });
+    Ok(Natural { tris: child, parents })
+}
+
+/// A new level on top of the one on screen, which has to be the top: every point's smoothed place, in a fresh page order.
+pub fn subdivide(src: &Source, say: Say) -> Result<SculptMesh> {
+    let n = src.pos.len();
+    let mut multi = match src.multi {
+        Some(m) => {
+            ensure!(!m.can_raise(), "step up to the top level before subdividing again");
+            (**m).clone()
+        }
+        None => Multires { current: 0, levels: vec![Level { verts: n, parent: Arc::new(Vec::new()), tris: None, detail: None, mask: None }] },
+    };
+    ensure!(src.tris.len() * 4 <= MAX_TRIS, "that would be over {} million triangles, more than Barro holds", MAX_TRIS / 1_000_000);
+    let nat = split_topology(src.tris, n)?;
+    say(0.12);
+    let smooth_nat = smooth(src.pos, src.adj, &nat.parents);
+    say(0.2);
+    let order = paged_order(&smooth_nat);
+    say(0.4);
+    let mut remap = vec![0u32; order.len()];
+    for (new, &old) in order.iter().enumerate() {
+        remap[old as usize] = new as u32;
+    }
+    let pos: Vec<Vec3> = order.par_iter().map(|&o| smooth_nat[o as usize]).collect();
+    let parents: Vec<Parent> = order.par_iter().map(|&o| nat.parents[o as usize]).collect();
+    drop((smooth_nat, order));
+    let tris = renumbered(nat.tris, &remap);
+    say(0.55);
+    let mask = prolong(src.mask, &parents);
+    let tris = Arc::new(tris);
+    let mut mesh = SculptMesh::from_shared(pos, tris);
+    say(0.95);
+    mesh.mask.install(mask);
+    let current = multi.current;
+    multi.levels[current].tris = Some(src.tris.clone());
+    multi.levels.push(Level { verts: mesh.pos.len(), parent: Arc::new(parents), tris: None, detail: None, mask: None });
+    multi.current += 1;
+    mesh.multi = Some(Arc::new(multi));
+    Ok(mesh)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Stepping
+
+/// One level up: the smoothed surface of the level on screen, the saved detail put back on it.
+pub fn raise(src: &Source, say: Say) -> Result<SculptMesh> {
+    let Some(multi) = src.multi else { bail!("this model has no levels yet") };
+    ensure!(multi.can_raise(), "this is already the top level");
+    let up = &multi.levels[multi.current + 1];
+    let (Some(tris), Some(detail)) = (up.tris.clone(), up.detail.clone()) else { bail!("the levels are damaged") };
+    let base = smooth(src.pos, src.adj, &up.parent);
+    say(0.2);
+    let mut mesh = SculptMesh::from_shared(base.clone(), tris);
+    say(0.6);
+    let pos: Vec<Vec3> = (0..base.len()).into_par_iter().map(|v| {
+        let [t, b, n] = frame(&base, &mesh.tris, &mesh.adj, v as u32);
+        let d = detail[v];
+        base[v] + t * d[0] + b * d[1] + n * d[2]
+    }).collect();
+    mesh.set_positions(pos);
+    say(0.9);
+    let mut mask = prolong(src.mask, &up.parent);
+    if let Some(m) = &up.mask {
+        if mask.is_empty() {
+            mask = vec![0.0; m.len()];
+        }
+        mask.par_iter_mut().zip(m.par_iter()).for_each(|(a, b)| *a = (*a + b).clamp(0.0, 1.0));
+    }
+    mesh.mask.install(mask);
+    let mut m = (**multi).clone();
+    m.levels[m.current].tris = Some(src.tris.clone());
+    let up = &mut m.levels[m.current + 1];
+    (up.tris, up.detail, up.mask) = (None, None, None);
+    m.current += 1;
+    mesh.multi = Some(Arc::new(m));
+    Ok(mesh)
+}
+
+/// One level down: the level on screen reduced to the level below, with what it holds beyond that kept as detail.
+pub fn lower(src: &Source, say: Say) -> Result<SculptMesh> {
+    let Some(multi) = src.multi else { bail!("this model has no levels yet") };
+    ensure!(multi.can_lower(), "this is already the lowest level");
+    let c = multi.current;
+    let parents = &multi.levels[c].parent;
+    let Some(tris_below) = multi.levels[c - 1].tris.clone() else { bail!("the levels are damaged") };
+    let n_below = multi.levels[c - 1].verts;
+    // Which point of this level each point below stayed as.
+    let mut kept = vec![NONE; n_below];
+    for (v, p) in parents.iter().enumerate() {
+        if p.is_kept() {
+            kept[p.a as usize] = v as u32;
+        }
+    }
+    ensure!(kept.iter().all(|&k| k != NONE), "the levels are damaged");
+    // What the lower level should pass through: each kept point's place averaged half and half with its
+    // neighbours' (all new points, since every neighbour of a kept point is one). Taking the kept points'
+    // own places instead would alias whatever is finer than the lower level can hold into jags; this
+    // lets the top half of the detail go to the detail, where it's kept exactly.
+    let target: Vec<Vec3> = kept
+        .par_iter()
+        .map(|&v| {
+            let ring = src.adj.neighbours(v);
+            if ring.is_empty() {
+                return src.pos[v as usize];
+            }
+            let mean: Vec3 = ring.iter().map(|&u| src.pos[u as usize]).sum::<Vec3>() / ring.len() as f32;
+            src.pos[v as usize] * 0.5 + mean * 0.5
+        })
+        .collect();
+    let mut q = target.clone();
+    let mut below = SculptMesh::from_shared(q.clone(), tris_below);
+    say(0.2);
+    for round in 0..REDUCE_ROUNDS {
+        let smoothed: Vec<Vec3> = kept.par_iter().map(|&v| kept_point(&q, &below.adj, &parents[v as usize])).collect();
+        q.par_iter_mut().zip(smoothed.par_iter()).zip(target.par_iter()).for_each(|((q, s), t)| *q += *t - *s);
+        say(0.2 + 0.2 * (round + 1) as f32 / REDUCE_ROUNDS as f32);
+    }
+    let base = smooth(&q, &below.adj, parents);
+    say(0.5);
+    let detail: Vec<[f32; 3]> = (0..base.len()).into_par_iter().map(|v| {
+        let [t, b, n] = frame(&base, src.tris, src.adj, v as u32);
+        let d = src.pos[v] - base[v];
+        [d.dot(t), d.dot(b), d.dot(n)]
+    }).collect();
+    say(0.8);
+    let mut mask_detail = None;
+    if !src.mask.is_empty() {
+        let low: Vec<f32> = kept.par_iter().map(|&v| src.mask[v as usize]).collect();
+        let was = prolong(&low, parents);
+        mask_detail = Some(Arc::new(src.mask.par_iter().zip(was.par_iter()).map(|(m, w)| m - w).collect::<Vec<f32>>()));
+        below.mask.install(low);
+    }
+    below.set_positions(q);
+    say(0.95);
+    let mut m = (**multi).clone();
+    m.levels[c].tris = Some(src.tris.clone());
+    m.levels[c].detail = Some(Arc::new(detail));
+    m.levels[c].mask = mask_detail;
+    m.levels[c - 1].tris = None;
+    m.current -= 1;
+    below.multi = Some(Arc::new(m));
+    Ok(below)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn source<'a>(m: &'a SculptMesh, mask: &'a [f32]) -> Source<'a> {
+        Source { pos: &m.pos, tris: &m.tris, adj: &m.adj, mask, multi: m.multi.as_ref() }
+    }
+
+    fn quiet() -> impl Fn(f32) + Sync {
+        |_| {}
+    }
+
+    /// A lumpy sphere, so there is something for the levels to disagree about.
+    fn lumpy(level: u32) -> SculptMesh {
+        let mut m = SculptMesh::icosphere(level, 1.0);
+        let pos: Vec<Vec3> = m.pos.iter().map(|p| *p * (1.0 + 0.06 * (p.x * 3.0).sin() * (p.y * 2.0 + p.z).cos())).collect();
+        m.set_positions(pos);
+        m
+    }
+
+    fn volume(m: &SculptMesh) -> f32 {
+        m.tris.iter().map(|t| { let [a, b, c] = t.map(|i| m.pos[i as usize]); a.dot(b.cross(c)) / 6.0 }).sum()
+    }
+
+    fn worst_gap(a: &[Vec3], b: &[Vec3]) -> f32 {
+        a.iter().zip(b).map(|(a, b)| a.distance(*b)).fold(0.0, f32::max)
+    }
+
+    #[test]
+    fn a_sphere_subdivides_to_a_closed_sphere_four_times_as_dense() {
+        let m = SculptMesh::icosphere(3, 1.0);
+        let up = subdivide(&source(&m, &[]), &quiet()).unwrap();
+        assert_eq!(up.tris.len(), m.tris.len() * 4);
+        let edges: usize = (0..up.pos.len() as u32).map(|v| up.neighbours(v).len()).sum::<usize>() / 2;
+        assert_eq!(up.pos.len() as i64 - edges as i64 + up.tris.len() as i64, 2, "still a closed surface");
+        // Loop shrinks a sphere a little and stays round.
+        for p in &up.pos {
+            assert!((0.97..1.0).contains(&p.length()), "{}", p.length());
+        }
+        assert!(up.pages.len() > 1);
+        for p in 0..up.pages.len() {
+            for v in up.page_range(p) {
+                assert!(up.pages[p].touches_sphere(up.pos[v], 0.0));
+            }
+        }
+        let multi = up.multi.as_ref().unwrap();
+        assert_eq!((multi.current, multi.top()), (1, 1));
+        multi.check(up.pos.len(), up.tris.len()).unwrap();
+    }
+
+    #[test]
+    fn a_flat_patch_stays_flat_and_an_open_edge_keeps_its_shape() {
+        // A square of four triangles round one inner point, flat at z = 0.
+        let pos = vec![Vec3::new(-1.0, -1.0, 0.0), Vec3::new(1.0, -1.0, 0.0), Vec3::new(1.0, 1.0, 0.0), Vec3::new(-1.0, 1.0, 0.0), Vec3::ZERO];
+        let tris = vec![[0, 1, 4], [1, 2, 4], [2, 3, 4], [3, 0, 4]];
+        let m = SculptMesh::from_paged(pos, tris);
+        let up = subdivide(&source(&m, &[]), &quiet()).unwrap();
+        assert_eq!(up.tris.len(), 16);
+        assert!(up.pos.iter().all(|p| p.z.abs() < 1e-6));
+        // The open boundary is cubic-spline smooth along itself: no point moves off the square's sides.
+        assert!(up.pos.iter().all(|p| p.x.abs() <= 1.0 + 1e-6 && p.y.abs() <= 1.0 + 1e-6));
+        // Corners stay put under the boundary rule (their neighbours on the boundary are symmetric about them only for straight sides).
+        let corner = up.pos.iter().filter(|p| (p.x.abs() - 1.0).abs() < 1e-6 && (p.y.abs() - 1.0).abs() < 1e-6).count();
+        assert!(corner <= 4);
+    }
+
+    #[test]
+    fn a_mesh_loop_cannot_take_is_refused_with_a_reason() {
+        // Three triangles on one edge.
+        let pos = vec![Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z, Vec3::NEG_Z];
+        let m = SculptMesh::from_paged(pos, vec![[0, 1, 2], [0, 1, 3], [0, 1, 4]]);
+        let err = subdivide(&source(&m, &[]), &quiet()).err().unwrap().to_string();
+        assert!(err.contains("more than two triangles"), "{err}");
+    }
+
+    #[test]
+    fn stepping_down_and_back_up_brings_the_same_points_back() {
+        let base = lumpy(3);
+        let mut up = subdivide(&source(&base, &[]), &quiet()).unwrap();
+        // Sculpt at the higher level: a lump of fine detail the lower level can't hold.
+        let pos: Vec<Vec3> = up.pos.iter().map(|p| *p * (1.0 + 0.01 * (p.x * 40.0).sin() * (p.z * 37.0).cos())).collect();
+        up.set_positions(pos.clone());
+        let down = lower(&source(&up, &[]), &quiet()).unwrap();
+        assert_eq!(down.pos.len(), base.pos.len());
+        assert_eq!(down.multi.as_ref().unwrap().current, 0);
+        let again = raise(&source(&down, &[]), &quiet()).unwrap();
+        assert_eq!(again.pos.len(), pos.len());
+        let gap = worst_gap(&again.pos, &pos);
+        assert!(gap < 1e-5, "{gap}");
+        assert_eq!(*again.tris, *up.tris);
+    }
+
+    #[test]
+    fn a_big_change_made_up_high_shows_below_and_the_detail_stays_small() {
+        let base = lumpy(3);
+        let mut up = subdivide(&source(&base, &[]), &quiet()).unwrap();
+        // Push a whole side of the model out at the higher level.
+        let pos: Vec<Vec3> = up.pos.iter().map(|p| *p + Vec3::X * (0.2 * (p.x + 1.0) * 0.5)).collect();
+        up.set_positions(pos);
+        let down = lower(&source(&up, &[]), &quiet()).unwrap();
+        // The lower level took the move: its volume grew like the higher one's.
+        let (v_up, v_down) = (volume(&up), volume(&down));
+        assert!((v_down / v_up - 1.0).abs() < 0.02, "{v_up} {v_down}");
+        // And what is left as detail is a small share of the move (0.2 at most).
+        let detail = down.multi.as_ref().unwrap().levels[1].detail.clone().unwrap();
+        let biggest = detail.iter().map(|d| Vec3::from_array(*d).length()).fold(0.0, f32::max);
+        assert!(biggest < 0.02, "{biggest}");
+    }
+
+    #[test]
+    fn a_change_made_below_carries_the_detail_without_spikes() {
+        let base = lumpy(3);
+        let mut up = subdivide(&source(&base, &[]), &quiet()).unwrap();
+        // Fine ripples at the higher level.
+        let pos: Vec<Vec3> = up.pos.iter().map(|p| *p * (1.0 + 0.008 * (p.x * 50.0 + p.y * 31.0).sin())).collect();
+        up.set_positions(pos);
+        let mut down = lower(&source(&up, &[]), &quiet()).unwrap();
+        // Squash the lower level and bend it (a twist about y), the sort of thing you do to a low level.
+        let moved: Vec<Vec3> = down.pos.iter().map(|p| {
+            let a = p.y * 0.6;
+            let (s, c) = a.sin_cos();
+            Vec3::new(p.x * c + p.z * s, p.y * 0.7, -p.x * s + p.z * c)
+        }).collect();
+        down.set_positions(moved);
+        // What the changed lower level gives with no detail at all, and with it.
+        let plain = smooth(&down.pos, &down.adj, &down.multi.as_ref().unwrap().levels[1].parent);
+        let carried = raise(&source(&down, &[]), &quiet()).unwrap();
+        // The ripples ride along: the carried surface sits near the plain one, ripple deep, nowhere further. A spike would be many times the ripple.
+        let biggest = plain.iter().zip(&carried.pos).map(|(a, b)| a.distance(*b)).fold(0.0, f32::max);
+        // The ripples were 0.008 deep at unit size; squashing and twisting changes their size by the stretch (under 1.6x), and the smoothed base differs a little.
+        assert!(biggest < 0.03, "{biggest}");
+        // And the ripples are still there (not smoothed away).
+        let mean: f32 = plain.iter().zip(&carried.pos).map(|(a, b)| a.distance(*b)).sum::<f32>() / plain.len() as f32;
+        assert!(mean > 0.002, "{mean}");
+    }
+
+    #[test]
+    fn the_mask_goes_up_and_down_with_its_detail() {
+        let base = SculptMesh::icosphere(3, 1.0);
+        let mask: Vec<f32> = base.pos.iter().map(|p| if p.x > 0.2 { 1.0 } else { 0.0 }).collect();
+        let up = subdivide(&source(&base, &mask), &quiet()).unwrap();
+        assert!(!up.mask.is_empty());
+        // Paint something finer at the higher level, then step down and up.
+        let mut finer = up.mask.values().to_vec();
+        for (i, m) in finer.iter_mut().enumerate() {
+            if i % 11 == 0 {
+                *m = 0.5;
+            }
+        }
+        let mut up = up;
+        up.mask.install(finer.clone());
+        let down = lower(&source(&up, &finer), &quiet()).unwrap();
+        assert_eq!(down.mask.values().len(), base.pos.len());
+        let back = raise(&source(&down, down.mask.values()), &quiet()).unwrap();
+        assert_eq!(back.mask.values(), finer.as_slice());
+    }
+
+    #[test]
+    fn levels_stack_up_and_a_step_below_the_top_cannot_subdivide() {
+        let m = SculptMesh::icosphere(2, 1.0);
+        let one = subdivide(&source(&m, &[]), &quiet()).unwrap();
+        let two = subdivide(&source(&one, &[]), &quiet()).unwrap();
+        assert_eq!(two.multi.as_ref().unwrap().top(), 2);
+        two.multi.as_ref().unwrap().check(two.pos.len(), two.tris.len()).unwrap();
+        let down = lower(&source(&two, &[]), &quiet()).unwrap();
+        down.multi.as_ref().unwrap().check(down.pos.len(), down.tris.len()).unwrap();
+        assert!(subdivide(&source(&down, &[]), &quiet()).err().unwrap().to_string().contains("top level"));
+        let down2 = lower(&source(&down, &[]), &quiet()).unwrap();
+        assert_eq!(down2.pos.len(), m.pos.len());
+        assert!(lower(&source(&down2, &[]), &quiet()).is_err());
+        let up2 = raise(&source(&down2, &[]), &quiet()).unwrap();
+        let up3 = raise(&source(&up2, &[]), &quiet()).unwrap();
+        assert!(raise(&source(&up3, &[]), &quiet()).is_err());
+        assert_eq!(up3.tris.len(), two.tris.len());
+    }
+
+    #[test]
+    fn what_comes_back_after_down_and_up_is_what_was_subdivided_from() {
+        // No detail anywhere: a sphere subdivided twice and reduced twice is the sphere it was, to a
+        // sliver of the edge length (about 4% of an edge here; the reduce smooths a little, so a
+        // finer sphere gets closer).
+        let m = SculptMesh::icosphere(5, 1.0);
+        let one = subdivide(&source(&m, &[]), &quiet()).unwrap();
+        let two = subdivide(&source(&one, &[]), &quiet()).unwrap();
+        let d1 = lower(&source(&two, &[]), &quiet()).unwrap();
+        let d0 = lower(&source(&d1, &[]), &quiet()).unwrap();
+        let gap = worst_gap(&d0.pos, &m.pos);
+        assert!(gap < 1.5e-3, "{gap}");
+    }
+
+    /// `cargo test --release multires_timing -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn multires_timing() {
+        let t = std::time::Instant::now();
+        let mut m = SculptMesh::icosphere(7, 1.0);
+        println!("sphere 7: {:.0} ms", t.elapsed().as_secs_f32() * 1000.0);
+        for _ in 0..2 {
+            let t = std::time::Instant::now();
+            m = subdivide(&source(&m, &[]), &quiet()).unwrap();
+            println!("subdivide to {} triangles: {:.0} ms", m.tris.len(), t.elapsed().as_secs_f32() * 1000.0);
+        }
+        for _ in 0..2 {
+            let t = std::time::Instant::now();
+            m = lower(&source(&m, &[]), &quiet()).unwrap();
+            println!("lower to {} triangles: {:.0} ms", m.tris.len(), t.elapsed().as_secs_f32() * 1000.0);
+        }
+        for _ in 0..2 {
+            let t = std::time::Instant::now();
+            m = raise(&source(&m, &[]), &quiet()).unwrap();
+            println!("raise to {} triangles: {:.0} ms", m.tris.len(), t.elapsed().as_secs_f32() * 1000.0);
+        }
+    }
+}

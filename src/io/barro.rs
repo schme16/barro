@@ -14,11 +14,19 @@
 //! - `VERT`: `f32 x, y, z` per vertex, in the order the sculpt mesh holds them.
 //! - `TRIS`: three `u32` per triangle.
 //! - `VLYR`, one per layer (a mask, later paint): a `u16` name length, the name, then one `f32` per vertex.
+//! - `MRES` (a model with subdivision levels, see `multires.rs`): JSON with the level on the
+//!   screen (`current`, the one `VERT` and `TRIS` hold) and the points in each level (`verts`, from
+//!   the lowest). Then, each with a `u32` level number first: `MPAR` the parents of a level's
+//!   points (four `u32` each, from the level below), `MTRI` the triangles of every level but the
+//!   current, and for the levels above the current `MDET` the detail (three `f32` a point) and
+//!   `MMSK` what the mask adds to the level below's.
 //! - `FEND`: empty. A file without it was cut short.
 //!
-//! **Compatibility.** The version is 1 and changes only when an old chunk changes meaning; Barro
-//! keeps reading every older version, and refuses a newer one by name instead of guessing. New
-//! kinds of data arrive as new chunks. A tag that starts with a capital letter is one the work
+//! **Compatibility.** The version is 1 and changes only when an old chunk changes meaning or a file
+//! needs a chunk an older Barro would drop; Barro keeps reading every older version, and refuses a
+//! newer one by name instead of guessing. A file with subdivision levels is version 2 (the plain
+//! mesh in it would open in version 1, but the levels would be lost on the next save, so the version
+//! says so); a file without them is still written as version 1. New kinds of data arrive as new chunks. A tag that starts with a capital letter is one the work
 //! depends on, so a Barro that doesn't know it refuses the file rather than quietly lose it; a
 //! tag that starts with a small letter (a thumbnail, say) is skipped. New fields in `HEAD` are
 //! ignored by older Barros.
@@ -34,13 +42,14 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use super::{Layer, Progress, Scene, View};
+use crate::multires::{Level, Multires, Parent};
 
 const _: () = assert!(cfg!(target_endian = "little"), "the .barro format is little-endian and Barro writes it by copying memory");
 
 pub const EXTENSION: &str = "barro";
 pub const MAGIC: [u8; 8] = *b"\x89BARRO\r\n";
 /// The newest version this Barro writes and the newest it reads.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 const RAW: u8 = 0;
 const LZ4: u8 = 1;
@@ -119,7 +128,8 @@ pub fn write(w: &mut impl Write, scene: &Scene, progress: &Progress) -> Result<(
         ensure!(l.values.len() == scene.pos.len(), "the layer {} doesn't match the mesh", l.name);
     }
     w.write_all(&MAGIC)?;
-    w.write_all(&VERSION.to_le_bytes())?;
+    // Only a file that needs version 2 says so, so a plain one still opens in an older Barro.
+    w.write_all(&(if scene.multires.is_some() { VERSION } else { 1 }).to_le_bytes())?;
     let head = Head {
         app: format!("Barro {}", env!("CARGO_PKG_VERSION")),
         saved: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()),
@@ -153,8 +163,102 @@ pub fn write(w: &mut impl Write, scene: &Scene, progress: &Progress) -> Result<(
         put(w, b"VLYR", &raw, true)?;
         step(l.values.len() * 4);
     }
+    if let Some(m) = &scene.multires {
+        write_levels(w, m, &mut step)?;
+    }
     put(w, b"FEND", &[], false)?;
     Ok(())
+}
+
+/// A chunk of a level's data: the level number, then the bytes.
+fn put_level(w: &mut impl Write, tag: &[u8; 4], level: usize, bytes: &[u8]) -> Result<()> {
+    let mut raw = Vec::with_capacity(4 + bytes.len());
+    raw.extend_from_slice(&(level as u32).to_le_bytes());
+    raw.extend_from_slice(bytes);
+    put(w, tag, &raw, true)
+}
+
+#[derive(Serialize, Deserialize)]
+struct Levels {
+    current: usize,
+    verts: Vec<usize>,
+}
+
+fn write_levels(w: &mut impl Write, m: &Multires, step: &mut impl FnMut(usize)) -> Result<()> {
+    let head = Levels { current: m.current, verts: m.levels.iter().map(|l| l.verts).collect() };
+    put(w, b"MRES", &serde_json::to_vec(&head)?, false)?;
+    for (j, l) in m.levels.iter().enumerate() {
+        if j > 0 {
+            put_level(w, b"MPAR", j, bytemuck::cast_slice(&l.parent))?;
+            step(l.parent.len() * 16);
+        }
+        if let Some(t) = &l.tris {
+            put_level(w, b"MTRI", j, bytemuck::cast_slice(t))?;
+            step(t.len() * 12);
+        }
+        if let Some(d) = &l.detail {
+            put_level(w, b"MDET", j, bytemuck::cast_slice(d))?;
+            step(d.len() * 12);
+        }
+        if let Some(k) = &l.mask {
+            put_level(w, b"MMSK", j, bytemuck::cast_slice(k))?;
+            step(k.len() * 4);
+        }
+    }
+    Ok(())
+}
+
+/// The levels as they were read, before they are checked against the mesh.
+#[derive(Default)]
+struct LevelsRead {
+    head: Option<Levels>,
+    parent: Vec<Option<Vec<Parent>>>,
+    tris: Vec<Option<Vec<[u32; 3]>>>,
+    detail: Vec<Option<Vec<[f32; 3]>>>,
+    mask: Vec<Option<Vec<f32>>>,
+}
+
+impl LevelsRead {
+    fn head(&mut self, c: &Chunk) -> Result<()> {
+        let head: Levels = serde_json::from_slice(&c.data).context("the subdivision levels are damaged")?;
+        ensure!(!head.verts.is_empty() && head.verts.len() <= 32 && head.current < head.verts.len(), "the subdivision levels are damaged");
+        let n = head.verts.len();
+        self.parent = (0..n).map(|_| None).collect();
+        self.tris = (0..n).map(|_| None).collect();
+        self.detail = (0..n).map(|_| None).collect();
+        self.mask = (0..n).map(|_| None).collect();
+        self.head = Some(head);
+        Ok(())
+    }
+
+    /// One chunk of level data. `count` says how many items a level with that many points should have (`None`: any whole number).
+    fn level<T: bytemuck::Pod>(&mut self, c: &Chunk, count: impl Fn(usize) -> Option<usize>, slot: impl Fn(&mut LevelsRead) -> &mut Vec<Option<Vec<T>>>) -> Result<()> {
+        ensure!(self.head.is_some() && c.data.len() >= 4, "the subdivision levels are damaged");
+        let level = u32::from_le_bytes(c.data[..4].try_into().unwrap()) as usize;
+        let verts = &self.head.as_ref().unwrap().verts;
+        ensure!(level < verts.len(), "the subdivision levels are damaged");
+        let size = std::mem::size_of::<T>();
+        ensure!(count(verts[level]).map_or((c.data.len() - 4) % size == 0, |want| c.data.len() == 4 + want * size), "the subdivision levels are damaged");
+        *slot(self).get_mut(level).unwrap() = Some(vec_from_bytes::<T>(&c.data[4..]));
+        Ok(())
+    }
+
+    fn into_multires(self, verts: usize, tris: usize) -> Result<Multires> {
+        let head = self.head.context("the subdivision levels are damaged")?;
+        let mut levels = Vec::new();
+        for (j, ((parent, t), (d, k))) in self.parent.into_iter().zip(self.tris).zip(self.detail.into_iter().zip(self.mask)).enumerate() {
+            levels.push(Level {
+                verts: head.verts[j],
+                parent: Arc::new(parent.unwrap_or_default()),
+                tris: if j == head.current { None } else { t.map(Arc::new) },
+                detail: d.map(Arc::new),
+                mask: k.map(Arc::new),
+            });
+        }
+        let m = Multires { current: head.current, levels };
+        m.check(verts, tris)?;
+        Ok(m)
+    }
 }
 
 struct Chunk {
@@ -227,6 +331,7 @@ pub fn read(path: &Path, progress: &Progress) -> Result<Scene> {
     let mut pos: Option<Vec<Vec3>> = None;
     let mut tris: Option<Vec<[u32; 3]>> = None;
     let mut layers = Vec::new();
+    let mut levels = LevelsRead::default();
     let mut finished = false;
     let mut read_bytes = 0f32;
     let total = limit.max(1) as f32;
@@ -251,6 +356,11 @@ pub fn read(path: &Path, progress: &Progress) -> Result<Scene> {
                 let name = String::from_utf8_lossy(&c.data[2..2 + name_len]).into_owned();
                 layers.push(Layer { name, values: vec_from_bytes::<f32>(&c.data[values_at..]) });
             }
+            b"MRES" => levels.head(&c)?,
+            b"MPAR" => levels.level(&c, |v| Some(v), |l| &mut l.parent)?,
+            b"MTRI" => levels.level(&c, |_| None, |l| &mut l.tris)?,
+            b"MDET" => levels.level(&c, |v| Some(v), |l| &mut l.detail)?,
+            b"MMSK" => levels.level(&c, |v| Some(v), |l| &mut l.mask)?,
             b"FEND" => finished = true,
             tag if tag[0].is_ascii_lowercase() => {}
             tag => bail!("this project has a part ({}) from a newer Barro, and opening it here could lose work; update Barro to open it", String::from_utf8_lossy(tag)),
@@ -259,7 +369,9 @@ pub fn read(path: &Path, progress: &Progress) -> Result<Scene> {
     let (Some(pos), Some(tris)) = (pos, tris) else { bail!("the project has no mesh in it") };
     ensure!(pos.iter().all(|p| p.is_finite()), "the project has points that aren't numbers");
     ensure!(tris.iter().all(|t| t.iter().all(|&i| (i as usize) < n)), "a triangle points outside the mesh");
-    Ok(Scene { name: head.name, pos, tris: Arc::new(tris), layers, view: head.view, settings: head.settings, origin: head.origin })
+    let tris = Arc::new(tris);
+    let multires = if levels.head.is_some() { Some(Arc::new(levels.into_multires(n, tn).context("the project's subdivision levels are damaged")?)) } else { None };
+    Ok(Scene { name: head.name, pos, tris, layers, view: head.view, settings: head.settings, origin: head.origin, multires })
 }
 
 /// Copies bytes into a vector of plain values (the bytes needn't be aligned).
@@ -295,6 +407,78 @@ mod tests {
         assert_eq!(back.layers[0].values, scene.layers[0].values);
         assert_eq!(back.view, scene.view);
         assert_eq!(back.settings, scene.settings);
+    }
+
+    /// A model with three levels, stepped down to the middle one, with detail above it and a mask on it.
+    fn levelled() -> (Scene, crate::mesh::SculptMesh) {
+        use crate::multires::{Source, lower, subdivide};
+        let say = |_: f32| {};
+        let m = crate::mesh::SculptMesh::icosphere(2, 1.0);
+        let mask: Vec<f32> = m.pos.iter().map(|p| if p.x > 0.0 { 0.75 } else { 0.0 }).collect();
+        fn src<'a>(m: &'a crate::mesh::SculptMesh, mask: &'a [f32]) -> Source<'a> {
+            Source { pos: &m.pos, tris: &m.tris, adj: &m.adj, mask, multi: m.multi.as_ref() }
+        }
+        let one = subdivide(&src(&m, &mask), &say).unwrap();
+        let mut two = subdivide(&src(&one, one.mask.values()), &say).unwrap();
+        let bumpy: Vec<Vec3> = two.pos.iter().map(|p| *p * (1.0 + 0.02 * (p.x * 9.0).sin())).collect();
+        two.set_positions(bumpy);
+        let mid = lower(&src(&two, two.mask.values()), &say).unwrap();
+        let scene = Scene {
+            name: "levels".into(),
+            pos: mid.pos.clone(),
+            tris: mid.tris.clone(),
+            layers: mid.mask.to_layers(),
+            multires: mid.multi.clone(),
+            ..Scene::default()
+        };
+        (scene, mid)
+    }
+
+    #[test]
+    fn subdivision_levels_come_back_with_their_detail_and_say_version_two() {
+        let (scene, mid) = levelled();
+        let top = scene.multires.as_ref().unwrap();
+        assert_eq!((top.current, top.top()), (1, 2));
+        let mut bytes = Vec::new();
+        write(&mut bytes, &scene, &Progress::default()).unwrap();
+        assert_eq!(&bytes[8..12], &2u32.to_le_bytes());
+        let dir = temp_dir("barro-levels");
+        let path = dir.join("l.barro");
+        crate::io::save(&path, &scene, false, &Progress::default()).unwrap();
+        let back = read(&path, &Progress::default()).unwrap();
+        let (a, b) = (scene.multires.as_ref().unwrap(), back.multires.as_ref().unwrap());
+        assert_eq!((a.current, a.levels.len()), (b.current, b.levels.len()));
+        for (x, y) in a.levels.iter().zip(&b.levels) {
+            assert_eq!((x.verts, &*x.parent, x.tris.as_deref(), x.detail.as_deref(), x.mask.as_deref()), (y.verts, &*y.parent, y.tris.as_deref(), y.detail.as_deref(), y.mask.as_deref()));
+        }
+        // And what opens steps up to where the saved one would.
+        let mut opened = crate::mesh::SculptMesh::from_paged(back.pos, (*back.tris).clone());
+        opened.multi = back.multires;
+        opened.mask = crate::mask::Mask::from_layers(back.layers, opened.pos.len());
+        let up = |m: &crate::mesh::SculptMesh| crate::multires::raise(&crate::multires::Source { pos: &m.pos, tris: &m.tris, adj: &m.adj, mask: m.mask.values(), multi: m.multi.as_ref() }, &|_| {}).unwrap();
+        let (x, y) = (up(&opened), up(&mid));
+        assert_eq!(x.pos, y.pos);
+        assert_eq!(x.mask.values(), y.mask.values());
+        // A plain project stays version 1, so an older Barro still opens it.
+        let mut plain = Vec::new();
+        write(&mut plain, &sample(), &Progress::default()).unwrap();
+        assert_eq!(&plain[8..12], &1u32.to_le_bytes());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn levels_that_do_not_fit_the_mesh_are_refused() {
+        let (mut scene, _) = levelled();
+        // The levels say one number of points and the mesh another.
+        let mut m = (**scene.multires.as_ref().unwrap()).clone();
+        m.current = 2;
+        scene.multires = Some(Arc::new(m));
+        let dir = temp_dir("barro-levels-bad");
+        let path = dir.join("l.barro");
+        crate::io::save(&path, &scene, false, &Progress::default()).unwrap();
+        let err = format!("{:#}", read(&path, &Progress::default()).err().unwrap());
+        assert!(err.contains("subdivision levels"), "{err}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

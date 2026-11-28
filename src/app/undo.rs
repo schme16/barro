@@ -35,6 +35,7 @@ impl BarroApp {
         self.files.mask_cache = PageCache::default();
         self.level = 0;
         self.mesh_new = true;
+        self.stream_new = true;
         self.dirty.begin(self.mesh.pos.len());
         self.active = None;
         self.mask_tools.reset();

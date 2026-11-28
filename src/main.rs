@@ -16,6 +16,7 @@ mod mask;
 mod mask_ui;
 mod maskops;
 mod mesh;
+mod multires;
 #[allow(dead_code)]
 mod pen;
 mod pills;

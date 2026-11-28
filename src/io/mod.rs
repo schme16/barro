@@ -40,6 +40,8 @@ pub struct Scene {
     pub settings: serde_json::Value,
     /// Only in a recovery file: the project it is unsaved work on, if it was ever saved.
     pub origin: Option<String>,
+    /// The subdivision levels the mesh belongs to (`multires.rs`), shared with the mesh.
+    pub multires: Option<Arc<crate::multires::Multires>>,
 }
 
 #[derive(Clone)]
@@ -190,6 +192,7 @@ pub(crate) mod tests {
             view: Some(View { target: [0.5, 1.0, -2.0], distance: 7.0, rot: [0.0, 0.0, 0.0, 1.0], fov_y: 0.6, ortho: true }),
             settings: serde_json::json!({ "tool": "Clay", "radius": 80.0, "mirror": false }),
             origin: None,
+            multires: None,
         }
     }
 
