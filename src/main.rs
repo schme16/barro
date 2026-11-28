@@ -1,4 +1,7 @@
-//! Barro: a digital sculpting tool for Linux, pen first.
+//! Barro: a digital sculpting tool, pen first.
+
+// A release build on Windows opens no console window beside the app.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod app;
 mod bench;

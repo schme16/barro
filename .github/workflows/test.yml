@@ -1,0 +1,33 @@
+# The GPU-free tests, on every push and every pull request. The runners have no graphics card, so
+# only what needs none runs here (the mesh, brushes, camera, files and the pen curve); anything
+# that draws is checked by hand with the bench and capture scripts, see docs/TESTING.md.
+name: Tests
+
+on:
+  push:
+  pull_request:
+
+# A newer push to the same branch makes the older run pointless, so it's cancelled.
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # The pen code reads X11 and Wayland, and the window code links their client libraries.
+      - name: Install the X11 and Wayland development packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libx11-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libudev-dev libxi-dev pkg-config
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: cargo test --release
+        run: cargo test --release

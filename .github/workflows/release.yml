@@ -1,0 +1,259 @@
+# A pull request to main builds Barro for Windows, macOS and Linux, and keeps ONE draft release for
+# that version holding the builds, so you can try them before anything is published. Pushing more
+# commits to the pull request rebuilds and replaces the files in the same draft.
+#
+# The version comes from Cargo.toml and the release is tagged v<version>. Files are named
+# barro-<version>-<platform>.<ext>, and docs/RELEASING.md lists them: the updater looks for exactly
+# those names, so change them there and here together.
+#
+# Only the built-in GITHUB_TOKEN is used, and only the last job may write to the repository.
+name: Release builds
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened]
+
+# One run per pull request: a newer push cancels the older builds rather than racing them to the draft.
+concurrency:
+  group: release-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # The pull request's own commit, not the merge with main, so what's built is what was pushed.
+  HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+
+jobs:
+  version:
+    name: Version from Cargo.toml
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.read.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.HEAD_SHA }}
+      - id: read
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+.][0-9A-Za-z.-]+)?$ ]] || { echo "::error::Cargo.toml has no version I can read ($version)"; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      # A published release is never touched, so a version that's already out needs a bump first.
+      - name: Check v${{ steps.read.outputs.version }} isn't already published
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.read.outputs.version }}
+        run: |
+          published=$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate --jq ".[] | select(.tag_name == \"v$VERSION\" and .draft == false) | .html_url")
+          if [ -n "$published" ]; then
+            echo "::error::v$VERSION is already published ($published). Raise the version in Cargo.toml so this pull request has a release of its own."
+            exit 1
+          fi
+
+  windows:
+    name: Windows (x86_64)
+    needs: version
+    runs-on: windows-latest
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.HEAD_SHA }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: rustup target add x86_64-pc-windows-msvc
+      # Task 53's script draws barro.ico from assets/icon/barro.svg; build.rs puts it in the .exe.
+      - name: Render the icons
+        shell: bash
+        run: scripts/render-icons.sh target/icons
+      - name: Build
+        shell: bash
+        env:
+          BARRO_ICO: ${{ github.workspace }}\target\icons\barro.ico
+          # Statically linked C runtime, so there's no Visual C++ redistributable to install first.
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: cargo build --release --target x86_64-pc-windows-msvc
+      - name: Package
+        shell: bash
+        run: |
+          name="barro-$VERSION-windows-x86_64"
+          mkdir -p "dist/$name"
+          cp target/x86_64-pc-windows-msvc/release/barro.exe LICENSE "dist/$name/"
+          cd dist
+          7z a -tzip "$name.zip" "$name"
+          rm -r "$name"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-windows
+          path: dist/*.zip
+          if-no-files-found: error
+
+  macos:
+    name: macOS (universal)
+    needs: version
+    runs-on: macos-latest
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.HEAD_SHA }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - name: Render the icons
+        run: scripts/render-icons.sh target/icons
+      - name: Build both kinds of Mac and join them
+        run: |
+          cargo build --release --target aarch64-apple-darwin
+          cargo build --release --target x86_64-apple-darwin
+          mkdir -p target/universal
+          lipo -create -output target/universal/barro target/aarch64-apple-darwin/release/barro target/x86_64-apple-darwin/release/barro
+      - name: Make Barro.app
+        run: |
+          app=target/universal/Barro.app
+          mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+          cp target/universal/barro "$app/Contents/MacOS/barro"
+          cp target/icons/barro.icns "$app/Contents/Resources/barro.icns"
+          cat > "$app/Contents/Info.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key><string>Barro</string>
+            <key>CFBundleDisplayName</key><string>Barro</string>
+            <key>CFBundleIdentifier</key><string>com.shanegadsby.barro</string>
+            <key>CFBundleExecutable</key><string>barro</string>
+            <key>CFBundleIconFile</key><string>barro</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>$VERSION</string>
+            <key>CFBundleVersion</key><string>$VERSION</string>
+            <key>LSMinimumSystemVersion</key><string>11.0</string>
+            <key>LSApplicationCategoryType</key><string>public.app-category.graphics-design</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict>
+          </plist>
+          PLIST
+          # Joining the two builds broke their signatures, and Apple silicon won't start an unsigned
+          # binary. This signs ad hoc (no developer account), so the first launch is still
+          # right-click > Open; docs/RELEASING.md says so.
+          codesign --force --deep --sign - "$app"
+      - name: Package
+        run: |
+          mkdir -p dist
+          ditto -c -k --keepParent target/universal/Barro.app "dist/barro-$VERSION-macos-universal.zip"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-macos
+          path: dist/*.zip
+          if-no-files-found: error
+
+  linux:
+    name: Linux (x86_64)
+    needs: version
+    # The oldest runner on offer, so the build runs on as many distributions as it can (glibc is only
+    # ever forwards compatible).
+    runs-on: ubuntu-22.04
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      # appimagetool is pinned by version and checked against its checksum before it runs.
+      APPIMAGETOOL_URL: https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage
+      APPIMAGETOOL_SHA256: ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.HEAD_SHA }}
+      - name: Install the X11 and Wayland development packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libx11-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libudev-dev libxi-dev pkg-config
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Build
+        run: cargo build --release
+      - name: Package the tarball
+        run: |
+          name="barro-$VERSION-linux-x86_64"
+          mkdir -p "dist/$name"
+          cp target/release/barro LICENSE assets/icon/barro.svg "dist/$name/"
+          # Launched from wherever it's unpacked or from the PATH, so the entry names no folder.
+          sed 's|@EXEC@|barro|' assets/linux/barro.desktop > "dist/$name/barro.desktop"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          rm -r "dist/$name"
+      - name: Package the AppImage
+        run: |
+          curl -fsSL -o appimagetool "$APPIMAGETOOL_URL"
+          echo "$APPIMAGETOOL_SHA256  appimagetool" | sha256sum -c -
+          chmod +x appimagetool
+          dir=target/Barro.AppDir
+          install -Dm755 target/release/barro "$dir/usr/bin/barro"
+          install -Dm644 assets/icon/barro.svg "$dir/usr/share/icons/hicolor/scalable/apps/barro.svg"
+          install -Dm644 assets/icon/barro.svg "$dir/barro.svg"
+          mkdir -p "$dir/usr/share/applications"
+          sed 's|@EXEC@|barro|' assets/linux/barro.desktop > "$dir/usr/share/applications/barro.desktop"
+          cp "$dir/usr/share/applications/barro.desktop" "$dir/barro.desktop"
+          ln -s usr/bin/barro "$dir/AppRun"
+          # The runner has no FUSE, so the tool unpacks itself instead of mounting itself.
+          ARCH=x86_64 ./appimagetool --appimage-extract-and-run "$dir" "dist/barro-$VERSION-linux-x86_64.AppImage"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-linux
+          path: |
+            dist/*.tar.gz
+            dist/*.AppImage
+          if-no-files-found: error
+
+  draft:
+    name: Draft release
+    needs: [version, windows, macos, linux]
+    # A pull request from a fork gets a read-only token, so it builds but has nowhere to put the files.
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.version.outputs.version }}
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+      BASE_SHA: ${{ github.event.pull_request.base.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.HEAD_SHA }}
+          fetch-depth: 0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          pattern: dist-*
+          merge-multiple: true
+      - name: Checksums
+        run: |
+          cd dist
+          sha256sum barro-* > "barro-$VERSION-SHA256SUMS.txt"
+          ls -l
+      - name: Notes from the commits
+        run: |
+          {
+            echo "Barro $VERSION, built from pull request #$PR_NUMBER at ${HEAD_SHA:0:7}. This is a draft: try the builds, then publish it from the Releases page."
+            echo
+            echo "What's in it:"
+            echo
+            git log --no-merges --format='- %s' "$BASE_SHA..$HEAD_SHA"
+          } > notes.md
+          cat notes.md
+      - name: Create or update the draft
+        run: |
+          tag="v$VERSION"
+          # Drafts don't show up under their tag in every gh version, so ask the API.
+          existing=$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate --jq ".[] | select(.tag_name == \"$tag\" and .draft == true) | .id" | head -n 1)
+          if [ -n "$existing" ]; then
+            echo "Updating the draft for $tag"
+            gh release edit "$tag" --title "Barro $VERSION" --notes-file notes.md --target "$HEAD_SHA" --draft
+            gh release upload "$tag" dist/* --clobber
+          else
+            echo "Creating the draft for $tag"
+            gh release create "$tag" dist/* --draft --title "Barro $VERSION" --notes-file notes.md --target "$HEAD_SHA"
+          fi

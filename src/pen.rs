@@ -6,13 +6,8 @@
 //! the pointer is over and whoever holds a grab, so they never fight winit's own input.
 //! Position still comes from egui; this only adds pressure, tilt and contact.
 
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use x11rb::connection::Connection;
-use x11rb::protocol::Event;
-use x11rb::protocol::xinput::{self, ConnectionExt as _, DeviceClassData, DeviceType, Fp3232, XIEventMask};
-use x11rb::protocol::xproto::{Atom, ConnectionExt as _};
 
 /// One reading from the pen.
 #[derive(Clone, Copy, Debug, Default)]
@@ -52,15 +47,20 @@ impl PenInput {
     pub fn start(ctx: egui::Context) -> Self {
         let shared = Arc::new(Mutex::new(PenStatus::default()));
         let thread_shared = shared.clone();
-        let spawned = std::thread::Builder::new().name("pen-xi2".into()).spawn(move || {
-            if let Err(e) = run(&thread_shared, &ctx) {
-                log::warn!("pen input stopped: {e:#}");
-                thread_shared.lock().unwrap().problem = Some(format!("{e:#}"));
+        #[cfg(target_os = "linux")]
+        {
+            let spawned = std::thread::Builder::new().name("pen-xi2".into()).spawn(move || {
+                if let Err(e) = xinput2::run(&thread_shared, &ctx) {
+                    log::warn!("pen input stopped: {e:#}");
+                    thread_shared.lock().unwrap().problem = Some(format!("{e:#}"));
+                }
+            });
+            if let Err(e) = spawned {
+                shared.lock().unwrap().problem = Some(format!("could not start the pen thread: {e}"));
             }
-        });
-        if let Err(e) = spawned {
-            shared.lock().unwrap().problem = Some(format!("could not start the pen thread: {e}"));
         }
+        #[cfg(not(target_os = "linux"))]
+        let _ = (thread_shared, ctx);
         Self { shared, #[cfg(target_os = "linux")] wayland: Default::default(), window_seen: Default::default() }
     }
 
@@ -176,223 +176,248 @@ impl PressureCurve {
     }
 }
 
-// ---------------------------------------------------------------- the X thread
+/// The X thread: Linux only, since X11 and its input extension are only there. Windows and macOS
+/// send a pen as touches with a force, which `feed_touches` reads instead.
+#[cfg(target_os = "linux")]
+mod xinput2 {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
 
-#[derive(Clone, Copy, Default)]
-struct Axis {
-    number: u16,
-    min: f64,
-    max: f64,
-}
+    use super::{PenSample, PenStatus};
+    use x11rb::connection::Connection;
+    use x11rb::protocol::Event;
+    use x11rb::protocol::xinput::{self, ConnectionExt as _, DeviceClassData, DeviceType, Fp3232, XIEventMask};
+    use x11rb::protocol::xproto::{Atom, ConnectionExt as _};
 
-impl Axis {
-    /// Maps a raw value to 0..1.
-    fn unit(&self, v: f64) -> f32 {
-        let span = self.max - self.min;
-        if span <= 0.0 { 0.0 } else { ((v - self.min) / span).clamp(0.0, 1.0) as f32 }
-    }
-}
+    // ---------------------------------------------------------------- the X thread
 
-#[derive(Clone)]
-struct PenDevice {
-    name: String,
-    pressure: Axis,
-    tilt: [Option<Axis>; 2],
-    /// Last value of every valuator; raw events only carry the ones that changed.
-    values: HashMap<u16, f64>,
-}
-
-#[derive(Default)]
-struct Devices {
-    pens: HashMap<u16, PenDevice>,
-    /// Devices that move by relative motion: real mice and touchpads.
-    mice: Vec<u16>,
-}
-
-struct Atoms {
-    pressure: Atom,
-    tilt_x: Atom,
-    tilt_y: Atom,
-    rel_x: Atom,
-}
-
-fn fp(v: Fp3232) -> f64 {
-    v.integral as f64 + v.frac as f64 / 4_294_967_296.0
-}
-
-fn run(shared: &Mutex<PenStatus>, ctx: &egui::Context) -> anyhow::Result<()> {
-    if std::env::var_os("DISPLAY").is_none() {
-        anyhow::bail!("no X11 display; pen pressure needs X11 for now");
-    }
-    let (conn, screen) = x11rb::connect(None)?;
-    let root = conn.setup().roots[screen].root;
-    let ver = conn.xinput_xi_query_version(2, 2)?.reply()?;
-    if (ver.major_version, ver.minor_version) < (2, 1) {
-        anyhow::bail!("X server has XInput {}.{}; raw events need 2.1", ver.major_version, ver.minor_version);
+    #[derive(Clone, Copy, Default)]
+    struct Axis {
+        number: u16,
+        min: f64,
+        max: f64,
     }
 
-    let intern = |name: &str| -> anyhow::Result<Atom> { Ok(conn.intern_atom(false, name.as_bytes())?.reply()?.atom) };
-    let atoms = Atoms {
-        pressure: intern("Abs Pressure")?,
-        tilt_x: intern("Abs Tilt X")?,
-        tilt_y: intern("Abs Tilt Y")?,
-        rel_x: intern("Rel X")?,
-    };
+    impl Axis {
+        /// Maps a raw value to 0..1.
+        fn unit(&self, v: f64) -> f32 {
+            let span = self.max - self.min;
+            if span <= 0.0 { 0.0 } else { ((v - self.min) / span).clamp(0.0, 1.0) as f32 }
+        }
+    }
 
-    let mask = XIEventMask::RAW_MOTION | XIEventMask::RAW_BUTTON_PRESS | XIEventMask::RAW_BUTTON_RELEASE | XIEventMask::HIERARCHY;
-    conn.xinput_xi_select_events(root, &[xinput::EventMask { deviceid: 0, mask: vec![mask] }])?.check()?;
+    #[derive(Clone)]
+    struct PenDevice {
+        name: String,
+        pressure: Axis,
+        tilt: [Option<Axis>; 2],
+        /// Last value of every valuator; raw events only carry the ones that changed.
+        values: HashMap<u16, f64>,
+    }
 
-    let mut devices = scan(&conn, &atoms)?;
-    publish_devices(shared, &devices);
+    #[derive(Default)]
+    struct Devices {
+        pens: HashMap<u16, PenDevice>,
+        /// Devices that move by relative motion: real mice and touchpads.
+        mice: Vec<u16>,
+    }
 
-    loop {
-        let event = conn.wait_for_event()?;
-        let changed = match event {
-            Event::XinputRawMotion(e) => on_raw(shared, &mut devices, e.sourceid, &e.valuator_mask, &e.axisvalues, None),
-            Event::XinputRawButtonPress(e) if e.detail == 1 => {
-                on_raw(shared, &mut devices, e.sourceid, &e.valuator_mask, &e.axisvalues, Some(true))
-            }
-            Event::XinputRawButtonRelease(e) if e.detail == 1 => {
-                on_raw(shared, &mut devices, e.sourceid, &e.valuator_mask, &e.axisvalues, Some(false))
-            }
-            Event::XinputHierarchy(_) => {
-                devices = scan(&conn, &atoms)?;
-                publish_devices(shared, &devices);
-                true
-            }
-            _ => false,
+    struct Atoms {
+        pressure: Atom,
+        tilt_x: Atom,
+        tilt_y: Atom,
+        rel_x: Atom,
+    }
+
+    fn fp(v: Fp3232) -> f64 {
+        v.integral as f64 + v.frac as f64 / 4_294_967_296.0
+    }
+
+    pub(super) fn run(shared: &Mutex<PenStatus>, ctx: &egui::Context) -> anyhow::Result<()> {
+        if std::env::var_os("DISPLAY").is_none() {
+            anyhow::bail!("no X11 display; pen pressure needs X11 for now");
+        }
+        let (conn, screen) = x11rb::connect(None)?;
+        let root = conn.setup().roots[screen].root;
+        let ver = conn.xinput_xi_query_version(2, 2)?.reply()?;
+        if (ver.major_version, ver.minor_version) < (2, 1) {
+            anyhow::bail!("X server has XInput {}.{}; raw events need 2.1", ver.major_version, ver.minor_version);
+        }
+
+        let intern = |name: &str| -> anyhow::Result<Atom> { Ok(conn.intern_atom(false, name.as_bytes())?.reply()?.atom) };
+        let atoms = Atoms {
+            pressure: intern("Abs Pressure")?,
+            tilt_x: intern("Abs Tilt X")?,
+            tilt_y: intern("Abs Tilt Y")?,
+            rel_x: intern("Rel X")?,
         };
-        if changed {
-            ctx.request_repaint();
+
+        let mask = XIEventMask::RAW_MOTION | XIEventMask::RAW_BUTTON_PRESS | XIEventMask::RAW_BUTTON_RELEASE | XIEventMask::HIERARCHY;
+        conn.xinput_xi_select_events(root, &[xinput::EventMask { deviceid: 0, mask: vec![mask] }])?.check()?;
+
+        let mut devices = scan(&conn, &atoms)?;
+        publish_devices(shared, &devices);
+
+        loop {
+            let event = conn.wait_for_event()?;
+            let changed = match event {
+                Event::XinputRawMotion(e) => on_raw(shared, &mut devices, e.sourceid, &e.valuator_mask, &e.axisvalues, None),
+                Event::XinputRawButtonPress(e) if e.detail == 1 => {
+                    on_raw(shared, &mut devices, e.sourceid, &e.valuator_mask, &e.axisvalues, Some(true))
+                }
+                Event::XinputRawButtonRelease(e) if e.detail == 1 => {
+                    on_raw(shared, &mut devices, e.sourceid, &e.valuator_mask, &e.axisvalues, Some(false))
+                }
+                Event::XinputHierarchy(_) => {
+                    devices = scan(&conn, &atoms)?;
+                    publish_devices(shared, &devices);
+                    true
+                }
+                _ => false,
+            };
+            if changed {
+                ctx.request_repaint();
+            }
         }
     }
-}
 
-fn scan(conn: &impl Connection, atoms: &Atoms) -> anyhow::Result<Devices> {
-    let reply = conn.xinput_xi_query_device(0u16)?.reply()?;
-    let mut out = Devices::default();
-    for info in reply.infos {
-        if info.type_ != DeviceType::SLAVE_POINTER || !info.enabled {
-            continue;
+    fn scan(conn: &impl Connection, atoms: &Atoms) -> anyhow::Result<Devices> {
+        let reply = conn.xinput_xi_query_device(0u16)?.reply()?;
+        let mut out = Devices::default();
+        for info in reply.infos {
+            if info.type_ != DeviceType::SLAVE_POINTER || !info.enabled {
+                continue;
+            }
+            let mut pressure = None;
+            let mut tilt = [None, None];
+            let mut relative = false;
+            for class in &info.classes {
+                if let DeviceClassData::Valuator(v) = &class.data {
+                    let axis = Axis { number: v.number, min: fp(v.min), max: fp(v.max) };
+                    match v.label {
+                        l if l == atoms.pressure => pressure = Some(axis),
+                        l if l == atoms.tilt_x => tilt[0] = Some(axis),
+                        l if l == atoms.tilt_y => tilt[1] = Some(axis),
+                        l if l == atoms.rel_x => relative = true,
+                        _ => {}
+                    }
+                }
+            }
+            let name = String::from_utf8_lossy(&info.name).into_owned();
+            if let Some(pressure) = pressure {
+                log::info!(
+                    "pen: {name} (id {}), {} pressure levels, tilt {}",
+                    info.deviceid,
+                    (pressure.max - pressure.min) as u32 + 1,
+                    if tilt[0].is_some() { "yes" } else { "no" }
+                );
+                out.pens.insert(info.deviceid, PenDevice { name, pressure, tilt, values: HashMap::new() });
+            } else if relative {
+                out.mice.push(info.deviceid);
+            }
         }
-        let mut pressure = None;
-        let mut tilt = [None, None];
-        let mut relative = false;
-        for class in &info.classes {
-            if let DeviceClassData::Valuator(v) = &class.data {
-                let axis = Axis { number: v.number, min: fp(v.min), max: fp(v.max) };
-                match v.label {
-                    l if l == atoms.pressure => pressure = Some(axis),
-                    l if l == atoms.tilt_x => tilt[0] = Some(axis),
-                    l if l == atoms.tilt_y => tilt[1] = Some(axis),
-                    l if l == atoms.rel_x => relative = true,
-                    _ => {}
+        Ok(out)
+    }
+
+    fn publish_devices(shared: &Mutex<PenStatus>, devices: &Devices) {
+        let mut s = shared.lock().unwrap();
+        // Keep the current pen if it is still there; otherwise name any pen we have.
+        let still_there = s.device.as_ref().is_some_and(|n| devices.pens.values().any(|p| &p.name == n));
+        if !still_there {
+            match devices.pens.values().next() {
+                Some(p) => {
+                    s.device = Some(p.name.clone());
+                    s.levels = (p.pressure.max - p.pressure.min) as u32 + 1;
+                }
+                None => {
+                    s.device = None;
+                    s.levels = 0;
+                    s.active = false;
+                    s.sample = PenSample::default();
                 }
             }
         }
-        let name = String::from_utf8_lossy(&info.name).into_owned();
-        if let Some(pressure) = pressure {
-            log::info!(
-                "pen: {name} (id {}), {} pressure levels, tilt {}",
-                info.deviceid,
-                (pressure.max - pressure.min) as u32 + 1,
-                if tilt[0].is_some() { "yes" } else { "no" }
-            );
-            out.pens.insert(info.deviceid, PenDevice { name, pressure, tilt, values: HashMap::new() });
-        } else if relative {
-            out.mice.push(info.deviceid);
-        }
+        s.problem = if devices.pens.is_empty() { Some("no pen tablet found".into()) } else { None };
     }
-    Ok(out)
-}
 
-fn publish_devices(shared: &Mutex<PenStatus>, devices: &Devices) {
-    let mut s = shared.lock().unwrap();
-    // Keep the current pen if it is still there; otherwise name any pen we have.
-    let still_there = s.device.as_ref().is_some_and(|n| devices.pens.values().any(|p| &p.name == n));
-    if !still_there {
-        match devices.pens.values().next() {
-            Some(p) => {
-                s.device = Some(p.name.clone());
-                s.levels = (p.pressure.max - p.pressure.min) as u32 + 1;
+    /// Returns true when anything the UI shows changed.
+    fn on_raw(
+        shared: &Mutex<PenStatus>,
+        devices: &mut Devices,
+        source: u16,
+        mask: &[u32],
+        values: &[Fp3232],
+        tip: Option<bool>,
+    ) -> bool {
+        let Some(pen) = devices.pens.get_mut(&source) else {
+            // A mouse moved: pressure no longer applies to the pointer.
+            if devices.mice.contains(&source) {
+                let mut s = shared.lock().unwrap();
+                if s.active {
+                    s.active = false;
+                    s.sample.touching = false;
+                    return true;
+                }
             }
-            None => {
-                s.device = None;
-                s.levels = 0;
-                s.active = false;
-                s.sample = PenSample::default();
+            return false;
+        };
+
+        // The mask is a bitset of valuator numbers; values come in the same order.
+        let mut it = values.iter();
+        for (word_i, word) in mask.iter().enumerate() {
+            for bit in 0..32 {
+                if word & (1 << bit) != 0
+                    && let Some(v) = it.next()
+                {
+                    pen.values.insert((word_i * 32 + bit) as u16, fp(*v));
+                }
             }
         }
-    }
-    s.problem = if devices.pens.is_empty() { Some("no pen tablet found".into()) } else { None };
-}
 
-/// Returns true when anything the UI shows changed.
-fn on_raw(
-    shared: &Mutex<PenStatus>,
-    devices: &mut Devices,
-    source: u16,
-    mask: &[u32],
-    values: &[Fp3232],
-    tip: Option<bool>,
-) -> bool {
-    let Some(pen) = devices.pens.get_mut(&source) else {
-        // A mouse moved: pressure no longer applies to the pointer.
-        if devices.mice.contains(&source) {
-            let mut s = shared.lock().unwrap();
-            if s.active {
-                s.active = false;
+        if tip == Some(false) {
+            pen.values.insert(pen.pressure.number, pen.pressure.min);
+        }
+
+        let get = |axis: &Axis| pen.values.get(&axis.number).map(|v| axis.unit(*v));
+        let pressure = get(&pen.pressure).unwrap_or(0.0);
+        let tilt = pen.tilt.map(|a| a.and_then(|a| get(&a)).map_or(0.0, |u| u * 2.0 - 1.0));
+
+        let mut s = shared.lock().unwrap();
+        if s.device.as_deref() != Some(pen.name.as_str()) {
+            s.device = Some(pen.name.clone());
+            s.levels = (pen.pressure.max - pen.pressure.min) as u32 + 1;
+        }
+        s.active = true;
+        s.sample.tilt = tilt;
+        match tip {
+            // Some drivers leave the last pressure in place after lift-off.
+            Some(false) => {
                 s.sample.touching = false;
-                return true;
+                s.sample.pressure = 0.0;
+            }
+            Some(true) => {
+                s.sample.touching = true;
+                s.sample.pressure = pressure;
+            }
+            // Pressure can arrive a moment before the tip-down button, so it counts as contact too.
+            None => {
+                s.sample.pressure = pressure;
+                s.sample.touching |= pressure > 0.0;
             }
         }
-        return false;
-    };
-
-    // The mask is a bitset of valuator numbers; values come in the same order.
-    let mut it = values.iter();
-    for (word_i, word) in mask.iter().enumerate() {
-        for bit in 0..32 {
-            if word & (1 << bit) != 0
-                && let Some(v) = it.next()
-            {
-                pen.values.insert((word_i * 32 + bit) as u16, fp(*v));
-            }
-        }
+        true
     }
 
-    if tip == Some(false) {
-        pen.values.insert(pen.pressure.number, pen.pressure.min);
-    }
+    #[cfg(test)]
+    mod tests {
+        use super::*;
 
-    let get = |axis: &Axis| pen.values.get(&axis.number).map(|v| axis.unit(*v));
-    let pressure = get(&pen.pressure).unwrap_or(0.0);
-    let tilt = pen.tilt.map(|a| a.and_then(|a| get(&a)).map_or(0.0, |u| u * 2.0 - 1.0));
-
-    let mut s = shared.lock().unwrap();
-    if s.device.as_deref() != Some(pen.name.as_str()) {
-        s.device = Some(pen.name.clone());
-        s.levels = (pen.pressure.max - pen.pressure.min) as u32 + 1;
-    }
-    s.active = true;
-    s.sample.tilt = tilt;
-    match tip {
-        // Some drivers leave the last pressure in place after lift-off.
-        Some(false) => {
-            s.sample.touching = false;
-            s.sample.pressure = 0.0;
-        }
-        Some(true) => {
-            s.sample.touching = true;
-            s.sample.pressure = pressure;
-        }
-        // Pressure can arrive a moment before the tip-down button, so it counts as contact too.
-        None => {
-            s.sample.pressure = pressure;
-            s.sample.touching |= pressure > 0.0;
+        #[test]
+        fn fixed_point() {
+            assert_eq!(fp(Fp3232 { integral: 3, frac: 1 << 31 }), 3.5);
+            assert_eq!(fp(Fp3232 { integral: -64, frac: 0 }), -64.0);
         }
     }
-    true
 }
 
 #[cfg(test)]
@@ -410,11 +435,5 @@ mod tests {
         let floored = PressureCurve { softness: 0.0, minimum: 0.2 };
         assert!((floored.apply(0.0) - 0.2).abs() < 1e-6);
         assert!((floored.apply(1.0) - 1.0).abs() < 1e-6);
-    }
-
-    #[test]
-    fn fixed_point() {
-        assert_eq!(fp(Fp3232 { integral: 3, frac: 1 << 31 }), 3.5);
-        assert_eq!(fp(Fp3232 { integral: -64, frac: 0 }), -64.0);
     }
 }

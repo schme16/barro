@@ -14,6 +14,9 @@ the autosave timing and the recovery list). `cargo test --release timing -- --ig
 of these need a GPU, so they run anywhere. When GPU tests arrive, run them with
 `--test-threads=1`: in parallel on a busy GPU they fail in dozens (Umber's experience).
 
+GitHub runs the same command on every push and pull request (`.github/workflows/test.yml`), on a
+runner with no GPU. How releases are built is in `docs/RELEASING.md`.
+
 ## The bench
 
 ```bash
