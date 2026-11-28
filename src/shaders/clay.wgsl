@@ -10,6 +10,8 @@ struct Globals {
     look: vec4<f32>,
     // x: shading (0 studio, 1 matcap, 2 silhouette, 3 zebra), y: matcap layer, z: wireframe on
     show: vec4<f32>,
+    // x: voxel size of the grid drawn on the clay (0 is off), y: how strongly
+    grid: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> g: Globals;
@@ -26,6 +28,7 @@ struct VsOut {
     @location(0) n_view: vec3<f32>,
     @location(1) p_view: vec3<f32>,
     @location(2) mask: f32,
+    @location(3) p_world: vec3<f32>,
 };
 
 @vertex
@@ -35,6 +38,7 @@ fn vs_main(@location(0) pos: vec3<f32>, @location(1) nrm: vec4<f32>) -> VsOut {
     o.n_view = (g.view * vec4<f32>(nrm.xyz, 0.0)).xyz;
     o.p_view = (g.view * vec4<f32>(pos, 1.0)).xyz;
     o.mask = clamp(nrm.w, 0.0, 1.0);
+    o.p_world = pos;
     return o;
 }
 
@@ -105,9 +109,27 @@ fn shade(n_in: vec3<f32>, p_view: vec3<f32>, mask: f32, front: bool) -> vec3<f32
         + vec3<f32>(spec) * shine + vec3<f32>(rim * 0.35) * shine;
 }
 
+// The remesh's voxel grid, drawn where the clay crosses the grid's planes: the lines are the very cells the
+// remesh will sample (the lattice is lined up with the origin). Cells under a few pixels fade into a plain
+// tint, so a size too small to read says so by its colour instead of shimmering.
+fn voxel_grid(col: vec3<f32>, p_world: vec3<f32>) -> vec3<f32> {
+    let size = g.grid.x;
+    if size <= 0.0 { return col; }
+    let q = p_world / size;
+    let w = max(fwidth(q), vec3<f32>(1e-5));
+    let px = abs(fract(q + 0.5) - 0.5) / w;
+    let lines = 1.0 - smoothstep(vec3<f32>(0.4), vec3<f32>(1.4), px);
+    let line = max(lines.x, max(lines.y, lines.z));
+    let cell_px = 1.0 / max(w.x, max(w.y, w.z));
+    let fade = smoothstep(2.0, 6.0, cell_px);
+    let ink = vec3<f32>(0.20, 0.85, 0.80);
+    let tinted = mix(col, ink, 0.30 * (1.0 - fade));
+    return mix(tinted, ink, line * fade * 0.8 * g.grid.y);
+}
+
 @fragment
 fn fs_main(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
-    return vec4<f32>(shade(in.n_view, in.p_view, in.mask, front), 1.0);
+    return vec4<f32>(voxel_grid(shade(in.n_view, in.p_view, in.mask, front), in.p_world), 1.0);
 }
 
 struct WireOut {
@@ -116,6 +138,7 @@ struct WireOut {
     @location(1) p_view: vec3<f32>,
     @location(2) bary: vec3<f32>,
     @location(3) mask: f32,
+    @location(4) p_world: vec3<f32>,
 };
 
 // The same vertex stage as `vs_main`, but reading the mesh from storage: vertex `i` of the draw is
@@ -132,6 +155,7 @@ fn vs_wire(@builtin(vertex_index) vi: u32) -> WireOut {
     o.p_view = (g.view * vec4<f32>(pos, 1.0)).xyz;
     let corner = vi % 3u;
     o.mask = clamp(unpack2x16snorm(verts[b + 4u]).y, 0.0, 1.0);
+    o.p_world = pos;
     o.bary = vec3<f32>(f32(corner == 0u), f32(corner == 1u), f32(corner == 2u));
     return o;
 }
@@ -150,5 +174,5 @@ fn fs_wire(in: WireOut, @builtin(front_facing) front: bool) -> @location(0) vec4
     let dark_model = (g.show.x > 1.5 && g.show.x < 2.5) || (g.show.x > 0.5 && g.show.x < 1.5 && g.show.y > 3.5);
     let line = select(vec3<f32>(0.03, 0.03, 0.035), vec3<f32>(0.9, 0.92, 0.95), dark_model);
     // On the silhouette the lines are the only thing inside the outline to see.
-    return vec4<f32>(mix(lit, line, edge * fade * 0.9), 1.0);
+    return vec4<f32>(voxel_grid(mix(lit, line, edge * fade * 0.9), in.p_world), 1.0);
 }

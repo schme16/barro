@@ -39,11 +39,19 @@ pub struct Globals {
     pub look: [f32; 4],
     /// Shading mode, matcap layer, wireframe on (see `View::shader_numbers`).
     pub show: [f32; 4],
+    /// The voxel grid drawn on the clay while a remesh's size is being set: x is the voxel size (0 is off), y how strongly it shows.
+    pub grid: [f32; 4],
 }
 
 impl Globals {
     pub fn new(view_proj: Mat4, view: Mat4, clay: [f32; 3], cavity: f32, shown: &View) -> Globals {
-        Globals { view_proj: view_proj.to_cols_array_2d(), view: view.to_cols_array_2d(), clay: [clay[0], clay[1], clay[2], 1.0], look: [cavity, 0.6, 0.0, 0.0], show: shown.shader_numbers() }
+        Globals { view_proj: view_proj.to_cols_array_2d(), view: view.to_cols_array_2d(), clay: [clay[0], clay[1], clay[2], 1.0], look: [cavity, 0.6, 0.0, 0.0], show: shown.shader_numbers(), grid: [0.0; 4] }
+    }
+
+    /// The same, with the voxel grid of this size drawn on the surface.
+    pub fn with_grid(mut self, size: f32) -> Globals {
+        self.grid = [size, 1.0, 0.0, 0.0];
+        self
     }
 }
 

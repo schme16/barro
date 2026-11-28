@@ -76,7 +76,7 @@ impl Levels {
 }
 
 /// The pool the worker's maths runs on: half the cores, so the brush's own (the global pool) never waits behind it.
-fn pool() -> &'static rayon::ThreadPool {
+pub(super) fn pool() -> &'static rayon::ThreadPool {
     static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
     POOL.get_or_init(|| {
         let n = (std::thread::available_parallelism().map_or(4, |n| n.get()) / 2).max(2);
@@ -85,14 +85,30 @@ fn pool() -> &'static rayon::ThreadPool {
 }
 
 /// "1.3M", "330k", "5.2M": a triangle count the way the menus say it.
-fn short_count(n: usize) -> String {
+pub(super) fn short_count(n: usize) -> String {
     if n >= 1_000_000 { format!("{:.1}M", n as f32 / 1e6) } else if n >= 1000 { format!("{}k", (n as f32 / 1000.0).round()) } else { n.to_string() }
 }
 
 impl BarroApp {
     /// What stops a step starting or sculpting going on: one under way, or the card still being sent the last.
     pub(super) fn swapping(&self) -> bool {
-        self.levels.busy() || self.renderer.as_ref().is_some_and(|r| r.streaming())
+        self.levels.busy() || self.remesh.busy() || self.renderer.as_ref().is_some_and(|r| r.streaming())
+    }
+
+    /// Swaps in a mesh a worker built (a level, a remesh) and keeps both sides for undo; the card gets it a slice a frame.
+    pub(super) fn adopt_mesh(&mut self, mesh: SculptMesh, pos_cache: PageCache<Vec3>, before: MeshData, after: MeshData) {
+        let old = std::mem::replace(&mut self.mesh, mesh);
+        // Letting go of a few hundred megabytes takes a moment; not the frame's.
+        std::thread::spawn(move || drop(old));
+        self.files.pos_cache = pos_cache;
+        self.files.mask_cache = Default::default();
+        self.mesh_new = true;
+        self.stream_new = std::env::var_os("BARRO_NO_STREAM").is_none();
+        self.dirty.begin(self.mesh.pos.len());
+        self.active = None;
+        self.mask_tools.reset();
+        self.history.push_topology(before, after);
+        self.files.changed();
     }
 
     /// Where the model stands: the level on screen and the top one, counting from 1.
@@ -180,18 +196,7 @@ impl BarroApp {
                     Ok(done) => {
                         let swap = Instant::now();
                         let Done { mesh, pos_cache, before, after, worker_ms } = done;
-                        let old = std::mem::replace(&mut self.mesh, mesh);
-                        // Letting go of a few hundred megabytes takes a moment; not the frame's.
-                        std::thread::spawn(move || drop(old));
-                        self.files.pos_cache = pos_cache;
-                        self.files.mask_cache = Default::default();
-                        self.mesh_new = true;
-                        self.stream_new = std::env::var_os("BARRO_NO_STREAM").is_none();
-                        self.dirty.begin(self.mesh.pos.len());
-                        self.active = None;
-                        self.mask_tools.reset();
-                        self.history.push_topology(before, after);
-                        self.files.changed();
+                        self.adopt_mesh(mesh, pos_cache, before, after);
                         self.levels.last = Some(Timing { op: job.op, worker_ms, wall_ms: job.started.elapsed().as_secs_f32() * 1000.0, swap_ms: swap.elapsed().as_secs_f32() * 1000.0, tris: self.mesh.tris.len() });
                     }
                 }

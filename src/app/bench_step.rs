@@ -14,7 +14,7 @@ const SETTLE: Duration = Duration::from_secs(60);
 
 impl BarroApp {
     pub(super) fn bench_step(&mut self, ctx: &Context, rect: Rect) {
-        if self.bench.is_some() && self.levels_bench_step(ctx) {
+        if self.bench.is_some() && (self.levels_bench_step(ctx) || self.remesh_bench_step(ctx)) {
             return;
         }
         let Some(mut bench) = self.bench.take() else { return };

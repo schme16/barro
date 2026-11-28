@@ -26,6 +26,8 @@ mod bench_step;
 mod files;
 mod levels;
 mod levels_bench;
+mod remesh;
+mod remesh_bench;
 mod undo;
 mod updater;
 
@@ -96,6 +98,9 @@ pub struct BarroApp {
     /// Subdivision levels: a step under way on a worker (`app/levels.rs`).
     levels: levels::Levels,
     levels_bench: Option<levels_bench::LevelsBench>,
+    /// The voxel remesh: the size, and one under way on a worker (`app/remesh.rs`).
+    remesh: remesh::Remesh,
+    remesh_bench: Option<remesh_bench::RemeshBench>,
     cam: OrbitCamera,
     pen: PenInput,
     /// What the pen reported since the frame before, through the curves.
@@ -186,6 +191,8 @@ impl BarroApp {
             stream_new: false,
             levels: Default::default(),
             levels_bench: None,
+            remesh: Default::default(),
+            remesh_bench: None,
             cam,
             pen: PenInput::start(cc.egui_ctx.clone()),
             readings: Vec::new(),
@@ -232,6 +239,7 @@ impl BarroApp {
             updater: updater::Updater::new(on),
         };
         app.levels_bench = app.bench.as_ref().and_then(|_| levels_bench::LevelsBench::from_env());
+        app.remesh_bench = app.bench.as_ref().and_then(|_| remesh_bench::RemeshBench::from_env());
         app.files_start(&cc.egui_ctx);
         app.update_start(&cc.egui_ctx);
         app
@@ -244,6 +252,7 @@ impl BarroApp {
         self.level = level;
         self.mesh_new = true;
         self.levels.cancel();
+        self.remesh.cancel();
         self.dirty.begin(self.mesh.pos.len());
         self.history.clear();
         self.active = None;
@@ -504,6 +513,7 @@ impl BarroApp {
             return;
         }
         self.levels_keys(ctx);
+        self.remesh_keys(ctx);
         let (undo, redo) = ctx.input_mut(|i| {
             let redo = i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::Z) || i.consume_key(egui::Modifiers::COMMAND, egui::Key::Y);
             (i.consume_key(egui::Modifiers::COMMAND, egui::Key::Z), redo)
@@ -572,6 +582,7 @@ impl BarroApp {
             let auto = ui.menu_button(if self.auto.is_on() { "Auto-mask \u{2022}" } else { "Auto-mask" }, |ui| self.auto_menu(ui));
             auto.response.on_hover_text("Let each stroke protect what it shouldn't touch, without painting the mask");
             self.levels_menu(ui);
+            self.remesh_menu(ui);
             self.view_menu(ui);
             ui.add_space(16.0);
             ui.label("Size");
@@ -700,7 +711,7 @@ impl BarroApp {
         if pressed && resp.hovered()
             && let Some(p) = hover
         {
-            if (masking && self.mask_tools.busy()) || self.history.busy() || self.swapping() {
+            if (masking && self.mask_tools.busy()) || self.history.busy() || self.swapping() || self.remesh_holding() {
                 // The mask is being worked on, or undo is rebuilding the model; wait for it.
             } else if selecting && !space {
                 self.mask_tools.press(p, self.mask_tools.pick == Pick::Lasso && !(mods.ctrl && mods.shift));
@@ -799,7 +810,10 @@ impl BarroApp {
             self.dirty.begin(self.mesh.pos.len());
             let aspect = rect.width() / rect.height().max(1.0);
             let view = self.cam.view();
-            let globals = Globals::new(self.cam.projection(aspect) * view, view, [0.50, 0.40, 0.33], 0.8, &self.view);
+            let mut globals = Globals::new(self.cam.projection(aspect) * view, view, [0.50, 0.40, 0.33], 0.8, &self.view);
+            if let Some(size) = self.remesh.grid() {
+                globals = globals.with_grid(size);
+            }
             let bg = egui::Rgba::from(if self.view.silhouette { Color32::from_gray(SILHOUETTE_GROUND) } else { pal().viewport });
             let same = self.drawn.as_ref().is_some_and(|(s, g)| *s == size && g.as_slice() == bytemuck::bytes_of(&globals));
             let id = if same {
@@ -936,6 +950,7 @@ impl eframe::App for BarroApp {
         self.history_frame(&ctx);
         self.levels_frame(&ctx);
         self.levels_ui(&ctx);
+        self.remesh_frame(&ctx);
         let saving = Instant::now();
         self.files_frame(&ctx);
         self.stats.save_ms = saving.elapsed().as_secs_f32() * 1000.0;

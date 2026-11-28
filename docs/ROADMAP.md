@@ -37,6 +37,8 @@ stack, its look and its lessons (`docs/LESSONS.md`).
   whole-mesh steps for topology changes
 - `src/multires.rs`: subdivision levels: Loop subdivision of the whole model, and stepping between levels with the
   detail kept as offsets in each point's own frame (see **Levels**); GPU-free, run on a worker
+- `src/remesh.rs`: the voxel remesh: signed distance in a narrow band of blocks, surface nets, each new point's
+  place on the old surface kept so the mask (and later colour and face sets) can go across; GPU-free, on a worker
 - `src/mask.rs`: the per-vertex mask (0 free, 1 protected), allocated on the first mask stroke; brushes
   skip masked clay, and the vertex's fourth normal slot carries it to the shader
 - `src/maskops.rs`: whole-mask operations (invert, blur, sharpen, grow, shrink, by cavity or peaks,
@@ -71,6 +73,8 @@ stack, its look and its lessons (`docs/LESSONS.md`).
   triangles, not 45)
 - `src/app/levels.rs`: the **Levels** menu, D, Shift+D and Ctrl+D, the worker, the swap into the window;
   `levels_bench.rs` is its bench (`BARRO_BENCH_LEVELS`)
+- `src/app/remesh.rs`: the **Remesh** menu, V held and dragged, Ctrl+R, the worker, the progress pill with Cancel and
+  the question about dropping levels; `remesh_bench.rs` is its bench (`BARRO_BENCH_REMESH`)
 - `src/app/files.rs`: the window's side of it: the **File** menu, Ctrl+O, Ctrl+S and
   Ctrl+Shift+S, the worker jobs, autosave, the unsaved-changes and recovery windows
 - `src/update.rs` and `src/app/updater.rs`: the updater. `update.rs` is the work (versions, picking the
@@ -256,6 +260,40 @@ again, turned and stretched with the surface, so a change made below never spike
   and a quad pipeline. The reduce of a lower level from a higher one is the same fixed matrix throughout, so a
   sharp crease sculpted high softens a little when you step down, then comes back from the detail.
 
+## Remesh
+
+**Remesh** in the top bar rebuilds the whole model as one even, closed mesh from cells of a size you set (Ctrl+R).
+It is for after heavy pulling has stretched the triangles, or to make the mesh even before sculpting on.
+
+- **The size, shown where it applies.** While the size slider is held, or V is held (drag on the model with V to
+  change it), the voxel grid is drawn on the clay: lines where the surface crosses the grid's planes, lined up with
+  the origin, so they are the very cells the remesh samples. Where cells would be under a few pixels the lines fade
+  into a tint, which says "finer than you can see" without shimmer. The shader costs one branch on `g.grid.x`
+  (`voxel_grid` in `clay.wgsl`); the view is redrawn only when the size changes, as for any uniform.
+  The menu says about how many triangles it will make (`remesh::estimate_tris`: surface area over size squared, times 3.0,
+  within about 15 percent on a sphere and a bumpy blob).
+- **The work (`remesh.rs`).** A lattice of points a voxel apart, in blocks of 8 by 8 by 8 found through a dense table of
+  blocks, made only within 1.8 voxels of the surface (every corner of a cell the surface goes through is within 1.73).
+  Triangles are listed against the blocks they reach and sorted by block; each block takes the nearest triangle of each
+  of its points from its own list, alone, so it splits across cores with nothing shared. The sign comes from the nearest
+  feature's normal (the triangle's when the nearest point is in its face, else the angle-weighted normal of the vertex
+  or edge), which stays local: a flaw in the old mesh spoils the voxels beside it only. An inside-out mesh is turned the
+  right way round (by its signed volume). Then surface nets: a point in each cell the surface goes through, a quad for
+  each lattice edge it crosses, cut along the shorter diagonal.
+- **What goes across.** Every new point keeps the old triangle nearest it and the weights of its corners (`Carry`).
+  `remesh::carry` blends a per-point value over that (the mask), `Carry::nearest_vertex` picks the old point for what
+  can't be blended (a face set id). Colour is another `carry` per channel; the window's worker builds the mask now
+  (`app/remesh.rs`), and another layer is one more line there plus its `MeshData` field.
+- **Levels.** A remesh makes a new mesh, so the subdivision levels go (`multi` is `None`). The menu says so, and Ctrl+R on
+  a model with levels asks first. Undo brings them back, since `MeshData` carries them.
+- **Holes.** The sign is local, so a hole in the old mesh leaves a seam of wrong-signed voxels near it rather than flipping
+  a whole column, but it isn't closed the way a winding number would close it. A model made in Barro has none; an
+  imported one with holes should be repaired first. Not done: a winding number for open meshes.
+- **Where it runs.** `app/remesh.rs` takes the model the way a save does, runs `remesh::remesh` on the levels pool (half the
+  cores), reports progress and watches a cancel flag between blocks, builds the finished `SculptMesh` there, and hands it
+  and both sides to `adopt_mesh` (shared with a level step), which swaps it in, pushes the topology step and starts the
+  8 MB a frame stream to the card. Sculpting waits for it (`BarroApp::swapping`).
+
 ## Research
 
 `docs/SCULPTING_RESEARCH.md` surveys ZBrush, Nomad, Blender, 3DCoat and the SDF tools: what
@@ -272,7 +310,7 @@ Start a ball, sculpt it with a pen, add detail, save, open again, export to Blen
 - Pressure for size and strength, a stabiliser, sub-frame pen samples, tilt (done: per brush curves are not).
 - Detail: multiresolution subdivision (done, Loop levels you can step between, see **Levels**), then dynamic
   topology (local subdivide and collapse under the brush, Nomad and Sculptris style).
-- Voxel remesh, for an even mesh after heavy pulling.
+- Voxel remesh, for an even mesh after heavy pulling (done, see **Remesh**).
 - Masking and hiding: paint a mask, invert, hide parts.
 - Symmetry on any axis, radial symmetry (done: see below).
 - Matcaps and a studio light, cavity, a wireframe view.
