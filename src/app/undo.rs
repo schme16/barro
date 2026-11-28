@@ -38,6 +38,20 @@ impl BarroApp {
         if update.more {
             ctx.request_repaint();
         }
+        // A split's new object goes and comes with its step, in the frame the step lands.
+        let moved = self.splits.sync(&mut self.objs, &self.history);
+        if moved.any() {
+            if let Some(r) = &mut self.renderer {
+                for id in &moved.taken {
+                    r.forget(*id);
+                }
+            }
+            self.drawn = None;
+            self.files.changed();
+        }
+        // Every object's undo draws on the one budget.
+        let budget = self.history.stats().budget;
+        history::share_budget(budget, &mut self.histories_mut());
         self.stats.undo_ms += started.elapsed().as_secs_f32() * 1000.0;
     }
 
@@ -54,10 +68,30 @@ impl BarroApp {
         self.mask_tools.reset();
     }
 
+    /// Every history there is: the active object's, the parked objects', the deleted one's (it can come back) and the pieces held away by an undone split.
+    fn histories_mut(&mut self) -> Vec<&mut history::History> {
+        let parked = self.objs.list.iter_mut().filter_map(|o| o.parked.as_mut()).chain(self.objs.trash.iter_mut().filter_map(|d| d.object.parked.as_mut()));
+        std::iter::once(&mut self.history).chain(parked.map(|s| &mut s.history)).chain(self.splits.histories_mut()).collect()
+    }
+
+    /// What every object's undo holds together, against the one budget.
+    pub(super) fn undo_stats(&self) -> history::Stats {
+        let parked = self.objs.list.iter().filter_map(|o| o.parked.as_ref()).chain(self.objs.trash.iter().filter_map(|d| d.object.parked.as_ref()));
+        history::Stats::total(std::iter::once(&self.history).chain(parked.map(|s| &s.history)).chain(self.splits.histories()).map(|h| h.stats()))
+    }
+
+    /// The most memory undo may use, for all the objects together.
+    fn set_undo_budget(&mut self, bytes: usize) {
+        for h in self.histories_mut() {
+            h.set_budget(bytes);
+        }
+    }
+
     /// The Undo and Redo buttons. Hovering says how much memory the steps hold, and a right click sets how much they may.
     pub(super) fn undo_buttons(&mut self, ui: &mut egui::Ui) {
-        let s = self.history.stats();
-        let held = format!("{} steps held, {} of {}", s.undo + s.redo, history::size_text(s.used), history::size_text(s.budget));
+        let s = self.undo_stats();
+        let across = if self.objs.many() { format!(" across {} objects", self.objs.len()) } else { String::new() };
+        let held = format!("{} steps held{across}, {} of {}", s.undo + s.redo, history::size_text(s.used), history::size_text(s.budget));
         let undo = ui.add_enabled(self.history.can_undo(), egui::Button::new("Undo")).on_hover_text(format!("Ctrl+Z\n{held}\nRight-click to change how much memory undo may use"));
         let redo = ui.add_enabled(self.history.can_redo(), egui::Button::new("Redo")).on_hover_text("Ctrl+Shift+Z");
         if undo.clicked() {
@@ -72,7 +106,7 @@ impl BarroApp {
     }
 
     fn undo_memory_menu(&mut self, ui: &mut egui::Ui) {
-        let s = self.history.stats();
+        let s = self.undo_stats();
         ui.label(format!("Undo may use up to {}", history::size_text(s.budget)));
         ui.label(egui::RichText::new(format!("{} used by {} steps", history::size_text(s.used), s.undo + s.redo)).color(crate::theme::pal().text_3));
         if s.dropped > 0 {
@@ -92,14 +126,14 @@ impl BarroApp {
         if let Some(choice) = pick {
             self.undo_settings.budget_mb = choice;
             self.undo_settings.save();
-            self.history.set_budget(self.undo_settings.budget());
+            self.set_undo_budget(self.undo_settings.budget());
             ui.close();
         }
     }
 
     /// The line for the corner of the view.
     pub(super) fn undo_line(&self) -> String {
-        let s = self.history.stats();
+        let s = self.undo_stats();
         let busy = if self.history.rebuilding() { " (rebuilding the model)" } else { "" };
         format!("undo {} of {}, {} steps{busy}", history::size_text(s.used), history::size_text(s.budget), s.undo)
     }

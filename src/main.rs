@@ -39,6 +39,7 @@ mod remesh;
 mod strokepath;
 mod sym_ui;
 mod sizemode;
+mod splitlink;
 mod symmetry;
 mod tidy;
 mod topo;

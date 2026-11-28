@@ -402,9 +402,15 @@ impl BarroApp {
                         Ok(Done { mesh, pos_cache, before, after, piece }) => {
                             let t = Instant::now();
                             let name = format!("{} part", self.objs.current().name);
+                            let parent = self.objs.current().id;
                             self.adopt_mesh(mesh, pos_cache, before, after);
                             self.history.label("Split off a set");
-                            self.add_piece(&name, piece);
+                            // The new object is part of that step: undo takes it away and redo brings it back (`splitlink.rs`).
+                            let step = self.history.newest();
+                            let piece = self.add_piece(&name, piece);
+                            if let Some(step) = step {
+                                self.splits.add(parent, step, piece);
+                            }
                             log::info!("swapped the split model in {:.1} ms", t.elapsed().as_secs_f32() * 1000.0);
                         }
                     }

@@ -213,6 +213,8 @@ pub struct BarroApp {
     updater: updater::Updater,
     /// The scene: every object, which one is in hand (its mesh, history and level are this struct's own fields) and which show (`objects.rs`).
     objs: Objects,
+    /// Pieces split off an object, which go and come with the undo step that cut them (`splitlink.rs`).
+    splits: crate::splitlink::Splits,
     objpanel: crate::objpanel::Panel,
     /// An object just added or restored, made the one in hand as soon as it is on the card (`app/scene.rs`).
     pending: Option<u64>,
@@ -336,6 +338,7 @@ impl BarroApp {
             files,
             updater: updater::Updater::new(on),
             objs: Objects::new("Sphere"),
+            splits: Default::default(),
             objpanel: Default::default(),
             pending: None,
             egui_ctx: cc.egui_ctx.clone(),

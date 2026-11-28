@@ -254,12 +254,13 @@ impl BarroApp {
     }
 
     /// A piece cut off the active object becomes an object of its own, next to it. The one in hand stays in hand.
-    pub(super) fn add_piece(&mut self, name: &str, mesh: SculptMesh) {
+    pub(super) fn add_piece(&mut self, name: &str, mesh: SculptMesh) -> u64 {
         let pos_cache = PageCache::build(&mesh.pos);
         let slot = self.new_slot(mesh, pos_cache);
         let at = self.objs.add(name, slot);
         self.objs.list[at].transform = self.object;
         self.files.changed();
+        self.objs.list[at].id
     }
 
     pub(super) fn duplicate_object(&mut self, i: usize) {

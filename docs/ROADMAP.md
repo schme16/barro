@@ -345,7 +345,7 @@ on it without knowing there is a scene. Every other object is parked in a `Slot`
 no copying) while the card swaps buffers the same way (`Renderer::switch`), so a parked object stays on screen with its buffers
 untouched and one object costs what it always did. Switching waits for a stroke, an undo, a rebuild or a stream to finish.
 
-- Undo is per object: the active object's history. A topology step (levels, remesh, split) is that object's.
+- Undo is per object: the active object's history (the memory they hold is one budget, below). A topology step (levels, remesh, split) is that object's.
 - Eye, solo, lock and ghost: an object with its eye off isn't drawn. Soloing any object draws the soloed ones solid and the rest
   that are on as ghosts. A ghost is drawn faint (blended, desaturated, no depth write) and can't be sculpted or picked. A locked
   object can be seen and picked but nothing changes it (brush, mask, hide, face sets, levels, remesh and undo say why and refuse).
@@ -356,9 +356,12 @@ untouched and one object costs what it always did. Switching waits for a stroke,
   the soloed ones): OBJ as one `o` group each, STL and glTF joined into one mesh. **File > Import model** and the panel's
   **Import** add an OBJ, STL, glTF or project's objects to the scene.
 - **Split off as an object** (face sets) cuts the set's triangles into a new object next to the active one; what's left stays.
-  Undo restores the active object's shape, and the new object is deleted from the panel (the last deleted object can be brought back).
-- Not yet: moving an object (the transform is kept and saved, an identity until task 29), mirror, merge and folders, and one budget
-  for every object's undo (each has the whole of it).
+  The split is one undo step: undoing it restores the active object's shape and takes the new object away (held with its own history), and
+  redoing it brings the same object back in its place (`splitlink.rs` follows the step by its number; the link ends when the step is let go).
+- **One undo budget.** Each object has a history, and `history::share_budget` lets the oldest step of any of them go while they hold more
+  than the one budget between them (step numbers are counted across histories, so ages compare; each keeps its newest step, and pins count).
+  The window runs it once a frame (`undo.rs`); the Undo hover, its menu and the corner line show the total.
+- Not yet: moving an object (the transform is kept and saved, an identity until task 29), mirror, merge and folders.
 
 ## Undo
 

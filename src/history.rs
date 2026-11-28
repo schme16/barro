@@ -20,11 +20,13 @@
 //! the History brush. Neither is saved with the project, as the steps aren't.
 //!
 //! The whole of it lives in a memory budget ([`Settings`]): when the steps together go over it the
-//! oldest are let go, always keeping the newest to undo.
+//! oldest are let go, always keeping the newest to undo. Each object has a history of its own, and they share the one
+//! budget ([`share_budget`]): the oldest step of any of them goes first, and each keeps its newest.
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::time::Instant;
 
@@ -36,6 +38,9 @@ use crate::hide::Change;
 use crate::io::snapshot::{PageCache, PageSnap};
 use crate::mesh::SculptMesh;
 use crate::multires::Multires;
+
+/// Step numbers, counted across every history in the window, so the age of a step in one object can be told from a step in another.
+static STEP_IDS: AtomicU64 = AtomicU64::new(1);
 
 /// Points, triangles or mask values per packed chunk of a whole mesh.
 const CHUNK: usize = 1 << 16;
@@ -662,6 +667,19 @@ pub struct Update {
     pub more: bool,
 }
 
+/// Where a step is, for whoever made it and wants to follow it through undo and redo (a split's new object comes and goes with it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    /// Done: in the model as it stands.
+    Done,
+    /// Undone, and could be redone.
+    Undone,
+    /// Being rebuilt on the worker: neither yet.
+    Moving,
+    /// Let go (for the budget, or by new work) or never there.
+    Gone,
+}
+
 /// What the History says about itself, for the quiet line.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Stats {
@@ -673,6 +691,13 @@ pub struct Stats {
     pub dropped: usize,
     /// What the pins weigh together (0 with none).
     pub pin: usize,
+}
+
+impl Stats {
+    /// The sum of several histories' stats (one scene's objects): what they hold together, against the one budget.
+    pub fn total(parts: impl IntoIterator<Item = Stats>) -> Stats {
+        parts.into_iter().fold(Stats::default(), |a, s| Stats { used: a.used + s.used, budget: a.budget.max(s.budget), undo: a.undo + s.undo, redo: a.redo + s.redo, dropped: a.dropped + s.dropped, pin: a.pin + s.pin })
+    }
 }
 
 /// One packed copy of the model's points, kept to paint back later.
@@ -769,7 +794,6 @@ pub struct History {
     walk_cost: Option<f32>,
     budget: usize,
     dropped: usize,
-    next: u64,
     /// Jobs the worker hasn't answered yet.
     jobs: usize,
     to_worker: Sender<Job>,
@@ -822,7 +846,6 @@ impl History {
             walk_cost: None,
             budget,
             dropped: 0,
-            next: 1,
             jobs: 0,
             to_worker,
             from_worker,
@@ -900,7 +923,8 @@ impl History {
         self.topo = self.id();
     }
 
-    fn used(&self) -> usize {
+    /// What the steps and pins weigh together.
+    pub fn used(&self) -> usize {
         self.undo.iter().chain(&self.redo).map(|e| e.bytes).sum::<usize>() + self.flight.as_ref().map_or(0, |f| f.entry.bytes) + self.pins.iter().map(|p| p.bytes).sum::<usize>()
     }
 
@@ -978,8 +1002,42 @@ impl History {
     }
 
     fn id(&mut self) -> u64 {
-        self.next += 1;
-        self.next
+        STEP_IDS.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// The number of the step done last, to find it again with [`History::place`].
+    pub fn newest(&self) -> Option<u64> {
+        self.undo.back().map(|e| e.id)
+    }
+
+    /// Where the step with this number is now.
+    pub fn place(&self, id: u64) -> Place {
+        if self.undo.iter().any(|e| e.id == id) {
+            Place::Done
+        } else if self.redo.iter().any(|e| e.id == id) {
+            Place::Undone
+        } else if self.flight.as_ref().is_some_and(|f| f.entry.id == id) {
+            Place::Moving
+        } else {
+            Place::Gone
+        }
+    }
+
+    /// What goes first when the budget is spent, and how old it is: the oldest step done (all but the newest), and only
+    /// when there are none, the furthest undone one. Smaller goes first, across histories too.
+    fn first_to_go(&self) -> Option<(bool, u64)> {
+        if self.undo.len() > 1 {
+            self.undo.front().map(|e| (false, e.id))
+        } else {
+            self.redo.front().map(|e| (true, e.id))
+        }
+    }
+
+    /// Lets that one go, and says what it weighed.
+    fn let_go(&mut self) -> usize {
+        let e = if self.undo.len() > 1 { self.undo.pop_front() } else { self.redo.pop_front() };
+        self.dropped += 1;
+        e.map_or(0, |e| e.bytes)
     }
 
     /// Asks for an undo, or a redo. It happens in the next [`History::update`], one a frame.
@@ -1380,6 +1438,18 @@ impl History {
             self.dropped += 1;
         }
     }
+}
+
+/// One budget for every object's history: while they hold more than `budget` between them, the oldest step of any of them
+/// goes, whichever object it belongs to (a step let go can't be undone, and the others' newer ones can). Each keeps the
+/// newest step it has to undo, however big, and the pins count in what they hold, as they do in one history's. Bytes held after.
+pub fn share_budget(budget: usize, histories: &mut [&mut History]) -> usize {
+    let mut used: usize = histories.iter().map(|h| h.used()).sum();
+    while used > budget {
+        let Some(h) = histories.iter_mut().filter_map(|h| h.first_to_go().map(|k| (k, h))).min_by_key(|(k, _)| *k).map(|(_, h)| h) else { break };
+        used = used.saturating_sub(h.let_go());
+    }
+    used
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2442,5 +2512,124 @@ mod tests {
         println!("(warm, each with a fresh dirty list: plain swap {old_ms:.1} ms, xor apply {new_ms:.1} ms)");
         println!("a step of {n} points: {:.1} MB raw, {:.1} MB packed; pack {pack_ms:.0} ms and unpack {unpack_ms:.0} ms (on the worker), first swap {swap_ms:.1} ms (the window, cold)", raw as f64 / 1e6, packed.bytes() as f64 / 1e6);
     }
-}
 
+    /// An object's worth of undo: its own mesh and history, and the numbers of the steps it has made.
+    struct Obj {
+        mesh: SculptMesh,
+        dirty: Dirty,
+        h: History,
+        steps: Vec<u64>,
+    }
+
+    impl Obj {
+        fn new(budget: usize) -> Obj {
+            let mesh = SculptMesh::icosphere(4, 1.0);
+            let mut dirty = Dirty::default();
+            dirty.begin(mesh.pos.len());
+            Obj { mesh, dirty, h: history(budget), steps: Vec::new() }
+        }
+
+        fn stroke(&mut self, i: usize) {
+            let at = Vec3::new((i as f32).sin(), (i as f32 * 0.7).cos(), 1.0).normalize();
+            let step = nudge(&mut self.mesh, &mut self.dirty, Tool::Draw, at, 0.5);
+            self.h.push(step, &self.mesh);
+            self.steps.push(self.h.newest().unwrap());
+            settle(&mut self.h, &mut self.mesh, &mut self.dirty);
+        }
+    }
+
+    fn held(objs: &mut [Obj]) -> usize {
+        objs.iter().map(|o| o.h.used()).sum()
+    }
+
+    fn share_all(budget: usize, objs: &mut [Obj]) -> usize {
+        share_budget(budget, &mut objs.iter_mut().map(|o| &mut o.h).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn objects_share_one_budget_and_the_oldest_step_goes_whichever_object_it_is_on() {
+        // Three objects, strokes taken in turn (so their ages interleave), and room for about two thirds of what they hold.
+        let mut objs: Vec<Obj> = (0..3).map(|_| Obj::new(1 << 30)).collect();
+        for i in 0..12 {
+            objs[i % 3].stroke(i);
+        }
+        assert_eq!(objs.iter().map(|o| o.h.stats().undo).collect::<Vec<_>>(), [4, 4, 4]);
+        let all: usize = held(&mut objs);
+        let budget = all * 2 / 3;
+        let after = share_all(budget, &mut objs);
+        assert!(after <= budget, "{after} held of {budget}");
+        assert_eq!(after, held(&mut objs));
+        // Each gave something up (they were all the same age), and what went is older than all that stayed.
+        let counts: Vec<usize> = objs.iter().map(|o| o.h.stats().undo).collect();
+        assert!(counts.iter().all(|&c| c >= 1 && c < 4), "{counts:?}");
+        let mut gone = Vec::new();
+        let mut kept = Vec::new();
+        for o in &objs {
+            for (k, &id) in o.steps.iter().enumerate() {
+                let newest = k + 1 == o.steps.len();
+                match o.h.place(id) {
+                    Place::Gone => gone.push(id),
+                    _ if !newest => kept.push(id),
+                    _ => {}
+                }
+            }
+        }
+        assert!(!gone.is_empty());
+        assert!(gone.iter().max() < kept.iter().min(), "gone {gone:?}, kept {kept:?}");
+    }
+
+    #[test]
+    fn every_object_keeps_its_newest_step_even_when_the_budget_is_nothing() {
+        let mut objs: Vec<Obj> = (0..4).map(|_| Obj::new(1 << 30)).collect();
+        for i in 0..12 {
+            objs[i % 4].stroke(i);
+        }
+        let after = share_all(1, &mut objs);
+        assert!(after > 1, "the newest steps still weigh something");
+        for o in &objs {
+            assert_eq!(o.h.stats().undo, 1);
+            assert_eq!(o.h.place(*o.steps.last().unwrap()), Place::Done);
+            assert!(o.h.can_undo());
+        }
+    }
+
+    #[test]
+    fn an_object_that_is_busy_does_not_hold_the_others_to_a_fifth_of_the_budget() {
+        // One object made many steps first, the others a few after: the busy one's older steps go before the quiet ones' newer.
+        let mut objs: Vec<Obj> = (0..3).map(|_| Obj::new(1 << 30)).collect();
+        for i in 0..20 {
+            objs[0].stroke(i);
+        }
+        for i in 0..3 {
+            objs[1].stroke(i + 20);
+            objs[2].stroke(i + 23);
+        }
+        let per = held(&mut objs) / 26;
+        share_all(per * 12, &mut objs);
+        let counts: Vec<usize> = objs.iter().map(|o| o.h.stats().undo).collect();
+        assert_eq!(&counts[1..], [3, 3], "the quiet objects lost nothing: {counts:?}");
+        assert!((3..=9).contains(&counts[0]), "{counts:?}");
+    }
+
+    #[test]
+    fn pins_count_in_the_shared_budget_and_are_not_let_go_for_it() {
+        let mut objs: Vec<Obj> = (0..2).map(|_| Obj::new(1 << 30)).collect();
+        for i in 0..8 {
+            objs[i % 2].stroke(i);
+        }
+        let o = &mut objs[0];
+        o.h.pin(snap(&o.mesh)).unwrap();
+        settle(&mut o.h, &mut o.mesh, &mut o.dirty);
+        let pin = objs[0].h.stats().pin;
+        assert!(pin > 0);
+        let before = held(&mut objs);
+        let steps_before: usize = objs.iter().map(|o| o.h.stats().undo).sum();
+        // A budget that half the steps would fit in beside the pin.
+        let steps_only = before - pin;
+        let budget = steps_only / 2 + pin;
+        let after = share_all(budget, &mut objs);
+        assert!(after <= budget, "{after} held of {budget}");
+        assert!(objs.iter().map(|o| o.h.stats().undo).sum::<usize>() < steps_before, "the pin's weight cost some steps");
+        assert_eq!(objs[0].h.stats().pin, pin, "and the pin stayed");
+    }
+}
