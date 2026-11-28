@@ -91,7 +91,7 @@ quarters of its width. The pills sit to the right of the panel.
 
 **Keys for brushes.** The number row, **1** to **9** then **0**, is for the ten brushes you reach for
 most, in the panel's order: Draw 1, Clay 2, Clay buildup 3, Inflate 4, Smooth 5, Flatten 6, Pinch 7,
-Grab 8, Dam standard 9, Mask 0. Every other brush takes a letter that says its name (Crease is **C**).
+Grab 8, Dam standard 9, Mask 0. Every other brush takes a letter that says its name (Crease is **C**, Scrape **R**, Polish **P**).
 A new brush takes the nearest free letter; the letters already spoken for are **X** (the X mirror plane), **M**,
 **S**, **W** (look, silhouette, wireframe), **F** (frame), **D** (levels), **I** (invert, with Ctrl),
 **N**, **O**, **Z** and **Y**. A test in `toolpanel.rs` fails when two brushes share a key or one takes a
@@ -261,7 +261,7 @@ against the code and sets the order. The board holds every task from both, tagge
 Start a ball, sculpt it with a pen, add detail, save, open again, export to Blender.
 
 - Brushes: Draw, Clay (builds to a height and stops), Clay buildup (square soft tip), Inflate, Smooth, Flatten,
-  Pinch, Dam standard, Crease, Grab, Mask (done, first pass); Snake hook, Move; falloff curves; brush alphas.
+  Pinch, Scrape (optional locked plane), Polish (edge-keeping, volume-keeping), Dam standard, Crease, Grab, Mask (done, first pass; Scrape is R, Polish is P); Snake hook, Move; falloff curves; brush alphas.
 - Pressure for size and strength, a stabiliser, sub-frame pen samples, tilt.
 - Detail: multiresolution subdivision (done, Loop levels you can step between, see **Levels**), then dynamic
   topology (local subdivide and collapse under the brush, Nomad and Sculptris style).

@@ -99,6 +99,8 @@ pointer.
 `scripts/captures/levels.sh` (with `BARRO_LEVEL=5`) subdivides three times, scribbles on the top level, steps down level by level,
 changes the lowest, and steps back up, with a shot at each stop and a video of the walk.
 
+`scripts/captures/planar.sh` raises a field of lumps with Draw, then sweeps the brush named by `TOOLKEY` (`6` Flatten, `r` Scrape, `p` Polish, `5` Smooth; `PASSES=<n>` sweeps) across them; `scripts/captures/polish.sh` cuts a Crease line and sweeps Polish or Smooth along it. `BARRO_TOOL` and `BARRO_LOCK_PLANE=1` open with a brush picked and Scrape's plane locked.
+
 `scripts/captures/mask.sh` shows the mask: Ctrl+drag paints it, then a Draw stroke crosses it.
 `cargo test --release timing -- --ignored --nocapture` times each mask operation on a 5.2 million
 triangle sphere (`BARRO_BENCH=8` for a smaller one).

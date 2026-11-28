@@ -35,7 +35,7 @@ impl Tool {
     pub fn group(self) -> Group {
         match self {
             Tool::Draw | Tool::Clay | Tool::ClayBuildup | Tool::Inflate => Group::Build,
-            Tool::Smooth | Tool::Flatten | Tool::Pinch => Group::Shape,
+            Tool::Smooth | Tool::Flatten | Tool::Scrape | Tool::Polish | Tool::Pinch => Group::Shape,
             Tool::DamStandard | Tool::Crease => Group::Carve,
             Tool::Grab | Tool::Mask => Group::Move,
         }
@@ -53,6 +53,8 @@ impl Tool {
             Tool::DamStandard => "Cuts a channel along the stroke with a lip either side; hold Alt for a ridge",
             Tool::Crease => "A sharp line cut along the stroke; hold Alt to raise it",
             Tool::Grab => "Drags what was under the brush when the stroke began",
+            Tool::Scrape => "Planes off what stands above the plane under the brush and leaves hollows alone, for rock, armour and hair; hold Alt to fill hollows instead. Lock plane (at the panel's foot) holds the plane from where the stroke began",
+            Tool::Polish => "Smooths without rounding creases or corners and without shrinking the shape",
             _ => "Hold Alt to work the other way",
         };
         format!("{name}. {what}")
@@ -80,10 +82,11 @@ const ROW: f32 = 25.0;
 
 impl Panel {
     /// Draws the panel at the top left of `vp`. `smooth` is Smooth's strength, which the panel
-    /// keeps handy because Shift uses it with every brush.
-    pub fn show(&mut self, ctx: &egui::Context, vp: Rect, tool: &mut Tool, smooth: &mut f32) {
+    /// keeps handy because Shift uses it with every brush; `lock_plane` is Scrape's, shown beside it
+    /// while Scrape is in hand.
+    pub fn show(&mut self, ctx: &egui::Context, vp: Rect, tool: &mut Tool, smooth: &mut f32, lock_plane: &mut bool) {
         // On a short window the group names go, and the panel is just the brushes.
-        let tall = 4.0 + 28.0 + Tool::ALL.len() as f32 * ROW + Group::ALL.len() as f32 * 20.0 + 56.0;
+        let tall = 4.0 + 28.0 + Tool::ALL.len() as f32 * ROW + Group::ALL.len() as f32 * 20.0 + 56.0 + if *tool == Tool::Scrape { 30.0 } else { 0.0 };
         let labels = vp.height() - 32.0 >= tall;
         let folded = self.folded;
         let resp = Area::new(Id::unique("brush panel")).order(Order::Foreground).fixed_pos(vp.min + Vec2::splat(16.0)).show(ctx, |ui| {
@@ -134,6 +137,13 @@ impl Panel {
                 let (line, _) = ui.allocate_exact_size(Vec2::new(WIDTH, 1.0), Sense::hover());
                 ui.painter().rect_filled(line, 0.0, pal().panel_line);
                 ui.add_space(4.0);
+                if *tool == Tool::Scrape {
+                    ui.horizontal(|ui| {
+                        ui.add_space(6.0);
+                        ui.toggle_value(lock_plane, "Lock plane").on_hover_text("Hold the plane from where the stroke began, so a drag cuts one flat facet; off, the plane follows the surface under the brush");
+                    });
+                    ui.add_space(4.0);
+                }
                 if *tool != Tool::Smooth {
                     ui.horizontal(|ui| {
                         ui.add_space(6.0);

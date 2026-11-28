@@ -108,6 +108,8 @@ pub struct BarroApp {
     object: Affine3A,
     /// Counts every change to the model's shape, so the guides know when to look again.
     rev: u64,
+    /// Scrape: hold the plane from where the stroke began.
+    lock_plane: bool,
     /// What a stroke protects for itself (backface, cavity, peaks), apart from the painted mask.
     auto: Auto,
     /// Which look, silhouette and wireframe are on.
@@ -174,6 +176,8 @@ impl BarroApp {
             // BARRO_TOOL=clay opens with that brush picked (the bench and the captures use it).
             brushes: Default::default(),
             tool: std::env::var("BARRO_TOOL").ok().and_then(|n| Tool::parse(&n)).unwrap_or(Tool::Draw),
+            // BARRO_LOCK_PLANE=1 opens with Scrape's plane locked.
+            lock_plane: std::env::var("BARRO_LOCK_PLANE").is_ok(),
             radius: 60.0,
             strengths: {
                 let mut s = [0.5; Tool::ALL.len()];
@@ -283,6 +287,7 @@ impl BarroApp {
         let mut stroke = Stroke::begin(tool, &self.mesh, before);
         stroke.auto_mask(self.auto, &self.mesh);
         stroke.symmetry(self.sym.copies(self.object));
+        stroke.lock_plane = self.lock_plane;
         let mut grab_depth = 0.0;
         if tool == Tool::Grab
             && let Some(centre) = self.hit(rect, p)
@@ -689,7 +694,7 @@ impl BarroApp {
         }
 
         // The brushes, over the view at the left; the pills above sit clear of them (from last frame's width).
-        self.brushes.show(&ctx, rect, &mut self.tool, &mut self.strengths[Tool::Smooth as usize]);
+        self.brushes.show(&ctx, rect, &mut self.tool, &mut self.strengths[Tool::Smooth as usize], &mut self.lock_plane);
 
         // The chords, always in view, the held ones lit.
         let held = ctx.input(|i| i.modifiers);
