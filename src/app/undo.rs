@@ -14,6 +14,8 @@ impl BarroApp {
     /// Once a frame, after the keys were read and before the view is drawn.
     pub(super) fn history_frame(&mut self, ctx: &egui::Context) {
         let started = Instant::now();
+        // The History brush's pin is unpacked while the brush is in hand, and let go of when it isn't.
+        let _ = self.history.pin_points(self.tool == crate::brush::Tool::History, &self.mesh);
         let update = self.history.update(&mut self.mesh, &mut self.dirty);
         if update.moved {
             self.dyntopo.topo.stale();

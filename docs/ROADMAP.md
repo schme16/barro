@@ -37,7 +37,8 @@ stack, its look and its lessons (`docs/LESSONS.md`).
   renumbered; GPU-free, with its own tests (see **Dynamic topology**)
 - `src/brush.rs`: the brushes, strokes, the dirty set and the plain before picture of a stroke
 - `src/history.rs`: undo and redo (see **Undo** below): packed steps on a worker, a memory budget, and
-  whole-mesh steps for topology changes
+  whole-mesh steps for topology changes, the timeline you scrub and the pin the History brush paints from
+- `src/app/timeline.rs`: the History panel (steps, scrubber, Pin this point) and the words it says over the view
 - `src/multires.rs`: subdivision levels: Loop or simple subdivision of the whole model, stepping between levels with the
   detail kept as offsets in each point's own frame, and cutting the stack down (see **Levels**); GPU-free, run on a worker
 - `src/winding.rs`: the winding number of a mesh at a point, from a tree of dipoles; the remesh signs its field with it
@@ -319,6 +320,24 @@ older Barro refuses the file rather than lose it); a small letter is skippable.
   on the worker and `BarroApp::history_frame` swaps it in (`install_built`); while that runs
   (`History::busy`) sculpting waits and the model stays as it is. Any per-vertex layer a tool adds
   has to travel in `MeshData` too.
+
+- **The timeline:** every step carries a short name (`History::label`, the brush for a stroke) and the stacks read oldest
+  first as one timeline, `position()` steps done of `len()`. `History::goto(place)` sets a goal and `update` walks to it,
+  undoing or redoing as many steps a frame as are ready and fit in 3 ms (`WALK_MS`), so a drag on the scrubber never
+  holds the frame. While walking, the top few steps of each stack are kept as floats (4 ahead, 6 behind), so the worker
+  unpacks ahead of the window and turning round costs nothing; when the walk ends they pack again. A new goal replaces the
+  old one, so dragging back and forth builds no queue; a topology step on the way is built on the worker and swapped in
+  (the next frame takes the steps after it, never the same one, or they'd be applied to the mesh being replaced).
+- **The pin:** `History::pin(&mesh)` copies the points (one `Vec<Vec3>`, about 12 bytes a vertex, 12.6 ms on the window
+  at 2.6 million points), the worker packs it with the same byte planes and lz4 as a step (about 0.75 of plain) and it
+  counts in the budget; one pin at a time, refused with a reason when it would take over half the budget. It is not saved
+  with the project (undo isn't either, and a snapshot of every point would double a file). `pin_points(want, mesh)` hands the
+  History brush the plain points while the brush is in hand and lets them go when it isn't (the unpack is on the worker, 74 ms at
+  2.6 million points); it says why it can't: no pin, still unpacking, or the topology changed. Topology is a number
+  (`History::topo`) that every remesh or level changes, undone or redone, so undoing back to the pinned mesh brings the pin back
+  into use. The brush (`Stroke::history_moves`) draws each point under the dab towards its pinned place by the falloff times
+  the strength (half the gap at full strength and full falloff), skips masked and hidden clay, follows Topological, and is
+  one undo step like any stroke. Backface and cavity or peaks auto-masks don't apply to it.
 
 ## Levels
 

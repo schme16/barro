@@ -30,11 +30,13 @@ mod cameraview;
 mod dyntopo;
 mod files;
 mod levels;
+mod history_bench;
 mod levels_bench;
 mod open_bench;
 mod remesh;
 mod remesh_bench;
 mod sets;
+mod timeline;
 mod undo;
 mod updater;
 
@@ -118,6 +120,7 @@ pub struct BarroApp {
     /// Subdivision levels: a step under way on a worker (`app/levels.rs`).
     levels: levels::Levels,
     levels_bench: Option<levels_bench::LevelsBench>,
+    history_bench: Option<history_bench::HistoryBench>,
     /// The voxel remesh: the size, and one under way on a worker (`app/remesh.rs`).
     remesh: remesh::Remesh,
     remesh_bench: Option<remesh_bench::RemeshBench>,
@@ -184,6 +187,7 @@ pub struct BarroApp {
     spare: Before,
     /// Undo and redo, packed on a worker inside a memory budget (`history.rs`).
     history: History,
+    timeline: timeline::Timeline,
     undo_settings: history::Settings,
     stats: Stats,
     show_stats: bool,
@@ -249,6 +253,7 @@ impl BarroApp {
             stream_blank: false,
             levels: Default::default(),
             levels_bench: None,
+            history_bench: None,
             remesh: Default::default(),
             remesh_bench: None,
             open_bench: None,
@@ -298,6 +303,7 @@ impl BarroApp {
                 let ctx = cc.egui_ctx.clone();
                 History::new(undo_settings.budget(), move || ctx.request_repaint())
             },
+            timeline: Default::default(),
             undo_settings,
             stats: Stats::default(),
             show_stats: true,
@@ -307,6 +313,7 @@ impl BarroApp {
             files,
             updater: updater::Updater::new(on),
         };
+        app.history_bench = app.bench.as_ref().and_then(|_| history_bench::HistoryBench::from_env());
         app.levels_bench = app.bench.as_ref().and_then(|_| levels_bench::LevelsBench::from_env());
         app.remesh_bench = app.bench.as_ref().and_then(|_| remesh_bench::RemeshBench::from_env());
         app.open_bench = app.bench.as_ref().and_then(|_| open_bench::OpenBench::from_env());
@@ -490,11 +497,21 @@ impl BarroApp {
 
     fn begin_stroke(&mut self, ctx: &egui::Context, rect: Rect, p: Pos2) {
         let tool = self.stroke_tool(ctx);
+        // The History brush paints from the pin; with none it can use, it says why and the stroke doesn't begin.
+        let pin = if tool == Tool::History {
+            let Some(pin) = self.history_pin() else { return };
+            Some(pin)
+        } else {
+            None
+        };
         let before = std::mem::take(&mut self.spare);
         let mut stroke = Stroke::begin(tool, &self.mesh, before);
         stroke.auto_mask(self.auto, &self.mesh);
         stroke.symmetry(self.sym.copies(self.object));
         stroke.lock_plane = self.lock_plane;
+        if let Some(pin) = pin {
+            stroke.pinned(pin);
+        }
         if tool == Tool::FaceSet {
             // Painting with no set in hand is painting a new one.
             if self.sets.current == 0 {
@@ -612,12 +629,14 @@ impl BarroApp {
 
     fn end_stroke(&mut self) {
         let Some(a) = self.active.take() else { return };
+        let tool = a.stroke.tool;
         let mut stroke = a.stroke;
         let topo = stroke.take_topo();
         let mut before = stroke.before;
         if !before.verts.is_empty() || !before.sets_tris.is_empty() {
             let step = Step::of(&mut before, topo.as_deref(), &self.mesh);
             self.keep_step(step);
+            self.history.label(tool.name());
         }
         if let Some(t) = topo {
             if t.splits + t.collapses + t.flips > 0 {
@@ -1244,6 +1263,7 @@ impl BarroApp {
         // The brushes, over the view at the left; the pills above sit clear of them (from last frame's width).
         let mut in_hand = crate::toolpanel::SetInHand { current: self.sets.current, new: false };
         self.brushes.show(&ctx, rect, &mut self.tool, &mut self.strengths[Tool::Smooth as usize], &mut self.lock_plane, &mut in_hand);
+        self.timeline_ui(&ctx);
         if in_hand.new {
             self.sets.current = self.next_set();
         }

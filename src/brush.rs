@@ -41,10 +41,12 @@ pub enum Tool {
     Mask,
     /// Puts the triangles under the brush in the current face set (inverted, takes them out of any); nothing moves.
     FaceSet,
+    /// Paints the points pinned earlier back, with the brush's falloff and strength; masked clay resists (see `history.rs`).
+    History,
 }
 
 impl Tool {
-    pub const ALL: [Tool; 14] = [Tool::Draw, Tool::Clay, Tool::ClayBuildup, Tool::Inflate, Tool::Smooth, Tool::Flatten, Tool::Scrape, Tool::Polish, Tool::Pinch, Tool::DamStandard, Tool::Crease, Tool::Grab, Tool::Mask, Tool::FaceSet];
+    pub const ALL: [Tool; 15] = [Tool::Draw, Tool::Clay, Tool::ClayBuildup, Tool::Inflate, Tool::Smooth, Tool::Flatten, Tool::Scrape, Tool::Polish, Tool::Pinch, Tool::DamStandard, Tool::Crease, Tool::Grab, Tool::Mask, Tool::FaceSet, Tool::History];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -62,6 +64,7 @@ impl Tool {
             Tool::Grab => "Grab",
             Tool::Mask => "Mask",
             Tool::FaceSet => "Face set",
+            Tool::History => "History",
         }
     }
 
@@ -90,6 +93,7 @@ impl Tool {
             Tool::Scrape => R,
             Tool::Polish => P,
             Tool::FaceSet => G,
+            Tool::History => T,
         })
     }
 
@@ -325,6 +329,8 @@ pub struct Stroke {
     size: f32,
     /// Where each dab lands: the dab itself (the identity) and then its symmetry copies.
     copies: Vec<Affine3A>,
+    /// History: the points to paint back, one for each vertex.
+    pin: Option<std::sync::Arc<Vec<Vec3>>>,
     /// What Topological's walk keeps between dabs (empty until a walk needs it).
     scratch: std::sync::Mutex<Scratch>,
     /// Dynamic topology for this stroke: what it was asked for, and its working lists.
@@ -514,6 +520,8 @@ const POLISH_SHRINK: f32 = 0.63;
 const POLISH_SWELL: f32 = -0.67;
 /// The two steps are gentler than Smooth's one for the same dab, so Polish asks a half more of them.
 const POLISH_GAIN: f32 = 1.5;
+/// How much of the gap to the pinned point a full-strength dab closes under the middle of the brush.
+const HISTORY_RATE: f32 = 0.5;
 
 /// Where the first (shrinking) step puts a vertex.
 fn shrunk(mesh: &SculptMesh, m: u32) -> Vec3 {
@@ -568,7 +576,7 @@ impl Stroke {
     pub fn begin(tool: Tool, mesh: &SculptMesh, before: Before) -> Stroke {
         let mut before = before;
         before.begin(mesh.pos.len(), matches!(tool, Tool::Clay | Tool::ClayBuildup | Tool::Scrape));
-        Stroke { tool, before, grabbed: Vec::new(), grab_origin: Vec3::ZERO, heading: Vec3::ZERO, last_centre: None, lean: None, lock_plane: false, set_id: 0, locked: None, auto: Auto::default(), size: 1.0, copies: vec![Affine3A::IDENTITY], scratch: Default::default(), topo: None }
+        Stroke { tool, before, grabbed: Vec::new(), grab_origin: Vec3::ZERO, heading: Vec3::ZERO, last_centre: None, lean: None, lock_plane: false, set_id: 0, locked: None, auto: Auto::default(), size: 1.0, copies: vec![Affine3A::IDENTITY], pin: None, scratch: Default::default(), topo: None }
     }
 
     /// Turns on dynamic topology for the stroke: under each dab (and each symmetry copy of it) edges are split or collapsed to the settings' detail. Set once, as the stroke begins.
@@ -598,6 +606,11 @@ impl Stroke {
             }
         }
         out
+    }
+
+    /// The points the History brush paints back. Set once, as the stroke begins.
+    pub fn pinned(&mut self, pin: std::sync::Arc<Vec<Vec3>>) {
+        self.pin = Some(pin);
     }
 
     /// Holds the stroke to what `auto` lets through. Set once, as the stroke begins.
@@ -790,6 +803,9 @@ impl Stroke {
         if self.tool == Tool::Mask {
             return self.mask_moves(mesh, &pages, dab, walk);
         }
+        if self.tool == Tool::History {
+            return self.history_moves(mesh, &pages, dab, walk);
+        }
 
         let Some((normal, measured)) = self.surface(mesh, &pages, dab, walk) else {
             return Vec::new();
@@ -901,7 +917,7 @@ impl Stroke {
                         pos + along * (w * dab.strength * 0.25 * sign)
                     }
                     Tool::Smooth => smooth_target(mesh, v as u32, pos, w * dab.strength.max(0.05)),
-                    Tool::Grab | Tool::Mask | Tool::FaceSet => continue,
+                    Tool::Grab | Tool::Mask | Tool::FaceSet | Tool::History => continue,
                 };
                 out.push(Move { v: v as u32, d: new - pos, w_sum: w, w_max: w, fresh });
             }
@@ -971,6 +987,37 @@ impl Stroke {
                 dirty.note_set(v);
             }
         }
+    }
+
+    /// Draws each point under the brush back towards where it was pinned: by the falloff and the strength, and not at all
+    /// where the mask holds it. Dabs that overlap close the gap a little more each time and never overshoot it.
+    fn history_moves(&self, mesh: &SculptMesh, pages: &[usize], dab: Dab, reach: Option<&Reach>) -> Vec<Move> {
+        let Some(pin) = &self.pin else { return Vec::new() };
+        let amount = dab.strength.max(0.05) * HISTORY_RATE;
+        joined(par_collect(pages, DAB_PAR, |&p| {
+            let mut out = Vec::new();
+            for v in mesh.page_range(p) {
+                let pos = mesh.pos[v];
+                let d = pos.distance(dab.centre);
+                if d >= dab.radius {
+                    continue;
+                }
+                let free = mesh.free(v);
+                let Some(&then) = pin.get(v) else { continue };
+                if free <= 0.0 || then == pos {
+                    continue;
+                }
+                let Some(d) = reach.map_or(Some(d), |reach| reach.reach_of(v, d)) else { continue };
+                if d >= dab.radius {
+                    continue;
+                }
+                let w = falloff(d, dab.radius) * free;
+                if w > 0.0 {
+                    out.push(Move { v: v as u32, d: (then - pos) * (w * amount).min(1.0), w_sum: w, w_max: w, fresh: f32::NAN });
+                }
+            }
+            out
+        }))
     }
 
     /// Adds to the mask under the brush, or (inverted) rubs it out. Like the other brushes it

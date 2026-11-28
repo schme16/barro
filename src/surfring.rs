@@ -56,6 +56,7 @@ impl Mode {
             Tool::Mask if invert => Mode::Unmask,
             Tool::Mask => Mode::Mask,
             Tool::Smooth => Mode::Smooth,
+            Tool::History => Mode::Plain,
             _ if invert => Mode::Dig,
             Tool::Draw | Tool::Clay | Tool::ClayBuildup | Tool::Inflate => Mode::Build,
             _ => Mode::Plain,

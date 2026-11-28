@@ -37,7 +37,7 @@ impl Tool {
             Tool::Draw | Tool::Clay | Tool::ClayBuildup | Tool::Inflate => Group::Build,
             Tool::Smooth | Tool::Flatten | Tool::Scrape | Tool::Polish | Tool::Pinch => Group::Shape,
             Tool::DamStandard | Tool::Crease => Group::Carve,
-            Tool::Grab | Tool::Mask | Tool::FaceSet => Group::Move,
+            Tool::Grab | Tool::Mask | Tool::FaceSet | Tool::History => Group::Move,
         }
     }
 
@@ -56,6 +56,7 @@ impl Tool {
             Tool::FaceSet => "Paints the current face set onto the triangles under the brush, to hide, mask or split them off as a part; hold Alt to take them out of any set. Right click a patch to pick its set",
             Tool::Scrape => "Planes off what stands above the plane under the brush and leaves hollows alone, for rock, armour and hair; hold Alt to fill hollows instead. Lock plane (at the panel's foot) holds the plane from where the stroke began",
             Tool::Polish => "Smooths without rounding creases or corners and without shrinking the shape",
+            Tool::History => "Paints the points you pinned in the History panel back into place, with the brush's falloff and strength; masked clay stays put. Pin first, sculpt on, then brush back what you want to keep from before. It can't paint once a remesh or a new level has changed the shape",
             _ => "Hold Alt to work the other way",
         };
         format!("{name}. {what}")
