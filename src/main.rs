@@ -1,0 +1,49 @@
+//! Barro: a digital sculpting tool for Linux, pen first.
+
+mod app;
+mod bench;
+mod brush;
+#[allow(dead_code)]
+mod camera;
+mod mesh;
+#[allow(dead_code)]
+mod pen;
+mod renderer;
+#[allow(dead_code)]
+mod theme;
+
+/// eframe's GPU setup, with Umber's memory and benchmark settings.
+fn wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
+    use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetup};
+    let mut options = WgpuConfiguration::default();
+    // The benchmark runs flat out, so frame times are throughput and the GPU isn't idling at its
+    // lowest clocks between frames.
+    if std::env::var_os("BARRO_BENCH").is_some() {
+        options.surface.present_mode = eframe::wgpu::PresentMode::AutoNoVsync;
+    }
+    if let WgpuSetup::CreateNew(setup) = &mut options.wgpu_setup {
+        let base = setup.device_descriptor.clone();
+        setup.device_descriptor = std::sync::Arc::new(move |adapter| {
+            let mut desc = base(adapter);
+            // Big buffers (a dense mesh) get memory of their own and the many small things share
+            // small blocks: wgpu's default 128 to 256 MB blocks wasted about 600 MB in Umber.
+            desc.memory_hints = eframe::wgpu::MemoryHints::Manual { suballocated_device_memory_block_size: (4 << 20)..(16 << 20) };
+            // A 5-million-triangle mesh needs a vertex buffer past the 256 MB default.
+            desc.required_limits.max_buffer_size = adapter.limits().max_buffer_size;
+            desc.required_limits.max_storage_buffer_binding_size = adapter.limits().max_storage_buffer_binding_size;
+            desc
+        });
+    }
+    options
+}
+
+fn main() -> eframe::Result {
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("barro=info,wgpu=warn")).init();
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default().with_title("Barro").with_app_id("barro").with_inner_size([1600.0, 1000.0]).with_min_inner_size([800.0, 560.0]),
+        renderer: eframe::Renderer::Wgpu,
+        wgpu_options: wgpu_options(),
+        ..Default::default()
+    };
+    eframe::run_native("Barro", options, Box::new(|cc| Ok(Box::new(app::BarroApp::new(cc)))))
+}

@@ -1,0 +1,80 @@
+# Barro: roadmap and architecture
+
+Barro is a digital sculpting tool in the vein of Nomad Sculpt and ZBrush: you start from a ball
+of clay (or a model) and push, pull, smooth and carve it with a pen, up to millions of
+triangles, then take it into Blender or a game engine. It's Umber's sister app and shares its
+stack, its look and its lessons (`docs/LESSONS.md`).
+
+## Starting decisions (carried over from Umber, to confirm)
+
+- **Platforms:** Linux first (X11 and Wayland). Windows and macOS later.
+- **Licence:** MIT, private for now. Only permissive dependencies (MIT, Apache, BSD, zlib, ISC,
+  OFL fonts). No GPL code, no Autodesk FBX SDK.
+- **Look:** Umber's Graphite layout and palette: a full-bleed view, floating rounded panels, one
+  brass accent, neutral grey behind the model.
+- **Priorities:** performance and ease of use above everything. Pen first, from 8" pen displays
+  to big monitors. Huion tablets on X11 especially.
+- **The bar:** it should feel like real clay. No hitches, no jargon, and your work is never at
+  risk.
+
+## Stack
+
+| Concern | Choice | Why |
+|---|---|---|
+| Language | Rust | Speed, safety, one binary |
+| GPU | wgpu 30 (Vulkan on Linux) | Same as Umber; compute shaders when brushes move to the GPU |
+| UI | egui 0.37 via eframe | Same as Umber, its theme and widgets come across |
+| Pen | `src/pen.rs` from Umber | XInput2 raw events on X11, octotablet on Wayland |
+| Threads | rayon | Brushes, normals and picking a page per core |
+
+## Code map
+
+- `src/mesh.rs`: the mesh in spatial pages: median-split vertex order, adjacency, page bounds,
+  picking
+- `src/brush.rs`: the brushes, strokes, the dirty set and undo steps
+- `src/renderer.rs` + `src/shaders/clay.wgsl`: the offscreen MSAA view, page uploads, the clay
+  look
+- `src/app.rs`: the window, input, top bar, the cost overlay
+- `src/bench.rs`: `BARRO_BENCH=<level>`, scripted strokes through the real input path
+- `src/camera.rs`, `src/pen.rs`, `src/theme.rs`: from Umber, unchanged but for names
+- `scripts/capture.sh`: screenshots and video on a hidden display (see `docs/TESTING.md`)
+
+## How sculpting works now
+
+1. The mesh is sorted so each run of 1024 vertices is a compact patch of the surface (a
+   **page**), with its own bounding box.
+2. A dab finds the pages its sphere reaches, works out each vertex's new place a page per core
+   from the old positions, then writes them, keeping each vertex's first position for undo.
+3. At the end of the frame, normals are refreshed for the moved vertices and their neighbours,
+   the page bounds and picking pages are refitted, and only the changed pages are sent to the
+   GPU.
+4. The view is drawn only if the camera, size or mesh changed.
+
+First numbers (RTX 4080 SUPER, hidden display, median per frame while sculpting): 1.3 million
+triangles, 0.6 ms brush and 1 ms normals; 5.2 million, 1.1 ms brush and 2.9 ms normals. Spikes
+to 40 to 50 ms at the start of some strokes are the first thing to chase.
+
+## Milestone 1: the sculpting loop
+
+Start a ball, sculpt it with a pen, add detail, save, open again, export to Blender.
+
+- Brushes: Draw, Clay, Inflate, Smooth, Flatten, Pinch, Grab (done, first pass); Crease, Clay
+  strips, Snake hook, Mask, Move; falloff curves; brush alphas.
+- Pressure for size and strength, a stabiliser, sub-frame pen samples, tilt.
+- Detail: multiresolution subdivision (Catmull-Clark levels you can step between), then dynamic
+  topology (local subdivide and collapse under the brush, Nomad and Sculptris style).
+- Voxel remesh, for an even mesh after heavy pulling.
+- Masking and hiding: paint a mask, invert, hide parts.
+- Symmetry on any axis, radial symmetry.
+- Matcaps and a studio light, cavity, a wireframe view.
+- Open and save: own project format (versioned from the first save, atomic writes, recovery),
+  glTF and OBJ in and out.
+- Undo that holds a long session within a memory budget, packed.
+
+## Later
+
+- Layers of sculpting (like Nomad's), vertex paint and PBR paint (share Umber's painter?).
+- Brushes on the GPU in compute, for 20 million triangles and up.
+- Retopology helpers, decimation for game export, baking normal maps to a low-poly (Umber's
+  baker could do this).
+- Send to Umber: sculpt, then paint, in one trip.

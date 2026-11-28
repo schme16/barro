@@ -1,0 +1,33 @@
+# Barro
+
+A digital sculpting tool for Linux, pen first: start from a ball of clay, push, pull, smooth and
+carve it up to millions of triangles. In the vein of Nomad Sculpt and ZBrush. Barro is Spanish
+for clay.
+
+Early days: a sphere at the detail you pick, seven brushes, mirror, undo.
+
+## Run it
+
+```bash
+cargo run --release
+```
+
+- **Sculpt:** drag on the model. **Ctrl** or **Alt** digs instead of building; **Shift** smooths.
+- **Turn the view:** drag off the model, or right drag. **Shift**+drag off the model pans,
+  **Ctrl**+drag zooms, middle drag pans, the wheel zooms.
+- **Brushes:** **1** to **7** (Draw, Clay, Inflate, Smooth, Flatten, Pinch, Grab).
+- **Size:** **[** and **]**. **X** mirrors across the middle. **F** frames the model.
+- **Undo:** **Ctrl+Z**, redo **Ctrl+Shift+Z**. **F3** hides the cost line at the bottom.
+
+Pen pressure works on X11 (XInput2) and Wayland.
+
+## More
+
+- `docs/LESSONS.md`: what Umber taught us about rendering and performance, and what it means here
+- `docs/ROADMAP.md`: decisions, architecture and what comes next
+- `docs/TESTING.md`: tests, the bench and screenshots
+
+Tasks and questions live on Project Boards: https://project-boards.shanegadsby.com (project
+`barro`).
+
+MIT licence.

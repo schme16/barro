@@ -1,0 +1,176 @@
+# What Umber taught us about rendering and performance
+
+Barro starts from Umber's experience (`/mnt/109313D2109313D2/projects/umber`, a GPU texture
+painter on the same stack: Rust, wgpu, egui). Each lesson below is something Umber found out the
+hard way, with the number that showed it, and what it means for a sculpting tool. Read this
+before adding anything that runs every frame, touches the GPU, or holds memory.
+
+## 1. Never hold the frame
+
+A frame over about 20 ms is felt under a pen. Umber's worst freezes all came from doing a whole
+job inside one frame:
+
+- Opening a 4K project with 8 layers stood the window still for 3.5 s. Reading on a worker and
+  sending a map a frame brought it to 0.15 s at most.
+- Saving held frames up to 40 ms; copying a few layers a frame kept them under 20 ms.
+- Bakes run a few views a frame and finish on a worker; Age and Wear redraw ten times a second,
+  not on every slider tick.
+
+**For Barro:** subdividing, remeshing, decimating, opening and saving a dense mesh all take
+longer than a frame. Each runs on a worker from the start, with the view still turning while it
+works and a plain line saying how far along it is. Nothing heavy is written "for now" on the UI
+thread.
+
+## 2. Work only where the stroke reached
+
+Umber's biggest wins were all one idea: don't touch what didn't change.
+
+- Painting under a filter composited the whole 4K texture each frame (6.6 ms); compositing only
+  the tiles the stroke reached took 0.5 ms.
+- Painting under other layers: only the reached tiles, so it costs about what painting the top
+  layer does.
+- A stroke copied only the tiles it could reach, so a short stroke at 4K holds 160 MB where it
+  held 320.
+- The brush shader stops before sampling anything for texels nowhere near the dab.
+
+**For Barro:** this is the whole architecture. The mesh lives in spatial pages of 1024
+vertices (`src/mesh.rs`). A dab asks which pages its sphere reaches and looks only inside them;
+normals are refreshed for the moved vertices and their neighbours only; only changed pages go
+to the GPU, joined into runs (`src/renderer.rs`). A dab on 1.3 million triangles sends a few
+hundred KB, not 26 MB.
+
+## 3. Keep what you built; update it, don't rebuild it
+
+A UV edit on a million triangles took 600 ms (1.7 s while marking seams) because it rebuilt the
+ray tree and edge graph each time. Carrying them over to the edited layout took it to 72 ms.
+
+**For Barro:** the vertex adjacency, the page bounds and the picking pages are refitted after a
+stroke, never rebuilt. Anything that changes topology (dynamic topology, remeshing) has to patch
+these structures locally, and that's the hard part of dynamic topology, so design it first.
+
+## 4. Readbacks stall; keep things on the GPU
+
+Reading back from the GPU waits for everything before it.
+
+- Starters and graphs that stayed on the GPU once drawn (mips made there too, only a 256 px copy
+  read back for the thumbnail) took a smart material's longest frame from 124 to 67 ms, and
+  opening a project from 253 to 108 ms.
+- A smart material read each graph back three times; once, in one wait, took 374 to 295 ms.
+- Export reads maps back on a worker: 160 ms at 4K and 675 ms at 8K, with the window never
+  stopping.
+
+**For Barro:** pick on the CPU (the mesh is already there) rather than reading depth back. If
+something must come back (a baked map, a thumbnail), read the smallest copy, once, off the UI
+thread.
+
+## 5. Background work yields to the hand
+
+Umber's shelf drew material balls on idle frames, but each held the frame up about 80 ms, so
+after opening a model the brush lagged ten seconds or more behind the pen. Drawing them only
+while the pointer rests fixed it; drawing them at 512 not 2048 took each from 60 to 100 ms down
+to a few.
+
+**For Barro:** thumbnails, matcap previews, autosave and anything "idle" stop the moment the pen
+moves, and each slice of it fits in a few milliseconds.
+
+## 6. Video memory only for what's used
+
+- A 4K project with 8 layers went from 9.2 GB to 3.6 GB, so an 8 GB card can paint at 4K: extras
+  made when first painted, masks one channel, undo packed in main memory with lz4.
+- A fill nothing had painted on was kept as its settings: 10 fills at 4K went from 2.5 GiB to
+  none.
+- wgpu's default 128 to 256 MB memory blocks wasted about 600 MB; 4 to 16 MB blocks fixed it
+  (`main.rs` sets the same here).
+- A feature costs only while it's used: an always-on transmission texture took a 4K composite
+  from 6.8 to 10.4 ms until it was only bound when painted.
+- Running out of video memory closed Umber outright until error scopes caught it. Now it says so
+  and carries on.
+
+**For Barro:** vertices are 20 bytes (position plus a snorm16 normal, the spare slot for a
+mask). Multires levels, layers and masks are made when first used. Undo lives in main memory,
+packed. A 20-million-triangle sculpt must fit an 8 GB card.
+
+## 7. Every core, in bands
+
+Feather and blur ran on one core: 360 ms at 2048. A row band per core took 50 ms. The material
+graph drew in bands too, under 40 ms at 512.
+
+**For Barro:** brushes, normals and picking already use rayon a page per core. Keep work in
+page-sized pieces so it splits naturally. Umber's `Rc` and single-threaded GPU sharing made
+moving work to workers awkward later, so keep data `Send` from day one.
+
+## 8. Shaders: stop early, spend per pixel
+
+- Looks that weigh next to nothing aren't read: a live material close up went from 5.3 to 4.1 ms.
+- Parallax steps once per screen pixel the shift spans, so a small GPU stops taking dozens of
+  steps inside one pixel.
+- Contact shading runs at half resolution, blurred along surfaces and upsampled by depth.
+- Lighting from an HDR environment is prefiltered once on the GPU (13 ms) with nine spherical
+  harmonics for diffuse, not sampled per frame.
+
+**For Barro:** the clay shader's cavity comes from screen-space normal change, free. When
+proper occlusion arrives, half resolution with a depth-aware upsample. Matcaps are one texture
+read.
+
+## 9. Don't draw what didn't change
+
+Umber's shadow map is drawn only when the light or model changes; the shelf stopped copying
+every graph each frame.
+
+**For Barro:** the view is drawn only when the camera, size or mesh changed (`drawn` in
+`app.rs`), and egui asks for a frame only when there's input, so Barro at rest costs nothing.
+
+## 10. Measure everything, the same way every time
+
+- A bench that drives the real app through its real input path, prints medians and p95, and
+  closes (`BARRO_BENCH=<level>`, `src/bench.rs`). Vsync off while it runs, so the numbers are
+  throughput and the GPU isn't idling at low clocks.
+- An overlay of what each frame cost (F3).
+- Compare runs taken back to back. A game running beside it skews everything: check
+  `nvidia-smi` first. Umber's GPU tests failed in dozens when the GPU was busy; run them with
+  `--test-threads=1`.
+- Bench on the integrated GPU now and then (`bench-igpu.sh` in Umber): it catches costs the
+  RTX hides.
+- Debug builds: dependencies at opt-level 2 so working on the app isn't miserable. Barro's own
+  code gets opt-level 1 too, since a brush over a million vertices at 0 is unusable.
+
+## 11. The pen is the product
+
+- winit gives no pressure on X11. `src/pen.rs` (from Umber) reads XInput2 raw events on a thread
+  and, on Wayland, the tablet protocol through octotablet.
+- egui hands over one position a frame. The audit of Umber called out polygonal strokes from
+  this. Barro walks every `PointerMoved` event of the frame and spaces dabs along the path;
+  sub-frame pen samples with their own pressure are the next step.
+- Strokes need a stabiliser (Umber's Steady: the brush trails the pen on a string) and a
+  pressure curve.
+- Every action has a pen-only path: dragging off the model turns the view, so you never need a
+  keyboard to sculpt.
+
+## 12. The viewport recipe that works
+
+Draw offscreen with 4x MSAA into an sRGB view of an `Rgba8Unorm` texture, and register a plain
+UNORM view of the same bytes with egui (it shows native textures with no colour conversion).
+Resize the targets only when the size changes; reuse the egui texture id.
+
+## 13. Testing and captures
+
+- Screenshots and video only on a hidden Xvfb display (`scripts/capture.sh`), never the desktop
+  someone is using. Vulkan still draws on the real card there; the log's `GPU:` line says which.
+- Under Xvfb, frames never come faster than about 32 ms (the hidden display's presenting), so
+  time Barro's own work (brush, normals, upload), not frame rate, there.
+- A window that stays black is restarted once; the script does this.
+- Use the release build for captures that must keep up with the pointer.
+- GPU-free tests for the maths (mesh, brushes, camera, pen curve) so most of the suite runs
+  anywhere. Umber's audit noted no CI at all: add a lavapipe job early.
+
+## 14. Robustness Umber found it needed
+
+Atomic saves (write to a temporary file, then rename), a recovery folder, undo budgets keyed to
+memory, a project format with a version number from the first save, and never closing on a GPU
+error.
+
+## 15. Build narrow, then wide
+
+Umber's audit: "built wide and fast with almost no outside use". Four overlapping ways to make a
+material. For Barro, finish the sculpting loop (sculpt, subdivide, save, export) to a standard
+someone would use before adding a second way to do anything.

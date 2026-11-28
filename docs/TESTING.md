@@ -1,0 +1,43 @@
+# Testing, benches and captures
+
+## Unit tests
+
+```bash
+cargo test --release
+```
+
+The mesh (closed, paged, tight pages, picking, normals), the brushes (Draw builds out and undo
+puts it back, inverted Draw digs, Smooth takes out a spike), the camera and the pen curve. None
+of these need a GPU, so they run anywhere. When GPU tests arrive, run them with
+`--test-threads=1`: in parallel on a busy GPU they fail in dozens (Umber's experience).
+
+## The bench
+
+```bash
+cargo build --release
+BARRO_BENCH=8 WGPU_BACKEND=vulkan xvfb-run -a -s "-screen 0 1600x1000x24" ./target/release/barro
+```
+
+It starts a sphere at that level (7 is 330 thousand triangles, 8 is 1.3 million, 9 is 5.2
+million), sculpts five strokes through the real input path, prints the median, p95 and worst of
+the frame, brush and normals times and how much went to the GPU, then closes. Check
+`nvidia-smi` first: a game running beside it skews everything. Compare runs taken back to back.
+
+Under Xvfb frames never come faster than about 32 ms (that's the hidden display's presenting),
+so read the brush and normals times there, not the frame rate.
+
+## Captures
+
+Every screenshot, recording and scripted click runs on a hidden X display, never on the desktop
+someone is working at.
+
+```bash
+cargo build
+scripts/capture.sh scripts/captures/start.sh
+```
+
+`capture.sh` starts Xvfb at 1600 x 1000 and runs the steps file with `move`, `click`, `drag`,
+`key`, `pause`, `shot NAME` and `record NAME` / `stop_record`. Output goes to `target/captures/`
+(or `$OUT`). The log's `GPU:` line should name the real card; llvmpipe or lavapipe means it
+didn't use the GPU. Use `BIN=target/release/barro` for anything that has to keep up with the
+pointer.
