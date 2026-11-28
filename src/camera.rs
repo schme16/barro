@@ -101,6 +101,58 @@ impl Snap {
 
 /// How long the camera takes to swing round to a snapped view, in seconds.
 const SNAP_SECONDS: f64 = 0.28;
+/// A saved view takes a little longer: it can be a long way off.
+const RECALL_SECONDS: f64 = 0.45;
+
+/// The focal lengths in the **View** menu, in millimetres on a full-frame (36 x 24 mm) sensor.
+pub const FOCAL_PRESETS: [f32; 5] = [24.0, 35.0, 50.0, 85.0, 135.0];
+/// What a new camera looks through: a plain, flat view that never bulges the model.
+pub const DEFAULT_FOCAL: f32 = 50.0;
+/// The sensor height the focal lengths are measured against, in millimetres.
+const SENSOR_HEIGHT: f32 = 24.0;
+
+/// The vertical field of view a focal length gives.
+pub fn fov_for_focal(mm: f32) -> f32 {
+    2.0 * (SENSOR_HEIGHT * 0.5 / mm.max(1.0)).atan()
+}
+
+/// The focal length a vertical field of view is, in millimetres.
+pub fn focal_for_fov(fov_y: f32) -> f32 {
+    SENSOR_HEIGHT * 0.5 / (fov_y * 0.5).tan()
+}
+
+/// The preset a field of view is (to within half a millimetre), if it is one.
+pub fn preset_for_fov(fov_y: f32) -> Option<f32> {
+    let mm = focal_for_fov(fov_y);
+    FOCAL_PRESETS.into_iter().find(|p| (p - mm).abs() < 0.5)
+}
+
+/// Where the camera is and how it looks, as a glide goes between two of them. `size` is how much of
+/// the world fits across half the view at the target (the distance times the tangent of half the
+/// field of view), so a glide that changes the lens keeps the model the size it was.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Pose {
+    pub target: Vec3,
+    pub distance: f32,
+    pub rot: Quat,
+    pub fov_y: f32,
+    pub ortho: bool,
+}
+
+impl Pose {
+    fn size(&self) -> f32 {
+        self.distance * (self.fov_y * 0.5).tan()
+    }
+}
+
+/// A move between two poses under way: from, to, when it began and how long it takes.
+#[derive(Clone, Copy)]
+struct Glide {
+    from: Pose,
+    to: Pose,
+    began: f64,
+    seconds: f64,
+}
 
 #[derive(Clone)]
 pub struct OrbitCamera {
@@ -113,13 +165,13 @@ pub struct OrbitCamera {
     /// Orthographic: no perspective, so parallel lines stay parallel and a straight stripe
     /// paints straight. The zoom is the same as the perspective view's at the target.
     pub ortho: bool,
-    /// Swinging round to a snapped view: where from, where to, and when it began.
-    snapping: Option<(Quat, Quat, f64)>,
+    /// Swinging round to a snapped or saved view.
+    gliding: Option<Glide>,
 }
 
 impl Default for OrbitCamera {
     fn default() -> Self {
-        Self { target: Vec3::ZERO, distance: 4.0, rot: Self::level(0.65, 0.38), fov_y: 35f32.to_radians(), ortho: false, snapping: None }
+        Self { target: Vec3::ZERO, distance: 4.0, rot: Self::level(0.65, 0.38), fov_y: fov_for_focal(DEFAULT_FOCAL), ortho: false, gliding: None }
     }
 }
 
@@ -194,33 +246,85 @@ impl OrbitCamera {
         }
     }
 
+    /// Where the camera is and how it looks now.
+    pub fn pose(&self) -> Pose {
+        Pose { target: self.target, distance: self.distance, rot: self.rot, fov_y: self.fov_y, ortho: self.ortho }
+    }
+
     /// Start swinging round to look along `snap`'s axis, from wherever the camera is.
     pub fn snap_to(&mut self, snap: Snap, now: f64) {
-        self.snapping = Some((self.rot, snap.rotation(), now));
+        let to = Pose { rot: snap.rotation(), ..self.pose() };
+        self.glide_to(to, now, SNAP_SECONDS);
     }
 
-    /// Whether a snap is still swinging round.
+    /// Glide to a saved pose: the target, the turn, the distance and the lens all ease together.
+    pub fn recall(&mut self, to: Pose, now: f64) {
+        self.glide_to(to, now, RECALL_SECONDS);
+    }
+
+    /// Change the lens to `fov_y` keeping the model the size it is on screen, so the camera dollies
+    /// in or out as the view flattens or opens up (it eases there, like a snap).
+    pub fn set_lens(&mut self, fov_y: f32, now: f64) {
+        let fov_y = fov_y.clamp(0.05, 2.5);
+        let size = self.pose().size();
+        let to = Pose { fov_y, distance: size / (fov_y * 0.5).tan(), ..self.pose() };
+        self.glide_to(to, now, SNAP_SECONDS);
+    }
+
+    /// Switch between perspective and orthographic. The model keeps its size at the target, so
+    /// only the perspective changes.
+    pub fn set_ortho(&mut self, ortho: bool) {
+        self.gliding = None;
+        self.ortho = ortho;
+    }
+
+    fn glide_to(&mut self, to: Pose, now: f64, seconds: f64) {
+        let from = self.pose();
+        // Perspective while it moves unless both ends are orthographic; the end settles it.
+        self.ortho = from.ortho && to.ortho;
+        self.gliding = Some(Glide { from, to, began: now, seconds });
+    }
+
+    /// Whether a snap or a recall is still moving.
     pub fn snapping(&self) -> bool {
-        self.snapping.is_some()
+        self.gliding.is_some()
     }
 
-    /// Carry on a snap to `now`; true while it's still moving.
+    /// The axis view a snap is on its way to, if that is what is moving.
+    pub fn snapping_to(&self) -> Option<Snap> {
+        let g = self.gliding?;
+        Snap::ALL.into_iter().find(|s| g.to.rot.dot(s.rotation()).abs() > 0.99995)
+    }
+
+    /// Carry on a snap or a recall to `now`; true while it's still moving.
     pub fn tick(&mut self, now: f64) -> bool {
-        let Some((from, to, began)) = self.snapping else { return false };
-        let t = ((now - began) / SNAP_SECONDS).clamp(0.0, 1.0) as f32;
+        let Some(g) = self.gliding else { return false };
+        let t = ((now - g.began) / g.seconds).clamp(0.0, 1.0) as f32;
+        if t >= 1.0 {
+            self.target = g.to.target;
+            self.distance = g.to.distance;
+            self.rot = g.to.rot;
+            self.fov_y = g.to.fov_y;
+            self.ortho = g.to.ortho;
+            self.gliding = None;
+            return false;
+        }
         // Slows into the stop.
         let eased = 1.0 - (1.0 - t).powi(3);
-        self.rot = from.slerp(to, eased).normalize();
-        if t >= 1.0 {
-            self.rot = to;
-            self.snapping = None;
-        }
-        self.snapping.is_some()
+        self.rot = g.from.rot.slerp(g.to.rot, eased).normalize();
+        self.target = g.from.target.lerp(g.to.target, eased);
+        // The size across the view moves by ratio, so a long way in or out feels even; the lens by
+        // the tangent of half its angle, which is what the picture's width follows.
+        let size = g.from.size() * (g.to.size() / g.from.size()).powf(eased);
+        let tan = (g.from.fov_y * 0.5).tan() * (1.0 - eased) + (g.to.fov_y * 0.5).tan() * eased;
+        self.fov_y = 2.0 * tan.atan();
+        self.distance = size / tan;
+        true
     }
 
-    /// Stop a snap that's swinging, where it is (the user took hold of the view).
+    /// Stop a snap or recall that's moving, where it is (the user took hold of the view).
     pub fn cancel_snap(&mut self) {
-        self.snapping = None;
+        self.gliding = None;
     }
 
     /// The snapped view the camera is looking along, if it is exactly (or nearly).
@@ -429,6 +533,84 @@ mod tests {
         // NDC spans 2 over the viewport height.
         let moved = (after - before).truncate() * h / 2.0;
         assert!((moved.y - 25.0).abs() < 1e-2 && (moved.x * 1.5 - 40.0).abs() < 1e-2, "{moved}");
+    }
+
+    #[test]
+    fn focal_lengths_round_trip_and_the_presets_are_never_fisheye() {
+        for mm in FOCAL_PRESETS {
+            assert!((focal_for_fov(fov_for_focal(mm)) - mm).abs() < 1e-3);
+            assert_eq!(preset_for_fov(fov_for_focal(mm)), Some(mm));
+        }
+        // 50 mm on a full-frame sensor is 27 degrees tall; the widest preset stays under 60.
+        assert!((fov_for_focal(50.0).to_degrees() - 26.99).abs() < 0.05);
+        assert!(fov_for_focal(24.0).to_degrees() < 60.0);
+        assert_eq!(preset_for_fov(fov_for_focal(60.0)), None);
+        assert!((focal_for_fov(OrbitCamera::default().fov_y) - DEFAULT_FOCAL).abs() < 1e-3);
+    }
+
+    #[test]
+    fn changing_the_lens_keeps_the_model_the_size_it_was() {
+        // Square on, so a point beside the target is as far as the target is.
+        let mut cam = OrbitCamera { rot: Quat::IDENTITY, ..OrbitCamera::default() };
+        let width = |cam: &OrbitCamera| (screen(cam, Vec3::new(0.5, 0.0, 0.0)) - screen(cam, Vec3::ZERO)).length();
+        let before = width(&cam);
+        for mm in FOCAL_PRESETS {
+            cam.set_lens(fov_for_focal(mm), 0.0);
+            assert!(cam.tick(0.1));
+            assert!(!cam.tick(5.0));
+            assert!((cam.fov_y - fov_for_focal(mm)).abs() < 1e-5);
+            assert!((width(&cam) - before).abs() < 1e-3, "{mm} mm");
+        }
+        // A longer lens stands further back.
+        let mut near = OrbitCamera::default();
+        near.set_lens(fov_for_focal(24.0), 0.0);
+        near.tick(5.0);
+        assert!(near.distance < OrbitCamera::default().distance && cam.distance > OrbitCamera::default().distance);
+    }
+
+    #[test]
+    fn a_lens_glide_keeps_the_size_all_the_way() {
+        let mut cam = OrbitCamera::default();
+        let size = cam.distance * (cam.fov_y * 0.5).tan();
+        cam.set_lens(fov_for_focal(135.0), 0.0);
+        for t in [0.03, 0.08, 0.14, 0.2, 0.27] {
+            cam.tick(t);
+            assert!((cam.distance * (cam.fov_y * 0.5).tan() - size).abs() < 1e-4, "at {t}");
+        }
+    }
+
+    #[test]
+    fn switching_to_orthographic_keeps_the_size_at_the_target() {
+        let mut cam = OrbitCamera { rot: Quat::IDENTITY, ..OrbitCamera::default() };
+        let before = screen(&cam, Vec3::new(0.5, 0.2, 0.0));
+        cam.set_ortho(true);
+        let after = screen(&cam, Vec3::new(0.5, 0.2, 0.0));
+        assert!((after - before).truncate().length() < 1e-4, "{before:?} {after:?}");
+    }
+
+    #[test]
+    fn recalling_a_view_arrives_exactly_and_eases_every_part() {
+        let mut cam = OrbitCamera::default();
+        let to = Pose { target: Vec3::new(1.0, 2.0, 3.0), distance: 9.0, rot: Snap::Right.rotation(), fov_y: fov_for_focal(135.0), ortho: true };
+        cam.recall(to, 1.0);
+        assert!(!cam.ortho || to.ortho, "perspective while it moves");
+        assert!(cam.tick(1.2));
+        assert!(cam.target.x > 0.0 && cam.target.x < 1.0);
+        assert!(cam.distance > 4.0 && cam.distance < 9.5);
+        assert!(!cam.ortho);
+        assert!(!cam.tick(3.0));
+        assert_eq!(cam.pose(), to);
+        assert!(!cam.snapping());
+    }
+
+    #[test]
+    fn a_snap_names_where_it_is_going() {
+        let mut cam = OrbitCamera::default();
+        assert_eq!(cam.snapping_to(), None);
+        cam.snap_to(Snap::Left, 0.0);
+        assert_eq!(cam.snapping_to(), Some(Snap::Left));
+        cam.cancel_snap();
+        assert_eq!(cam.snapping_to(), None);
     }
 }
 

@@ -113,7 +113,7 @@ pointer.
 changes the lowest, and steps back up, with a shot at each stop and a video of the walk.
 
 `scripts/captures/planar.sh` raises a field of lumps with Draw, then sweeps the brush named by `TOOLKEY` (`6` Flatten, `r` Scrape, `p` Polish, `5` Smooth; `PASSES=<n>` sweeps) across them; `scripts/captures/polish.sh` cuts a Crease line and sweeps Polish or Smooth along it. `BARRO_TOOL` and `BARRO_LOCK_PLANE=1` open with a brush picked and Scrape's plane locked.
-
+`scripts/captures/camera.sh` (give it an OBJ; `BARRO_SYM=off` keeps the mirror plane out) shows one model through each lens and the axis gizmo after each click; `scripts/captures/camera-video.sh` records a gizmo swing, a saved view recalled and holding A while turning. Their menu and gizmo positions are for 1600 x 1000.
 `scripts/captures/mask.sh` shows the mask: Ctrl+drag paints it, then a Draw stroke crosses it.
 `scripts/captures/hide.sh` shows hiding: a box and a lasso with H held, hide masked and unmasked, show all. `BARRO_BENCH_HIDE=1` (with `BARRO_BENCH`) hides the +X half of the model first, so the card's draw time (`draw ms (card)`) can be set beside the same run with nothing hidden; run both back to back, since the card is shared.
 `cargo test --release timing -- --ignored --nocapture` times each mask operation on a 5.2 million

@@ -85,7 +85,8 @@ stack, its look and its lessons (`docs/LESSONS.md`).
   settings in `update.json` in the config folder), all of it off the window's thread; `updater.rs` is the
   question, the progress bar and the bottom of the **File** menu. Restarting goes through `After::Restart` in
   `files.rs`, so unsaved work is asked about first. `docs/RELEASING.md` says how it works for people
-- `src/camera.rs`, `src/pen.rs`, `src/theme.rs`: from Umber, unchanged but for names
+- `src/camviews.rs` + `src/app/cameraview.rs`: the axis gizmo in the view's top right corner (egui shapes over the picture, no extra pass), saved views (kept in the project's settings JSON, key `views`), and the **View** menu's lens, look-from and saved-view entries; hold **A** while turning to settle on the nearest side
+- `src/camera.rs`, `src/pen.rs`, `src/theme.rs`: from Umber, unchanged but for names (the camera has since gained glides between poses and focal lengths)
 - `src/icon.rs`: the window icon, rendered from `assets/icon/barro.svg` (the bolder `barro-small.svg` at 32 px and under);
   `scripts/render-icons.sh <dir>` writes the .ico, .icns and PNGs for the release, `scripts/install-linux.sh <binary>`
   installs the .desktop entry and the scalable SVG into hicolor
@@ -108,7 +109,7 @@ most, in the panel's order: Draw 1, Clay 2, Clay buildup 3, Inflate 4, Smooth 5,
 Grab 8, Dam standard 9, Mask 0. Every other brush takes a letter that says its name (Crease is **C**, Scrape **R**, Polish **P**).
 A new brush takes the nearest free letter; the letters already spoken for are **X** (the X mirror plane), **M**,
 **S**, **W** (look, silhouette, wireframe), **F** (frame), **D** (levels), **H** (hide, held for a box), **I** (invert, with Ctrl),
-**N**, **O**, **Z**, **Y**, **V** (voxel size) and **Q** (size and strength). A test in `toolpanel.rs` fails when two brushes share a key or one takes a
+**N**, **O**, **Z**, **Y**, **V** (voxel size), **Q** (size and strength) and **A** (align the turn to the nearest side). A test in `toolpanel.rs` fails when two brushes share a key or one takes a
 reserved letter. The key editor (task 48) is where people change them.
 
 **Size and strength on the model** (`adjust.rs`). Hold **Q** over the model and move the pointer: the first

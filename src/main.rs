@@ -12,6 +12,7 @@ mod io;
 #[allow(dead_code)]
 mod camera;
 mod hide;
+mod camviews;
 mod history;
 mod icon;
 mod mask;

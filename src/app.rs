@@ -9,7 +9,7 @@ use crate::adjust::{self, Adjust};
 use crate::automask::{Auto, Curve};
 use crate::history::{self, History};
 use crate::brush::{Before, Dab, Dirty, Step, Stroke, Tool};
-use crate::camera::{OrbitCamera, Turning};
+use crate::camera::OrbitCamera;
 use crate::mask_ui::{Ask, MaskTools, Pick};
 use crate::mesh::SculptMesh;
 use crate::pen::PenInput;
@@ -24,6 +24,7 @@ use crate::theme::{self, pal};
 use crate::view::{Look, SILHOUETTE_GROUND, View};
 
 mod bench_step;
+mod cameraview;
 mod files;
 mod levels;
 mod levels_bench;
@@ -107,6 +108,8 @@ pub struct BarroApp {
     remesh: remesh::Remesh,
     remesh_bench: Option<remesh_bench::RemeshBench>,
     cam: OrbitCamera,
+    /// The axis gizmo, the saved views and the snap-while-turning aim (`app/cameraview.rs`).
+    camui: cameraview::CameraUi,
     pen: PenInput,
     /// What the pen reported since the frame before, through the curves.
     readings: Vec<Reading>,
@@ -204,6 +207,7 @@ impl BarroApp {
             remesh: Default::default(),
             remesh_bench: None,
             cam,
+            camui: Default::default(),
             pen: PenInput::start(cc.egui_ctx.clone()),
             readings: Vec::new(),
             prefs: PenPrefs::from_env(bench.is_some()),
@@ -712,6 +716,7 @@ impl BarroApp {
             ui.separator();
             ui.add(egui::Checkbox::new(&mut self.view.silhouette, "Silhouette")).on_hover_text("The model pure black against a light ground (S)");
             ui.add(egui::Checkbox::new(&mut self.view.wire, "Wireframe")).on_hover_text("Triangle edges over the model; they fade out where triangles get tiny (W)");
+            self.camera_menu(ui);
         });
         menu.response.on_hover_text("How the model looks: its lighting, silhouette and wireframe");
     }
@@ -773,6 +778,10 @@ impl BarroApp {
         let hold_h = ctx.input(|i| i.key_down(egui::Key::H)) && !mods.ctrl && !mods.alt && !mods.command;
         let hiding = self.mask_tools.hide_arm.is_some() || hold_h;
         let hide_lasso = self.mask_tools.hide_arm == Some(Pick::Lasso) || (hold_h && mods.shift);
+        if pressed && resp.hovered() {
+            // Taking hold of the view stops a swing that's under way where it is.
+            self.cam.cancel_snap();
+        }
         if pressed && resp.hovered()
             && let Some(p) = hover
         {
@@ -820,18 +829,25 @@ impl BarroApp {
             Some(Nav::Pan)
         } else if down { self.nav } else { None };
         match nav {
-            Some(Nav::Orbit) => self.cam.turn(delta.x, delta.y, pivot, Turning::Turntable),
+            Some(Nav::Orbit) => self.camera_orbit(&ctx, delta, pivot),
             Some(Nav::Pan) => self.cam.pan(delta.x, delta.y, rect.height(), depth),
             Some(Nav::Zoom) => self.cam.zoom(-delta.y * 0.05, None),
             None => {}
         }
+        if nav != Some(Nav::Orbit) {
+            self.camui.aim = None;
+        }
         if resp.hovered() {
             let scroll = ctx.input(|i| i.smooth_scroll_delta.y);
             if scroll != 0.0 {
+                self.cam.cancel_snap();
                 let towards = hover.and_then(|p| self.hit(rect, p));
                 self.cam.zoom(scroll / 50.0, towards);
             }
         }
+
+        // A snap or a recall that's under way carries on, and asks for the next frame while it moves.
+        self.camera_step(&ctx);
 
         // What this frame's dabs changed: normals, bounds, then the GPU.
         let (more, step) = self.mask_tools.tick(&mut self.mesh, &mut self.dirty);
@@ -921,6 +937,7 @@ impl BarroApp {
         // The brush ring, where it would land.
         if let Some(p) = hover
             && !self.brushes.over
+            && !self.camui.gizmo.over
             && self.nav.is_none()
             && !self.mask_tools.dragging()
             && !self.adjust.live()
@@ -950,6 +967,7 @@ impl BarroApp {
         self.guides.paint(&ui.painter().with_clip_rect(rect), rect, &self.cam, &self.mesh, &self.sym, self.object, self.rev, self.active.is_some(), hit);
 
         self.mask_tools.paint(ui.painter(), mods.alt);
+        self.camera_gizmo(ui, rect);
 
         // The pills, over everything else in the view. A click on one lands on it and not on the model beneath, which egui settles from the last frame's layout.
         let (pills, which) = self.pill_list();

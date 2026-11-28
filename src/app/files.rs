@@ -245,6 +245,7 @@ impl BarroApp {
                 "strengths": Tool::ALL.iter().map(|t| (t.name().to_string(), serde_json::json!(self.strengths[*t as usize]))).collect::<serde_json::Map<_, _>>(),
                 "symmetry": self.sym.to_json(),
                 "auto": serde_json::json!({ "backface": self.auto.backface, "curve": self.auto.curve_name() }),
+                "views": self.camui.views.to_json(),
             }),
             origin: self.files.path.as_ref().map(|p| p.to_string_lossy().into_owned()),
             multires: self.mesh.multi.clone(),
@@ -292,6 +293,10 @@ impl BarroApp {
         if let Some(sym) = crate::symmetry::Symmetry::from_saved(s) {
             self.sym = sym;
         }
+        // A project without saved views has none; the ones typed for the last project don't carry over.
+        self.camui.views = crate::camviews::SavedViews::from_json(&s["views"]);
+        self.camui.aim = None;
+        self.cam.cancel_snap();
         if let Some(a) = crate::automask::Auto::from_saved(&s["auto"]) {
             self.auto = a;
         }
