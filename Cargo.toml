@@ -11,6 +11,8 @@ base64 = "0.22"
 bytemuck = { version = "1.25", features = ["derive"] }
 eframe = { version = "0.37", default-features = false, features = ["wgpu", "x11", "wayland", "default_fonts", "accesskit"] }
 egui = "0.37"
+# The same winit eframe uses (its features come from eframe), for the number pad's key positions and the event loop eframe runs on.
+winit = { version = "0.30", default-features = false }
 crc32fast = "1"
 env_logger = "0.11"
 # glTF in: the reader only (accessors, strides, node transforms); no images, so none of `image`.
@@ -40,6 +42,10 @@ zip = { version = "9.9", default-features = false, features = ["deflate-flate2"]
 [target.'cfg(target_os = "linux")'.dependencies]
 x11rb = { version = "0.13", features = ["xinput"] }
 octotablet = { version = "0.1.0", default-features = false, features = ["wayland-tablet-unstable-v2"] }
+
+# The GPU tests (src/gputests.rs) wait on wgpu's async set-up.
+[dev-dependencies]
+pollster = "1"
 
 # Windows only, and only used when BARRO_ICO is set: the icon in the .exe.
 [target.'cfg(windows)'.build-dependencies]

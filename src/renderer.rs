@@ -70,6 +70,8 @@ struct Targets {
     size: [u32; 2],
     msaa: wgpu::TextureView,
     resolve: wgpu::TextureView,
+    /// The picture the view resolves into, kept so the GPU tests can read it back.
+    resolve_tex: wgpu::Texture,
     depth: wgpu::TextureView,
     egui_id: egui::TextureId,
 }
@@ -465,6 +467,30 @@ impl Renderer {
         self.targets = Some(make_targets(rs, size, self.targets.as_ref().map(|t| t.egui_id)));
     }
 
+    /// What the view last drew, as RGBA bytes row by row (for the GPU tests).
+    #[cfg(test)]
+    pub fn read_view(&self, rs: &RenderState) -> Vec<u8> {
+        let t = self.targets.as_ref().expect("nothing drawn yet");
+        let [w, h] = t.size;
+        let row = (w * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let buf = rs.device.create_buffer(&wgpu::BufferDescriptor { label: Some("read view"), size: (row * h) as u64, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
+        let mut enc = rs.device.create_command_encoder(&Default::default());
+        enc.copy_texture_to_buffer(
+            t.resolve_tex.as_image_copy(),
+            wgpu::TexelCopyBufferInfo { buffer: &buf, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(h) } },
+            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        );
+        rs.queue.submit([enc.finish()]);
+        buf.slice(..).map_async(wgpu::MapMode::Read, |r| r.unwrap());
+        let _ = rs.device.poll(wgpu::PollType::wait_indefinitely());
+        let data = buf.slice(..).get_mapped_range().expect("the picture maps");
+        let mut out = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            out.extend_from_slice(&data[(y * row) as usize..(y * row + w * 4) as usize]);
+        }
+        out
+    }
+
     /// The texture the view was last drawn into.
     pub fn texture_id(&self) -> Option<egui::TextureId> {
         self.targets.as_ref().map(|t| t.egui_id)
@@ -598,7 +624,7 @@ fn make_targets(rs: &RenderState, size: [u32; 2], reuse: Option<egui::TextureId>
     let msaa = make("view msaa", COLOR_FORMAT, SAMPLES, wgpu::TextureUsages::RENDER_ATTACHMENT, &[]).create_view(&Default::default());
     // egui shows native textures with no colour conversion, so it gets a plain UNORM view of
     // the same bytes we render through an sRGB view.
-    let resolve_tex = make("view resolve", wgpu::TextureFormat::Rgba8Unorm, 1, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING, &[COLOR_FORMAT]);
+    let resolve_tex = make("view resolve", wgpu::TextureFormat::Rgba8Unorm, 1, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC, &[COLOR_FORMAT]);
     let resolve = resolve_tex.create_view(&wgpu::TextureViewDescriptor { format: Some(COLOR_FORMAT), ..Default::default() });
     let display = resolve_tex.create_view(&Default::default());
     let depth = make("view depth", DEPTH_FORMAT, SAMPLES, wgpu::TextureUsages::RENDER_ATTACHMENT, &[]).create_view(&Default::default());
@@ -610,7 +636,7 @@ fn make_targets(rs: &RenderState, size: [u32; 2], reuse: Option<egui::TextureId>
         }
         None => renderer.register_native_texture(device, &display, wgpu::FilterMode::Nearest),
     };
-    Targets { size, msaa, resolve, depth, egui_id }
+    Targets { size, msaa, resolve, resolve_tex, depth, egui_id }
 }
 
 /// Appends to `out` the triangles of the mesh that aren't hidden, reading on from triangle `from` until `out` holds `want`

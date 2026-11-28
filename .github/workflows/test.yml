@@ -1,6 +1,8 @@
-# The GPU-free tests, on every push and every pull request. The runners have no graphics card, so
-# only what needs none runs here (the mesh, brushes, camera, files and the pen curve); anything
-# that draws is checked by hand with the bench and capture scripts, see docs/TESTING.md.
+# The tests, on every push and every pull request. The runners have no graphics card, so the first
+# job runs what needs none (the mesh, brushes, camera, files and the pen curve). The second draws on
+# Mesa's software Vulkan (lavapipe): the `gpu_` tests (a sphere, a dab) and a small bench run that
+# has to start, sculpt and close without an error. Nothing there is timed, since a shared runner's
+# clock says nothing; frame costs are measured by hand, see docs/TESTING.md.
 name: Tests
 
 on:
@@ -30,5 +32,33 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libx11-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libudev-dev libxi-dev pkg-config
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # The `gpu_` tests need a card; they run in the next job.
       - name: cargo test --release
-        run: cargo test --release
+        run: cargo test --release -- --skip gpu_
+
+  gpu:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install the X11 and Wayland development packages, lavapipe and a virtual screen
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libx11-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libudev-dev libxi-dev pkg-config mesa-vulkan-drivers libvulkan1 xvfb
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # One at a time: draws in parallel on one card fail in dozens (docs/TESTING.md). `required` makes a
+      # missing card a failure rather than a skip.
+      - name: The gpu_ tests
+        env:
+          BARRO_GPU_TESTS: required
+          WGPU_BACKEND: vulkan
+        run: cargo test --release gpu_ -- --test-threads=1
+      - name: Build the app
+        run: cargo build --release
+      # Level 5 is a few thousand triangles: it only has to open, sculpt through the real input path and close with exit code 0.
+      - name: Bench smoke run
+        env:
+          BARRO_BENCH: 5
+          WGPU_BACKEND: vulkan
+        run: |
+          export BARRO_CONFIG_DIR=$(mktemp -d) BARRO_RECOVERY_DIR=$(mktemp -d)
+          timeout 300 xvfb-run -a -s "-screen 0 1600x1000x24" ./target/release/barro

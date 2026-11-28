@@ -13,11 +13,26 @@ the autosave timing and the recovery list). `cargo test --release timing -- --ig
 --nocapture` times saving and opening at 330 thousand, 1.3 and 5.2 million triangles. the undo history (a packed step comes back bit for bit, only the top step stays unpacked, the budget lets the oldest go and keeps the newest, mask steps, and a swapped-in different mesh undone and redone with strokes either side; `cargo test --release history_timing -- --ignored --nocapture` times packing a million-point step), the updater (versions, picking the file for each system, checksums, unpacking and swapping a
 tarball, a zip and a Mac app, and a whole check, download and install against a server on this
 machine, including a wrong checksum, a wrong size and a cancel). None
-of these need a GPU, so they run anywhere. When GPU tests arrive, run them with
-`--test-threads=1`: in parallel on a busy GPU they fail in dozens (Umber's experience).
+of these need a GPU, so they run anywhere.
 
-GitHub runs the same command on every push and pull request (`.github/workflows/test.yml`), on a
-runner with no GPU. How releases are built is in `docs/RELEASING.md`.
+The tests that draw are in `src/gputests.rs` and are named `gpu_...`: a level 5 sphere is drawn
+offscreen and the picture read back (not empty, ground in the corners, shaded, the same twice), and a
+Draw dab changes the pixels where it landed and none further out. They run on whatever card there is,
+with no card they say so and pass, and `BARRO_GPU_TESTS=required` makes a missing card a failure.
+Run them one at a time, on a quiet card (in parallel on a busy GPU they fail in dozens, Umber's
+experience; a lock inside the program keeps the three apart, but not from a game):
+
+```bash
+cargo test --release gpu_ -- --test-threads=1
+# the software card CI uses, with no GPU in the way (mesa-vulkan-drivers; the path varies by system):
+VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json WGPU_BACKEND=vulkan BARRO_GPU_TESTS=required cargo test --release gpu_ -- --test-threads=1
+```
+
+GitHub runs two jobs on every push and pull request (`.github/workflows/test.yml`), on runners with
+no GPU. **test** runs `cargo test --release -- --skip gpu_`. **gpu** installs Mesa's lavapipe (a
+software Vulkan), runs the `gpu_` tests with `--test-threads=1`, then a small `BARRO_BENCH=5` run
+under xvfb that has to start, sculpt and close with exit code 0. Nothing on CI is timed: a shared
+runner's clock says nothing, so frame costs are still measured by hand below. How releases are built is in `docs/RELEASING.md`.
 
 ## The bench
 

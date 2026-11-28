@@ -14,6 +14,8 @@ mod io;
 mod camera;
 mod faceset;
 mod hide;
+#[cfg(test)]
+mod gputests;
 mod camviews;
 mod corner;
 mod history;
@@ -84,5 +86,11 @@ fn main() -> eframe::Result {
         wgpu_options: wgpu_options(),
         ..Default::default()
     };
-    eframe::run_native("Barro", options, Box::new(|cc| Ok(Box::new(app::BarroApp::new(cc)))))
+    // eframe runs on an event loop of Barro's own so the number pad's key presses can be seen on their way to egui (see numpad.rs).
+    let event_loop = winit::event_loop::EventLoop::<eframe::UserEvent>::with_user_event().build()?;
+    let pad = numpad::Numpad::default();
+    let tap = pad.tap();
+    let app = eframe::create_native("Barro", options, Box::new(move |cc| Ok(Box::new(app::BarroApp::new(cc, pad)))), &event_loop);
+    event_loop.run_app(&mut numpad::Watch { app, tap })?;
+    Ok(())
 }

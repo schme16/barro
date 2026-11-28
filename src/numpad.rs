@@ -1,13 +1,20 @@
 //! The number pad's own keys, told apart from the number row.
 //!
 //! egui reports the pad's 1 and the row's 1 as the same key, and the number row picks brushes, so the
-//! pad can't be read from egui's events. On Linux under X11 it is read from the keyboard's state
-//! instead (which keys are down, from the X server, once a frame while the window has focus); the
-//! pad's keys then send the view to a side, Blender style: 1 front, 3 right, 7 top, and with Ctrl
-//! the side opposite. Elsewhere (Wayland, Windows, macOS) it reads nothing yet, so the pad's keys
-//! still pick brushes, as they always have.
+//! pad can't be read from egui's events. winit does tell them apart (the pad's keys are `Numpad1` and
+//! so on, whatever Num Lock says), so Barro runs eframe on its own event loop and `Watch` looks at
+//! each key press on its way to egui. The pad's keys then send the view to a side, Blender style: 1
+//! front, 3 right, 7 top, and with Ctrl the side opposite. That is the same on Linux (X11 and
+//! Wayland), Windows and macOS.
 
 use crate::camera::Snap;
+use eframe::UserEvent;
+use std::sync::{Arc, Mutex};
+use winit::application::ApplicationHandler;
+use winit::event::{DeviceEvent, DeviceId, ElementState, StartCause, WindowEvent};
+use winit::event_loop::ActiveEventLoop;
+use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::window::WindowId;
 
 /// The side the pad's key `digit` looks from, or the opposite one with Ctrl.
 pub fn side(digit: u8, ctrl: bool) -> Option<Snap> {
@@ -26,92 +33,114 @@ pub fn egui_key(digit: u8) -> Option<egui::Key> {
     [Num0, Num1, Num2, Num3, Num4, Num5, Num6, Num7, Num8, Num9].get(digit as usize).copied()
 }
 
-/// Watches the pad. One per app; `pressed` once a frame.
+/// The digit a pad key is, from the key's place on the keyboard (not what it types, which changes with Num Lock).
+fn digit(code: KeyCode) -> Option<u8> {
+    use KeyCode::*;
+    [Numpad0, Numpad1, Numpad2, Numpad3, Numpad4, Numpad5, Numpad6, Numpad7, Numpad8, Numpad9].iter().position(|c| *c == code).map(|d| d as u8)
+}
+
+/// What the event loop has seen of the pad and the Ctrl keys.
+#[derive(Default)]
+struct Seen {
+    /// The pad's digits that went down and haven't been read yet, each with whether Ctrl was down at the time.
+    presses: Vec<(u8, bool)>,
+    /// Left and right Ctrl.
+    ctrl: [bool; 2],
+}
+
+type Queue = Arc<Mutex<Seen>>;
+
+/// The app's end of the pad. One per app; `pressed` once a frame.
 #[derive(Default)]
 pub struct Numpad {
-    #[cfg(target_os = "linux")]
-    x: linux::Keys,
+    queue: Queue,
 }
 
 impl Numpad {
-    /// The pad's digits that went down since the last call.
-    pub fn pressed(&mut self) -> Vec<u8> {
-        #[cfg(target_os = "linux")]
-        return self.x.pressed();
-        #[cfg(not(target_os = "linux"))]
-        Vec::new()
+    /// The pad's digits that went down since the last call, each with whether Ctrl was held as it did.
+    pub fn pressed(&mut self) -> Vec<(u8, bool)> {
+        std::mem::take(&mut self.queue.lock().unwrap_or_else(|e| e.into_inner()).presses)
+    }
+
+    /// The other end, for the event loop to fill.
+    pub fn tap(&self) -> Tap {
+        Tap(self.queue.clone())
     }
 }
 
-#[cfg(target_os = "linux")]
-mod linux {
-    use x11rb::connection::Connection;
-    use x11rb::protocol::xproto::ConnectionExt as _;
-    use x11rb::rust_connection::RustConnection;
+/// The event loop's end of the pad.
+#[derive(Clone)]
+pub struct Tap(Queue);
 
-    /// The keysym X gives the pad's digit `d` with Num Lock on (`XK_KP_0` is 0xFFB0).
-    const KP_0: u32 = 0xFFB0;
-    /// The pad's 0 to 9 with Num Lock off: Insert, End, Down, Next, Left, Begin, Right, Home, Up, Prior.
-    const KP_NAVIGATION: [u32; 10] = [0xFF9E, 0xFF9C, 0xFF99, 0xFF9B, 0xFF96, 0xFF9D, 0xFF98, 0xFF95, 0xFF97, 0xFF9A];
-
-    #[derive(Default)]
-    pub struct Keys {
-        link: Option<Link>,
-        /// Tried and failed (no display, no extension): not tried again.
-        gone: bool,
-        down: [bool; 10],
-    }
-
-    struct Link {
-        conn: RustConnection,
-        /// The X keycode of each pad digit.
-        codes: [Option<u8>; 10],
-    }
-
-    impl Link {
-        fn open() -> Option<Link> {
-            std::env::var_os("DISPLAY")?;
-            let (conn, _) = x11rb::connect(None).ok()?;
-            let (min, max) = (conn.setup().min_keycode, conn.setup().max_keycode);
-            let map = conn.get_keyboard_mapping(min, max - min + 1).ok()?.reply().ok()?;
-            let per = map.keysyms_per_keycode as usize;
-            let mut codes = [None; 10];
-            for (i, syms) in map.keysyms.chunks(per.max(1)).enumerate() {
-                for d in 0..10usize {
-                    if syms.iter().any(|s| *s == KP_0 + d as u32 || *s == KP_NAVIGATION[d]) {
-                        codes[d] = Some(min + i as u8);
+impl Tap {
+    /// Notes the key if it is a fresh press of a pad key; a held key's repeats and the presses winit makes up when the window gains focus don't count.
+    /// Ctrl is followed here too, from the same stream of key events, so a quick Ctrl+pad press can't arrive before the Ctrl does.
+    fn see(&self, event: &WindowEvent) {
+        let mut seen = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        match event {
+            // Ctrl held as the window loses focus would otherwise stay held.
+            WindowEvent::Focused(false) => seen.ctrl = [false; 2],
+            WindowEvent::KeyboardInput { event, is_synthetic: false, .. } => {
+                let PhysicalKey::Code(code) = event.physical_key else { return };
+                let down = event.state == ElementState::Pressed;
+                match code {
+                    KeyCode::ControlLeft => seen.ctrl[0] = down,
+                    KeyCode::ControlRight => seen.ctrl[1] = down,
+                    _ => {
+                        if let (true, false, Some(d)) = (down, event.repeat, digit(code)) {
+                            let ctrl = seen.ctrl[0] || seen.ctrl[1];
+                            seen.presses.push((d, ctrl));
+                        }
                     }
                 }
             }
-            Some(Link { conn, codes })
-        }
-
-        fn held(&self) -> Option<[bool; 10]> {
-            let keys = self.conn.query_keymap().ok()?.reply().ok()?.keys;
-            let mut out = [false; 10];
-            for (d, code) in self.codes.iter().enumerate() {
-                if let Some(c) = code {
-                    out[d] = keys[(*c / 8) as usize] & (1 << (*c % 8)) != 0;
-                }
-            }
-            Some(out)
+            _ => {}
         }
     }
+}
 
-    impl Keys {
-        pub fn pressed(&mut self) -> Vec<u8> {
-            if self.gone {
-                return Vec::new();
-            }
-            if self.link.is_none() {
-                self.link = Link::open();
-                self.gone = self.link.is_none();
-            }
-            let Some(now) = self.link.as_ref().and_then(|l| l.held()) else { return Vec::new() };
-            let new = (0..10u8).filter(|d| now[*d as usize] && !self.down[*d as usize]).collect();
-            self.down = now;
-            new
-        }
+/// Runs eframe's own event handler and lets the pad's key presses be seen on their way to it.
+pub struct Watch<'a> {
+    pub app: eframe::EframeWinitApplication<'a>,
+    pub tap: Tap,
+}
+
+impl ApplicationHandler<UserEvent> for Watch<'_> {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        self.app.resumed(event_loop);
+    }
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, window_id: WindowId, event: WindowEvent) {
+        self.tap.see(&event);
+        self.app.window_event(event_loop, window_id, event);
+    }
+
+    fn new_events(&mut self, event_loop: &ActiveEventLoop, cause: StartCause) {
+        self.app.new_events(event_loop, cause);
+    }
+
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
+        self.app.user_event(event_loop, event);
+    }
+
+    fn device_event(&mut self, event_loop: &ActiveEventLoop, device_id: DeviceId, event: DeviceEvent) {
+        self.app.device_event(event_loop, device_id, event);
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.app.about_to_wait(event_loop);
+    }
+
+    fn suspended(&mut self, event_loop: &ActiveEventLoop) {
+        self.app.suspended(event_loop);
+    }
+
+    fn exiting(&mut self, event_loop: &ActiveEventLoop) {
+        self.app.exiting(event_loop);
+    }
+
+    fn memory_warning(&mut self, event_loop: &ActiveEventLoop) {
+        self.app.memory_warning(event_loop);
     }
 }
 
@@ -137,5 +166,22 @@ mod tests {
         assert_eq!(egui_key(1), Some(egui::Key::Num1));
         assert_eq!(egui_key(9), Some(egui::Key::Num9));
         assert_eq!(egui_key(10), None);
+    }
+
+    #[test]
+    fn the_pad_is_told_from_the_number_row_by_where_the_key_is() {
+        assert_eq!(digit(KeyCode::Numpad1), Some(1));
+        assert_eq!(digit(KeyCode::Numpad7), Some(7));
+        assert_eq!(digit(KeyCode::Numpad0), Some(0));
+        assert_eq!(digit(KeyCode::Digit1), None);
+        assert_eq!(digit(KeyCode::NumpadEnter), None);
+    }
+
+    #[test]
+    fn a_pad_press_is_read_once_and_in_order() {
+        let mut pad = Numpad::default();
+        pad.tap().0.lock().unwrap().presses.extend([(3, false), (1, true)]);
+        assert_eq!(pad.pressed(), vec![(3, false), (1, true)]);
+        assert!(pad.pressed().is_empty());
     }
 }

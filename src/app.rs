@@ -206,7 +206,7 @@ fn size_menu(ui: &mut egui::Ui, world: bool, chosen: &mut Option<bool>) {
 }
 
 impl BarroApp {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> BarroApp {
+    pub fn new(cc: &eframe::CreationContext<'_>, numpad: crate::numpad::Numpad) -> BarroApp {
         theme::install(&cc.egui_ctx, false);
         let bench = crate::bench::Bench::from_env();
         // BARRO_LEVEL picks the detail a window opens at (the captures use it).
@@ -251,7 +251,7 @@ impl BarroApp {
             cam,
             camui: Default::default(),
             corner: Default::default(),
-            numpad: Default::default(),
+            numpad,
             right_stack: 64.0,
             pen: PenInput::start(cc.egui_ctx.clone()),
             readings: Vec::new(),

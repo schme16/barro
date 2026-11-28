@@ -170,15 +170,14 @@ impl BarroApp {
     }
 
     /// The number pad's 1, 3 and 7 (with Ctrl, the opposite side) swing the view to a side; the number row is left alone, since it picks brushes.
-    pub(super) fn camera_numpad(&mut self, ctx: &Context, pad: &[u8]) {
+    pub(super) fn camera_numpad(&mut self, ctx: &Context, pad: &[(u8, bool)]) {
         if !ctx.input(|i| i.focused) {
             return;
         }
-        for &digit in pad {
-            let ctrl = ctx.input(|i| i.modifiers.command);
+        for &(digit, ctrl) in pad {
             let (Some(side), Some(key)) = (crate::numpad::side(digit, ctrl), crate::numpad::egui_key(digit)) else { continue };
-            // The same press also reached egui as the row's key, which would pick a brush.
-            ctx.input_mut(|i| i.consume_key(i.modifiers, key));
+            // The same press also reached egui as the row's key, which would pick a brush (whatever modifiers egui has caught up with).
+            ctx.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Key { key: k, .. } if *k == key)));
             self.cam.snap_to(side, Self::now(ctx));
             ctx.request_repaint();
         }
