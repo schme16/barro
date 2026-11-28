@@ -15,7 +15,7 @@ cargo run --release
 - **Sculpt:** drag on the model. **Ctrl** or **Alt** digs instead of building; **Shift** smooths.
 - **Turn the view:** drag off the model, or right drag. **Shift**+drag off the model pans,
   **Ctrl**+drag zooms, middle drag pans, the wheel zooms.
-- **Brushes:** **1** to **9** (Draw, Clay, Clay buildup, Inflate, Smooth, Flatten, Pinch, Grab, Mask). Clay lays a layer and stops however often you go over it; Clay buildup lays strips with a square, soft tip that turns with your stroke, and each new stroke adds a layer.
+- **Brushes:** **1** to **9**, **0** and **-** (Draw, Clay, Clay buildup, Inflate, Smooth, Flatten, Pinch, Dam standard, Crease, Grab, Mask). Clay lays a layer and stops however often you go over it; Clay buildup lays strips with a square, soft tip that turns with your stroke, and each new stroke adds a layer. Dam standard cuts a channel along your stroke with a lip either side (eyelids, lips, scars, folds); Crease cuts a sharp line; Alt raises either one instead. Both wait for a little travel to know which way you're going, and masked clay stays put.
 - **Size:** **[** and **]**. **X** mirrors across the middle. **F** frames the model.
 - **Undo:** **Ctrl+Z**, redo **Ctrl+Shift+Z**. **F3** hides the cost line at the bottom.
 

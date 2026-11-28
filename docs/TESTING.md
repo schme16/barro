@@ -76,6 +76,8 @@ scripts/capture.sh scripts/captures/start.sh
 didn't use the GPU. Use `BIN=target/release/barro` for anything that has to keep up with the
 pointer.
 
+`scripts/captures/grab.sh` pulls horns with Grab (`BARRO_TOOL=grab`), several from near the mirror line, where Grab once tore. `scripts/captures/carve.sh` runs the same strokes through Dam standard or Crease (`BARRO_TOOL="dam standard"`, `BARRO_TOOL=crease`).
+
 `scripts/captures/mask.sh` shows the mask: Ctrl+drag paints it, then a Draw stroke crosses it.
 `cargo test --release timing -- --ignored --nocapture` times each mask operation on a 5.2 million
 triangle sphere (`BARRO_BENCH=8` for a smaller one).

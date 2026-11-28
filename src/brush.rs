@@ -26,6 +26,10 @@ pub enum Tool {
     Flatten,
     /// Pulls towards the brush's centre, sharpening creases.
     Pinch,
+    /// Cuts a channel along the stroke and lifts a lip either side of it: eyelids, lips, scars, folds.
+    DamStandard,
+    /// A sharp, narrow line along the stroke, cut in (or, inverted, raised out).
+    Crease,
     /// Drags what was under the brush when the stroke began.
     Grab,
     /// Paints the mask (inverted, rubs it out); masked clay doesn't move.
@@ -33,7 +37,7 @@ pub enum Tool {
 }
 
 impl Tool {
-    pub const ALL: [Tool; 9] = [Tool::Draw, Tool::Clay, Tool::ClayBuildup, Tool::Inflate, Tool::Smooth, Tool::Flatten, Tool::Pinch, Tool::Grab, Tool::Mask];
+    pub const ALL: [Tool; 11] = [Tool::Draw, Tool::Clay, Tool::ClayBuildup, Tool::Inflate, Tool::Smooth, Tool::Flatten, Tool::Pinch, Tool::DamStandard, Tool::Crease, Tool::Grab, Tool::Mask];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -44,6 +48,8 @@ impl Tool {
             Tool::Smooth => "Smooth",
             Tool::Flatten => "Flatten",
             Tool::Pinch => "Pinch",
+            Tool::DamStandard => "Dam standard",
+            Tool::Crease => "Crease",
             Tool::Grab => "Grab",
             Tool::Mask => "Mask",
         }
@@ -56,9 +62,20 @@ impl Tool {
         Tool::ALL.into_iter().find(|t| squash(t.name()) == want)
     }
 
+    /// The key that picks it: 1 to 9, then 0 and minus for the tenth and eleventh.
     pub fn key(self) -> egui::Key {
         use egui::Key::*;
-        [Num1, Num2, Num3, Num4, Num5, Num6, Num7, Num8, Num9][self as usize]
+        [Num1, Num2, Num3, Num4, Num5, Num6, Num7, Num8, Num9, Num0, Minus][self as usize]
+    }
+
+    /// What that key is called on the keyboard.
+    pub fn key_label(self) -> &'static str {
+        ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "-"][self as usize]
+    }
+
+    /// Whether the brush follows the stroke's heading, and so waits for the first bit of travel.
+    fn follows_heading(self) -> bool {
+        matches!(self, Tool::ClayBuildup | Tool::DamStandard | Tool::Crease)
     }
 }
 
@@ -214,8 +231,8 @@ impl Before {
 pub struct Stroke {
     pub tool: Tool,
     pub before: Before,
-    /// Grab: the vertices it holds, their weights and where they started.
-    grabbed: Vec<(u32, f32, Vec3)>,
+    /// Grab: the vertices it holds, how strongly, and where they started.
+    grabbed: Vec<Held>,
     pub grab_origin: Vec3,
     /// Clay buildup: which way the stroke is heading (smoothed) and where its last dab was, so the
     /// square tip can turn with it.
@@ -224,6 +241,15 @@ pub struct Stroke {
     /// What this stroke protects for itself, and the model's size the curvature is measured against.
     auto: Auto,
     size: f32,
+}
+
+/// A vertex Grab holds: its hold from the dab itself and from the dab's mirror (0 where that one
+/// doesn't reach it), and where it stood when the stroke began.
+struct Held {
+    v: u32,
+    direct: f32,
+    across: f32,
+    start: Vec3,
 }
 
 /// How far past its radius the square tip's corners reach, so the search takes them in.
@@ -252,6 +278,33 @@ impl Tip {
     }
 }
 
+/// How many times a dab's reach a carving brush cuts at its deepest.
+const CARVE_DEPTH: f32 = 1.0;
+
+/// The two carving brushes' cross-section, for a vertex `off` from the dab's centre. The line runs
+/// along the stroke's heading; how far a vertex is across it (in half widths, 0 on the line, 1 at the
+/// edge) sets the profile, and how far along it (in radii) fades the dab out, so overlapping dabs
+/// join into one even line. Returns how far to move along the normal (negative digs) and the pull
+/// across the surface towards the line, or None where the dab doesn't reach. `lift` is how far a
+/// full dab moves the surface, `pull` how hard it draws the sides in.
+fn carve(tool: Tool, tip: &Tip, off: Vec3, r: f32, lift: f32, pull: f32, sign: f32) -> Option<(f32, Vec3)> {
+    let (along, across) = (off.dot(tip.along), off.dot(tip.across));
+    let (half, depth, rim, squeeze) = if tool == Tool::Crease { (r * 0.4, 1.0, 0.0, 0.08) } else { (r * 0.65, 0.9, 0.5, 0.04) };
+    let t = across.abs() / half;
+    let fade = falloff(along.abs(), r);
+    if t >= 1.0 || fade <= 0.0 {
+        return None;
+    }
+    let ease = |x: f32| { let x = x.clamp(0.0, 1.0); x * x * (3.0 - 2.0 * x) };
+    // A V that is sharp on the line (Crease) or a rounded channel (Dam), and for Dam a lip beside it.
+    let cut = if tool == Tool::Crease { (1.0 - t) * (1.0 - t) } else { 1.0 - ease(t / 0.5) };
+    let lip = (std::f32::consts::PI * ((t - 0.35) / 0.65).clamp(0.0, 1.0)).sin();
+    let up = (rim * lip - depth * cut) * fade * lift * sign;
+    // Sides draw in towards the line (and, inverted, away), more where the wall is steep.
+    let draw = -across.signum() * (4.0 * t * (1.0 - t)) * fade * pull * squeeze * half * sign;
+    Some((up, tip.across * draw.clamp(-across.abs(), across.abs())))
+}
+
 /// Smooth falloff: 1 at the centre, 0 at the rim, flat at both.
 fn falloff(d: f32, r: f32) -> f32 {
     let t = (d / r).min(1.0);
@@ -276,30 +329,48 @@ impl Stroke {
         }
     }
 
-    /// Grab takes hold of what's under its first dab.
+    /// Grab takes hold of what's under its first dab (and under its mirror, when `mirror` is on).
+    /// Each vertex keeps how strongly each of the two holds it, so a grab near the mirror line, where
+    /// the two overlap, pulls the middle both ways at once instead of tearing along the line.
     pub fn grab(&mut self, mesh: &SculptMesh, dab: Dab, mirror: bool) {
         self.grab_origin = dab.centre;
-        for centre in mirrored(dab.centre, mirror) {
-            for p in mesh.pages_near(centre, dab.radius) {
-                for v in mesh.page_range(p) {
-                    let d = mesh.pos[v].distance(centre);
-                    if d < dab.radius && mesh.mask.free(v) > 0.0 && !self.grabbed.iter().any(|g| g.0 == v as u32) {
-                        self.grabbed.push((v as u32, falloff(d, dab.radius) * mesh.mask.free(v), mesh.pos[v]));
-                    }
+        let far = mirrored(dab.centre, mirror).nth(1);
+        let mut pages = mesh.pages_near(dab.centre, dab.radius);
+        if let Some(c) = far {
+            pages.extend(mesh.pages_near(c, dab.radius));
+            pages.sort_unstable();
+            pages.dedup();
+        }
+        let r = dab.radius;
+        let held = par_collect(&pages, DAB_PAR, |&p| {
+            let mut out = Vec::new();
+            for v in mesh.page_range(p) {
+                let free = mesh.mask.free(v);
+                if free <= 0.0 {
+                    continue;
+                }
+                let pos = mesh.pos[v];
+                let hold = |c: Vec3| { let d = pos.distance(c); if d < r { falloff(d, r) * free } else { 0.0 } };
+                let (direct, across) = (hold(dab.centre), far.map_or(0.0, hold));
+                if direct > 0.0 || across > 0.0 {
+                    out.push(Held { v: v as u32, direct, across, start: pos });
                 }
             }
-        }
+            out
+        });
+        self.grabbed = held.into_iter().flatten().collect();
     }
 
-    /// Grab: move what it holds by `offset` from where the stroke began.
-    pub fn drag(&mut self, mesh: &mut SculptMesh, offset: Vec3, mirror: bool, dirty: &mut Dirty) {
+    /// Grab: move what it holds by `offset` from where the stroke began. What the mirror holds moves
+    /// by the offset mirrored across X; a vertex both hold goes the weighted mean of the two, as far
+    /// as the stronger hold says, so the pull is smooth and symmetric across the line.
+    pub fn drag(&mut self, mesh: &mut SculptMesh, offset: Vec3, dirty: &mut Dirty) {
         let mirrored_offset = Vec3::new(-offset.x, offset.y, offset.z);
-        for &(v, w, start) in &self.grabbed {
-            self.before.keep(v, mesh.pos[v as usize]);
-            // A vertex on the far side of the mirror follows the mirrored drag.
-            let o = if mirror && (start.x < 0.0) != (self.grab_origin.x < 0.0) { mirrored_offset } else { offset };
-            mesh.pos[v as usize] = start + o * w;
-            dirty.note(v);
+        for h in &self.grabbed {
+            self.before.keep(h.v, mesh.pos[h.v as usize]);
+            let total = h.direct + h.across;
+            mesh.pos[h.v as usize] = h.start + (offset * h.direct + mirrored_offset * h.across) * (h.direct.max(h.across) / total);
+            dirty.note(h.v);
         }
     }
 
@@ -323,9 +394,9 @@ impl Stroke {
     }
 
     fn one(&mut self, mesh: &mut SculptMesh, dab: Dab, heading: Vec3, dirty: &mut Dirty) {
-        // The square tip needs to know which way the stroke goes, so buildup waits for the first
-        // bit of travel (the tip reaches back past it, so nothing is left bare).
-        if self.tool == Tool::ClayBuildup && heading == Vec3::ZERO {
+        // The square tip and the carving lines need to know which way the stroke goes, so they wait
+        // for the first bit of travel (buildup's tip reaches back past it, so nothing is left bare).
+        if self.tool.follows_heading() && heading == Vec3::ZERO {
             return;
         }
         // The square tip reaches past the radius at its corners.
@@ -451,6 +522,10 @@ impl Stroke {
                     Tool::Flatten => {
                         let h = (pos - plane).dot(normal);
                         pos - normal * (h * w * dab.strength * 0.5)
+                    }
+                    Tool::DamStandard | Tool::Crease => {
+                        let off = pos - dab.centre;
+                        carve(tool, &tip, off, r, free * reach * CARVE_DEPTH, free * dab.strength, sign).map_or(pos, |(up, side)| pos + normal * up + side)
                     }
                     Tool::Pinch => {
                         let to = dab.centre - pos;
@@ -751,10 +826,152 @@ mod tests {
         assert!(step.verts.is_empty() && m.pos == start);
     }
 
+    fn grabbed_sphere(centre: Vec3, offset: Vec3, mirror: bool, mask_first: bool) -> (SculptMesh, Vec<Vec3>) {
+        let mut m = SculptMesh::icosphere(7, 1.0);
+        if mask_first {
+            for _ in 0..3 {
+                let mut s = Stroke::begin(Tool::Mask, &m, Before::default());
+                let mut d = Dirty::default();
+                d.begin(m.pos.len());
+                s.dab(&mut m, Dab { centre, radius: 0.15, strength: 1.0, invert: false }, false, &mut d);
+            }
+        }
+        let start = m.pos.clone();
+        let mut s = Stroke::begin(Tool::Grab, &m, Before::default());
+        s.grab(&m, Dab { centre, radius: 0.3, strength: 1.0, invert: false }, mirror);
+        let mut d = Dirty::default();
+        d.begin(m.pos.len());
+        s.drag(&mut m, offset, &mut d);
+        (m, start)
+    }
+
+    #[test]
+    fn grab_beside_the_mirror_line_doesnt_tear_along_it() {
+        // A grab whose reach crosses x = 0: the vertices either side of the line must move together.
+        let (m, start) = grabbed_sphere(Vec3::new(0.1, 0.0, 0.995).normalize(), Vec3::new(0.2, 0.5, 0.3), true, false);
+        let mut worst = 0.0f32;
+        let mut pairs = 0;
+        for v in 0..m.pos.len() {
+            for &n in m.neighbours(v as u32) {
+                let (a, b) = (m.pos[v] - start[v], m.pos[n as usize] - start[n as usize]);
+                // The steepest honest slope of the pull is about 1.5 times offset over radius (3.2 here); a tear is ten times that.
+                worst = worst.max((a - b).length() / start[v].distance(start[n as usize]).max(1e-6));
+                pairs += 1;
+            }
+        }
+        assert!(pairs > 1000);
+        assert!(worst < 5.0, "neighbouring vertices pulled apart by {worst} times their spacing");
+    }
+
+    #[test]
+    fn grab_with_mirror_pulls_the_two_sides_as_mirror_images() {
+        let (m, start) = grabbed_sphere(Vec3::new(0.7, 0.3, 0.6).normalize(), Vec3::new(0.2, 0.5, 0.3), true, false);
+        let moved = |x: f32| m.pos.iter().zip(&start).filter(|(p, s)| (**p - **s).length() > 1e-4 && s.x * x > 0.0).count();
+        let (right, left) = (moved(1.0), moved(-1.0));
+        assert!(right > 500 && (right as f32 - left as f32).abs() < right as f32 * 0.1, "{right} {left}");
+        let top = |sign: f32| m.pos.iter().filter(|p| p.x * sign > 0.0).map(|p| p.y).fold(f32::MIN, f32::max);
+        assert!((top(1.0) - top(-1.0)).abs() < 0.02, "{} {}", top(1.0), top(-1.0));
+    }
+
+    #[test]
+    fn grab_leaves_masked_clay_where_it_is() {
+        let c = Vec3::new(0.0, 0.0, 1.0);
+        let (m, start) = grabbed_sphere(c, Vec3::new(0.0, 0.4, 0.2), false, true);
+        let masked: Vec<usize> = (0..m.pos.len()).filter(|&v| m.mask.get(v) >= 1.0).collect();
+        assert!(!masked.is_empty());
+        assert!(masked.iter().all(|&v| m.pos[v] == start[v]));
+        assert!((0..m.pos.len()).any(|v| m.pos[v] != start[v]));
+    }
+
+    /// The radial distance (from the middle of the sphere) of every vertex after a stroke, against before.
+    fn change(m: &SculptMesh, start: &[Vec3]) -> Vec<f32> {
+        m.pos.iter().zip(start).map(|(p, s)| p.length() - s.length()).collect()
+    }
+
+    #[test]
+    fn dam_standard_cuts_a_channel_with_a_lip_beside_it() {
+        let mut m = SculptMesh::icosphere(7, 1.0);
+        let start = m.pos.clone();
+        long_stroke(Tool::DamStandard, &mut m, 10, 1);
+        let d = change(&m, &start);
+        let (deepest, highest) = (d.iter().cloned().fold(0.0f32, f32::min), d.iter().cloned().fold(0.0f32, f32::max));
+        assert!(deepest < -0.02, "the middle goes in: {deepest}");
+        assert!(highest > 0.004, "and a lip stands up beside it: {highest}");
+        // The lip is off the line: the vertices that went up all sit further from it than the ones that went deepest.
+        let across = |v: usize| m.pos[v].y.abs();
+        let dig_side = (0..d.len()).filter(|&v| d[v] < deepest * 0.5).map(across).fold(0.0f32, f32::max);
+        let lip_side = (0..d.len()).filter(|&v| d[v] > highest * 0.5).map(across).fold(f32::MAX, f32::min);
+        assert!(lip_side > dig_side * 0.9, "{lip_side} beside {dig_side}");
+        // Inverted, it raises a ridge where it would have cut.
+        let mut inv = SculptMesh::icosphere(7, 1.0);
+        let mut s = Stroke::begin(Tool::DamStandard, &inv, Before::default());
+        let mut dirty = Dirty::default();
+        dirty.begin(inv.pos.len());
+        for i in 0..10 {
+            let x = -0.3 + 0.6 * i as f32 / 9.0;
+            s.dab(&mut inv, Dab { centre: Vec3::new(x, 0.0, (1.0 - x * x).sqrt()), radius: 0.25, strength: 1.0, invert: true }, false, &mut dirty);
+            dirty.finish(&mut inv);
+            dirty.begin(inv.pos.len());
+        }
+        assert!(change(&inv, &start).iter().cloned().fold(0.0f32, f32::max) > 0.02);
+    }
+
+    #[test]
+    fn crease_is_a_narrower_sharper_line_than_dam_standard() {
+        let (mut dam, mut crease) = (SculptMesh::icosphere(7, 1.0), SculptMesh::icosphere(7, 1.0));
+        let start = dam.pos.clone();
+        long_stroke(Tool::DamStandard, &mut dam, 10, 1);
+        long_stroke(Tool::Crease, &mut crease, 10, 1);
+        // How wide each is where it has cut half as deep as it goes.
+        let width = |m: &SculptMesh| {
+            let d = change(m, &start);
+            let deepest = d.iter().cloned().fold(0.0f32, f32::min);
+            (0..m.pos.len()).filter(|&v| d[v] < deepest * 0.5 && m.pos[v].x.abs() < 0.1).map(|v| m.pos[v].y.abs()).fold(0.0f32, f32::max)
+        };
+        let (wd, wc) = (width(&dam), width(&crease));
+        assert!(wc > 0.0 && wc < wd * 0.8, "crease {wc}, dam {wd}");
+        assert!(change(&crease, &start).iter().cloned().fold(0.0f32, f32::min) < -0.02);
+    }
+
+    #[test]
+    fn carving_brushes_wait_for_the_stroke_to_have_a_heading_and_undo_cleanly() {
+        for tool in [Tool::DamStandard, Tool::Crease] {
+            let mut m = SculptMesh::icosphere(6, 1.0);
+            let (step, _) = stroke(tool, &mut m, false);
+            assert!(step.verts.is_empty(), "{tool:?} needs a heading first");
+            let start = m.pos.clone();
+            let mut step = long_stroke(tool, &mut m, 8, 2);
+            assert!(!step.verts.is_empty());
+            let mut d = Dirty::default();
+            d.begin(m.pos.len());
+            step.swap(&mut m, &mut d);
+            d.finish(&mut m);
+            assert_eq!(m.pos, start, "{tool:?}");
+        }
+    }
+
+    #[test]
+    fn masked_clay_resists_the_carving_brushes() {
+        for tool in [Tool::DamStandard, Tool::Crease] {
+            let mut m = SculptMesh::icosphere(6, 1.0);
+            for _ in 0..4 {
+                stroke(Tool::Mask, &mut m, false);
+            }
+            let start = m.pos.clone();
+            let masked: Vec<usize> = (0..m.pos.len()).filter(|&v| m.mask.get(v) >= 1.0).collect();
+            assert!(!masked.is_empty());
+            long_stroke(tool, &mut m, 10, 2);
+            assert!(masked.iter().all(|&v| m.pos[v] == start[v]), "{tool:?} moved masked clay");
+            assert!((0..m.pos.len()).any(|v| m.pos[v] != start[v]), "{tool:?} did nothing off the mask");
+        }
+    }
+
     #[test]
     fn tools_are_found_by_name() {
         assert_eq!(Tool::parse("clay buildup"), Some(Tool::ClayBuildup));
         assert_eq!(Tool::parse("Clay"), Some(Tool::Clay));
+        assert_eq!(Tool::parse("dam-standard"), Some(Tool::DamStandard));
+        assert_eq!(Tool::parse("crease"), Some(Tool::Crease));
         assert_eq!(Tool::parse("nope"), None);
     }
 

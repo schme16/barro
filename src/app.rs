@@ -271,9 +271,8 @@ impl BarroApp {
             // Along the ray to the depth the grab began at.
             let along = a.grab_depth / d.dot(self.cam.forward()).max(1e-4);
             let offset = o + d * along - a.stroke.grab_origin;
-            let mirror = self.mirror;
             let a = self.active.as_mut().unwrap();
-            a.stroke.drag(&mut self.mesh, offset, mirror, &mut self.dirty);
+            a.stroke.drag(&mut self.mesh, offset, &mut self.dirty);
             return;
         }
         let spacing = (self.radius * 0.15).max(1.0);
@@ -389,9 +388,11 @@ impl BarroApp {
             for t in Tool::ALL {
                 let on = self.tool == t;
                 let tip = match t {
-                    Tool::Smooth => format!("Smooth ({}). Hold Shift with any brush to smooth", t as usize + 1),
-                    Tool::Mask => format!("Mask ({}). Hold Ctrl with any brush to paint the mask; Ctrl+Alt rubs it out", t as usize + 1),
-                    _ => format!("{} ({}). Hold Alt to work the other way", t.name(), t as usize + 1),
+                    Tool::Smooth => format!("Smooth ({}). Hold Shift with any brush to smooth", t.key_label()),
+                    Tool::Mask => format!("Mask ({}). Hold Ctrl with any brush to paint the mask; Ctrl+Alt rubs it out", t.key_label()),
+                    Tool::DamStandard => format!("Dam standard ({}). Cuts a channel along the stroke with a lip either side; hold Alt for a ridge", t.key_label()),
+                    Tool::Crease => format!("Crease ({}). A sharp line cut along the stroke; hold Alt to raise it", t.key_label()),
+                    _ => format!("{} ({}). Hold Alt to work the other way", t.name(), t.key_label()),
                 };
                 let r = ui.selectable_label(on, t.name()).on_hover_text(tip);
                 if r.clicked() {
