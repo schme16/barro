@@ -20,13 +20,12 @@ const LOCK: f32 = 10.0;
 const SIZE_SWEEP: f32 = 600.0;
 /// Points of vertical travel that take the strength from none to full.
 const STRENGTH_SWEEP: f32 = 260.0;
-pub const SIZE_MIN: f32 = 4.0;
-pub const SIZE_MAX: f32 = 400.0;
 
 /// The size after the pointer has moved `dx` points across from where it began. Dragging right grows
-/// it, by the same share for each point whatever the size, so small sizes stay easy to set.
-pub fn size_for(start: f32, dx: f32) -> f32 {
-    (start * (dx / SIZE_SWEEP * (SIZE_MAX / SIZE_MIN).ln()).exp()).clamp(SIZE_MIN, SIZE_MAX)
+/// it, by the same share for each point whatever the size, so small sizes stay easy to set. The full
+/// sweep crosses `range` whichever way the size is kept (points on the screen, units in the world).
+pub fn size_for(start: f32, dx: f32, range: (f32, f32)) -> f32 {
+    (start * (dx / SIZE_SWEEP * (range.1 / range.0).ln()).exp()).clamp(range.0, range.1)
 }
 
 /// The strength after the pointer has moved `dy` points down the screen (up is stronger).
@@ -64,6 +63,8 @@ pub struct Frame {
     pub may_begin: Option<Pos2>,
     /// Escape or a right click was pressed this frame.
     pub cancel: bool,
+    /// The smallest and largest size, in whatever the size is kept in.
+    pub range: (f32, f32),
 }
 
 #[derive(Default)]
@@ -120,21 +121,23 @@ impl Adjust {
             return None;
         }
         match h.axis {
-            Some(Axis::Size) => Some((size_for(h.size0, d.x), h.strength0)),
+            Some(Axis::Size) => Some((size_for(h.size0, d.x, f.range), h.strength0)),
             Some(Axis::Strength) => Some((h.size0, strength_for(h.strength0, d.y))),
             None => None,
         }
     }
 
     /// The ring where Q went down at the new size (the old one faint behind it), and the values beside it.
-    pub fn paint(&self, painter: &egui::Painter, view: Rect, size: f32, strength: f32, colour: Color32) {
+    /// `ring` says how many points across a size is on the screen; `words` how a size is written.
+    pub fn paint(&self, painter: &egui::Painter, view: Rect, size: f32, strength: f32, colour: Color32, ring: &dyn Fn(f32) -> f32, words: &dyn Fn(f32) -> String) {
         let Some(h) = self.held.as_ref().filter(|h| !h.cancelled) else { return };
-        painter.add(egui::Shape::closed_line(penprefs::ring_points(h.anchor, h.size0, [0.0, 0.0]), Stroke::new(1.0, colour.gamma_multiply(0.35))));
-        painter.add(egui::Shape::convex_polygon(penprefs::ring_points(h.anchor, size, [0.0, 0.0]), colour.gamma_multiply(0.15 + 0.35 * strength), Stroke::NONE));
-        painter.add(egui::Shape::closed_line(penprefs::ring_points(h.anchor, size, [0.0, 0.0]), Stroke::new(1.5, colour)));
+        let (old_px, size_px) = (ring(h.size0), ring(size));
+        painter.add(egui::Shape::closed_line(penprefs::ring_points(h.anchor, old_px, [0.0, 0.0]), Stroke::new(1.0, colour.gamma_multiply(0.35))));
+        painter.add(egui::Shape::convex_polygon(penprefs::ring_points(h.anchor, size_px, [0.0, 0.0]), colour.gamma_multiply(0.15 + 0.35 * strength), Stroke::NONE));
+        painter.add(egui::Shape::closed_line(penprefs::ring_points(h.anchor, size_px, [0.0, 0.0]), Stroke::new(1.5, colour)));
 
         let lit = |on: bool| if on { pal().text } else { pal().text_3 };
-        let size_text = format!("Size {:.0} px", size);
+        let size_text = format!("Size {}", words(size));
         let strength_text = format!("Strength {:.0}%", strength * 100.0);
         let hint = "Drag across for size, up and down for strength";
         let font = theme::mono(12.0);
@@ -148,8 +151,8 @@ impl Adjust {
         let line_h = galleys[0].size().y + 2.0;
         let box_size = Vec2::new(w, line_h * galleys.len() as f32 + 12.0);
         // Under the ring, or above it when there's no room below.
-        let below = h.anchor.y + size + 14.0 + box_size.y <= view.bottom() - 8.0;
-        let top = if below { h.anchor.y + size + 14.0 } else { (h.anchor.y - size - 14.0 - box_size.y).max(view.top() + 8.0) };
+        let below = h.anchor.y + size_px + 14.0 + box_size.y <= view.bottom() - 8.0;
+        let top = if below { h.anchor.y + size_px + 14.0 } else { (h.anchor.y - size_px - 14.0 - box_size.y).max(view.top() + 8.0) };
         let left = (h.anchor.x - box_size.x / 2.0).clamp(view.left() + 8.0, (view.right() - box_size.x - 8.0).max(view.left() + 8.0));
         let rect = Rect::from_min_size(Pos2::new(left, top), box_size);
         painter.rect(rect, 6.0, pal().panel.gamma_multiply(0.94), Stroke::new(1.0, pal().panel_line), egui::StrokeKind::Inside);
@@ -164,9 +167,10 @@ impl Adjust {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sizemode::SCREEN;
 
     fn frame(down: bool, pointer: Option<Pos2>, may: Option<Pos2>, cancel: bool) -> Frame {
-        Frame { key_down: down, pointer, may_begin: may, cancel }
+        Frame { key_down: down, pointer, may_begin: may, cancel, range: SCREEN }
     }
     fn at(x: f32, y: f32) -> Pos2 {
         Pos2::new(x, y)
@@ -174,15 +178,34 @@ mod tests {
 
     #[test]
     fn size_grows_to_the_right_by_a_steady_share_and_stays_in_range() {
-        assert!((size_for(60.0, 0.0) - 60.0).abs() < 1e-4);
-        assert!(size_for(60.0, 50.0) > 60.0 && size_for(60.0, -50.0) < 60.0);
+        assert!((size_for(60.0, 0.0, SCREEN) - 60.0).abs() < 1e-4);
+        assert!(size_for(60.0, 50.0, SCREEN) > 60.0 && size_for(60.0, -50.0, SCREEN) < 60.0);
         // The same drag scales a small ring and a big one by the same share.
-        let (a, b) = (size_for(10.0, 80.0) / 10.0, size_for(100.0, 80.0) / 100.0);
+        let (a, b) = (size_for(10.0, 80.0, SCREEN) / 10.0, size_for(100.0, 80.0, SCREEN) / 100.0);
         assert!((a - b).abs() < 1e-4);
-        assert_eq!(size_for(60.0, 5000.0), SIZE_MAX);
-        assert_eq!(size_for(60.0, -5000.0), SIZE_MIN);
+        assert_eq!(size_for(60.0, 5000.0, SCREEN), SCREEN.1);
+        assert_eq!(size_for(60.0, -5000.0, SCREEN), SCREEN.0);
         // A full sweep takes the smallest to the largest.
-        assert!((size_for(SIZE_MIN, SIZE_SWEEP) - SIZE_MAX).abs() < 0.01);
+        assert!((size_for(SCREEN.0, SIZE_SWEEP, SCREEN) - SCREEN.1).abs() < 0.01);
+    }
+
+    #[test]
+    fn the_drag_works_the_same_in_the_world_over_the_world_range() {
+        let range = crate::sizemode::world_range(1.0);
+        let start = 0.2;
+        assert!((size_for(start, 0.0, range) - start).abs() < 1e-6);
+        assert!(size_for(start, 50.0, range) > start && size_for(start, -50.0, range) < start);
+        // A full sweep takes the smallest to the largest, and the share per point is the same as on the screen's range's own terms.
+        assert!((size_for(range.0, SIZE_SWEEP, range) / range.1 - 1.0).abs() < 1e-4);
+        assert_eq!(size_for(start, 5000.0, range), range.1);
+        assert_eq!(size_for(start, -5000.0, range), range.0);
+        // Through the whole update, with the world's range in the frame.
+        let mut a = Adjust::default();
+        let f = |p: Pos2, may: Option<Pos2>| Frame { key_down: true, pointer: Some(p), may_begin: may, cancel: false, range };
+        a.update(&f(at(100.0, 100.0), Some(at(100.0, 100.0))), start, 0.5);
+        a.update(&f(at(140.0, 100.0), None), start, 0.5);
+        let (s, _) = a.update(&f(at(240.0, 100.0), None), start, 0.5).unwrap();
+        assert!(s > start && s <= range.1);
     }
 
     #[test]

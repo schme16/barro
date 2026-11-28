@@ -18,6 +18,7 @@ use crate::stabiliser::Lazy;
 use crate::pills::Pill;
 use crate::strokepath::{self, Reading, Spot, Walker};
 use crate::renderer::{Globals, Renderer};
+use crate::sizemode;
 use crate::sym_ui::{self, Guides};
 use crate::symmetry::Symmetry;
 use crate::theme::{self, pal};
@@ -58,6 +59,7 @@ enum Switch {
     Hidden,
     /// Puts the hide box or lasso away.
     HideArm,
+    WorldSize,
 }
 
 struct Active {
@@ -128,8 +130,13 @@ pub struct BarroApp {
     tool: Tool,
     /// The brush panel over the view (`toolpanel.rs`).
     brushes: crate::toolpanel::Panel,
-    /// Brush size on screen, in points, as sculpting apps keep it.
+    /// The brush size (the ring's radius): in points on the screen, or in model units when `world_size` is on
+    /// (`sizemode.rs`), so it's the same number of points across at any zoom, or the same size on the clay.
     radius: f32,
+    /// Keep the size in the world rather than on the screen. A pill over the view says so while it's on.
+    world_size: bool,
+    /// Where the view was last drawn, for the size switch in the top bar to read the zoom from.
+    view_rect: Rect,
     /// Hold Q and drag to change the size and strength on the model (`adjust.rs`).
     adjust: Adjust,
     /// Each brush keeps its own strength, so Shift smooths at Smooth's and Ctrl masks at Mask's.
@@ -164,6 +171,19 @@ pub struct BarroApp {
     bench_wait: Option<Instant>,
     files: files::Files,
     updater: updater::Updater,
+}
+
+/// The two choices for where the brush size is kept, as the right click on the Size slider or its switch offers them.
+fn size_menu(ui: &mut egui::Ui, world: bool, chosen: &mut Option<bool>) {
+    ui.label(egui::RichText::new("Brush size stays").font(theme::medium(11.5)).color(pal().text_3));
+    if ui.selectable_label(!world, "The same on the screen").on_hover_text("The same number of points across at any zoom: zooming in gives finer detail").clicked() {
+        *chosen = Some(false);
+        ui.close();
+    }
+    if ui.selectable_label(world, "The same on the clay").on_hover_text("The same size on the model at any zoom: for hard surface work and set widths").clicked() {
+        *chosen = Some(true);
+        ui.close();
+    }
 }
 
 impl BarroApp {
@@ -222,7 +242,10 @@ impl BarroApp {
             tool: std::env::var("BARRO_TOOL").ok().and_then(|n| Tool::parse(&n)).unwrap_or(Tool::Draw),
             // BARRO_LOCK_PLANE=1 opens with Scrape's plane locked.
             lock_plane: std::env::var("BARRO_LOCK_PLANE").is_ok(),
-            radius: 60.0,
+            // BARRO_WORLD_SIZE=1 opens with the size kept in the world, at a tenth of the model's reach (the captures use it).
+            world_size: std::env::var_os("BARRO_WORLD_SIZE").is_some(),
+            radius: if std::env::var_os("BARRO_WORLD_SIZE").is_some() { b.radius() * 0.12 } else { 60.0 },
+            view_rect: Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 700.0)),
             adjust: Adjust::default(),
             strengths: {
                 let mut s = [0.5; Tool::ALL.len()];
@@ -291,6 +314,56 @@ impl BarroApp {
     fn hit(&self, rect: Rect, p: Pos2) -> Option<Vec3> {
         let (o, d) = self.ray(rect, p);
         self.mesh.raycast(o, d).map(|(t, _)| o + d * t)
+    }
+
+    /// What the brush size can be right now: points on the screen, or units scaled to the model's reach in the world.
+    fn size_range(&self) -> (f32, f32) {
+        if self.world_size { sizemode::world_range(self.mesh.bounds().radius()) } else { sizemode::SCREEN }
+    }
+
+    /// How many world units one point is worth at `p` on the view: at the clay under it, or at the middle of the model where there's none.
+    fn per_point(&self, rect: Rect, p: Pos2) -> f32 {
+        let depth = self.hit(rect, p).map_or_else(|| self.cam.depth_of(self.mesh.bounds().centre()), |h| self.cam.depth_of(h));
+        self.cam.world_per_point(depth, rect.height())
+    }
+
+    /// How many points across the brush ring is at `p`. On the screen that's the size; in the world it follows the zoom (and the clay's depth there).
+    fn ring_px(&self, rect: Rect, p: Pos2) -> f32 {
+        if self.world_size { sizemode::ring_points(true, self.radius, self.per_point(rect, p)) } else { self.radius }
+    }
+
+    /// Switches the size between the screen and the world, holding the ring as it is on the clay at the middle of the view so it doesn't jump.
+    fn set_world_size(&mut self, on: bool) {
+        if on == self.world_size {
+            return;
+        }
+        let rect = self.view_rect;
+        let per_point = self.per_point(rect, rect.center());
+        self.radius = sizemode::convert(on, self.radius, per_point, self.mesh.bounds().radius());
+        self.world_size = on;
+    }
+
+    /// The size switch: a button beside the Size slider, and the same two choices when it or the word Size is right clicked.
+    fn size_switch(&mut self, ui: &mut egui::Ui, label: egui::Response) {
+        let (lo, hi) = self.size_range();
+        let tip = if self.world_size {
+            format!("Brush size in the world, {} (the same size on the clay at any zoom; [ and ] , or hold Q and drag across on the model). Click to keep it on the screen instead", sizemode::label(true, self.radius))
+        } else {
+            "Brush size on the screen (the same number of points across at any zoom, so zooming in gives finer detail; [ and ] , or hold Q and drag across on the model). Right click Size or the World button to keep it in the world instead".to_string()
+        };
+        ui.add(egui::Slider::new(&mut self.radius, lo..=hi).logarithmic(true).show_value(false)).on_hover_text(tip);
+        let mut world = self.world_size;
+        let button = ui.toggle_value(&mut world, "World").on_hover_text("Keep the brush size in the world, so it stays the same size on the clay as you zoom, for hard surface work. Off keeps it on the screen, so zooming in gives finer detail");
+        if world != self.world_size {
+            self.set_world_size(world);
+        }
+        let mut chosen = None;
+        // (Not on the slider itself: a right click there moves the handle.)
+        label.context_menu(|ui| size_menu(ui, world, &mut chosen));
+        button.context_menu(|ui| size_menu(ui, world, &mut chosen));
+        if let Some(on) = chosen {
+            self.set_world_size(on);
+        }
     }
 
     /// The tool a stroke uses, fixed when it begins: Ctrl paints the mask and Shift smooths,
@@ -362,7 +435,7 @@ impl BarroApp {
     fn dab_at(&mut self, rect: Rect, p: Pos2, invert: bool, spot: &Spot, boost: f32) {
         let Some(centre) = self.hit(rect, p) else { return };
         let depth = self.cam.depth_of(centre);
-        let radius = self.radius * spot.size * self.cam.world_per_point(depth, rect.height());
+        let radius = sizemode::world_radius(self.world_size, self.radius * spot.size, self.cam.world_per_point(depth, rect.height()));
         let lean = self.lean(spot.tilt);
         if let Some(a) = &mut self.active {
             let strength = self.strengths[a.stroke.tool as usize] * spot.pressure;
@@ -390,7 +463,7 @@ impl BarroApp {
             && let Some(centre) = self.hit(rect, p)
         {
             grab_depth = self.cam.depth_of(centre);
-            let radius = self.radius * self.cam.world_per_point(grab_depth, rect.height());
+            let radius = sizemode::world_radius(self.world_size, self.radius, self.cam.world_per_point(grab_depth, rect.height()));
             stroke.grab(&self.mesh, Dab { centre, radius, strength: 1.0, invert: false });
         }
         let first = self.current();
@@ -435,7 +508,8 @@ impl BarroApp {
 
     /// Lays dabs along `spots` (the pen's path, steadied when the stabiliser is on).
     fn lay_along(&mut self, rect: Rect, mut spots: Vec<Spot>, invert: bool) {
-        let spacing = (self.radius * 0.15).max(1.0);
+        let px = spots.last().map_or(self.radius, |s| self.ring_px(rect, s.at));
+        let spacing = (px * 0.15).max(1.0);
         if let Some(a) = self.active.as_mut() {
             if let Some(last) = spots.last() {
                 a.pen_spot = *last;
@@ -453,7 +527,7 @@ impl BarroApp {
         }
         let mut dabs = Vec::new();
         let max = strokepath::dabs_in(DAB_BUDGET_MS, self.dab_ms);
-        self.active.as_mut().unwrap().walker.walk(&spots, spacing, self.radius, max, &mut dabs);
+        self.active.as_mut().unwrap().walker.walk(&spots, spacing, px, max, &mut dabs);
         let timed = Instant::now();
         for &(spot, boost) in &dabs {
             self.dab_at(rect, spot.at, invert, &spot, boost);
@@ -481,10 +555,11 @@ impl BarroApp {
 
     /// One more spot straight to the pen, the string ignored.
     fn lay_along_to(&mut self, rect: Rect, spot: Spot, invert: bool) {
-        let spacing = (self.radius * 0.15).max(1.0);
+        let px = self.ring_px(rect, spot.at);
+        let spacing = (px * 0.15).max(1.0);
         let mut dabs = Vec::new();
         let max = strokepath::dabs_in(DAB_BUDGET_MS, self.dab_ms);
-        self.active.as_mut().unwrap().walker.walk(&[spot], spacing, self.radius, max, &mut dabs);
+        self.active.as_mut().unwrap().walker.walk(&[spot], spacing, px, max, &mut dabs);
         for &(s, boost) in &dabs {
             self.dab_at(rect, s.at, invert, &s, boost);
         }
@@ -591,10 +666,10 @@ impl BarroApp {
                 self.view.silhouette = !self.view.silhouette;
             }
             if i.key_pressed(egui::Key::OpenBracket) {
-                self.radius = (self.radius / 1.15).max(4.0);
+                self.radius = (self.radius / 1.15).max(self.size_range().0);
             }
             if i.key_pressed(egui::Key::CloseBracket) {
-                self.radius = (self.radius * 1.15).min(400.0);
+                self.radius = (self.radius * 1.15).min(self.size_range().1);
             }
             if i.key_pressed(egui::Key::F3) {
                 self.show_stats = !self.show_stats;
@@ -626,8 +701,8 @@ impl BarroApp {
             self.remesh_menu(ui);
             self.view_menu(ui);
             ui.add_space(16.0);
-            ui.label("Size");
-            ui.add(egui::Slider::new(&mut self.radius, 4.0..=400.0).logarithmic(true).show_value(false)).on_hover_text("Brush size on screen ( [ and ] , or hold Q and drag across on the model)");
+            let size_label = ui.add(egui::Label::new("Size").sense(Sense::click()));
+            self.size_switch(ui, size_label);
             ui.label("Strength");
             let own = format!("How hard {} works. Every brush keeps its own strength. Hold Q and drag up and down on the model to change it.", self.tool.name());
             ui.add(egui::Slider::new(&mut self.strengths[self.tool as usize], 0.0..=1.0).show_value(false)).on_hover_text(own);
@@ -701,6 +776,10 @@ impl BarroApp {
             pills.push(Pill { label, tip: "Part of the model is hidden, and out of reach of the brushes. Click to show it all (undo brings the hiding back)" });
             which.push(Switch::Hidden);
         }
+        if self.world_size {
+            pills.push(Pill { label: "World size".into(), tip: "The brush stays the same size on the clay as you zoom, not on the screen. Click to keep it on the screen instead" });
+            which.push(Switch::WorldSize);
+        }
         (pills, which)
     }
 
@@ -724,7 +803,7 @@ impl BarroApp {
     /// The brush ring at the pointer. While the pen is down it shows what the pressure gives (a disc
     /// the size it makes), leans into an ellipse when tilt steers, and with the stabiliser it sits
     /// where the brush is, on its string to the pen.
-    fn brush_ring(&self, ui: &egui::Ui, pen: Pos2, col: Color32) {
+    fn brush_ring(&self, ui: &egui::Ui, pen: Pos2, ring: f32, col: Color32) {
         let painter = ui.painter();
         let pen_state = self.pen.status();
         let down = pen_state.active && pen_state.sample.touching;
@@ -743,13 +822,14 @@ impl BarroApp {
         if down {
             let size = self.prefs.size_at(pen_state.sample.pressure);
             let fill = col.gamma_multiply(0.15 + 0.35 * self.prefs.strength_at(pen_state.sample.pressure));
-            painter.add(egui::Shape::convex_polygon(penprefs::ring_points(at, self.radius * size, tilt), fill, Line::NONE));
+            painter.add(egui::Shape::convex_polygon(penprefs::ring_points(at, ring * size, tilt), fill, Line::NONE));
         }
-        painter.add(egui::Shape::closed_line(penprefs::ring_points(at, self.radius, tilt), Line::new(1.5, col)));
+        painter.add(egui::Shape::closed_line(penprefs::ring_points(at, ring, tilt), Line::new(1.5, col)));
     }
 
     fn viewport(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) {
         let rect = ui.max_rect();
+        self.view_rect = rect;
         let resp = ui.allocate_rect(rect, Sense::click_and_drag());
         let ctx = ui.ctx().clone();
         let hover = ctx.input(|i| i.pointer.hover_pos()).filter(|p| rect.contains(*p));
@@ -764,6 +844,7 @@ impl BarroApp {
             pointer: ctx.input(|i| i.pointer.latest_pos()),
             may_begin: hover.filter(|_| mods.is_none() && !self.brushes.over && self.active.is_none() && self.nav.is_none() && !self.mask_tools.dragging() && !self.history.busy() && !self.swapping()),
             cancel: ctx.input(|i| i.key_pressed(egui::Key::Escape) || i.pointer.button_pressed(egui::PointerButton::Secondary)),
+            range: self.size_range(),
         };
         if let Some((size, strength)) = self.adjust.update(&held, self.radius, self.strengths[self.tool as usize]) {
             self.radius = size;
@@ -948,7 +1029,8 @@ impl BarroApp {
                 Tool::Mask => pal().text,
                 _ => pal().accent,
             };
-            self.brush_ring(ui, p, col);
+            let ring = self.ring_px(rect, p);
+            self.brush_ring(ui, p, ring, col);
         }
 
         if self.adjust.live() {
@@ -958,12 +1040,15 @@ impl BarroApp {
                 Tool::Mask => pal().text,
                 _ => pal().accent,
             };
-            self.adjust.paint(&ui.painter().with_clip_rect(rect), rect, self.radius, self.strengths[self.tool as usize], col);
+            // The ring's place is fixed while Q is held, so one reading of the zoom there serves both the old ring and the new.
+            let per_point = self.adjust.anchor().map_or(1.0, |a| self.per_point(rect, a));
+            let world = self.world_size;
+            self.adjust.paint(&ui.painter().with_clip_rect(rect), rect, self.radius, self.strengths[self.tool as usize], col, &|v| sizemode::ring_points(world, v, per_point), &|v| sizemode::label(world, v));
         }
 
         // The mirror planes, and a ghost ring where each copy of the brush lands.
         let aiming = self.adjust.anchor().or(hover).filter(|_| self.sym.is_on() && self.nav.is_none() && !self.mask_tools.dragging());
-        let hit = aiming.and_then(|p| self.hit(rect, p)).map(|h| (h, self.radius * self.cam.world_per_point(self.cam.depth_of(h), rect.height())));
+        let hit = aiming.and_then(|p| self.hit(rect, p)).map(|h| (h, sizemode::world_radius(self.world_size, self.radius, self.cam.world_per_point(self.cam.depth_of(h), rect.height()))));
         self.guides.paint(&ui.painter().with_clip_rect(rect), rect, &self.cam, &self.mesh, &self.sym, self.object, self.rev, self.active.is_some(), hit);
 
         self.mask_tools.paint(ui.painter(), mods.alt);
@@ -982,6 +1067,7 @@ impl BarroApp {
             }
             Some(Switch::Hidden) => self.mask_ask(Ask::ShowAll),
             Some(Switch::HideArm) => self.mask_tools.hide_arm = None,
+            Some(Switch::WorldSize) => self.set_world_size(false),
             None => {}
         }
 

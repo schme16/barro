@@ -57,6 +57,7 @@ stack, its look and its lessons (`docs/LESSONS.md`).
   in the config folder; the **Pen** button in the top bar and its popover, with the pen check (live
   pressure, hardest press, lean, readings a second, the last four seconds as a line)
 - `src/stabiliser.rs`: the lazy string the brush trails the pen on
+- `src/sizemode.rs`: the brush size on the screen or in the world (the ranges, converting between them, how it's written)
 - `src/pills.rs`: the pills on the view for what's left on that changes how a stroke lands
 - `src/mask_ui.rs`: the **Masking** menu, the box and lasso you drag, and the job that's running
 - `src/renderer.rs` + `src/shaders/clay.wgsl`: the offscreen MSAA view, page uploads, the clay
@@ -120,6 +121,17 @@ faint behind it, and the readout sits under it. Size scales by the same share fo
 pressure, so a pen hovering or pressing gives what a mouse does. Escape or a right click puts both back and the
 ring goes until Q is let go; the stroke, the view's turning and the usual ring stand aside while Q is held. F is the frame, so
 the key is Q (V is the voxel size).
+
+**Size on the screen or in the world** (`sizemode.rs`). On the screen (the default) the ring is the same number of
+points across at any zoom, so zooming in gives finer detail. In the world it's the same size on the clay, so a plate's
+width or a row of rivets holds as you come close. The **World** button beside the Size slider turns it on (so does a
+right click on **Size** or the button), and a **World size** pill sits with the others while it's on; click it to go back.
+One number holds the size in whichever unit it's kept in (points, or model units, millimetres once the model has them), so
+the slider, `[` and `]`, the Q drag and the pressure-to-size curve all work in both; the world range is scaled to the
+model's reach (a 250th to 1.2 times). Switching converts at the clay in the middle of the view, so the ring doesn't
+jump. Saved with the project as `world_size` beside `radius`; `BARRO_WORLD_SIZE=1` opens in it (for captures).
+In the world the ring's width on the screen is read from the depth of the clay under the pointer, so it grows as you come
+close and is a little larger on the near side of a ball than the far.
 
 ## Brush chords
 

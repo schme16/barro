@@ -242,6 +242,7 @@ impl BarroApp {
             settings: serde_json::json!({
                 "tool": self.tool.name(),
                 "radius": self.radius,
+                "world_size": self.world_size,
                 "strengths": Tool::ALL.iter().map(|t| (t.name().to_string(), serde_json::json!(self.strengths[*t as usize]))).collect::<serde_json::Map<_, _>>(),
                 "symmetry": self.sym.to_json(),
                 "auto": serde_json::json!({ "backface": self.auto.backface, "curve": self.auto.curve_name() }),
@@ -282,8 +283,13 @@ impl BarroApp {
         if let Some(t) = s["tool"].as_str().and_then(|n| Tool::ALL.into_iter().find(|t| t.name() == n)) {
             self.tool = t;
         }
+        // The size is in points or in units by how it was saved; a file from before the switch is on the screen.
+        self.world_size = s["world_size"].as_bool().unwrap_or(false);
         if let Some(r) = s["radius"].as_f64() {
-            self.radius = (r as f32).clamp(4.0, 400.0);
+            let (lo, hi) = crate::sizemode::range(self.world_size, b.radius());
+            self.radius = (r as f32).clamp(lo, hi);
+        } else if self.world_size {
+            self.radius = b.radius() * 0.12;
         }
         for t in Tool::ALL {
             if let Some(v) = s["strengths"][t.name()].as_f64() {

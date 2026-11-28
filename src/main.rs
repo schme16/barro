@@ -28,6 +28,7 @@ mod pills;
 mod remesh;
 mod strokepath;
 mod sym_ui;
+mod sizemode;
 mod symmetry;
 mod renderer;
 mod stabiliser;
