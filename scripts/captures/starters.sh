@@ -1,5 +1,5 @@
 # A starter figure from the front and from three quarters, tinted by face set and then plain clay.
-# Run once for each: BARRO_SHAPE=male BARRO_SYM=off BIN=target/release/barro OUT=/some/dir scripts/capture.sh scripts/captures/starters.sh
+# Run once for each: BARRO_FIGURE=male BARRO_SYM=off BIN=target/release/barro OUT=/some/dir scripts/capture.sh scripts/captures/starters.sh
 pause 3
 key KP_1
 pause 1

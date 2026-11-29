@@ -347,9 +347,12 @@ impl BarroApp {
         let bench = crate::bench::Bench::from_env();
         // BARRO_LEVEL picks the detail a window opens at (the captures use it).
         let level = bench.as_ref().map_or_else(|| std::env::var("BARRO_LEVEL").ok().and_then(|l| l.parse().ok()).unwrap_or(7), |b| b.level);
-        // BARRO_FIGURE=male (or woman, child...) opens on a starter figure, for the captures.
-        let mut mesh = match std::env::var("BARRO_FIGURE").ok().and_then(|n| crate::starters::Figure::ALL.into_iter().find(|f| f.name().eq_ignore_ascii_case(&n))) {
-            Some(f) => crate::starters::build(f),
+        // BARRO_FIGURE=male (or femalestylised, child, head, hand, dog...) opens on a starter figure at its real size in millimetres (a man is 1800 across), for the captures.
+        let mut mesh = match std::env::var("BARRO_FIGURE").ok().and_then(|n| {
+            let plain = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase();
+            crate::starters::Figure::ALL.into_iter().find(|f| plain(f.name()) == plain(&n))
+        }) {
+            Some(f) => crate::starters::build_scaled(f, 1000.0),
             None => SculptMesh::icosphere(level, 1.0),
         };
         if bench.is_some() {

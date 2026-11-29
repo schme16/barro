@@ -52,3 +52,10 @@ Tasks and questions live on Project Boards: https://project-boards.shanegadsby.c
 `barro`).
 
 MIT licence.
+
+## Credits
+
+The starter figures (**File > New > Starter figures**: the man, woman, child, head and hand) are made from Blender's **Human Base Meshes** bundle
+(version 1.4.1), CC0 (public domain), by the Blender Studio and its community: Dan Ulrich (the realistic bodies, head and hand), Julien Kaspar (the
+stylised bodies, from his characters Snow and Rain) and Paul Kotelevets. Where it came from, how we checked the licence and what we changed
+is in `assets/starters/LICENCE.md`.

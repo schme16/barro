@@ -195,11 +195,18 @@ stack, its look and its lessons (`docs/LESSONS.md`).
 - `src/primitives.rs`: the shapes (sphere, rounded cube, capsule, cylinder, torus, plane) made from [`Settings`]: quad grids cut into
   triangles along the shorter diagonal, GPU-free and tested; `src/app/primitives.rs`: starting one (File > New, the Objects panel's Add,
   Shift+A at the pointer), the worker that builds it again while a slider moves, the popover, and **Make it clay**
-- `src/starters.rs`: the starter figures (male, female, child, dog, cat, bird): each a list of parts (round cones and ellipsoids, each in a
-  face set) joined with the blend's smooth minimum into one distance field on the folded point `(|x|, y, z)`, walked on a lattice into surface
-  nets and relaxed along the skin; the face sets come from the part nearest each triangle. GPU-free; 75 to 95 thousand triangles each, built
-  in 220 to 540 ms on a worker (the one slow one needs a second try on a shifted lattice, because a surface-nets cell can pinch to a hair at a
-  thin wrist or ankle and leave two quads on one edge; the retry is checked, so every figure is one closed skin). Symmetric on X to the last digit. They are `Kind::Male` to `Kind::Bird`, so File > New, the Objects panel's Add and Shift+A all have them
+- `src/starters.rs`: the starter figures: the man, the woman, the stylised man and woman, the child, the head and the hand are Blender's CC0
+  Human Base Meshes (1.4.1) cleaned up and packed into `assets/starters/*.bstr` (`src/starterfile.rs` reads them: 24-bit points on a 2^-19 m grid,
+  triangle corners as differences, deflated; the x >= 0 half only, mirrored on load, so both sides match to the last digit). Real sizes in metres:
+  man 180 cm, woman 168 cm, child 115 cm (the stylised man with a bigger head and a rounder body: the bundle has no child), 100 to 340 thousand
+  triangles, each with face sets by part (head, torso, arms, legs, hands, feet, eyes; the head and hand have their own). Where they came from and
+  the licence check are in `assets/starters/LICENCE.md`. `Settings::per_m` turns metres into the scene's unit (1000 in millimetres, which is the
+  default), so a new man is 1800 units tall in a scene in millimetres. The dog, cat and bird are still made in code (until a CC0 animal source
+  turns up): each a list of parts (round cones and ellipsoids, each in a face set) joined with the blend's smooth minimum into one distance
+  field on the folded point `(|x|, y, z)`, walked on a lattice into surface nets and relaxed along the skin; the face sets come from the part
+  nearest each triangle. GPU-free; about 100 thousand triangles each, sized as real animals (a dog 95 cm, a cat 65 cm, a bird 28 cm long). They
+  are `Kind::Male` to `Kind::Bird`, so File > New, the Objects panel's Add and Shift+A all have them. The conversion is `scripts/starters/make.sh`
+  (Blender 5.1 in background mode to evaluate the multires and subdivision levels, then numpy to weld, cut, mirror, label and pack)
 - `src/app/remesh.rs`: the **Remesh** menu, V held and dragged, Ctrl+R, the worker, the progress pill with Cancel and
   the question about dropping levels; `remesh_bench.rs` is its bench (`BARRO_BENCH_REMESH`)
 - `src/app/decimate.rs`: the **Decimate** section of the **Remesh** menu (how much to keep, sharp edges, the mask), the worker, the

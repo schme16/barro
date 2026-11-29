@@ -86,6 +86,7 @@ mod picture;
 mod raytrace;
 mod tracer;
 mod stabiliser;
+mod starterfile;
 mod starters;
 mod surfring;
 mod seen;

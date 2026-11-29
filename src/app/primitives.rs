@@ -77,7 +77,7 @@ pub struct Menu {
 
 pub struct Prims {
     /// Each shape's own settings, kept for the next time.
-    all: [Settings; 12],
+    all: [Settings; 16],
     live: Option<Live>,
     job: Option<Job>,
     /// The settings moved while a build was under way: one more is wanted when it's done.
@@ -109,6 +109,11 @@ impl Prims {
     fn settings(&self, kind: Kind) -> Settings {
         self.all[kind as usize]
     }
+
+    /// The same, for a scene in `unit`: a starter figure is a real size, so it takes as many units to the metre as the scene has.
+    fn settings_in(&self, kind: Kind, unit: crate::units::Unit) -> Settings {
+        Settings { per_m: 1000.0 / unit.mm(), ..self.settings(kind) }
+    }
 }
 
 impl BarroApp {
@@ -126,7 +131,7 @@ impl BarroApp {
     }
 
     fn prim_spawn(&mut self, ctx: &Context, kind: Kind, intent: Intent) {
-        let settings = self.prims.settings(kind);
+        let settings = self.prims.settings_in(kind, self.print.unit);
         let replacing = (matches!(intent, Intent::Replace)).then(|| (self.snapshot_active(), self.mesh.multi.clone()));
         let ctx2 = ctx.clone();
         let (tx, rx) = channel();
@@ -356,7 +361,7 @@ impl BarroApp {
             self.prim_start(ctx, kind, Intent::Replace);
         } else {
             // On the surface the pointer was over, standing on it; or at the middle of the scene.
-            let place = hit.map_or(Vec3::ZERO, |(p, n)| p + n * self.prims.settings(kind).support(n));
+            let place = hit.map_or(Vec3::ZERO, |(p, n)| p + n * self.prims.settings_in(kind, self.print.unit).support(n));
             self.prim_start(ctx, kind, Intent::Add { place });
         }
     }

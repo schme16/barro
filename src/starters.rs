@@ -1,16 +1,18 @@
-//! Starter figures: a man, a woman, a child, a dog, a cat and a bird to sculpt from, made here out of numbers so there is no model
-//! file to ship and no licence to ask about.
+//! Starter figures: a man, a woman (each realistic or stylised), a child, a head, a hand, and a dog, a cat and a bird to sculpt from.
 //!
-//! Each figure is a handful of **parts** (round cones for limbs and necks, ellipsoids for heads, bodies and paws) joined with a smooth
-//! minimum, the same blend the Boolean tool's smooth join uses, so the joints are soft and there are no seams to hide. The whole
-//! figure is one distance field, which is walked on a lattice and turned into the even quads the voxel remesh makes (one point in each
-//! cell the surface goes through, a quad for each lattice edge it crosses), then relaxed a little along the surface so the triangles are
-//! as even as they can be. Every part belongs to a face set (head, torso, arms, legs, tail, wings), and a triangle takes the set of the
-//! part it is nearest to, so the parts can be isolated, hidden or masked from the Face sets panel.
+//! The people, the head and the hand are Blender's CC0 Human Base Meshes (see `assets/starters/LICENCE.md`), cleaned up and packed into
+//! `assets/starters/*.bstr` (`starterfile.rs` reads them): welded, one closed skin, the same on both sides of X to the last digit, sized for a
+//! real person (a man 180 cm, a woman 168 cm, a child 115 cm; the figure is built in metres and the scene's unit scales it), and split into face
+//! sets by part. The child is the stylised man with a bigger head and a rounder body: Blender's bundle has no child.
 //!
-//! The field is worked out on the folded point `(|x|, y, z)`, so a figure is the same on both sides of X to the last digit, and a limb is
-//! written down once. Figures face +Z and stand on Y; they are moved to sit in the middle of the scene. GPU-free, and about a
-//! tenth of a second on a worker.
+//! The animals have no CC0 source yet, so they are still made here out of numbers. Each is a handful of **parts** (round cones for limbs and
+//! necks, ellipsoids for heads, bodies and paws) joined with a smooth minimum, the same blend the Boolean tool's smooth join uses, so the joints
+//! are soft and there are no seams to hide. The whole figure is one distance field, which is walked on a lattice and turned into the even quads
+//! the voxel remesh makes (one point in each cell the surface goes through, a quad for each lattice edge it crosses), then relaxed a little along
+//! the surface so the triangles are as even as they can be. A triangle takes the set of the part it is nearest to. The field is worked out on the
+//! folded point `(|x|, y, z)`, so an animal is the same on both sides of X to the last digit.
+//!
+//! Figures face +Z and stand on Y, and are moved to sit in the middle of the scene. GPU-free.
 
 use glam::{Mat3, Vec3};
 use rayon::prelude::*;
@@ -22,30 +24,69 @@ use crate::mesh::SculptMesh;
 pub enum Figure {
     Male,
     Female,
+    MaleStylised,
+    FemaleStylised,
     Child,
+    Head,
+    Hand,
     Dog,
     Cat,
     Bird,
 }
 
+/// The shipped files, by name, for the tests that check every one.
+pub const ASSETS: [(&str, &[u8]); 7] = [
+    ("male", include_bytes!("../assets/starters/male.bstr")),
+    ("female", include_bytes!("../assets/starters/female.bstr")),
+    ("male_stylised", include_bytes!("../assets/starters/male_stylised.bstr")),
+    ("female_stylised", include_bytes!("../assets/starters/female_stylised.bstr")),
+    ("child", include_bytes!("../assets/starters/child.bstr")),
+    ("head", include_bytes!("../assets/starters/head.bstr")),
+    ("hand", include_bytes!("../assets/starters/hand.bstr")),
+];
+
+/// The face sets of the people: what to pick in the Face sets panel to isolate a part.
+const PEOPLE: &[(u16, &str)] = &[(1, "head"), (2, "torso"), (3, "arms"), (4, "legs"), (5, "hands"), (6, "feet"), (7, "eyes")];
+
 impl Figure {
-    pub const ALL: [Figure; 6] = [Figure::Male, Figure::Female, Figure::Child, Figure::Dog, Figure::Cat, Figure::Bird];
+    pub const ALL: [Figure; 10] = [Figure::Male, Figure::Female, Figure::MaleStylised, Figure::FemaleStylised, Figure::Child, Figure::Head, Figure::Hand, Figure::Dog, Figure::Cat, Figure::Bird];
 
     pub fn name(self) -> &'static str {
         match self {
             Figure::Male => "Male",
             Figure::Female => "Female",
+            Figure::MaleStylised => "Male, stylised",
+            Figure::FemaleStylised => "Female, stylised",
             Figure::Child => "Child",
+            Figure::Head => "Head",
+            Figure::Hand => "Hand",
             Figure::Dog => "Dog",
             Figure::Cat => "Cat",
             Figure::Bird => "Bird",
         }
     }
 
+    /// The shipped file it comes from, if it comes from one.
+    fn asset(self) -> Option<&'static [u8]> {
+        let at = match self {
+            Figure::Male => 0,
+            Figure::Female => 1,
+            Figure::MaleStylised => 2,
+            Figure::FemaleStylised => 3,
+            Figure::Child => 4,
+            Figure::Head => 5,
+            Figure::Hand => 6,
+            Figure::Dog | Figure::Cat | Figure::Bird => return None,
+        };
+        Some(ASSETS[at].1)
+    }
+
     /// The face sets it comes in, as (number, name): what to pick in the Face sets panel to isolate a part.
     pub fn parts(self) -> &'static [(u16, &'static str)] {
         match self {
-            Figure::Male | Figure::Female | Figure::Child => &[(1, "head"), (2, "torso"), (3, "arms"), (4, "legs")],
+            Figure::Male | Figure::Female | Figure::MaleStylised | Figure::FemaleStylised | Figure::Child => PEOPLE,
+            Figure::Head => &[(1, "head"), (2, "ears"), (3, "neck and shoulders"), (4, "eyes")],
+            Figure::Hand => &[(1, "palm and wrist"), (2, "thumb"), (3, "index finger"), (4, "middle finger"), (5, "ring finger"), (6, "little finger")],
             Figure::Dog | Figure::Cat => &[(1, "head"), (2, "torso"), (3, "legs"), (4, "tail")],
             Figure::Bird => &[(1, "head"), (2, "torso"), (3, "wings"), (4, "legs"), (5, "tail")],
         }
@@ -54,42 +95,72 @@ impl Figure {
     /// A line for the menu, with the face sets it comes in.
     pub fn hint(self) -> &'static str {
         match self {
-            Figure::Male => "A standing man in an A pose, with simple proportions. Face sets: 1 head, 2 torso, 3 arms, 4 legs",
-            Figure::Female => "A standing woman in an A pose, with simple proportions. Face sets: 1 head, 2 torso, 3 arms, 4 legs",
-            Figure::Child => "A standing child of about six, with a big head and short limbs. Face sets: 1 head, 2 torso, 3 arms, 4 legs",
+            Figure::Male => "A man 180 cm tall with a realistic build, in an A pose, from Blender's CC0 base meshes. Face sets: 1 head, 2 torso, 3 arms, 4 legs, 5 hands, 6 feet, 7 eyes",
+            Figure::Female => "A woman 168 cm tall with a realistic build, in an A pose, from Blender's CC0 base meshes. Face sets: 1 head, 2 torso, 3 arms, 4 legs, 5 hands, 6 feet, 7 eyes",
+            Figure::MaleStylised => "A man 180 cm tall with stylised proportions and clean quad flow, from Blender's CC0 base meshes. Face sets: 1 head, 2 torso, 3 arms, 4 legs, 5 hands, 6 feet, 7 eyes",
+            Figure::FemaleStylised => "A woman 168 cm tall with stylised proportions and clean quad flow, from Blender's CC0 base meshes. Face sets: 1 head, 2 torso, 3 arms, 4 legs, 5 hands, 6 feet, 7 eyes",
+            Figure::Child => "A child of about six, 115 cm tall, with a big head and a round body: the stylised man reproportioned. Face sets: 1 head, 2 torso, 3 arms, 4 legs, 5 hands, 6 feet, 7 eyes",
+            Figure::Head => "A realistic head, neck and shoulders with eyes, from Blender's CC0 base meshes. Face sets: 1 head, 2 ears, 3 neck and shoulders, 4 eyes",
+            Figure::Hand => "A realistic hand and wrist with fingers, from Blender's CC0 base meshes. Face sets: 1 palm and wrist, 2 thumb, 3 to 6 the fingers from index to little",
             Figure::Dog => "A standing dog with floppy ears and a long tail. Face sets: 1 head, 2 torso, 3 legs, 4 tail",
             Figure::Cat => "A standing cat with pointed ears and a long tail. Face sets: 1 head, 2 torso, 3 legs, 4 tail",
             Figure::Bird => "A perched bird with folded wings. Face sets: 1 head, 2 torso, 3 wings, 4 legs, 5 tail",
         }
     }
 
-    /// The edge of the lattice's cells, in the figure's own units. It sets the triangle count (about a hundred thousand).
+    /// The edge of the lattice's cells for the animals, in the figure's own units. It sets the triangle count (about a hundred thousand).
     fn voxel(self) -> f32 {
         match self {
-            Figure::Male => 0.0125,
-            Figure::Female => 0.0120,
-            Figure::Child => 0.0095,
             Figure::Dog => 0.0125,
             Figure::Cat => 0.0092,
             Figure::Bird => 0.0072,
+            _ => 0.01,
         }
     }
 
-    /// How far the figure reaches from its middle each way, to stand it on a surface.
+    /// How long an animal is in metres, nose to tail (the longest side of its box): the code-made animals are built in their own units, so this
+    /// is what turns them into a real size. The people, the head and the hand are already in metres.
+    fn real_length(self) -> f32 {
+        match self {
+            Figure::Dog => 0.95,
+            Figure::Cat => 0.65,
+            Figure::Bird => 0.28,
+            _ => 1.0,
+        }
+    }
+
+    /// How far the figure reaches from its middle each way in metres, to stand it on a surface.
     pub fn half_extent(self) -> Vec3 {
+        match self {
+            Figure::Male => Vec3::new(0.4701, 0.9, 0.1548),
+            Figure::Female => Vec3::new(0.4315, 0.84, 0.1457),
+            Figure::MaleStylised => Vec3::new(0.4389, 0.9, 0.1532),
+            Figure::FemaleStylised => Vec3::new(0.3737, 0.84, 0.1405),
+            Figure::Child => Vec3::new(0.2948, 0.575, 0.1096),
+            Figure::Head => Vec3::new(0.1312, 0.1825, 0.1222),
+            Figure::Hand => Vec3::new(0.0752, 0.1412, 0.0323),
+            Figure::Dog | Figure::Cat | Figure::Bird => {
+                let (lo, hi) = bounds(&parts(self));
+                (hi - lo) * 0.5 * self.animal_scale()
+            }
+        }
+    }
+
+    /// What an animal's own units are multiplied by to come out in metres.
+    fn animal_scale(self) -> f32 {
         let (lo, hi) = bounds(&parts(self));
-        (hi - lo) * 0.5
+        let e = hi - lo;
+        self.real_length() / e.x.max(e.y).max(e.z)
     }
 
     /// About how many triangles it comes with, for the panel before it is made.
     pub fn triangles(self) -> usize {
         match self {
-            Figure::Male => 100_000,
-            Figure::Female => 100_000,
-            Figure::Child => 100_000,
-            Figure::Dog => 100_000,
-            Figure::Cat => 100_000,
-            Figure::Bird => 100_000,
+            Figure::Male => 341_000,
+            Figure::Female => 341_000,
+            Figure::MaleStylised | Figure::FemaleStylised | Figure::Child => 103_000,
+            Figure::Head | Figure::Hand => 106_000,
+            Figure::Dog | Figure::Cat | Figure::Bird => 100_000,
         }
     }
 }
@@ -248,149 +319,7 @@ impl Field<'_> {
     }
 }
 
-// -- the figures -------------------------------------------------------------------------------------------------------------------
-
-/// What differs from one person to the next. All lengths are in the figure's units, with the feet at y = 0 and the person facing +Z.
-struct Person {
-    head: [f32; 3],
-    head_y: f32,
-    jaw: f32,
-    neck: (f32, f32, f32),
-    shoulder: (f32, f32),
-    chest: (f32, [f32; 3]),
-    belly: (f32, [f32; 3]),
-    pelvis: (f32, [f32; 3]),
-    /// How much a woman's chest stands out (a radius, or none).
-    bust: f32,
-    hip: (f32, f32),
-    knee_y: f32,
-    ankle_y: f32,
-    thigh: (f32, f32),
-    shin: (f32, f32),
-    calf: f32,
-    foot: [f32; 3],
-    upper: f32,
-    fore: f32,
-    arm: [f32; 4],
-    hand: [f32; 3],
-    /// How far the arm leans out of the vertical, in degrees.
-    lean: f32,
-}
-
-fn person(p: &Person) -> Vec<Part> {
-    let mut v = Vec::new();
-    // The head, with the neck and the jaw (set 1).
-    v.push(ball([0.0, p.head_y, 0.015], p.head, 1, 0.0));
-    v.push(ball([0.0, p.head_y - p.head[1] * 0.6, p.head[2] * 0.3], [p.jaw, p.jaw * 0.95, p.jaw * 1.05], 1, 0.05));
-    v.push(cone([0.0, p.neck.0, -0.01], [0.0, p.neck.1, 0.0], p.neck.2 * 1.08, p.neck.2, 1, 0.05));
-    // The torso (set 2): the shoulder line, chest, belly and pelvis.
-    v.push(cone([0.0, p.shoulder.1 + 0.06, -0.01], [p.shoulder.0 * 0.85, p.shoulder.1, -0.01], p.neck.2 * 1.1, p.arm[0] * 1.1, 2, 0.08));
-    v.push(ball([0.0, p.chest.0, 0.0], p.chest.1, 2, 0.1));
-    v.push(ball([0.0, p.belly.0, 0.005], p.belly.1, 2, 0.12));
-    v.push(ball([0.0, p.pelvis.0, 0.0], p.pelvis.1, 2, 0.1));
-    if p.bust > 0.0 {
-        v.push(ball([p.chest.1[0] * 0.42, p.chest.0 - p.chest.1[1] * 0.25, p.chest.1[2] * 0.7], [p.bust, p.bust * 0.95, p.bust * 0.9], 2, 0.1));
-    }
-    // The arms (set 3), hanging out from the shoulder in an A pose.
-    let sh = [p.shoulder.0, p.shoulder.1, 0.0];
-    v.push(ball(sh, [p.arm[0] * 1.18; 3], 3, 0.06));
-    let (s1, c1) = p.lean.to_radians().sin_cos();
-    let elbow = [sh[0] + p.upper * s1, sh[1] - p.upper * c1, 0.012];
-    v.push(cone(sh, elbow, p.arm[0], p.arm[1], 3, 0.05));
-    let (s2, c2) = (p.lean + 6.0).to_radians().sin_cos();
-    let wrist = [elbow[0] + p.fore * s2, elbow[1] - p.fore * c2, 0.04];
-    v.push(cone(elbow, wrist, p.arm[1] * 1.02, p.arm[3], 3, 0.04));
-    let roll = -(p.lean + 8.0).to_radians();
-    let hand_c = [wrist[0] + p.hand[1] * 0.65 * (p.lean + 8.0).to_radians().sin(), wrist[1] - p.hand[1] * 0.65 * (p.lean + 8.0).to_radians().cos(), 0.045];
-    v.push(ball_turned(hand_c, p.hand, 0.0, roll, 3, 0.04));
-    // The legs (set 4).
-    let hip = [p.hip.0, p.hip.1, 0.0];
-    let knee = [p.hip.0 + 0.02, p.knee_y, 0.022];
-    let ankle = [p.hip.0, p.ankle_y, -0.012];
-    v.push(cone(hip, knee, p.thigh.0, p.thigh.1, 4, 0.06));
-    v.push(cone(knee, ankle, p.shin.0, p.shin.1, 4, 0.05));
-    v.push(ball([p.hip.0 + 0.01, p.knee_y - (p.knee_y - p.ankle_y) * 0.35, -0.03], [p.calf * 0.9, p.calf * 1.9, p.calf], 4, 0.06));
-    v.push(ball([p.hip.0, p.foot[1], p.foot[2] * 0.45], p.foot, 4, 0.04));
-    v
-}
-
-fn male() -> Vec<Part> {
-    person(&Person {
-        head: [0.145, 0.215, 0.18],
-        head_y: 2.78,
-        jaw: 0.108,
-        neck: (2.54, 2.68, 0.088),
-        shoulder: (0.40, 2.42),
-        chest: (2.15, [0.33, 0.35, 0.19]),
-        belly: (1.80, [0.27, 0.28, 0.17]),
-        pelvis: (1.56, [0.285, 0.17, 0.18]),
-        bust: 0.0,
-        hip: (0.16, 1.48),
-        knee_y: 0.82,
-        ankle_y: 0.15,
-        thigh: (0.135, 0.095),
-        shin: (0.09, 0.058),
-        calf: 0.085,
-        foot: [0.062, 0.062, 0.17],
-        upper: 0.60,
-        fore: 0.54,
-        arm: [0.09, 0.07, 0.0, 0.046],
-        hand: [0.034, 0.11, 0.058],
-        lean: 30.0,
-    })
-}
-
-fn female() -> Vec<Part> {
-    person(&Person {
-        head: [0.135, 0.20, 0.17],
-        head_y: 2.62,
-        jaw: 0.098,
-        neck: (2.39, 2.52, 0.075),
-        shoulder: (0.33, 2.26),
-        chest: (2.02, [0.27, 0.30, 0.18]),
-        belly: (1.71, [0.225, 0.26, 0.15]),
-        pelvis: (1.47, [0.30, 0.18, 0.195]),
-        bust: 0.105,
-        hip: (0.155, 1.40),
-        knee_y: 0.78,
-        ankle_y: 0.14,
-        thigh: (0.14, 0.088),
-        shin: (0.08, 0.05),
-        calf: 0.075,
-        foot: [0.057, 0.057, 0.15],
-        upper: 0.54,
-        fore: 0.49,
-        arm: [0.078, 0.062, 0.0, 0.042],
-        hand: [0.031, 0.10, 0.052],
-        lean: 28.0,
-    })
-}
-
-fn child() -> Vec<Part> {
-    person(&Person {
-        head: [0.16, 0.195, 0.185],
-        head_y: 1.62,
-        jaw: 0.115,
-        neck: (1.44, 1.52, 0.09),
-        shoulder: (0.28, 1.39),
-        chest: (1.19, [0.245, 0.26, 0.175]),
-        belly: (0.95, [0.235, 0.25, 0.175]),
-        pelvis: (0.79, [0.235, 0.15, 0.165]),
-        bust: 0.0,
-        hip: (0.12, 0.75),
-        knee_y: 0.43,
-        ankle_y: 0.09,
-        thigh: (0.12, 0.088),
-        shin: (0.08, 0.055),
-        calf: 0.075,
-        foot: [0.058, 0.047, 0.125],
-        upper: 0.36,
-        fore: 0.32,
-        arm: [0.074, 0.06, 0.0, 0.045],
-        hand: [0.034, 0.078, 0.052],
-        lean: 26.0,
-    })
-}
+// -- the animals -------------------------------------------------------------------------------------------------------------------
 
 fn dog() -> Vec<Part> {
     vec![
@@ -464,12 +393,10 @@ fn bird() -> Vec<Part> {
 
 fn parts(f: Figure) -> Vec<Part> {
     match f {
-        Figure::Male => male(),
-        Figure::Female => female(),
-        Figure::Child => child(),
         Figure::Dog => dog(),
         Figure::Cat => cat(),
         Figure::Bird => bird(),
+        _ => unreachable!("{} comes from a file", f.name()),
     }
 }
 
@@ -676,20 +603,52 @@ fn made(f: Figure) -> (Vec<Vec3>, Vec<[u32; 3]>, Vec3) {
     (s.pos, tris, Vec3::new(0.0, (a.y + b.y) * 0.5, (a.z + b.z) * 0.5))
 }
 
-/// The figure's points and triangles, sat in the middle of the scene.
+/// The figure's points and triangles in metres, sat in the middle of the scene.
 pub fn solid(f: Figure) -> (Vec<Vec3>, Vec<[u32; 3]>) {
-    let (mut pos, tris, middle) = made(f);
-    for p in pos.iter_mut() {
-        *p -= middle;
+    match f.asset() {
+        Some(bytes) => {
+            let p = crate::starterfile::decode(bytes).expect("the shipped starters are whole");
+            (p.pos, p.tris)
+        }
+        None => {
+            let (mut pos, tris, middle) = made(f);
+            let k = f.animal_scale();
+            for p in pos.iter_mut() {
+                *p = (*p - middle) * k;
+            }
+            (pos, tris)
+        }
     }
-    (pos, tris)
 }
 
-/// The figure as clay, with each triangle in the face set of the part nearest it.
+/// The figure as clay in metres, with each triangle in its face set.
 pub fn build(f: Figure) -> SculptMesh {
+    build_scaled(f, 1.0)
+}
+
+/// The figure as clay with `per_m` scene units to the metre (1000 when the scene is in millimetres), each triangle in its face set: for the
+/// shipped figures the set the file gives it, for an animal the part it is nearest.
+pub fn build_scaled(f: Figure, per_m: f32) -> SculptMesh {
+    if let Some(bytes) = f.asset() {
+        let p = crate::starterfile::decode(bytes).expect("the shipped starters are whole");
+        let order = crate::mesh::paged_order(&p.pos);
+        let mut remap = vec![0u32; p.pos.len()];
+        for (new, &old) in order.iter().enumerate() {
+            remap[old as usize] = new as u32;
+        }
+        let pos: Vec<Vec3> = order.iter().map(|&old| p.pos[old as usize] * per_m).collect();
+        // The pages want the triangles by lowest corner; the set numbers travel with them.
+        let mut keyed: Vec<([u32; 3], u16)> = p.tris.iter().zip(&p.sets).map(|(t, &s)| (t.map(|v| remap[v as usize]), s)).collect();
+        keyed.par_sort_unstable_by_key(|(t, _)| (t[0].min(t[1]).min(t[2]), *t));
+        let (tris, ids): (Vec<[u32; 3]>, Vec<u16>) = keyed.into_iter().unzip();
+        let mut mesh = SculptMesh::from_paged(pos, tris);
+        mesh.sets.install(ids, &mesh.tris, &mesh.adj, mesh.pos.len());
+        return mesh;
+    }
     let (mut pos, tris, middle) = made(f);
+    let k = f.animal_scale();
     for p in pos.iter_mut() {
-        *p -= middle;
+        *p = (*p - middle) * k * per_m;
     }
     let mut mesh = SculptMesh::new(pos, tris);
     let list = parts(f);
@@ -699,7 +658,7 @@ pub fn build(f: Figure) -> SculptMesh {
         .par_iter()
         .map(|t| {
             let c = (mesh.pos[t[0] as usize] + mesh.pos[t[1] as usize] + mesh.pos[t[2] as usize]) / 3.0;
-            field.set_at(c + middle)
+            field.set_at(c / (k * per_m) + middle)
         })
         .collect();
     mesh.sets.install(ids, &mesh.tris, &mesh.adj, mesh.pos.len());
@@ -722,13 +681,13 @@ mod tests {
     }
 
     #[test]
-    fn every_figure_is_one_closed_skin_facing_out_with_about_a_hundred_thousand_triangles() {
+    fn every_figure_is_one_closed_skin_facing_out() {
         for f in Figure::ALL {
             let t = std::time::Instant::now();
             let (pos, tris) = solid(f);
             let ms = t.elapsed().as_secs_f32() * 1000.0;
             eprintln!("{}: {} triangles in {ms:.0} ms", f.name(), tris.len());
-            assert!(tris.len() > 50_000 && tris.len() < 150_000, "{} has {}", f.name(), tris.len());
+            assert!(tris.len() > 50_000 && tris.len() < 400_000, "{} has {}", f.name(), tris.len());
             assert!(closed(&tris), "{} is not closed", f.name());
             let volume: f64 = tris.iter().map(|t| pos[t[0] as usize].as_dvec3().dot(pos[t[1] as usize].as_dvec3().cross(pos[t[2] as usize].as_dvec3())) / 6.0).sum();
             assert!(volume > 0.0, "{} faces in", f.name());
@@ -736,23 +695,75 @@ mod tests {
         }
     }
 
+    /// The print check from the Print menu, on every figure as it ships: no open edges, pinches, disagreeing edges or inside-out parts, no
+    /// triangle passing through another (the eyeballs sit in their sockets, not through the skin), and as many separate parts as it should have.
     #[test]
-    fn every_figure_is_the_same_on_both_sides() {
+    fn the_print_check_finds_nothing_wrong_with_any_figure() {
+        let s = crate::printcheck::Settings { thin: 0.0, reach: 0.0, crossings: true, walls: false };
+        for f in Figure::ALL {
+            let (pos, tris) = solid(f);
+            let r = crate::printcheck::check(&pos, &tris, &s, &|_| {}, &|| false).expect("not cancelled");
+            let shells = match f {
+                Figure::Male | Figure::Female | Figure::MaleStylised | Figure::FemaleStylised | Figure::Child | Figure::Head => 3,
+                _ => 1,
+            };
+            assert!(r.open.is_empty() && r.nonmanifold.is_empty() && r.pinched.is_empty() && r.conflicts.is_empty() && r.inside_out.is_empty(), "{}: {} open, {} non-manifold, {} pinched, {} disagreeing, {} inside out", f.name(), r.open.len(), r.nonmanifold.len(), r.pinched.len(), r.conflicts.len(), r.inside_out.len());
+            assert_eq!(r.parts, shells, "{}", f.name());
+            // The scans have a few places where one part touches another and passes through it a hair: lips, lids, toes. The stylised eyes
+            // are tight in their sockets too. A few hundred pairs is what they have; the eyes of the realistic figures sit clear.
+            assert!(r.crossings.len() < 1500, "{} has {} pairs of triangles through one another", f.name(), r.crossings.len());
+            if matches!(f, Figure::Male | Figure::Female | Figure::Head) {
+                let ids = crate::starterfile::decode(f.asset().expect("shipped")).expect("whole").sets;
+                let eyes = if f == Figure::Head { 4 } else { 7 };
+                assert!(r.crossings.iter().all(|c| ids[c[0] as usize] != eyes && ids[c[1] as usize] != eyes), "{}'s eyes poke through", f.name());
+            }
+        }
+    }
+
+    #[test]
+    fn the_people_are_the_height_of_a_person() {
+        for (f, tall) in [(Figure::Male, 1.80), (Figure::Female, 1.68), (Figure::MaleStylised, 1.80), (Figure::FemaleStylised, 1.68), (Figure::Child, 1.15)] {
+            let (pos, _) = solid(f);
+            let (lo, hi) = pos.iter().fold((f32::MAX, f32::MIN), |(l, h), p| (l.min(p.y), h.max(p.y)));
+            assert!((hi - lo - tall).abs() < 0.002, "{} is {} m", f.name(), hi - lo);
+            assert!((lo + hi).abs() < 0.002, "{} is not in the middle", f.name());
+        }
+    }
+
+    #[test]
+    fn the_reach_the_menu_stands_a_figure_by_is_the_reach_it_has() {
         for f in Figure::ALL {
             let (pos, _) = solid(f);
+            let (lo, hi) = pos.iter().fold((Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)), |(l, h), p| (l.min(*p), h.max(*p)));
+            let half = (hi - lo) * 0.5;
+            assert!((half - f.half_extent()).abs().max_element() < 0.01, "{}: {half:?} against {:?}", f.name(), f.half_extent());
+        }
+    }
+
+    #[test]
+    fn the_people_and_the_head_are_the_same_on_both_sides() {
+        for f in [Figure::Male, Figure::Female, Figure::MaleStylised, Figure::FemaleStylised, Figure::Child, Figure::Head, Figure::Dog, Figure::Cat, Figure::Bird] {
+            let (pos, _) = solid(f);
             let (mut lo, mut hi) = (f32::MAX, f32::MIN);
-            let mut mean = 0.0f64;
             for p in &pos {
                 lo = lo.min(p.x);
                 hi = hi.max(p.x);
-                mean += p.x as f64;
             }
             assert!((lo + hi).abs() < 1e-3, "{} reaches {lo} to {hi}", f.name());
-            assert!((mean / pos.len() as f64).abs() < 1e-3, "{} leans", f.name());
-            // Each of a sample of points has a partner across the middle.
-            for p in pos.iter().step_by(pos.len() / 60) {
-                let near = pos.iter().map(|q| (*q - Vec3::new(-p.x, p.y, p.z)).length()).fold(f32::MAX, f32::min);
-                assert!(near < f.voxel() * 0.5, "{}: no partner for {p:?} ({near})", f.name());
+            // Each of a sample of points has a partner across the middle: exactly, for the shipped figures.
+            let mut seen: HashMap<[u32; 3], u32> = HashMap::new();
+            if f.asset().is_some() {
+                for p in &pos {
+                    *seen.entry([p.x.abs().to_bits(), p.y.to_bits(), p.z.to_bits()]).or_default() += 1;
+                }
+                assert!(seen.values().all(|&n| n <= 2), "{}", f.name());
+                let pairs = seen.values().filter(|&&n| n == 2).count();
+                assert!(pairs * 100 > pos.len() * 49, "{}: only {pairs} pairs among {}", f.name(), pos.len());
+            } else {
+                for p in pos.iter().step_by(pos.len() / 60) {
+                    let near = pos.iter().map(|q| (*q - Vec3::new(-p.x, p.y, p.z)).length()).fold(f32::MAX, f32::min);
+                    assert!(near < f.voxel() * f.animal_scale() * 0.5, "{}: no partner for {p:?} ({near})", f.name());
+                }
             }
         }
     }
@@ -764,15 +775,34 @@ mod tests {
             let tally = crate::faceset::tally(mesh.sets.ids());
             for (n, name) in f.parts() {
                 let count = tally.iter().find(|t| t.0 == *n).map_or(0, |t| t.1);
-                assert!(count * 100 > mesh.tris.len(), "{}'s {name} has {count} of {}", f.name(), mesh.tris.len());
+                assert!(count * 1000 > mesh.tris.len(), "{}'s {name} has {count} of {}", f.name(), mesh.tris.len());
             }
             assert!(tally.iter().all(|t| t.0 != 0 || t.1 == 0), "{} has plain clay", f.name());
+            assert_eq!(tally.len(), f.parts().len(), "{}", f.name());
         }
     }
 
     #[test]
-    fn the_triangles_are_even() {
-        for f in Figure::ALL {
+    fn a_figure_made_for_a_unit_is_that_many_times_as_big() {
+        let (a, b) = (build_scaled(Figure::Male, 1.0), build_scaled(Figure::Male, 1000.0));
+        assert_eq!(a.tris.len(), b.tris.len());
+        assert!((b.bounds().max.y - b.bounds().min.y - 1800.0).abs() < 2.0, "a man is 1800 mm");
+        assert!(b.sets.any() && a.sets.any());
+    }
+
+    #[test]
+    fn the_animals_are_a_real_size() {
+        for (f, long) in [(Figure::Dog, 0.95), (Figure::Cat, 0.65), (Figure::Bird, 0.28)] {
+            let (pos, _) = solid(f);
+            let (lo, hi) = pos.iter().fold((Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)), |(l, h), p| (l.min(*p), h.max(*p)));
+            let e = hi - lo;
+            assert!((e.max_element() - long).abs() < 0.03, "{} is {e:?}", f.name());
+        }
+    }
+
+    #[test]
+    fn the_triangles_are_not_wild() {
+        for f in [Figure::Dog, Figure::Cat, Figure::Bird] {
             let (pos, tris) = solid(f);
             let mut all = Vec::new();
             for t in &tris {
@@ -784,5 +814,35 @@ mod tests {
             let longest = all.iter().cloned().fold(0.0, f32::max);
             assert!(longest < mean * 3.0, "{}: longest edge {longest} against a mean of {mean}", f.name());
         }
+    }
+
+    /// A starter is ordinary clay once it is in: it steps up a level with its face sets carried, and a voxel remesh of it, at a size in
+    /// millimetres, comes out as a whole surface.
+    #[test]
+    fn a_starter_takes_a_level_and_a_remesh_and_keeps_its_face_sets() {
+        use std::collections::HashMap;
+        let m = build_scaled(Figure::Child, 1000.0);
+        let src = crate::multires::Source { pos: &m.pos, tris: &m.tris, adj: &m.adj, mask: &[], hidden: m.hide.bits(), sets: m.sets.ids(), multi: m.multi.as_ref() };
+        let up = crate::multires::subdivide(&src, &|_| {}).expect("a level up");
+        assert_eq!(up.tris.len(), m.tris.len() * 4);
+        assert_eq!(crate::faceset::tally(up.sets.ids()).len(), Figure::Child.parts().len(), "every face set comes up a level with it");
+        assert!(closed(&up.tris));
+        assert!((up.bounds().max.y - up.bounds().min.y - 1150.0).abs() < 3.0);
+        // The remesh, to about a fifth of the triangles.
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let say = |_: f32| {};
+        let size = crate::remesh::size_for(crate::remesh::area_estimate(&m.pos, &m.tris), m.tris.len() / 5);
+        let r = crate::remesh::remesh(&m.pos, &m.tris, &m.adj, size, &crate::remesh::Ctl { say: &say, cancel: &cancel }).expect("a remesh");
+        assert!(r.tris.len() > 10_000 && r.tris.len() < m.tris.len(), "{} triangles", r.tris.len());
+        let mut e: HashMap<(u32, u32), i32> = HashMap::new();
+        for t in &r.tris {
+            for k in 0..3 {
+                *e.entry((t[k], t[(k + 1) % 3])).or_default() += 1;
+            }
+        }
+        // A voxel remesh of a scan leaves a few doubled edges where lids and lips touch (surface nets pinch there): a handful in thousands, not holes.
+        let open = e.iter().filter(|&(&(a, b), _)| !e.contains_key(&(b, a))).count();
+        let doubled = e.values().filter(|&&n| n > 1).count();
+        assert!(open + doubled < r.tris.len() / 50, "{open} open and {doubled} doubled edges in {} triangles", r.tris.len());
     }
 }

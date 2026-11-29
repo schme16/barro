@@ -480,26 +480,27 @@ pub fn compute_skin(job: &SkinJob) -> Skin {
 }
 
 /// The joints of a standing person in an A pose, put in the clay of a starter figure (the man, the woman or the child) the way a click would: each one
-/// in the middle of the clay seen from the front. The left side is placed and mirror makes the right. For the figures' own proportions (in their own
-/// units, feet at the bottom of the box) the places are those of the man; a woman or a child is near enough to turn by.
+/// in the middle of the clay seen from the front. The left side is placed and mirror makes the right. The places are shares of the figure's height,
+/// taken from the realistic man; a woman, a stylised figure or a child is near enough to turn by.
 pub fn human_rig(mesh: &SculptMesh) -> Skeleton {
     let ground = mesh.bounds().min.y;
+    let h = mesh.bounds().max.y - ground;
     let mut s = Skeleton::default();
     let eps = mesh.bounds().radius() * 0.01;
     let mut put = |s: &mut Skeleton, x: f32, y: f32, parent: Option<usize>| -> Option<usize> {
-        let at = middle_under(mesh, Vec3::new(x, ground + y, 5.0), Vec3::NEG_Z)?;
+        let at = middle_under(mesh, Vec3::new(x * h, ground + y * h, 5.0 * h), Vec3::NEG_Z)?;
         s.add(at, parent, eps)
     };
-    let pelvis = put(&mut s, 0.0, 1.56, None);
-    let spine = put(&mut s, 0.0, 2.10, pelvis);
-    let neck = put(&mut s, 0.0, 2.54, spine);
-    put(&mut s, 0.0, 2.78, neck);
-    let shoulder = put(&mut s, 0.40, 2.42, spine);
-    let elbow = put(&mut s, 0.70, 1.90, shoulder);
-    put(&mut s, 1.02, 1.43, elbow);
-    let hip = put(&mut s, 0.16, 1.48, pelvis);
-    let knee = put(&mut s, 0.16, 0.82, hip);
-    put(&mut s, 0.16, 0.15, knee);
+    let pelvis = put(&mut s, 0.0, 0.52, None);
+    let spine = put(&mut s, 0.0, 0.70, pelvis);
+    let neck = put(&mut s, 0.0, 0.86, spine);
+    put(&mut s, 0.0, 0.93, neck);
+    let shoulder = put(&mut s, 0.113, 0.81, spine);
+    let elbow = put(&mut s, 0.193, 0.63, shoulder);
+    put(&mut s, 0.229, 0.52, elbow);
+    let hip = put(&mut s, 0.045, 0.49, pelvis);
+    let knee = put(&mut s, 0.074, 0.29, hip);
+    put(&mut s, 0.100, 0.075, knee);
     s.selected = None;
     s
 }
@@ -663,12 +664,12 @@ mod tests {
         };
         let by = |f: &dyn Fn(Vec3) -> f32| (0..m.pos.len()).max_by(|&a, &b| f(m.pos[a]).total_cmp(&f(m.pos[b]))).unwrap();
         let wrist = top(by(&|p| p.x));
-        assert!(s.joints[wrist].pos.x > 0.3 && s.joints[wrist].pos.y < 0.0, "the far hand follows the last bone of the arm: {:?}", s.joints[wrist].pos);
+        assert!(s.joints[wrist].pos.x > 0.3 && s.joints[wrist].pos.y < 0.2, "the far hand follows the last bone of the arm: {:?}", s.joints[wrist].pos);
         assert!(s.joints[wrist].parent.is_some_and(|p| s.joints[p].pos.x > 0.0 && s.joints[p].pos.y > s.joints[wrist].pos.y), "its child joint is the wrist, past the elbow");
         let foot = top(by(&|p| -p.y));
-        assert!(s.joints[foot].pos.y < -1.0, "the sole follows the shin: {:?}", s.joints[foot].pos);
+        assert!(s.joints[foot].pos.y < -0.7, "the sole follows the shin: {:?}", s.joints[foot].pos);
         let head = top(by(&|p| p.y));
-        assert!(s.joints[head].pos.y > 1.0 && s.joints[head].pos.x.abs() < 0.01, "the crown follows the neck to head bone");
+        assert!(s.joints[head].pos.y > 0.6 && s.joints[head].pos.x.abs() < 0.01, "the crown follows the neck to head bone");
         // Both sides are the same: a vertex and its mirror image take twin bones.
         let a = by(&|p| p.x);
         let b = by(&|p| -p.x);

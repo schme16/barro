@@ -26,7 +26,11 @@ pub enum Kind {
     /// The starter figures (`starters.rs`): not shapes with sliders, but bodies to sculpt from.
     Male,
     Female,
+    MaleStylised,
+    FemaleStylised,
     Child,
+    Head,
+    Hand,
     Dog,
     Cat,
     Bird,
@@ -35,17 +39,38 @@ pub enum Kind {
 impl Kind {
     pub const ALL: [Kind; 6] = [Kind::Sphere, Kind::RoundedCube, Kind::Capsule, Kind::Cylinder, Kind::Torus, Kind::Plane];
 
-    /// The six starter figures.
-    pub const STARTERS: [Kind; 6] = [Kind::Male, Kind::Female, Kind::Child, Kind::Dog, Kind::Cat, Kind::Bird];
+    /// The ten starter figures.
+    pub const STARTERS: [Kind; 10] = [Kind::Male, Kind::Female, Kind::MaleStylised, Kind::FemaleStylised, Kind::Child, Kind::Head, Kind::Hand, Kind::Dog, Kind::Cat, Kind::Bird];
     /// Every kind there is, shapes first.
-    pub const EVERY: [Kind; 12] = [Kind::Sphere, Kind::RoundedCube, Kind::Capsule, Kind::Cylinder, Kind::Torus, Kind::Plane, Kind::Male, Kind::Female, Kind::Child, Kind::Dog, Kind::Cat, Kind::Bird];
+    pub const EVERY: [Kind; 16] = [
+        Kind::Sphere,
+        Kind::RoundedCube,
+        Kind::Capsule,
+        Kind::Cylinder,
+        Kind::Torus,
+        Kind::Plane,
+        Kind::Male,
+        Kind::Female,
+        Kind::MaleStylised,
+        Kind::FemaleStylised,
+        Kind::Child,
+        Kind::Head,
+        Kind::Hand,
+        Kind::Dog,
+        Kind::Cat,
+        Kind::Bird,
+    ];
 
     /// The figure, when this is one of the starters.
     pub fn figure(self) -> Option<Figure> {
         match self {
             Kind::Male => Some(Figure::Male),
             Kind::Female => Some(Figure::Female),
+            Kind::MaleStylised => Some(Figure::MaleStylised),
+            Kind::FemaleStylised => Some(Figure::FemaleStylised),
             Kind::Child => Some(Figure::Child),
+            Kind::Head => Some(Figure::Head),
+            Kind::Hand => Some(Figure::Hand),
             Kind::Dog => Some(Figure::Dog),
             Kind::Cat => Some(Figure::Cat),
             Kind::Bird => Some(Figure::Bird),
@@ -57,7 +82,11 @@ impl Kind {
         match self {
             Kind::Male => "Male",
             Kind::Female => "Female",
+            Kind::MaleStylised => "Male, stylised",
+            Kind::FemaleStylised => "Female, stylised",
             Kind::Child => "Child",
+            Kind::Head => "Head",
+            Kind::Hand => "Hand",
             Kind::Dog => "Dog",
             Kind::Cat => "Cat",
             Kind::Bird => "Bird",
@@ -76,7 +105,7 @@ impl Kind {
             return f.hint();
         }
         match self {
-            Kind::Male | Kind::Female | Kind::Child | Kind::Dog | Kind::Cat | Kind::Bird => "",
+            Kind::Male | Kind::Female | Kind::MaleStylised | Kind::FemaleStylised | Kind::Child | Kind::Head | Kind::Hand | Kind::Dog | Kind::Cat | Kind::Bird => "",
             Kind::Sphere => "Even triangles all over, the way Barro starts",
             Kind::RoundedCube => "A box with its edges and corners rounded off, as far as a sphere when the rounding is as big as the box",
             Kind::Capsule => "A tube with a round end each side",
@@ -115,11 +144,13 @@ pub struct Settings {
     pub level: u32,
     /// A cylinder's flat ends.
     pub caps: bool,
+    /// How many scene units a metre is, for the starter figures (they are real sizes: 1000 when the scene is in millimetres, 1 in metres).
+    pub per_m: f32,
 }
 
 impl Settings {
     pub fn new(kind: Kind) -> Settings {
-        Settings { kind, size: Vec3::new(1.6, 1.6, 1.6), rounding: 0.3, radius: 1.0, thickness: 0.35, detail: 24, level: 5, caps: true }.fitted()
+        Settings { kind, size: Vec3::new(1.6, 1.6, 1.6), rounding: 0.3, radius: 1.0, thickness: 0.35, detail: 24, level: 5, caps: true, per_m: 1.0 }.fitted()
     }
 
     /// The starting numbers of a shape, made to suit it.
@@ -166,7 +197,7 @@ impl Settings {
             Kind::Cylinder => s.radius * side + s.size.y * 0.5 * n.y,
             Kind::Torus => s.radius * side + s.thickness,
             Kind::Plane => 0.02,
-            _ => s.kind.figure().map_or(0.0, |f| f.half_extent().dot(n)),
+            _ => s.kind.figure().map_or(0.0, |f| f.half_extent().dot(n) * s.per_m),
         }
     }
 
@@ -191,7 +222,7 @@ impl Settings {
         let s = self.fitted();
         match s.kind {
             Kind::Sphere => SculptMesh::icosphere(s.level, s.radius),
-            k if k.figure().is_some() => crate::starters::build(k.figure().expect("checked")),
+            k if k.figure().is_some() => crate::starters::build_scaled(k.figure().expect("checked"), s.per_m),
             _ => {
                 let (pos, tris) = raw(&s);
                 SculptMesh::new(pos, tris)
