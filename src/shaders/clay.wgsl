@@ -16,7 +16,7 @@ struct Globals {
     sets: vec4<f32>,
     // x: drawn as a ghost (1), y: how much of it shows through
     ghost: vec4<f32>,
-    // A pose in hand (see `posed`), in the object's own space: xyz the pivot, w on (1);
+    // A pose in hand (see `posed`), in the object's own space: xyz the pivot, w which (0 none, 1 move, turn and stretch, 2 bend, 3 twist, 4 bones);
     pose_a: vec4<f32>,
     // xyz the move, w the angle of the turn
     pose_b: vec4<f32>,
@@ -27,7 +27,8 @@ struct Globals {
     pose_d1: vec4<f32>,
     pose_d2: vec4<f32>,
     pose_e: vec4<f32>,
-    // x: how many points, from the first, are in the mesh as they now stand and sent (the rest are posed)
+    // x: how many points, from the first, are in the mesh as they now stand and sent (the rest are posed); y: where the bones' matrices
+    // start in `pose_w` (as words), for bones
     pose_n: vec4<u32>,
     // A sculpt layer's strength being dragged (see `sculptlayers.rs`): x is how much of each point's offset (from `pose_w`, three numbers a
     // point) to add to where the mesh has it, w is on (1); `layer_n.x` points from the first are already in the mesh as they now stand.
@@ -127,9 +128,25 @@ fn posed(pos: vec3<f32>, nrm: vec3<f32>, vid: u32) -> Posed {
     if g.pose_a.w < 0.5 || vid < g.pose_n.x {
         return o;
     }
+    if g.pose_a.w > 3.5 {
+        return skinned(pos, nrm, vid);
+    }
     let w = pose_w[vid];
     if w <= 0.0 {
         return o;
+    }
+    if g.pose_a.w > 2.5 {
+        // A twist: about the axis, by the angle's share that grows along it.
+        let r = clamp(dot(pos - g.pose_a.xyz, g.pose_c.xyz) / max(g.pose_e.x, 1e-9), 0.0, 1.0);
+        let angle = g.pose_b.w * w * r * r * (3.0 - 2.0 * r);
+        let c = cos(angle);
+        let s = sin(angle);
+        o.p = g.pose_a.xyz + pose_turn(pos - g.pose_a.xyz, g.pose_c.xyz, c, s);
+        o.n = pose_turn(nrm, g.pose_c.xyz, c, s);
+        return o;
+    }
+    if g.pose_a.w > 1.5 {
+        return bent(pos, nrm, w);
     }
     let basis = mat3x3<f32>(g.pose_d0.xyz, g.pose_d1.xyz, g.pose_d2.xyz);
     let k = mix(vec3<f32>(1.0), g.pose_e.xyz, w);
@@ -140,6 +157,71 @@ fn posed(pos: vec3<f32>, nrm: vec3<f32>, vid: u32) -> Posed {
     let q = pose_turn(basis * ((transpose(basis) * (pos - g.pose_a.xyz)) * k), axis, c, s);
     o.p = g.pose_a.xyz + q + g.pose_b.xyz * w;
     o.n = normalize(pose_turn(basis * ((transpose(basis) * nrm) / k), axis, c, s));
+    return o;
+}
+
+// A bend: the same maths as `pose::Bend::whole`, the point and the normal's turn taken by its share `w` of the way.
+fn bent(pos: vec3<f32>, nrm: vec3<f32>, w: f32) -> Posed {
+    var o: Posed;
+    o.p = pos;
+    o.n = nrm;
+    let a = g.pose_d0.xyz;
+    let b = g.pose_c.xyz;
+    let len = g.pose_e.x;
+    let q = pos - g.pose_a.xyz;
+    let t = dot(q, a);
+    if t <= 0.0 || g.pose_b.w == 0.0 || len <= 1e-9 {
+        return o;
+    }
+    let d = q - a * t;
+    let tc = min(t, len);
+    let phi = g.pose_b.w * tc / len;
+    let c = cos(phi);
+    let s = sin(phi);
+    var sinc = 1.0 - phi * phi / 6.0;
+    var vers = phi * 0.5;
+    if abs(phi) >= 1e-4 {
+        sinc = s / phi;
+        vers = (1.0 - c) / phi;
+    }
+    let across = cross(b, a);
+    let centre = g.pose_a.xyz + a * (tc * sinc) + across * (tc * vers);
+    let whole = centre + pose_turn(d + a * (t - tc), b, c, s);
+    o.p = mix(pos, whole, w);
+    o.n = pose_turn(nrm, b, c, s);
+    return o;
+}
+
+// A skeleton: each point's four bones (a byte each) and their weights (a byte each, adding to 255), the bones' matrices after the points' words.
+fn bone_row(bone: u32, row: u32) -> vec4<f32> {
+    let at = g.pose_n.y + bone * 12u + row * 4u;
+    return vec4<f32>(pose_w[at], pose_w[at + 1u], pose_w[at + 2u], pose_w[at + 3u]);
+}
+
+fn skinned(pos: vec3<f32>, nrm: vec3<f32>, vid: u32) -> Posed {
+    var o: Posed;
+    o.p = pos;
+    o.n = nrm;
+    let ids = bitcast<u32>(pose_w[vid * 2u]);
+    let ws = bitcast<u32>(pose_w[vid * 2u + 1u]);
+    if ws == 0u {
+        return o;
+    }
+    var p = vec3<f32>(0.0);
+    var n = vec3<f32>(0.0);
+    for (var k = 0u; k < 4u; k++) {
+        let wt = f32((ws >> (8u * k)) & 255u) / 255.0;
+        if wt > 0.0 {
+            let bone = (ids >> (8u * k)) & 255u;
+            let r0 = bone_row(bone, 0u);
+            let r1 = bone_row(bone, 1u);
+            let r2 = bone_row(bone, 2u);
+            p += wt * vec3<f32>(dot(r0.xyz, pos) + r0.w, dot(r1.xyz, pos) + r1.w, dot(r2.xyz, pos) + r2.w);
+            n += wt * vec3<f32>(dot(r0.xyz, nrm), dot(r1.xyz, nrm), dot(r2.xyz, nrm));
+        }
+    }
+    o.p = p;
+    o.n = normalize(n);
     return o;
 }
 

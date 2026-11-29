@@ -44,6 +44,9 @@ mod printfix;
 mod printdemo;
 mod history_bench;
 mod pose_bench;
+mod skeleton;
+mod skeleton_bench;
+mod pose_demo;
 mod levels_bench;
 mod open_bench;
 mod curve;
@@ -153,6 +156,8 @@ pub struct BarroApp {
     levels_bench: Option<levels_bench::LevelsBench>,
     history_bench: Option<history_bench::HistoryBench>,
     pose_bench: Option<pose_bench::PoseBench>,
+    skel_bench: Option<skeleton_bench::SkelBench>,
+    pose_demo: Option<pose_demo::PoseDemo>,
     layers_bench: Option<layers_bench::LayersBench>,
     /// The voxel remesh: the size, and one under way on a worker (`app/remesh.rs`).
     remesh: remesh::Remesh,
@@ -319,7 +324,11 @@ impl BarroApp {
         let bench = crate::bench::Bench::from_env();
         // BARRO_LEVEL picks the detail a window opens at (the captures use it).
         let level = bench.as_ref().map_or_else(|| std::env::var("BARRO_LEVEL").ok().and_then(|l| l.parse().ok()).unwrap_or(7), |b| b.level);
-        let mut mesh = SculptMesh::icosphere(level, 1.0);
+        // BARRO_FIGURE=male (or woman, child...) opens on a starter figure, for the captures.
+        let mut mesh = match std::env::var("BARRO_FIGURE").ok().and_then(|n| crate::starters::Figure::ALL.into_iter().find(|f| f.name().eq_ignore_ascii_case(&n))) {
+            Some(f) => crate::starters::build(f),
+            None => SculptMesh::icosphere(level, 1.0),
+        };
         if bench.is_some() {
             crate::hide::hide_half_for_bench(&mut mesh);
             crate::faceset::paint_for_bench(&mut mesh);
@@ -355,6 +364,8 @@ impl BarroApp {
             levels_bench: None,
             history_bench: None,
             pose_bench: None,
+            skel_bench: None,
+            pose_demo: pose_demo::PoseDemo::from_env(),
             layers_bench: None,
             remesh: Default::default(),
             decimate: Default::default(),
@@ -455,6 +466,13 @@ impl BarroApp {
         }
         app.history_bench = app.bench.as_ref().and_then(|_| history_bench::HistoryBench::from_env());
         app.pose_bench = app.bench.as_ref().and_then(|_| pose_bench::PoseBench::from_env());
+        app.skel_bench = app.bench.as_ref().and_then(|_| skeleton_bench::SkelBench::from_env());
+        // BARRO_RIG=1 puts the person's skeleton in a starter figure (for the captures); BARRO_RIG_SELECT=<joint> lights one.
+        if std::env::var_os("BARRO_RIG").is_some() {
+            app.gizmo.skel.skel = crate::skeleton::human_rig(&app.mesh);
+            app.gizmo.skel.owner = Some(app.objs.current().id);
+            app.gizmo.skel.skel.selected = std::env::var("BARRO_RIG_SELECT").ok().and_then(|j| j.parse().ok());
+        }
         app.layers_bench = app.bench.as_ref().and_then(|_| layers_bench::LayersBench::from_env());
         if app.bench.is_some() {
             app.object = bench_placement().unwrap_or(Affine3A::IDENTITY);
@@ -1526,8 +1544,13 @@ impl BarroApp {
             if let Some(bits) = checks {
                 globals = globals.with_checks(bits);
             }
-            if let Some((op, done)) = self.gizmo.on_card() {
-                globals = globals.with_pose(&op, done);
+            let mut bones = Vec::new();
+            if let Some((deform, done)) = self.gizmo.on_card() {
+                globals = globals.with_pose(&deform, done);
+                if let crate::pose::Deform::Skin(m) = &deform {
+                    bones = crate::renderer::bone_floats(m);
+                    globals = globals.with_bones_at(self.gizmo.pose_weights().map_or(0, |(_, w)| w.len()));
+                }
             }
             // A layer's strength being dragged is added by the card to the points; its offsets go over a few pages a frame.
             if let Some((delta, longest, done)) = self.layers.card(&self.mesh) {
@@ -1535,7 +1558,7 @@ impl BarroApp {
             }
             self.stats.upload_bytes += self.layers.gpu_step(&self.mesh, r, &rs.device, &rs.queue);
             // A pose in hand: its weights go over once when it begins, and the card lets them go when it is done.
-            self.stats.upload_bytes += r.pose_weights(&rs.device, &rs.queue, self.gizmo.pose_weights());
+            self.stats.upload_bytes += r.pose_weights(&rs.device, &rs.queue, self.gizmo.pose_weights(), &bones);
             if let Some(size) = self.remesh.grid() {
                 globals = globals.with_grid(size);
             }

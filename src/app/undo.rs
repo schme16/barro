@@ -40,6 +40,7 @@ impl BarroApp {
         }
         let update = self.history.update(&mut self.mesh, &mut self.dirty);
         self.carry_out_place();
+        self.carry_out_skeleton();
         if update.moved {
             if self.history.busy() {
                 self.walked = Some((self.dirty.moved.len(), started.elapsed().as_secs_f32() * 1000.0));

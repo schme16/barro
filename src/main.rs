@@ -55,6 +55,7 @@ mod pills;
 mod primitives;
 mod recent;
 mod pose;
+mod skeleton;
 mod remesh;
 mod rings;
 mod strokepath;

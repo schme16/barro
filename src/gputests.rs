@@ -311,7 +311,7 @@ fn gpu_a_pose_drawn_by_the_card_is_the_pose_put_in_the_mesh() {
     let mut session = crate::pose::Session::begin(&mesh).expect("free clay");
     session.set(op);
     // On the card: the weights and the change, and the mesh as it was.
-    r.pose_weights(&rs.device, &rs.queue, Some(session.weights()));
+    r.pose_weights(&rs.device, &rs.queue, Some(session.weights()), &[]);
     let (op, done) = session.on_card();
     r.render(&rs, SIZE, &globals.with_pose(&op, done), GROUND, false, &draws);
     let on_card = r.read_view(&rs);
@@ -321,7 +321,7 @@ fn gpu_a_pose_drawn_by_the_card_is_the_pose_put_in_the_mesh() {
     let mut dirty = Dirty::default();
     dirty.begin(mesh.pos.len());
     session.finish(&mut mesh, &mut dirty);
-    r.pose_weights(&rs.device, &rs.queue, None);
+    r.pose_weights(&rs.device, &rs.queue, None, &[]);
     r.upload_pages(&rs.queue, &mesh, &dirty.pages);
     let in_mesh = draw_sphere(&rs, &cam, &mut r);
 
@@ -332,4 +332,61 @@ fn gpu_a_pose_drawn_by_the_card_is_the_pose_put_in_the_mesh() {
     let off = on_card.chunks_exact(4).zip(in_mesh.chunks_exact(4)).filter(|(a, b)| a.iter().zip(*b).any(|(x, y)| x.abs_diff(*y) > 40)).count();
     assert!(outline < 20, "{outline} pixels are in the outline of one and not the other");
     assert_eq!(off, 0, "{off} pixels are shaded very differently");
+}
+
+/// A bend, a twist and a skeleton's bones, drawn by the card, look like the same change put into the mesh.
+#[test]
+fn gpu_a_bend_a_twist_and_bones_drawn_by_the_card_are_the_pose_put_in_the_mesh() {
+    use crate::pose::{Bend, Deform, Session, Twist};
+    use crate::skeleton::{Skeleton, SkinJob, compute_skin};
+    use glam::{Quat, Vec3};
+    let _one_at_a_time = GPU.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(rs) = card() else { return };
+    for which in 0..3 {
+        let base = SculptMesh::icosphere(5, 1.0);
+        let mut mesh = SculptMesh::new(base.pos.iter().map(|p| Vec3::new(p.x * 0.5, p.y * 2.0, p.z * 0.5)).collect(), (*base.tris).clone());
+        mesh.mask.ensure(mesh.pos.len());
+        for v in 0..mesh.pos.len() {
+            mesh.mask.set(v, (0.5 - mesh.pos[v].y * 2.5).clamp(0.0, 1.0));
+        }
+        let mut skel = Skeleton::default();
+        skel.mirror = false;
+        let a = skel.add(Vec3::new(0.0, -1.2, 0.0), None, 0.01).unwrap();
+        let b = skel.add(Vec3::new(0.0, 0.0, 0.0), Some(a), 0.01).unwrap();
+        skel.add(Vec3::new(0.0, 1.2, 0.0), Some(b), 0.01).unwrap();
+        let (mut session, deform, bones) = match which {
+            0 => (Session::begin(&mesh).unwrap(), Deform::Bend(Bend { pivot: Vec3::new(0.0, 0.2, 0.0), axis: Vec3::Z, limb: Vec3::Y, angle: 1.2, length: 1.8 }), Vec::new()),
+            1 => (Session::begin(&mesh).unwrap(), Deform::Twist(Twist { pivot: Vec3::new(0.0, 0.2, 0.0), axis: Vec3::Y, angle: 2.0, length: 1.8 }), Vec::new()),
+            _ => {
+                let skin = std::sync::Arc::new(compute_skin(&SkinJob::of(&mesh, skel.segments())));
+                let mats = skel.turn_matrices(1, Quat::from_rotation_z(0.9));
+                (Session::begin_skin(&mesh, skin).unwrap(), Deform::Skin(mats.clone()), crate::renderer::bone_floats(&mats))
+            }
+        };
+        let mut r = Renderer::new(&rs.device, &rs.queue);
+        r.set_mesh(&rs.device, &rs.queue, &mesh);
+        let cam = framed(&mesh);
+        let view = cam.view();
+        let globals = Globals::new(cam.projection(SIZE[0] as f32 / SIZE[1] as f32) * view, view, [0.50, 0.40, 0.33], 0.8, &View::default());
+        let draws = [Draw { id: None, ghost: false, model: glam::Mat4::IDENTITY }];
+        let still = draw_sphere(&rs, &cam, &mut r);
+        session.set(deform);
+        let weights_len = session.weights().1.len();
+        r.pose_weights(&rs.device, &rs.queue, Some(session.weights()), &bones);
+        let (d, done) = session.on_card();
+        r.render(&rs, SIZE, &globals.with_pose(&d, done).with_bones_at(weights_len), GROUND, false, &draws);
+        let on_card = r.read_view(&rs);
+        assert_ne!(still, on_card, "pose {which} should show");
+        let mut dirty = Dirty::default();
+        dirty.begin(mesh.pos.len());
+        session.finish(&mut mesh, &mut dirty);
+        r.pose_weights(&rs.device, &rs.queue, None, &[]);
+        r.upload_pages(&rs.queue, &mesh, &dirty.pages);
+        let in_mesh = draw_sphere(&rs, &cam, &mut r);
+        let ground = pixel(&in_mesh, 0, 0);
+        let outline = on_card.chunks_exact(4).zip(in_mesh.chunks_exact(4)).filter(|(a, b)| (*a == ground) != (*b == ground)).count();
+        let off = on_card.chunks_exact(4).zip(in_mesh.chunks_exact(4)).filter(|(a, b)| a.iter().zip(*b).any(|(x, y)| x.abs_diff(*y) > 60)).count();
+        assert!(outline < 30, "pose {which}: {outline} pixels are in the outline of one and not the other");
+        assert!(off < 60, "pose {which}: {off} pixels are shaded very differently");
+    }
 }

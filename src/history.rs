@@ -189,6 +189,8 @@ pub struct Delta {
     pub place: Option<[u32; 12]>,
     /// The sculpt layers were changed (a strength, a layer added, taken out, merged, moved): see `sculptlayers.rs`.
     pub edit: Option<Arc<crate::sculptlayers::Edit>>,
+    /// A skeleton's joints moved with the points (a pose by bones): each joint's number and its old position and turn xor its new (`skeleton.rs`).
+    pub skel: Option<Arc<crate::skeleton::Moved>>,
 }
 
 /// A placement as the twelve numbers of its columns, for the xor a step keeps.
@@ -239,7 +241,7 @@ impl Delta {
             let now = mesh.tris[*s as usize];
             *t = [t[0] ^ now[0], t[1] ^ now[1], t[2] ^ now[2]];
         }
-        Delta { verts, pos, mask, hide: Change::default(), sets: crate::faceset::Change { tris: sets_tris, xor }, tris, tri, layers, place: None, edit: None }
+        Delta { verts, pos, mask, hide: Change::default(), sets: crate::faceset::Change { tris: sets_tris, xor }, tris, tri, layers, place: None, edit: None, skel: None }
     }
 
     /// Takes the mesh to the other side of the step, whole. The changes join this frame's `dirty`.
@@ -303,6 +305,9 @@ impl Delta {
         if let Some(e) = &self.edit {
             e.apply(mesh);
             dirty.layer_edit = true;
+        }
+        if let Some(m) = &self.skel {
+            dirty.skel.push(m.clone());
         }
         if !self.sets.is_empty() {
             for v in mesh.apply_face_sets(&self.sets) {
@@ -377,12 +382,14 @@ pub struct PackedStep {
     place: Option<[u32; 12]>,
     /// A change to the sculpt layers (kept as it is: it is small, or holds a layer's own numbers).
     edit: Option<Arc<crate::sculptlayers::Edit>>,
+    /// The joints a pose by bones moved (kept as they are: a few numbers a joint).
+    skel: Option<Arc<crate::skeleton::Moved>>,
 }
 
 impl PackedStep {
     pub fn pack(step: Delta) -> PackedStep {
         let n = step.verts.len();
-        let Delta { mut verts, mut pos, mut mask, hide, sets, mut tris, mut tri, mut layers, place, edit } = step;
+        let Delta { mut verts, mut pos, mut mask, hide, sets, mut tris, mut tri, mut layers, place, edit, skel } = step;
         if !tris.windows(2).all(|w| w[0] < w[1]) {
             let mut order: Vec<u32> = (0..tris.len() as u32).collect();
             order.sort_unstable_by_key(|&i| tris[i as usize]);
@@ -433,6 +440,7 @@ impl PackedStep {
             layers: (!layers.is_empty()).then(|| (layers.len() / n, Blob::pack(&floats(&layers)))),
             place,
             edit,
+            skel,
         }
     }
 
@@ -507,7 +515,7 @@ impl PackedStep {
             }
             None => Vec::new(),
         };
-        (verts.len() == self.n).then_some(Delta { verts, pos, mask, hide, sets, tris, tri, layers, place: self.place, edit: self.edit.clone() })
+        (verts.len() == self.n).then_some(Delta { verts, pos, mask, hide, sets, tris, tri, layers, place: self.place, edit: self.edit.clone(), skel: self.skel.clone() })
     }
 
     pub fn bytes(&self) -> usize {
@@ -1229,6 +1237,13 @@ impl History {
     }
 
     /// Names the step just kept (the brush that made it), for the timeline.
+    /// The pose just pushed also moved a skeleton's joints: they go back and forth with its points.
+    pub fn attach_skeleton(&mut self, moved: crate::skeleton::Moved) {
+        if let Some(Entry { body: Body::Hot(d), .. }) = self.undo.back_mut() {
+            d.skel = Some(Arc::new(moved));
+        }
+    }
+
     pub fn label(&mut self, name: impl Into<String>) {
         if let Some(e) = self.undo.back_mut() {
             e.name = name.into();

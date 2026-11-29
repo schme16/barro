@@ -139,6 +139,19 @@ impl Gizmo {
         }).collect()
     }
 
+    /// Which ring the point `at` is on, if any (the bend, the twist and the bones turn by rings alone).
+    pub fn pick_turn(&self, space: &Space, at: Pos2) -> Option<Handle> {
+        let mut best: Option<(f32, usize)> = None;
+        for i in 0..3 {
+            let ring: Vec<Option<Pos2>> = self.ring(i, 72).into_iter().map(|p| space.at(p)).collect();
+            let near = (0..ring.len()).filter_map(|k| Some(dist_to_segment(at, ring[k]?, ring[(k + 1) % ring.len()]?))).fold(f32::MAX, f32::min);
+            if near < HIT_LINE - 2.0 && best.is_none_or(|(s, _)| near < s) {
+                best = Some((near, i));
+            }
+        }
+        best.map(|(_, i)| Handle::Turn(i))
+    }
+
     /// Which handle the point `at` is on, if any, and how close it is: the nearest wins, the boxes and the middle a little ahead of
     /// the arrows they sit on, so a box on an arrow can be taken.
     pub fn pick(&self, space: &Space, at: Pos2) -> Option<Handle> {

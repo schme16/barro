@@ -92,6 +92,12 @@ stack, its look and its lessons (`docs/LESSONS.md`).
 - `src/pose.rs`: posing through the mask: each point's share of the change (the mask's weight, eased) worked out once when the pointer goes
   down and sent to the card, which moves the clay itself while the pointer is down; when it's let go the points go into the mesh a few
   pages a frame, with normals, bounds and the pages for the card, and the undo step is the points as they began
+- `src/skeleton.rs`: the skeleton (task 46): joints with a parent and a twin across X, the matrices a turn of a joint gives each bone, the
+  turn carried out on the joints below it (and recorded as an xor by joint number, so undo and redo find them again), `middle_under` (the middle of
+  the clay under a click, by a ray through to the far side), `human_rig` (the person's joints placed in a starter figure the way clicks would), and
+  `compute_skin` (each point's four bones and shares, on every core a page at a time); GPU-free. `src/app/skeleton.rs` is the window's side: the
+  worker that makes the skin, the click that puts a joint in, the Rest pose button, the joints drawn over the view and the controls in the
+  gizmo's panel. `src/app/pose_demo.rs` and `src/app/skeleton_bench.rs` are for captures and the bench.
 - `src/sculptlayers.rs`: sculpt layers (task 39): the base and each layer's offsets (in the point's own frame, `multires::frame`, taken from the
   base) are channels of `layers.rs`, so a stroke's undo step carries their rows; `mesh.pos` stays what is shown, base + the sum of strength *
   offset. After a frame's dabs `sync` turns what moved into the active layer's offsets (so a stroke at 150% lands under the brush) or, on the
@@ -521,6 +527,31 @@ near and a pen's tip can find it. With it on, a press off its handles turns the 
   the still one. The mesh takes the pose over 40 (half) to 55 (all) frames. Each frame's slice is sized from what the last frame cost as a whole (`app/transform.rs`: `frameclock::slice_budget_ms` on a frame no longer than 8 ms, over the multiple of the slice that frames cost, at most 4 ms), in units of 16 pages for the points, 2 for settling normals and bounds and 32 for the triangles' bounds; the mirror planes' cuts wait while it lands, and the undo step's points are turned over on every core. At level 9 the worst frame is 5.8 to 7.4 ms (6.3 to 9.2 with the bench's wait for the card), median 5.1, where it was 10.9 to 11.1 worst (median 2.7, p95 10 to 10.6).
   Brushes on a moved, turned and scaled object cost what they do unplaced: Draw 0.87 ms against 0.88 and 0.86 (symmetry off), 1.68 against
   1.86 with Local mirror X, fast zigzags 5.3 against 5.6 and 5.7. The globals are 352 bytes now, so each draw's slot is 512.
+- **Bend, Twist and Bones** (task 46), the Pose row of the gizmo's panel next to Move. All three go the way a move does: shares sent once, the
+  change a few numbers a frame, the card poses the clay (`pose::Deform` is the change: `Rigid`, `Bend`, `Twist`, `Skin`; `posed` in `clay.wgsl` picks by
+  `pose_a.w`), the mesh takes it on release a few pages a frame, one undo step. A press on a ring starts them; no other handle does.
+  - **Bend** curves the free clay about the ring's axis through the pivot (the new pivot **Edge of the mask**: the middle of the points that have a
+    neighbour across half, which for an arm's root is the middle of the ring round it): an arc from the pivot along the free clay for as far as the
+    free clay reaches (`Session::reach`), one radius all the way, then straight on at the full angle. A point gets its mask share of the way from
+    where it was to where the arc puts it. Not a hinge: a point a quarter of the way along has turned a quarter of the angle.
+  - **Twist** turns the free clay about the ring's axis, nothing at the pivot and the whole angle from the far end of the free clay, eased between.
+  - **Bones**: joints are put in with **Add joints** (a click puts one in the middle of the clay: the ray goes in, the next hit is the far side, the
+    joint is halfway; it joins the lit joint with a bone; Mirror makes its twin across X and the twin's parent is the parent's twin). A joint is a
+    turn's pivot and the bones below it follow. The skin (`compute_skin`) is two words a point (four bone numbers a byte each, four shares a byte each,
+    adding to 255): a point takes the bones it is nearest, softened by `exp(-(gap / width)^2)` with the width 0.35 of the clay's thickness round the
+    nearest bone; where the model has face sets a bone belongs to the sets most of its nearest points are in and a point takes only its own set's
+    bones and the ones touching them, so a hand against a thigh doesn't take the thigh. It is made on a worker the first time a ring is pressed
+    (and again when joints came or went or the mesh changed) and the press that asked for it is spent. The card holds those words in the pose's buffer
+    (binding 3), then the bones' matrices (48 at most, a row a vec4), written each frame (`Renderer::pose_weights`); linear blend skinning. The mask
+    is not used by bones. On release the joints land with the clay (`Skeleton::apply_turn`) and the xor of what moved rides in the same undo step
+    (`Delta::skel`, carried out by `carry_out_skeleton` from `Dirty::skel`). **Rest pose** goes back to where every point stood when the skin was
+    made, less what the bones did to it (so what was sculpted since stays), through the same few pages a frame. The skeleton is shown only in Pose
+    mode with Bones, and belongs to the object it was made on. Saved in `HEAD` (file version 9, only when there are joints; the skin isn't saved, and
+    a reopened project takes its posed shape as its rest).
+  - Measured on the starter man subdivided three times (3.0 million points, a level 9 sphere's worth; machine quiet): the skin of 16 joints and 15
+    bones 42 ms on the worker (85 ms from the click, the window's frames meanwhile 3.7 ms); taking hold 1.4 ms, the press frame sends 26 MB; a frame of
+    turning both shoulders 4.8 ms median, 5.9 worst on the window, 4.0 median and 5.5 worst on the card's own clock (a sphere's mask pose draws in
+    0.74 ms still); the mesh takes the pose over 62 frames, worst 7.3 ms without the card's wait; the rest pose over 65 frames, worst 5.8 ms.
 - Snapping with Ctrl: a round grid (a power of ten times 1, 2 or 5 near a quarter of an arrow), 15 degrees, tenths of scale.
 
 ## Undo

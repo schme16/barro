@@ -8,7 +8,9 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use glam::{Mat3, Quat, Vec3};
+use std::sync::Arc;
+
+use glam::{Affine3A, Mat3, Quat, Vec3};
 use rayon::prelude::*;
 
 use crate::brush::{Dirty, Step};
@@ -54,6 +56,129 @@ impl Op {
     }
 }
 
+/// A bend: the free clay curves about `axis` through `pivot`, as an arc from the pivot along `limb` (unit, across `axis`) for `length`, a
+/// total of `angle`, and past the arc's end carries on straight at that angle. The clay behind the pivot (its back along `limb`) stays.
+/// A smooth curve of one radius, not a hinge: a point a quarter of the way along turns a quarter of the angle.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Bend {
+    pub pivot: Vec3,
+    pub axis: Vec3,
+    pub limb: Vec3,
+    pub angle: f32,
+    pub length: f32,
+}
+
+impl Bend {
+    /// Where the bend puts `p` all the way (a point with weight 1), and the turn its normal takes.
+    #[inline]
+    pub fn whole(&self, p: Vec3) -> (Vec3, Quat) {
+        let q = p - self.pivot;
+        let t = q.dot(self.limb);
+        if t <= 0.0 || self.angle == 0.0 || self.length <= 1e-9 {
+            return (p, Quat::IDENTITY);
+        }
+        let d = q - self.limb * t;
+        let tc = t.min(self.length);
+        let phi = self.angle * tc / self.length;
+        let (s, c) = phi.sin_cos();
+        let (sinc, vers) = if phi.abs() < 1e-4 { (1.0 - phi * phi / 6.0, phi * 0.5) } else { (s / phi, (1.0 - c) / phi) };
+        let across = self.axis.cross(self.limb);
+        let centre = self.pivot + self.limb * (tc * sinc) + across * (tc * vers);
+        let turn = Quat::from_axis_angle(self.axis, phi);
+        (centre + turn * (d + self.limb * (t - tc)), turn)
+    }
+}
+
+/// A twist: the clay turns about `axis` through `pivot`, by nothing at the pivot and all of `angle` from `length` along the axis on, eased
+/// between, so a limb winds up along its length instead of turning whole from one edge.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Twist {
+    pub pivot: Vec3,
+    pub axis: Vec3,
+    pub angle: f32,
+    pub length: f32,
+}
+
+impl Twist {
+    /// The angle a point with weight `w` is turned by.
+    #[inline]
+    pub fn angle_at(&self, w: f32, p: Vec3) -> f32 {
+        let r = ((p - self.pivot).dot(self.axis) / self.length.max(1e-9)).clamp(0.0, 1.0);
+        self.angle * w * r * r * (3.0 - 2.0 * r)
+    }
+}
+
+/// How many bones a skeleton pose can hold (the card keeps their matrices after the points' words).
+pub const MAX_BONES: usize = 48;
+
+/// Each point's bones, for a skeleton pose: two words a point. The first holds four bone numbers a byte each; the second four weights a byte
+/// each, adding to 255 (or all zero for a point no bone moves).
+#[derive(Default, Debug)]
+pub struct Skin {
+    pub words: Vec<u32>,
+}
+
+impl Skin {
+    pub fn pack(bones: [u8; 4], weights: [u8; 4]) -> [u32; 2] {
+        [u32::from_le_bytes(bones), u32::from_le_bytes(weights)]
+    }
+
+    /// Where the bones put point `v` at `p`.
+    #[inline]
+    pub fn at(&self, mats: &[Affine3A], v: usize, p: Vec3) -> Vec3 {
+        let (b, w) = (self.words[v * 2].to_le_bytes(), self.words[v * 2 + 1].to_le_bytes());
+        let mut out = Vec3::ZERO;
+        for k in 0..4 {
+            if w[k] > 0 {
+                out += mats[b[k] as usize].transform_point3(p) * (w[k] as f32 / 255.0);
+            }
+        }
+        out
+    }
+}
+
+/// One change to the clay: the gizmo's move, turn and stretch, a bend, a twist, or a skeleton's bones turned (one matrix a bone, from where
+/// each bone stood to where it is now).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Deform {
+    Rigid(Op),
+    Bend(Bend),
+    Twist(Twist),
+    Skin(Vec<Affine3A>),
+    /// A skeleton put back to its rest pose: each point goes to where it stood when the skin was made, less what the bones had done to it, so what was
+    /// sculpted since stays (never drawn by the card: it is only put into the mesh).
+    Rest(Vec<Affine3A>),
+}
+
+impl From<Op> for Deform {
+    fn from(op: Op) -> Deform {
+        Deform::Rigid(op)
+    }
+}
+
+impl Deform {
+    pub fn is_none(&self) -> bool {
+        match self {
+            Deform::Rigid(o) => o.is_none(),
+            Deform::Bend(b) => b.angle == 0.0,
+            Deform::Twist(t) => t.angle == 0.0,
+            Deform::Skin(m) => m.iter().all(|a| *a == Affine3A::IDENTITY),
+            Deform::Rest(_) => false,
+        }
+    }
+
+    /// Where a point with weight `w` goes (not for a skeleton, which goes by the point's own bones: see `Skin::at`).
+    #[inline]
+    pub fn at(&self, w: f32, p: Vec3) -> Vec3 {
+        match self {
+            Deform::Rigid(o) => o.at(w, p),
+            Deform::Bend(b) => p.lerp(b.whole(p).0, w),
+            Deform::Twist(t) => t.pivot + Quat::from_axis_angle(t.axis, t.angle_at(w, p)) * (p - t.pivot),
+            Deform::Skin(_) | Deform::Rest(_) => p,
+        }
+    }
+}
+
 /// How much of a change a point gets, from how much of it the mask leaves free (and hidden clay none): eased, so the bend from held to
 /// free has no kink at either end.
 #[inline]
@@ -93,7 +218,11 @@ pub const RELEASE_BUDGET_MAX_MS: f32 = 4.0;
 /// one set of numbers. When the pointer is let go the points are put where the card showed them, a few pages a frame (`step`), and the card's copy
 /// of each page takes over from the posed one as it is sent.
 pub struct Session {
-    op: Op,
+    deform: Deform,
+    /// A skeleton pose's bones for each point (then `weights` is only which points move).
+    skin: Option<Arc<Skin>>,
+    /// Where each point stood when the skin was made, for a skeleton's rest pose.
+    rest: Option<Arc<Vec<Vec3>>>,
     /// Each point's share of the change (0 for the held, hidden and dead), in the mesh's order: what the card draws by and what the points
     /// are put in the mesh by, so the two agree to the bit.
     weights: Vec<f32>,
@@ -140,27 +269,65 @@ impl Session {
             }
         });
         static SERIAL: AtomicU64 = AtomicU64::new(1);
-        any.load(Ordering::Relaxed).then(|| Session { op: Op::none(Vec3::ZERO), weights, serial: SERIAL.fetch_add(1, Ordering::Relaxed), commit: None })
+        any.load(Ordering::Relaxed).then(|| Session { deform: Deform::Rigid(Op::none(Vec3::ZERO)), skin: None, rest: None, weights, serial: SERIAL.fetch_add(1, Ordering::Relaxed), commit: None })
     }
 
-    /// Each point's share of the change, for the card (one number a point), and which pose they are for.
+    /// Takes hold of the clay a skeleton moves: every live, shown point with a bone. `None` when no point has one.
+    pub fn begin_skin(mesh: &SculptMesh, skin: Arc<Skin>) -> Option<Session> {
+        let n = mesh.pos.len();
+        if skin.words.len() != n * 2 {
+            return None;
+        }
+        let mut weights = vec![0.0f32; n];
+        weights.par_chunks_mut(PAGE).enumerate().for_each(|(p, out)| {
+            for (k, w) in out.iter_mut().enumerate() {
+                let v = p * PAGE + k;
+                *w = if skin.words[v * 2 + 1] != 0 && mesh.alive(v) && !mesh.hide.vert(v) { 1.0 } else { 0.0 };
+            }
+        });
+        static SERIAL: AtomicU64 = AtomicU64::new(1 << 40);
+        weights.iter().any(|&w| w > 0.0).then(|| Session { deform: Deform::Skin(Vec::new()), skin: Some(skin), rest: None, weights, serial: SERIAL.fetch_add(1, Ordering::Relaxed), commit: None })
+    }
+
+    /// Takes hold of the clay a skeleton's rest pose moves, with the matrices that carry each bone from the rest pose to where it stands.
+    pub fn begin_rest(mesh: &SculptMesh, skin: Arc<Skin>, rest: Arc<Vec<Vec3>>, mats: Vec<Affine3A>) -> Option<Session> {
+        if rest.len() != mesh.pos.len() {
+            return None;
+        }
+        let mut s = Session::begin_skin(mesh, skin)?;
+        s.rest = Some(rest);
+        s.deform = Deform::Rest(mats);
+        Some(s)
+    }
+
+    /// How far, along `dir` from `pivot`, the clay this pose moves reaches (for the length of a bend or a twist).
+    pub fn reach(&self, mesh: &SculptMesh, pivot: Vec3, dir: Vec3) -> f32 {
+        let weights = &self.weights;
+        (0..mesh.pos.len().div_ceil(PAGE)).into_par_iter().map(|p| mesh.page_range(p).filter(|&v| weights[v] > 0.0 && mesh.alive(v)).map(|v| (mesh.pos[v] - pivot).dot(dir)).fold(0.0f32, f32::max)).reduce(|| 0.0, f32::max)
+    }
+
+    /// What the card is sent once for this pose, and which pose it is for: each point's share of the change (one number a point), or for a
+    /// skeleton each point's two words of bones (read by the card as raw words).
     pub fn weights(&self) -> (u64, &[f32]) {
-        (self.serial, &self.weights)
+        match &self.skin {
+            Some(s) => (self.serial, bytemuck::cast_slice(&s.words)),
+            None => (self.serial, &self.weights),
+        }
     }
 
     /// The change the pointer has made so far.
-    pub fn set(&mut self, op: Op) {
-        self.op = op;
+    pub fn set(&mut self, d: impl Into<Deform>) {
+        self.deform = d.into();
     }
 
     /// What the card is told to draw: the change, and the first point it is no longer to move (the ones before it are in the copy it has).
-    pub fn on_card(&self) -> (Op, u32) {
+    pub fn on_card(&self) -> (Deform, u32) {
         let done = match &self.commit {
             Some(c) if c.stage == Stage::Settle => (c.page * PAGE) as u32,
             Some(c) if c.stage == Stage::Tris => u32::MAX,
             _ => 0,
         };
-        (self.op, done)
+        (self.deform.clone(), done)
     }
 
     /// Whether the pose has been let go and is still being put into the mesh.
@@ -180,7 +347,7 @@ impl Session {
     /// added to `dirty`.
     pub fn step(&mut self, mesh: &mut SculptMesh, dirty: &mut Dirty, budget: Duration) -> Option<Step> {
         let started = Instant::now();
-        let (op, weights) = (self.op, &self.weights);
+        let (deform, weights, skin, rest) = (&self.deform, &self.weights, self.skin.as_deref(), self.rest.as_ref().map(|r| r.as_slice()));
         let c = self.commit.as_mut()?;
         let pages = mesh.pos.len().div_ceil(PAGE);
         loop {
@@ -201,7 +368,14 @@ impl Session {
                                 if w > 0.0 && mesh.alive(v) {
                                     vs.push(v as u32);
                                     was.push(mesh.pos[v]);
-                                    now.push(op.at(w, mesh.pos[v]));
+                                    now.push(match (deform, skin) {
+                                        (Deform::Skin(mats), Some(skin)) => skin.at(mats, v, mesh.pos[v]),
+                                        (Deform::Rest(mats), Some(skin)) => {
+                                            let r = rest.expect("a rest pose has the rest points")[v];
+                                            r + (mesh.pos[v] - skin.at(mats, v, r))
+                                        }
+                                        _ => deform.at(w, mesh.pos[v]),
+                                    });
                                     for &t in mesh.tris_of(v as u32) {
                                         c.tri_flags[t as usize / TRI_PAGE].store(true, Ordering::Relaxed);
                                     }
@@ -268,6 +442,27 @@ impl Session {
             }
         }
     }
+}
+
+/// The middle of the mask's edge: the points that have a neighbour on the other side of half, which for the ring where an arm meets the body is
+/// the ring's middle, on the arm's axis. `None` when the mask has no edge.
+pub fn edge_centre(mesh: &SculptMesh) -> Option<Vec3> {
+    let n = mesh.pos.len();
+    let (sum, count) = (0..n.div_ceil(PAGE))
+        .into_par_iter()
+        .map(|p| {
+            let mut s = (Vec3::ZERO, 0u32);
+            for v in mesh.page_range(p).filter(|&v| mesh.alive(v)) {
+                let held = mesh.mask.get(v) >= 0.5;
+                if mesh.neighbours(v as u32).iter().any(|&nb| (mesh.mask.get(nb as usize) >= 0.5) != held) {
+                    s.0 += mesh.pos[v];
+                    s.1 += 1;
+                }
+            }
+            s
+        })
+        .reduce(|| (Vec3::ZERO, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+    (count > 0).then(|| sum / count as f32)
 }
 
 /// The middle of the clay by how much of it there is: what the mask leaves free (`free`), or what it holds. `None` when there's none.
@@ -347,6 +542,39 @@ mod tests {
     }
 
     #[test]
+    fn a_bend_is_an_arc_not_a_hinge() {
+        let b = Bend { pivot: Vec3::ZERO, axis: Vec3::Z, limb: Vec3::Y, angle: 1.0, length: 2.0 };
+        // Behind the pivot: still. On the arc: a quarter of the way along is a quarter of the angle, and a point on the axis stays at the same distance from the centre.
+        assert_eq!(b.whole(Vec3::new(0.3, -0.5, 0.2)).0, Vec3::new(0.3, -0.5, 0.2));
+        let (p, turn) = b.whole(Vec3::new(0.0, 0.5, 0.0));
+        let (axis, angle) = turn.to_axis_angle();
+        assert!((angle - 0.25).abs() < 1e-5 && axis.dot(Vec3::Z) > 0.99, "a quarter of the way is a quarter of the angle: {angle}");
+        // Bending Y toward the arc's centre (a turn about Z by a positive angle takes Y towards -X): the radius is length / angle.
+        let r = 2.0;
+        assert!(((p - Vec3::new(-r, 0.0, 0.0)).length() - r).abs() < 1e-4, "the axis stays on the arc: {p:?}");
+        // Past the arc's end it carries on straight at the full angle.
+        let (far, turn) = b.whole(Vec3::new(0.0, 3.0, 0.0));
+        let end = b.whole(Vec3::new(0.0, 2.0, 0.0)).0;
+        assert!((((far - end).length()) - 1.0).abs() < 1e-4);
+        assert!((turn.to_axis_angle().1 - 1.0).abs() < 1e-5);
+        // No angle, no change; the weight is a share of the way.
+        assert_eq!(Bend { angle: 0.0, ..b }.whole(Vec3::Y).0, Vec3::Y);
+        let half = Deform::Bend(b).at(0.5, Vec3::new(0.0, 1.0, 0.0));
+        assert!(half.abs_diff_eq(Vec3::Y.lerp(b.whole(Vec3::Y).0, 0.5), 1e-6));
+    }
+
+    #[test]
+    fn a_twist_winds_up_along_its_length_and_keeps_the_radius() {
+        let t = Twist { pivot: Vec3::ZERO, axis: Vec3::Y, angle: 1.2, length: 2.0 };
+        assert_eq!(t.angle_at(1.0, Vec3::new(1.0, -1.0, 0.0)), 0.0, "behind the pivot nothing turns");
+        assert!((t.angle_at(1.0, Vec3::new(1.0, 2.0, 0.0)) - 1.2).abs() < 1e-6, "the far end turns it all");
+        assert!((t.angle_at(1.0, Vec3::new(1.0, 1.0, 0.0)) - 0.6).abs() < 1e-6, "the middle half, eased");
+        let p = Deform::Twist(t).at(1.0, Vec3::new(1.0, 1.0, 0.0));
+        assert!((Vec3::new(p.x, 0.0, p.z).length() - 1.0).abs() < 1e-5 && (p.y - 1.0).abs() < 1e-6);
+        assert!(Deform::Twist(t).at(0.0, Vec3::new(1.0, 1.0, 0.0)).abs_diff_eq(Vec3::new(1.0, 1.0, 0.0), 1e-6), "held clay stays");
+    }
+
+    #[test]
     fn stretch_moves_and_scales_by_share() {
         let op = Op { stretch: Vec3::new(2.0, 1.0, 1.0), shift: Vec3::new(0.0, 1.0, 0.0), ..Op::none(Vec3::ZERO) };
         assert!(op.at(1.0, Vec3::new(1.0, 0.0, 0.0)).abs_diff_eq(Vec3::new(2.0, 1.0, 0.0), 1e-6));
@@ -410,7 +638,7 @@ mod tests {
         let whole = s.finish(&mut a, &mut da);
         let mut s = Session::begin(&b).unwrap();
         s.set(op);
-        assert_eq!(s.on_card(), (op, 0));
+        assert_eq!(s.on_card(), (op.into(), 0));
         s.release(&b);
         let (mut frames, mut sent, mut step) = (0, Vec::new(), None);
         while step.is_none() {

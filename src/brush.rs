@@ -189,6 +189,8 @@ pub struct Dirty {
     /// Undo or redo moved the object itself: the bits of its placement (12 numbers) xor what they were, for the window to carry out
     /// (the placement lives in the window, not the mesh). All zeros while nothing moved it.
     pub place: [u32; 12],
+    /// Undo or redo moved a skeleton's joints: what moved, for the window to carry out (`skeleton::Skeleton::flip`).
+    pub skel: Vec<std::sync::Arc<crate::skeleton::Moved>>,
 }
 
 impl Dirty {
@@ -210,6 +212,7 @@ impl Dirty {
         self.layer_rows = 0;
         self.tri_slots.clear();
         self.place = [0; 12];
+        self.skel.clear();
     }
 
     /// Room for `verts` vertices, mid-frame, when dynamic topology adds a page of them.

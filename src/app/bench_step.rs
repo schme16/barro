@@ -14,7 +14,7 @@ const SETTLE: Duration = Duration::from_secs(60);
 
 impl BarroApp {
     pub(super) fn bench_step(&mut self, ctx: &Context, rect: Rect) {
-        if self.bench.is_some() && (self.open_bench_step(ctx) || self.levels_bench_step(ctx) || self.layers_bench_step(ctx) || self.remesh_bench_step(ctx) || self.decimate_bench_step(ctx) || self.extract_bench_step(ctx) || self.curve_bench_step(ctx) || self.cut_bench_step(ctx, rect) || self.boolean_bench_step(ctx) || self.history_bench_step(ctx) || self.pose_bench_step(ctx)) {
+        if self.bench.is_some() && (self.open_bench_step(ctx) || self.levels_bench_step(ctx) || self.layers_bench_step(ctx) || self.remesh_bench_step(ctx) || self.decimate_bench_step(ctx) || self.extract_bench_step(ctx) || self.curve_bench_step(ctx) || self.cut_bench_step(ctx, rect) || self.boolean_bench_step(ctx) || self.history_bench_step(ctx) || self.pose_bench_step(ctx) || self.skel_bench_step(ctx)) {
             return;
         }
         let Some(mut bench) = self.bench.take() else { return };

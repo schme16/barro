@@ -63,20 +63,68 @@ pub struct Globals {
     pub layer_n: [u32; 4],
 }
 
+/// A number that differs when the bones do, to tell the frame it needs drawing again (a sum is enough: the matrices change a bit each frame).
+fn bones_stamp(m: &[glam::Affine3A]) -> f32 {
+    m.iter().map(|a| a.to_cols_array().iter().enumerate().map(|(i, v)| v * (1.0 + i as f32 * 0.37)).sum::<f32>()).sum::<f32>() + m.len() as f32
+}
+
+/// The matrices of a skeleton pose as the card reads them: a row a vec4, three rows a bone.
+pub fn bone_floats(m: &[glam::Affine3A]) -> Vec<f32> {
+    let mut out = Vec::with_capacity(m.len() * 12);
+    for a in m.iter().take(crate::pose::MAX_BONES) {
+        let (x, y, z, t) = (a.matrix3.x_axis, a.matrix3.y_axis, a.matrix3.z_axis, a.translation);
+        out.extend_from_slice(&[x.x, y.x, z.x, t.x, x.y, y.y, z.y, t.y, x.z, y.z, z.z, t.z]);
+    }
+    out
+}
+
 impl Globals {
     pub fn new(view_proj: Mat4, view: Mat4, clay: [f32; 3], cavity: f32, shown: &View) -> Globals {
         Globals { view_proj: view_proj.to_cols_array_2d(), view: view.to_cols_array_2d(), clay: [clay[0], clay[1], clay[2], 1.0], look: [cavity, 0.6, 0.0, 0.0], show: shown.shader_numbers(), grid: [0.0; 4], sets: [0.0; 4], ghost: [0.0; 4], pose_a: [0.0; 4], pose_b: [0.0; 4], pose_c: [0.0; 4], pose_d: [[0.0; 4]; 3], pose_e: [0.0; 4], pose_n: [0; 4] , layer_a: [0.0; 4], layer_n: [0; 4] }
     }
 
     /// The same, with this pose in hand on the active object: the first `done` points are in the mesh already, the rest are drawn posed.
-    pub fn with_pose(mut self, op: &crate::pose::Op, done: u32) -> Globals {
+    pub fn with_pose(mut self, deform: &crate::pose::Deform, done: u32) -> Globals {
+        use crate::pose::Deform;
         let col = |v: glam::Vec3| [v.x, v.y, v.z, 0.0];
-        self.pose_a = [op.pivot.x, op.pivot.y, op.pivot.z, 1.0];
-        self.pose_b = [op.shift.x, op.shift.y, op.shift.z, op.angle];
-        self.pose_c = col(op.axis);
-        self.pose_d = [col(op.basis.x_axis), col(op.basis.y_axis), col(op.basis.z_axis)];
-        self.pose_e = col(op.stretch);
+        match deform {
+            Deform::Rigid(op) => {
+                self.pose_a = [op.pivot.x, op.pivot.y, op.pivot.z, 1.0];
+                self.pose_b = [op.shift.x, op.shift.y, op.shift.z, op.angle];
+                self.pose_c = col(op.axis);
+                self.pose_d = [col(op.basis.x_axis), col(op.basis.y_axis), col(op.basis.z_axis)];
+                self.pose_e = col(op.stretch);
+            }
+            // A bend: the pivot, the angle, the bend's axis, the way along the limb, how long the arc is.
+            Deform::Bend(b) => {
+                self.pose_a = [b.pivot.x, b.pivot.y, b.pivot.z, 2.0];
+                self.pose_b = [0.0, 0.0, 0.0, b.angle];
+                self.pose_c = col(b.axis);
+                self.pose_d = [col(b.limb), [0.0; 4], [0.0; 4]];
+                self.pose_e = [b.length, 0.0, 0.0, 0.0];
+            }
+            Deform::Twist(t) => {
+                self.pose_a = [t.pivot.x, t.pivot.y, t.pivot.z, 3.0];
+                self.pose_b = [0.0, 0.0, 0.0, t.angle];
+                self.pose_c = col(t.axis);
+                self.pose_e = [t.length, 0.0, 0.0, 0.0];
+            }
+            // A skeleton: the bones' matrices follow the points' words in the weights' buffer (`Renderer::pose_weights`); `pose_b.x` says which
+            // set of them, so the frame is drawn again when they change.
+            // A rest pose is only put into the mesh: the card draws the points it holds, page by page as they are sent.
+            Deform::Rest(_) => {}
+            Deform::Skin(m) => {
+                self.pose_a = [0.0, 0.0, 0.0, 4.0];
+                self.pose_b = [bones_stamp(m), 0.0, 0.0, 0.0];
+            }
+        }
         self.pose_n = [done, 0, 0, 0];
+        self
+    }
+
+    /// The same, saying where in the pose's buffer the bones' matrices start (after the points' words).
+    pub fn with_bones_at(mut self, words: usize) -> Globals {
+        self.pose_n[1] = words as u32;
         self
     }
 
@@ -974,7 +1022,7 @@ impl Renderer {
 
     /// Sends how much of the pose in hand each point gets (one number a point, in the mesh's order), once for each pose (`serial`); `None`
     /// when no pose is in hand, which lets the card's copy go. Returns the bytes sent.
-    pub fn pose_weights(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, held: Option<(u64, &[f32])>) -> usize {
+    pub fn pose_weights(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, held: Option<(u64, &[f32])>, bones: &[f32]) -> usize {
         let Some((serial, weights)) = held else {
             if self.pose_weights.take().is_some() {
                 self.bind_group = globals_group(device, &self.layout, &self.globals, &self.matcaps, &self.sampler, &self.no_weights);
@@ -982,10 +1030,19 @@ impl Renderer {
             return 0;
         };
         if self.pose_weights.as_ref().is_some_and(|(s, _)| *s == serial) {
-            return 0;
+            // The same pose again: only a skeleton's bones, after the points' words, change from frame to frame.
+            if !bones.is_empty()
+                && let Some((_, b)) = &self.pose_weights
+            {
+                queue.write_buffer(b, weights.len() as u64 * 4, bytemuck::cast_slice(bones));
+            }
+            return bones.len() * 4;
         }
-        let buffer = device.create_buffer(&wgpu::BufferDescriptor { label: Some("pose weights"), size: (weights.len() * 4).max(16) as u64, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor { label: Some("pose weights"), size: ((weights.len() + crate::pose::MAX_BONES * 12) * 4).max(16) as u64, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         queue.write_buffer(&buffer, 0, bytemuck::cast_slice(weights));
+        if !bones.is_empty() {
+            queue.write_buffer(&buffer, weights.len() as u64 * 4, bytemuck::cast_slice(bones));
+        }
         self.bind_group = globals_group(device, &self.layout, &self.globals, &self.matcaps, &self.sampler, &buffer);
         self.pose_weights = Some((serial, buffer));
         weights.len() * 4

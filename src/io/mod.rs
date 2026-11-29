@@ -60,6 +60,8 @@ pub struct Scene {
     pub active: usize,
     /// The panel's folders; the objects' `props.folder` count into this. Only the first object has them, as it has the camera.
     pub folders: Vec<FolderProps>,
+    /// The skeleton to pose one object by (version 9), kept with the project as it has the folders: its joints, and which object it belongs to.
+    pub skeleton: Option<crate::skeleton::Props>,
     /// A small PNG of the view as it was when this was saved (`png.rs`), kept in the file's `thmb` chunk for the recent-files list. Only a save from the window has one.
     pub thumb: Option<Arc<Vec<u8>>>,
 }

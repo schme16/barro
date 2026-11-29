@@ -11,7 +11,7 @@ use glam::{Affine3A, Quat, Vec3};
 use super::{BarroApp, scene};
 use crate::gizmo::{self, Delta, Drag, Gizmo, Handle, Snap, Space};
 use crate::history::{place_bits, place_from_bits};
-use crate::pose::{self, Op, Session};
+use crate::pose::{self, Bend, Deform, Op, Session, Twist};
 use crate::theme::{self, pal};
 
 /// Where the gizmo stands.
@@ -33,10 +33,12 @@ pub enum Pivot {
     OnClay,
     /// A spot picked with a click anywhere in the view, on the clay or off it, that stays where it is in the scene.
     Placed,
+    /// The middle of the mask's edge: where an arm meets the body, on the arm's axis. What a bend or a twist turns about.
+    Edge,
 }
 
 impl Pivot {
-    pub const ALL: [Pivot; 8] = [Pivot::Object, Pivot::Bounds, Pivot::Bottom, Pivot::Held, Pivot::Free, Pivot::World, Pivot::OnClay, Pivot::Placed];
+    pub const ALL: [Pivot; 9] = [Pivot::Object, Pivot::Bounds, Pivot::Bottom, Pivot::Held, Pivot::Free, Pivot::Edge, Pivot::World, Pivot::OnClay, Pivot::Placed];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -48,6 +50,7 @@ impl Pivot {
             Pivot::World => "Scene origin",
             Pivot::OnClay => "A point on the clay",
             Pivot::Placed => "A placed point",
+            Pivot::Edge => "Edge of the mask",
         }
     }
 
@@ -61,14 +64,40 @@ impl Pivot {
             Pivot::World => "The scene's own origin",
             Pivot::OnClay => "A spot on the clay: click the model to put it there. It stays on the clay when the object moves (a shoulder, an elbow)",
             Pivot::Placed => "A spot you click anywhere in the view, on the clay or off it. It stays where it is in the scene",
+            Pivot::Edge => "The middle of the mask's edge: where a masked body meets a free arm, on the arm's own axis. A bend and a twist go about it",
         }
     }
+}
+
+/// How the clay is posed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Style {
+    /// Move, turn and stretch what the mask leaves free.
+    #[default]
+    Free,
+    /// Bend what the mask leaves free about an axis at the mask's edge, in a smooth curve.
+    Bend,
+    /// Twist what the mask leaves free along an axis.
+    Twist,
+    /// Turn the joints of a skeleton, and the clay follows its bones.
+    Bones,
+}
+
+/// What a pose in hand works out from the pointer: the constants it was pressed with.
+#[derive(Clone, Copy, Debug)]
+enum Kind {
+    Free,
+    /// About `pivot`, along `limb` for `length`.
+    Bend { pivot: Vec3, limb: Vec3, length: f32 },
+    /// About `pivot`, the ramp running the way `toward` points for `length`.
+    Twist { pivot: Vec3, toward: Vec3, length: f32 },
+    Bones { joint: usize },
 }
 
 /// A drag that has begun.
 enum Live {
     Object { drag: Drag, before: Affine3A, pivot: Vec3, gizmo: Gizmo },
-    Pose { drag: Drag, gizmo: Gizmo, last: Op },
+    Pose { drag: Drag, gizmo: Gizmo, last: Deform, kind: Kind, turn: Quat },
 }
 
 /// The numbers typed into the panel, kept between frames.
@@ -92,6 +121,14 @@ pub struct State {
     pub on: bool,
     /// Pose the clay through the mask, rather than place the object.
     pub pose: bool,
+    /// How a pose goes: free (move, turn, stretch), bend, twist, or by the skeleton's bones.
+    pub style: Style,
+    /// The skeleton and what goes with it (`skeleton.rs`).
+    pub skel: super::skeleton::SkelState,
+    /// What the pose in hand will be called in the history.
+    pose_label: &'static str,
+    /// The middle of the mask's edge, for the mask and the view it was found in.
+    edge: Option<(u32, u64, Option<Vec3>)>,
     /// Axes follow the object's own turn, rather than the scene's.
     pub local: bool,
     pub pivot: Pivot,
@@ -123,7 +160,7 @@ pub struct State {
 }
 
 impl State {
-    /// `BARRO_GIZMO=pose+free` (any of `pose`, `local`, `object`, `bounds`, `bottom`, `held`, `free`, `world`, `placed=x,y,z`) opens with the gizmo on and set so, for
+    /// `BARRO_GIZMO=pose+free` (any of `pose`, `bend`, `twist`, `bones`, `local`, `object`, `bounds`, `bottom`, `held`, `free`, `world`, `placed=x,y,z`) opens with the gizmo on and set so, for
     /// captures and benches; `BARRO_GIZMO_LOG=1` also logs where its handles are on the screen, so a capture script can reach them.
     pub fn from_env() -> State {
         let mut g = State::default();
@@ -133,6 +170,14 @@ impl State {
         for word in spec.split('+') {
             match word {
                 "pose" => g.pose = true,
+                "bend" | "twist" | "bones" => {
+                    g.pose = true;
+                    g.style = match word {
+                        "bend" => Style::Bend,
+                        "twist" => Style::Twist,
+                        _ => Style::Bones,
+                    };
+                }
                 "local" => g.local = true,
                 "nopanel" => g.no_panel = true,
                 "object" => g.pivot = Pivot::Object,
@@ -169,7 +214,7 @@ impl State {
     }
 
     /// The pose the card is to draw on the active object, and how many of its points are in the mesh already.
-    pub fn on_card(&self) -> Option<(Op, u32)> {
+    pub fn on_card(&self) -> Option<(Deform, u32)> {
         self.session.as_ref().map(Session::on_card)
     }
 
@@ -196,12 +241,14 @@ impl State {
         self.editing = None;
         self.arming = false;
         self.centre = None;
+        self.edge = None;
+        self.skel.reset();
     }
 }
 
 impl Default for State {
     fn default() -> State {
-        State { on: false, pose: false, local: false, pivot: Pivot::Bounds, arming: false, clay: None, placed: None, live: None, session: None, hover: None, over: false, centre: None, editing: None, nums: Numbers::default(), pose_ms: 0.0, log: false, logged: String::new(), no_panel: false }
+        State { on: false, pose: false, style: Style::Free, skel: Default::default(), pose_label: "Pose", edge: None, local: false, pivot: Pivot::Bounds, arming: false, clay: None, placed: None, live: None, session: None, hover: None, over: false, centre: None, editing: None, nums: Numbers::default(), pose_ms: 0.0, log: false, logged: String::new(), no_panel: false }
     }
 }
 
@@ -236,6 +283,11 @@ impl BarroApp {
     pub(super) fn pivot_world(&mut self) -> Vec3 {
         let b = scene::placed_bounds(&self.mesh, self.object);
         let middle = b.centre();
+        // Posing by bones, the joint in hand is where the rings stand.
+        if self.gizmo.pose && self.gizmo.style == Style::Bones {
+            let s = &self.gizmo.skel.skel;
+            return s.selected.and_then(|j| s.joints.get(j)).map_or(middle, |j| self.object.transform_point3(j.pos));
+        }
         match self.gizmo.pivot {
             Pivot::Object => self.object.translation.into(),
             Pivot::Bounds => middle,
@@ -248,6 +300,18 @@ impl BarroApp {
                     _ => {
                         let c = pose::centroid(&self.mesh, free);
                         self.gizmo.centre = Some((key.0, key.1, key.2, c));
+                        c
+                    }
+                };
+                found.map_or(middle, |c| self.object.transform_point3(c))
+            }
+            Pivot::Edge => {
+                let key = (self.mesh.mask.epoch(), self.rev);
+                let found = match self.gizmo.edge {
+                    Some((e, r, c)) if (e, r) == key => c,
+                    _ => {
+                        let c = pose::edge_centre(&self.mesh);
+                        self.gizmo.edge = Some((key.0, key.1, c));
                         c
                     }
                 };
@@ -294,8 +358,15 @@ impl BarroApp {
             return true;
         }
         let space = Space::new(&self.cam, rect);
+        let style = if self.gizmo.pose { self.gizmo.style } else { Style::Free };
+        let bones = style == Style::Bones;
+        // By bones, the rings stand at the joint in hand; with none, a press puts a joint in or takes one.
+        if bones && (self.gizmo.skel.skel.selected.is_none() || !self.skel_mine()) {
+            return self.skel_click(rect, p);
+        }
         let g = self.current_gizmo(&space);
-        let Some(handle) = g.pick(&space, p) else { return false };
+        let handle = if style == Style::Free { g.pick(&space, p) } else { g.pick_turn(&space, p) };
+        let Some(handle) = handle else { return bones && self.skel_click(rect, p) };
         if self.gizmo_blocked() {
             return true;
         }
@@ -305,13 +376,44 @@ impl BarroApp {
                 return true;
             }
             let started = Instant::now();
-            match Session::begin(&self.mesh) {
-                Some(session) => {
-                    self.gizmo.pose_ms = started.elapsed().as_secs_f32() * 1000.0;
-                    let last = Op::none(Vec3::ZERO);
-                    self.gizmo.session = Some(session);
-                    self.gizmo.live = Some(Live::Pose { drag, gizmo: g, last });
+            let inv = self.object.inverse();
+            let dir = |v: Vec3| inv.transform_vector3(v).normalize_or(v);
+            let begun = match style {
+                Style::Bones => {
+                    let Some(joint) = self.gizmo.skel.skel.selected else { return true };
+                    let Some((skin, _)) = self.skel_ready() else {
+                        // The skin is made on a worker; the press that asked for it is spent, the next one takes the ring.
+                        self.skel_bind();
+                        return true;
+                    };
+                    Session::begin_skin(&self.mesh, skin).map(|s| (s, Kind::Bones { joint }, "Pose bones"))
                 }
+                Style::Free => Session::begin(&self.mesh).map(|s| (s, Kind::Free, "Pose")),
+                Style::Bend | Style::Twist => Session::begin(&self.mesh).map(|s| {
+                    let Handle::Turn(i) = handle else { unreachable!("only rings are picked") };
+                    let axis = dir(g.axes[i]);
+                    let pivot = inv.transform_point3(g.pivot);
+                    // Which way the free clay lies from the pivot, in the object's space.
+                    let toward = pose::centroid(&self.mesh, true).map_or(axis, |c| c - pivot);
+                    if style == Style::Bend {
+                        let limb = (toward - axis * toward.dot(axis)).normalize_or(axis.any_orthonormal_vector());
+                        let length = s.reach(&self.mesh, pivot, limb).max(1e-4);
+                        (s, Kind::Bend { pivot, limb, length }, "Bend")
+                    } else {
+                        let along = if toward.dot(axis) < 0.0 { -axis } else { axis };
+                        let length = s.reach(&self.mesh, pivot, along).max(1e-4);
+                        (s, Kind::Twist { pivot, toward: along, length }, "Twist")
+                    }
+                }),
+            };
+            match begun {
+                Some((session, kind, label)) => {
+                    self.gizmo.pose_ms = started.elapsed().as_secs_f32() * 1000.0;
+                    self.gizmo.pose_label = label;
+                    self.gizmo.session = Some(session);
+                    self.gizmo.live = Some(Live::Pose { drag, gizmo: g, last: Deform::Rigid(Op::none(Vec3::ZERO)), kind, turn: Quat::IDENTITY });
+                }
+                None if bones => self.files.say("Nothing to pose: no point has a bone. Turn a joint with a bone below it, inside the clay."),
                 None => self.files.say("Everything is masked, so there's nothing free to pose. Clear the mask, or paint it away from the part to move (Ctrl and drag; Alt rubs it out)."),
             }
         } else {
@@ -351,6 +453,8 @@ impl BarroApp {
     /// Every frame: a pose that was let go goes into the mesh a few pages at a time (about 2 ms of the window's frame), while the card goes
     /// on drawing it from the old points until each page of the new ones is sent. Done, it is one undo step.
     pub(super) fn pose_tick(&mut self, ctx: &Context) {
+        self.skel_poll(ctx);
+        self.pose_demo_tick(ctx);
         if self.pose_pace.quiet > 0 {
             self.pose_pace.quiet -= 1;
             ctx.request_repaint();
@@ -380,12 +484,27 @@ impl BarroApp {
                 self.gizmo.session = None;
                 // The frame the pose lands in has its last slice and the undo step to do; the mirror planes' cuts wait two frames for the next.
                 self.pose_pace = PosePace { quiet: 2, ..PosePace::default() };
-                self.keep_step(step);
-                self.history.label("Pose");
+                self.land_pose(step);
             }
             None => {}
         }
         ctx.request_repaint();
+    }
+
+    /// A pose is in the mesh: it is one undo step, with the skeleton's joints in it when bones made it.
+    fn land_pose(&mut self, step: crate::brush::Step) {
+        let had = !step.verts.is_empty();
+        self.keep_step(step);
+        match self.gizmo.skel.take_pending() {
+            Some((moved, label)) => {
+                if had {
+                    self.history.attach_skeleton(moved);
+                }
+                self.history.label(label);
+            }
+            None => self.history.label(self.gizmo.pose_label),
+        }
+        self.gizmo.skel.preview = None;
     }
 
     /// Every frame with the gizmo on: carries a drag along, and lets it go (or puts it back) when it should.
@@ -395,14 +514,20 @@ impl BarroApp {
             // Put away mid-drag: what's been done stays, as one step.
             match self.gizmo.live.take() {
                 Some(Live::Object { before, drag, .. }) if before != self.object => self.history.push_place(before, self.object, handle_name(drag.handle, false)),
-                Some(Live::Pose { last, .. }) if !last.is_none() => {
+                Some(Live::Pose { last, kind, turn, .. }) if !last.is_none() => {
                     if let Some(session) = self.gizmo.session.take() {
+                        if let Kind::Bones { joint } = kind {
+                            let moved = self.gizmo.skel.skel.apply_turn(joint, turn);
+                            self.gizmo.skel.hold_moved(moved, "Pose bones");
+                        }
                         let step = session.finish(&mut self.mesh, &mut self.dirty);
-                        self.keep_step(step);
-                        self.history.label("Pose");
+                        self.land_pose(step);
                     }
                 }
-                Some(Live::Pose { .. }) => self.gizmo.session = None,
+                Some(Live::Pose { .. }) => {
+                    self.gizmo.session = None;
+                    self.gizmo.skel.preview = None;
+                }
                 _ => {}
             }
             return;
@@ -433,36 +558,59 @@ impl BarroApp {
                     self.files.changed();
                 }
             }
-            Live::Pose { drag, gizmo, mut last } => {
+            Live::Pose { drag, gizmo, mut last, kind, mut turn } => {
                 let started = Instant::now();
                 if escape {
                     // The mesh hasn't moved: letting go of the pose is all it takes.
                     self.gizmo.session = None;
+                    self.gizmo.skel.preview = None;
                     return;
                 }
                 if let Some(p) = pos {
                     let snap = Snap { on: mods.ctrl, grid: gizmo::nice_grid(gizmo.len) };
                     let delta = drag.solve(&space, p, snap);
-                    let op = gizmo::pose_op(&gizmo, &delta, drag.handle, self.object);
-                    if op != last {
-                        if let Some(session) = &mut self.gizmo.session {
-                            session.set(op);
+                    let inv = self.object.inverse();
+                    let dir = |v: Vec3| inv.transform_vector3(v).normalize_or(v);
+                    let deform = match kind {
+                        Kind::Free => Deform::Rigid(gizmo::pose_op(&gizmo, &delta, drag.handle, self.object)),
+                        Kind::Bend { pivot, limb, length } => Deform::Bend(Bend { pivot, axis: dir(delta.axis), limb, angle: delta.angle, length }),
+                        Kind::Twist { pivot, toward, length } => {
+                            let a = dir(delta.axis);
+                            let (axis, angle) = if a.dot(toward) < 0.0 { (-a, -delta.angle) } else { (a, delta.angle) };
+                            Deform::Twist(Twist { pivot, axis, angle, length })
                         }
-                        last = op;
+                        Kind::Bones { joint } => {
+                            turn = Quat::from_axis_angle(dir(delta.axis), delta.angle);
+                            self.gizmo.skel.preview = Some((joint, turn));
+                            Deform::Skin(self.gizmo.skel.skel.turn_matrices(joint, turn))
+                        }
+                    };
+                    if deform != last {
+                        if let Some(session) = &mut self.gizmo.session {
+                            session.set(deform.clone());
+                        }
+                        last = deform;
                     }
                 }
                 self.gizmo.pose_ms = started.elapsed().as_secs_f32() * 1000.0;
                 if down {
-                    self.gizmo.live = Some(Live::Pose { drag, gizmo, last });
+                    self.gizmo.live = Some(Live::Pose { drag, gizmo, last, kind, turn });
                     ctx.request_repaint();
                 } else if !last.is_none() {
                     // The card has been showing it; the points go into the mesh a few pages a frame from here.
+                    if let Kind::Bones { joint } = kind {
+                        // The joints land with the pose (the clay's step takes them into the history when it is whole).
+                        self.gizmo.skel.preview = None;
+                        let moved = self.gizmo.skel.skel.apply_turn(joint, turn);
+                        self.gizmo.skel.hold_moved(moved, "Pose bones");
+                    }
                     if let Some(session) = &mut self.gizmo.session {
                         session.release(&self.mesh);
                     }
                     ctx.request_repaint();
                 } else {
                     self.gizmo.session = None;
+                    self.gizmo.skel.preview = None;
                 }
             }
         }
@@ -507,11 +655,18 @@ impl BarroApp {
         let space = Space::new(&self.cam, rect);
         let g = self.current_gizmo(&space);
         let painter = ui.painter().with_clip_rect(rect);
+        self.skel_paint(&painter, &space);
+        let style = if self.gizmo.pose { self.gizmo.style } else { Style::Free };
+        // By bones the rings stand at the joint in hand; with none there is no gizmo to draw or take.
+        if style == Style::Bones && (self.gizmo.skel.skel.selected.is_none() || !self.skel_mine()) {
+            self.gizmo.hover = None;
+            return;
+        }
         let active = match &self.gizmo.live {
             Some(Live::Object { drag, .. }) | Some(Live::Pose { drag, .. }) => Some(drag.handle),
             None => None,
         };
-        self.gizmo.hover = if active.is_none() && !self.gizmo.over && !self.gizmo.arming { hover.and_then(|p| g.pick(&space, p)) } else { None };
+        self.gizmo.hover = if active.is_none() && !self.gizmo.over && !self.gizmo.arming { hover.and_then(|p| if style == Style::Free { g.pick(&space, p) } else { g.pick_turn(&space, p) }) } else { None };
         if self.gizmo.log && active.is_none() {
             let at = |p: Vec3| space.at(p).map_or("-,-".to_string(), |q| format!("{:.0},{:.0}", q.x, q.y));
             let (_, tip) = (g.arrow(0).0, g.pivot + g.axes[0] * g.len * 0.92);
@@ -527,7 +682,7 @@ impl BarroApp {
             }
         }
         let lit_handle = active.or(self.gizmo.hover);
-        paint(&painter, &space, &g, lit_handle, active.is_some(), self.gizmo.pose);
+        paint(&painter, &space, &g, lit_handle, active.is_some(), self.gizmo.pose, style != Style::Free);
         if let Some(c) = space.at(g.pivot) {
             // Where the pivot is, when it's somewhere you chose.
             if matches!(self.gizmo.pivot, Pivot::OnClay | Pivot::Placed) {
@@ -562,10 +717,16 @@ impl BarroApp {
                 }
                 _ => format!("Scale {:.3}", self.object.matrix3.x_axis.length() / before.matrix3.x_axis.length()),
             },
-            Some(Live::Pose { last, .. }) => match h {
-                Handle::Move(_) | Handle::Plane(_) => format!("Pose: move {:.3}, {:.3}, {:.3}", last.shift.x, last.shift.y, last.shift.z),
-                Handle::Turn(_) => format!("Pose: turn {:.1} degrees", last.angle.to_degrees()),
-                _ => format!("Pose: stretch {:.2}, {:.2}, {:.2}", last.stretch.x, last.stretch.y, last.stretch.z),
+            Some(Live::Pose { last, turn, .. }) => match last {
+                Deform::Bend(b) => format!("Bend {:.1} degrees", b.angle.to_degrees()),
+                Deform::Twist(t) => format!("Twist {:.1} degrees", t.angle.to_degrees()),
+                Deform::Skin(_) => format!("Joint turn {:.1} degrees", turn.to_axis_angle().1.to_degrees()),
+                Deform::Rigid(last) => match h {
+                    Handle::Move(_) | Handle::Plane(_) => format!("Pose: move {:.3}, {:.3}, {:.3}", last.shift.x, last.shift.y, last.shift.z),
+                    Handle::Turn(_) => format!("Pose: turn {:.1} degrees", last.angle.to_degrees()),
+                    _ => format!("Pose: stretch {:.2}, {:.2}, {:.2}", last.stretch.x, last.stretch.y, last.stretch.z),
+                },
+                Deform::Rest(_) => String::new(),
             },
             None => String::new(),
         }
@@ -596,6 +757,24 @@ impl BarroApp {
                         }
                     });
                 });
+                if self.gizmo.pose {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("POSE").font(theme::semibold(10.5)).color(pal().text_2));
+                        let was = self.gizmo.style;
+                        ui.selectable_value(&mut self.gizmo.style, Style::Free, "Move").on_hover_text("Move, turn and stretch the free clay about the pivot");
+                        ui.selectable_value(&mut self.gizmo.style, Style::Bend, "Bend").on_hover_text("Bend the free clay about an axis at the mask's edge, in a smooth curve: drag a ring");
+                        ui.selectable_value(&mut self.gizmo.style, Style::Twist, "Twist").on_hover_text("Twist the free clay along an axis, more toward its tip: drag a ring");
+                        ui.selectable_value(&mut self.gizmo.style, Style::Bones, "Bones").on_hover_text("Pose by a skeleton: put joints in the clay, then turn one and the bones below it, and the clay, follow");
+                        if self.gizmo.style != was && matches!(self.gizmo.style, Style::Bend | Style::Twist) && matches!(self.gizmo.pivot, Pivot::Bounds | Pivot::Object | Pivot::Bottom) {
+                            self.gizmo.pivot = Pivot::Edge;
+                        }
+                    });
+                }
+                if self.gizmo.pose && self.gizmo.style == Style::Bones {
+                    self.skel_panel(ui);
+                    ui.label(egui::RichText::new("Esc puts a drag back.").font(theme::medium(11.0)).color(pal().text_3));
+                    return;
+                }
                 ui.horizontal(|ui| {
                     ui.label("Pivot");
                     egui::ComboBox::from_id_salt("gizmo pivot").selected_text(self.gizmo.pivot.name()).width(210.0).show_ui(ui, |ui| {
@@ -612,7 +791,15 @@ impl BarroApp {
                         }
                     }
                 });
-                if self.gizmo.pose { self.pose_numbers(ui) } else { self.object_numbers(ui) }
+                if self.gizmo.pose && self.gizmo.style != Style::Free {
+                    let what = if self.gizmo.style == Style::Bend { "Drag a ring to bend the free clay about that axis, from the pivot out to its tip, in a smooth curve." } else { "Drag a ring to twist the free clay about that axis: nothing at the pivot, the whole turn at the tip." };
+                    ui.label(egui::RichText::new(what).font(theme::medium(11.0)).color(pal().text_2));
+                    ui.label(egui::RichText::new("Mask what stays still (Ctrl and drag); the pivot starts at the mask's edge.").font(theme::medium(11.0)).color(pal().text_3));
+                } else if self.gizmo.pose {
+                    self.pose_numbers(ui)
+                } else {
+                    self.object_numbers(ui)
+                }
                 ui.label(egui::RichText::new(format!("Hold Ctrl to snap: a grid of {}, 15 degrees, tenths of scale. Esc puts a drag back.", trim(gizmo::nice_grid(gizmo::SIZE_PX * self.cam.world_per_point(self.cam.distance, rect.height()))))).font(theme::medium(11.0)).color(pal().text_3));
             });
         });
@@ -728,7 +915,7 @@ fn trim(x: f32) -> String {
 
 /// Draws the gizmo: back halves of the rings faint, the planes, the arrows with heads, the boxes, and the middle. The handle that's
 /// lit (under the pointer or being dragged) goes brass, and while one is being dragged the others step back.
-fn paint(p: &egui::Painter, s: &Space, g: &Gizmo, lit_handle: Option<Handle>, dragging: bool, pose: bool) {
+fn paint(p: &egui::Painter, s: &Space, g: &Gizmo, lit_handle: Option<Handle>, dragging: bool, pose: bool, rings_only: bool) {
     let Some(c) = s.at(g.pivot) else { return };
     let towards = s.cam.towards_eye(g.pivot);
     let fade = |col: Color32, h: Handle| if dragging && lit_handle != Some(h) { col.gamma_multiply(0.35) } else { col };
@@ -746,6 +933,9 @@ fn paint(p: &egui::Painter, s: &Space, g: &Gizmo, lit_handle: Option<Handle>, dr
                 p.line_segment([a, b], Stroke::new(w, if front { col } else { col.gamma_multiply(0.3) }));
             }
         }
+    }
+    if rings_only {
+        return;
     }
     for i in 0..3 {
         let h = Handle::Plane(i);

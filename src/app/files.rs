@@ -137,6 +137,8 @@ pub(super) struct Loaded {
     pub(super) others: Vec<Placed>,
     /// The panel's folders (an object's `props.folder` counts into them).
     pub(super) folders: Vec<io::FolderProps>,
+    /// The skeleton the project was saved with, and the object (by its place in the file) it belongs to.
+    pub(super) skeleton: Option<crate::skeleton::Props>,
 }
 
 enum Output {
@@ -313,7 +315,7 @@ fn load(path: &Path, progress: &Progress) -> anyhow::Result<Loaded> {
     if format == Format::Barro {
         crate::tidy::tidy_scene(&mut scene);
     }
-    let Scene { name, pos, tris, layers, view, settings, origin, multires, hidden, sets, props, more, active, folders, thumb: _ } = scene;
+    let Scene { name, pos, tris, layers, view, settings, origin, multires, hidden, sets, props, more, active, folders, skeleton, thumb: _ } = scene;
     let first_name = if props.name.is_empty() { name.clone() } else { props.name.clone() };
     // Every object's mask is applied here, on the worker, in its mesh's vertex order: the window only swaps meshes in.
     let mut parts = vec![(first_name, props, mesh_of(format, pos, tris, multires, &hidden, &sets, layers))];
@@ -334,7 +336,7 @@ fn load(path: &Path, progress: &Progress) -> anyhow::Result<Loaded> {
     }
     let (object, props, mesh) = mine.expect("one of the objects is the one in hand");
     let pos_cache = PageCache::build(&mesh.pos);
-    Ok(Loaded { mesh, pos_cache, name, view, settings, origin, format, notes, object, props, at, others, folders })
+    Ok(Loaded { mesh, pos_cache, name, view, settings, origin, format, notes, object, props, at, others, folders, skeleton })
 }
 
 impl BarroApp {
@@ -403,6 +405,7 @@ impl BarroApp {
         });
         first.scene.origin = self.files.path.as_ref().map(|p| p.to_string_lossy().into_owned());
         first.scene.folders = self.objs.folder_props();
+        first.scene.skeleton = self.skeleton_props(&order);
         first.scene.active = order.iter().position(|&i| i == self.objs.active).unwrap_or(0);
         first.more = parts;
         first
@@ -422,6 +425,7 @@ impl BarroApp {
         self.sets.reset();
         self.pending = None;
         self.assemble_scene(l.object.clone(), &l.props, l.at, std::mem::take(&mut l.others), &l.folders);
+        self.skeleton_loaded(l.skeleton.take());
         let b = self.scene_bounds();
         match &l.view {
             Some(v) => {

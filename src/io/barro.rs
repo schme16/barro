@@ -50,7 +50,7 @@
 //! mesh in it would open in version 1, but the levels would be lost on the next save, so the version
 //! says so); a file with hidden triangles is version 3 (an older Barro would show them all and lose
 //! what was hidden on the next save); one with a level made the simple way is version 4 (an older Barro would step
-//! through it with Loop and bend the model); a file with face sets is version 5 (an older Barro would drop them); a file with sculpt layers is version 7; a file with folders in the Objects panel is version 8 (an older Barro would show the objects and drop the folders on the next save); a file with more than one object is version 6 (an older Barro would show the first and lose the rest on the next save); a file with none of these is still written as version 1. New kinds of data arrive as new chunks. A tag that starts with a capital letter is one the work
+//! through it with Loop and bend the model); a file with face sets is version 5 (an older Barro would drop them); a file with sculpt layers is version 7; a file with a skeleton to pose by is version 9 (an older Barro would drop its joints on the next save); a file with folders in the Objects panel is version 8 (an older Barro would show the objects and drop the folders on the next save); a file with more than one object is version 6 (an older Barro would show the first and lose the rest on the next save); a file with none of these is still written as version 1. New kinds of data arrive as new chunks. A tag that starts with a capital letter is one the work
 //! depends on, so a Barro that doesn't know it refuses the file rather than quietly lose it; a
 //! tag that starts with a small letter (a thumbnail, say) is skipped. New fields in `HEAD` are
 //! ignored by older Barros.
@@ -73,7 +73,7 @@ const _: () = assert!(cfg!(target_endian = "little"), "the .barro format is litt
 pub const EXTENSION: &str = "barro";
 pub const MAGIC: [u8; 8] = *b"\x89BARRO\r\n";
 /// The newest version this Barro writes and the newest it reads.
-pub const VERSION: u32 = 8;
+pub const VERSION: u32 = 9;
 
 const RAW: u8 = 0;
 const LZ4: u8 = 1;
@@ -103,6 +103,9 @@ struct Head {
     /// The panel's folders (version 8).
     #[serde(default)]
     folders: Vec<FolderProps>,
+    /// The skeleton the object is posed by (version 9).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    skeleton: Option<crate::skeleton::Props>,
 }
 
 #[allow(dead_code)]
@@ -182,8 +185,8 @@ pub fn write(w: &mut impl Write, scene: &Scene, progress: &Progress) -> Result<(
         }
     }
     w.write_all(&MAGIC)?;
-    // Only a file that needs a version says so, so a plain one still opens in an older Barro. Several objects are version 6, sculpt layers 7 and folders 8.
-    let version = all.iter().map(|s| needed_version(s)).max().unwrap_or(1).max(if scene.more.is_empty() { 1 } else { 6 }).max(if scene.folders.is_empty() { 1 } else { 8 });
+    // Only a file that needs a version says so, so a plain one still opens in an older Barro. Several objects are version 6, sculpt layers 7, folders 8 and a skeleton 9.
+    let version = all.iter().map(|s| needed_version(s)).max().unwrap_or(1).max(if scene.more.is_empty() { 1 } else { 6 }).max(if scene.folders.is_empty() { 1 } else { 8 }).max(if scene.skeleton.as_ref().is_none_or(|k| k.joints.is_empty()) { 1 } else { 9 });
     w.write_all(&version.to_le_bytes())?;
     let head = Head {
         app: format!("Barro {}", env!("CARGO_PKG_VERSION")),
@@ -197,6 +200,7 @@ pub fn write(w: &mut impl Write, scene: &Scene, progress: &Progress) -> Result<(
         props: scene.props.clone(),
         active: scene.active,
         folders: scene.folders.clone(),
+        skeleton: scene.skeleton.clone().filter(|k| !k.joints.is_empty()),
     };
     put(w, b"HEAD", &serde_json::to_vec(&head)?, false)?;
     if let Some(png) = &scene.thumb {
@@ -589,6 +593,7 @@ pub fn read(path: &Path, progress: &Progress) -> Result<Scene> {
     first.origin = head.origin;
     first.active = head.active.min(done.len());
     first.folders = head.folders;
+    first.skeleton = head.skeleton;
     first.more = done;
     Ok(first)
 }
@@ -710,6 +715,25 @@ mod tests {
         assert_eq!(version(&scene), 6);
         // The version is what the parts need: the second object's face sets would make a single file version 5.
         assert_eq!(version(&second()), 5);
+    }
+
+    #[test]
+    fn a_skeleton_is_version_nine_and_comes_back_with_its_joints() {
+        let version = |s: &Scene| {
+            let mut b = Vec::new();
+            write(&mut b, s, &Progress::default()).unwrap();
+            u32::from_le_bytes(b[8..12].try_into().unwrap())
+        };
+        let mut scene = sample();
+        assert_eq!(version(&scene), 1, "a project without one stays as old as its mesh needs");
+        let mut k = crate::skeleton::Skeleton::default();
+        let r = k.add(Vec3::ZERO, None, 0.01).unwrap();
+        k.add(Vec3::new(0.5, 0.2, 0.0), Some(r), 0.01);
+        scene.skeleton = Some(k.props(0));
+        assert_eq!(version(&scene), 9);
+        let back = round_trip(&scene);
+        assert_eq!(back.skeleton, scene.skeleton);
+        assert_eq!(crate::skeleton::Skeleton::from_props(back.skeleton.as_ref().unwrap()).joints.len(), 3);
     }
 
     #[test]
