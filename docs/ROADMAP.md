@@ -122,6 +122,9 @@ stack, its look and its lessons (`docs/LESSONS.md`).
 - `src/app/levels.rs`: the **Levels** menu, D, Shift+D, Ctrl+D and Ctrl+Shift+D, the worker, the swap into the window;
   `levels_bench.rs` is its bench (`BARRO_BENCH_LEVELS`); `open_bench.rs` benches opening a file and a new sphere
   (`BARRO_BENCH_OPEN`, `BARRO_BENCH_NEW`)
+- `src/primitives.rs`: the shapes (sphere, rounded cube, capsule, cylinder, torus, plane) made from [`Settings`]: quad grids cut into
+  triangles along the shorter diagonal, GPU-free and tested; `src/app/primitives.rs`: starting one (File > New, the Objects panel's Add,
+  Shift+A at the pointer), the worker that builds it again while a slider moves, the popover, and **Make it clay**
 - `src/app/remesh.rs`: the **Remesh** menu, V held and dragged, Ctrl+R, the worker, the progress pill with Cancel and
   the question about dropping levels; `remesh_bench.rs` is its bench (`BARRO_BENCH_REMESH`)
 - `src/app/decimate.rs`: the **Decimate** section of the **Remesh** menu (how much to keep, sharp edges, the mask), the worker, the
@@ -157,7 +160,7 @@ mask**; the brush in hand is lit, and a click on the header folds the panel to j
 bar is only menus (**File**, **Masking**, **Auto-mask**, **Levels**, **View**) and what you reach for
 mid-stroke (**Size**, **Strength**, **Symmetry**, **Undo**, **Redo**), so a new brush goes in the
 panel (give it a group in `Tool::group` and a key) and a new menu entry in the menu it belongs to,
-and neither widens the bar. **New sphere** is under **File**; **Shift smooths**, the strength Shift
+and neither widens the bar. **File > New** is where a new sphere, rounded cube, capsule, cylinder or torus starts; **Shift smooths**, the strength Shift
 uses with every brush, is the slider at the foot of the panel. At 1280 px the bar uses about three
 quarters of its width. The pills sit to the right of the panel.
 
@@ -391,6 +394,13 @@ untouched and one object costs what it always did. Switching waits for a stroke,
   camera is seen through the placement (`OrbitCamera::in_frame`), so rays, depths, the brush size, the ring, the guides and the mask's box
   and lasso need no change; only picks across objects (`app/scene.rs`) carry a ray into each object's space. Export writes each object where it
   stands (`Scene::placed`); the project keeps the placement and the points apart.
+- **Shapes.** **File > New** lists sphere (the icosphere, at the detail levels, as before), rounded cube, capsule, cylinder and torus; the
+  Objects panel's **Add** and **Shift+A** at the pointer add one as a new object (on the surface under the pointer, standing on it, or at the middle
+  of the scene), and "Replace the object in hand with" swaps it for one. A shape stays **live**: a popover has its sizes, rounding, ends and detail,
+  and each change builds it again on a worker and swaps it in the way a level step is. The first stroke, a mask, a level step, a remesh, another object
+  made active or an undo ends it (so does **Make it clay**); a replacement is put on the undo stack as one step then, so undo brings the old object back.
+  Quads are all about one size (the detail is quads along the longest side), each cut along its shorter diagonal, which keeps six neighbours on every
+  inside point for Loop subdivision, remesh and the brushes.
 - Not yet: mirror, merge and folders.
 
 ## Gizmo and pose
@@ -498,10 +508,17 @@ again, turned and stretched with the surface, so a change made below never spike
   thread), and hands the finished mesh and both sides to `History::push_topology`, so a step undoes and redoes.
   `MeshData` carries the stack too, so undoing a step brings the levels back with the mesh.
 - **Getting it to the card.** A topology swap used to upload the whole mesh in the frame that swapped it in.
-  `Renderer::begin_stream` and `pump_stream` make the new buffers up front and fill them 8 MB a frame while the
-  old level stays on screen, then swap them in together. Sculpting and undo wait for the worker and for the
+  `Renderer::begin_stream` and `pump_stream` make the new buffers up front and fill them a slice a frame (up to 4 MB and
+  2.5 ms) while the old level stays on screen, then swap them in together. The slice goes through two upload buffers kept
+  mapped for the life of the window (`Uploads`) and is copied on the card, not through `Queue::write_buffer`: that asks the driver for fresh
+  staging memory whenever the last frame's was let go, and the first 4 MB of it cost 11 to 17 ms in one write, whatever the slice.
+  Every whole-mesh swap (level steps, remesh, decimate, undo of a topology step, **File > Open**, a new model, an import, a copy
+  of an object, a shape) goes through `BarroApp::install_mesh` or the parked-object path (`scene_upkeep`), builds its pages, normals,
+  adjacency and save pages on the worker, and leaves the old model on screen (not drawn again) until the new one is whole. The old mesh is let go of
+  on a thread only once the card has the new one (`graveyard`): giving 600 MB back to the system while the window asks for its first
+  fresh pages made that frame four times slower. Sculpting and undo wait for the worker and for the
   stream (`BarroApp::swapping`). Undoing or redoing a remesh uses the same path, and so do **File > Open** and
-  **New sphere**; since those are a different model, the old one isn't left on screen while the new one comes
+  **File > New**; since those are a different model, the old one isn't left on screen while the new one comes
   (`Renderer::hide`). `BARRO_NO_STREAM=1` sends the lot in one frame, as they used to.
 - **Deleting levels.** **Delete higher levels** drops the levels above the one on screen and the detail in them;
   **Delete lower levels** drops the ones below, and the level on screen becomes the lowest (the levels above it still

@@ -100,6 +100,18 @@ beside the winding number's (`BARRO_REMESH_SIGN=local` does the first in the app
 opens an OBJ with holes and remeshes it `scripts/captures/remesh.sh` shows the size grid on the clay, a remesh at two sizes and the mask
 carried.
 
+The decimate and remesh benches are also the check on every whole-mesh swap (`BarroApp::install_mesh`, `Renderer::pump_stream`): the line
+"sent to the card over N frames" gives the window thread's cost of the swap frame and the frames after it, and its worst is what a hitch
+would show as (the bench waits for the card after each draw, so a level 9 frame costs 5 to 9 ms in it by itself). `BARRO_BENCH=9
+BARRO_BENCH_DECIMATE=10 BARRO_BENCH_FAST_ONLY=1 BARRO_BENCH_FAST_STROKES=1` is the quick form (the strokes after it are cut to one), and
+`BARRO_BENCH_REMESH=0.004` the same for a remesh to about 1.4 million triangles.
+
+`BARRO_SHAPE=<name>` (`sphere`, `rounded cube`, `capsule`, `cylinder`, `torus`, `plane`) opens with that shape live, popover and all, for
+the captures (`scripts/captures/primitives.sh`). `cargo test --release primitives` checks the shapes without a window: each closed one
+is one skin (every edge shared by two triangles running opposite ways) wound outwards, the triangle count says what comes out, a
+rounded cube fills its size and goes from a box to a sphere, a capsule's points stay at its radius from its axis, the volumes are what the
+formulas give (within the cut corners), and the triangles stay near the target size with most points having six neighbours.
+
 `BARRO_BENCH_DECIMATE=<per cent>,<per cent>,...` (with `BARRO_BENCH`) does the same for decimate: it thins the sphere to each share,
 undoing each, and prints the worker's time, the triangles left, the swap on the window and the frame cost while it worked and while
 the card was sent the mesh. `BARRO_BENCH=9 cargo test --release decimate_timing -- --ignored --nocapture` times it alone (no window)

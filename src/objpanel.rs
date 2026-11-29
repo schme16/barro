@@ -26,6 +26,8 @@ pub enum Action {
     Restore,
     /// Pick a model file to add.
     Import,
+    /// Make a shape: as a new object, or (true) in the place of the one in hand.
+    Shape(crate::primitives::Kind, bool),
     /// Something the file keeps changed (an eye, a lock, a name), so it is saved again.
     Changed,
 }
@@ -183,6 +185,13 @@ impl Panel {
                     ui.add_space(2.0);
                     if ui.small_button("Import...").on_hover_text("Add an OBJ, STL or glTF model to the scene as a new object (File > Import model)").clicked() {
                         out.push(Action::Import);
+                    }
+                    let mut shape = None;
+                    ui.add_enabled_ui(busy.is_none(), |ui| {
+                        ui.menu_button("Add", |ui| crate::primitives::shape_menu(ui, &mut shape)).response.on_hover_text(busy.unwrap_or("Add a sphere, a rounded cube, a capsule, a cylinder, a torus or a plane as a new object (Shift+A in the view puts it where the pointer is)"));
+                    });
+                    if let Some((kind, replace)) = shape {
+                        out.push(Action::Shape(kind, replace));
                     }
                     let a = objs.active;
                     if ui.add_enabled(busy.is_none(), egui::Button::new("Duplicate").small()).on_hover_text(busy.unwrap_or("A copy of the object in hand, as a new object")).clicked() {

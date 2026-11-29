@@ -1,6 +1,6 @@
 //! The window: a full-bleed sculpting view under a slim top bar.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use egui::{Color32, Margin, Pos2, Rect, Sense, Stroke as Line, Vec2};
 use glam::{Affine3A, Vec3};
@@ -34,6 +34,7 @@ mod dyntopo;
 mod files;
 mod transform;
 mod levels;
+mod primitives;
 mod history_bench;
 mod pose_bench;
 mod levels_bench;
@@ -239,6 +240,11 @@ pub struct BarroApp {
     gizmo: transform::State,
     /// An object just added or restored, made the one in hand as soon as it is on the card (`app/scene.rs`).
     pending: Option<u64>,
+    /// The shapes: what each was last made from, the one being edited and the build under way.
+    prims: primitives::Prims,
+    /// What a model swapped out left behind, to be let go of once the new one is on the card.
+    graveyard: Vec<Box<dyn std::any::Any + Send>>,
+    graveyard_since: Option<Instant>,
     egui_ctx: egui::Context,
 }
 
@@ -389,6 +395,9 @@ impl BarroApp {
             objpanel: Default::default(),
             gizmo: transform::State::from_env(),
             pending: None,
+            prims: Default::default(),
+            graveyard: Vec::new(),
+            graveyard_since: None,
             egui_ctx: cc.egui_ctx.clone(),
         };
         if app.bench.is_some()
@@ -431,6 +440,7 @@ impl BarroApp {
         self.decimate.cancel();
         self.cut.cancel();
         self.extract.close();
+        self.prims.cancel();
         self.dirty.begin(self.mesh.pos.len());
         self.history.clear();
         self.active = None;
@@ -642,6 +652,7 @@ impl BarroApp {
     }
 
     fn begin_stroke(&mut self, ctx: &egui::Context, rect: Rect, p: Pos2) {
+        self.prim_commit();
         let tool = self.stroke_tool(ctx);
         // The History brush paints from the pin; with none it can use, it says why and the stroke doesn't begin.
         let pin = if tool == Tool::History {
@@ -865,6 +876,8 @@ impl BarroApp {
 
     /// Asks for an undo or a redo; `history_frame` does it this frame, or when the step is ready.
     fn undo(&mut self, redo: bool) {
+        // A shape still being edited is made clay first, so undo takes it back rather than what was before it.
+        self.prim_commit();
         if self.active.is_none() && self.gizmo.live_is_none() && !self.swapping() && !self.mask_tools.busy() && self.editable() {
             self.history.request(redo);
         }
@@ -879,6 +892,7 @@ impl BarroApp {
         self.camera_numpad(ctx, &pad);
         self.levels_keys(ctx);
         self.remesh_keys(ctx);
+        self.prim_keys(ctx);
         let (undo, redo) = ctx.input_mut(|i| {
             let redo = i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::Z) || i.consume_key(egui::Modifiers::COMMAND, egui::Key::Y);
             (i.consume_key(egui::Modifiers::COMMAND, egui::Key::Z), redo)
@@ -1348,19 +1362,21 @@ impl BarroApp {
             if std::mem::take(&mut self.mesh_new) {
                 if std::mem::take(&mut self.stream_new) && r.has_mesh() {
                     r.begin_stream(&rs.device, &self.mesh);
+                    // A model that replaces the one on screen leaves it drawn as it was until the new one is whole (and not drawn again: at 5.2 million triangles that is 7 ms for nothing).
                     if std::mem::take(&mut self.stream_blank) {
                         r.hide();
+                        self.drawn = None;
                     }
                 } else {
                     r.set_mesh(&rs.device, &rs.queue, &self.mesh);
                     self.stream_blank = false;
+                    self.drawn = None;
                 }
                 self.dirty = Dirty::default();
-                self.drawn = None;
             }
             if r.streaming() {
                 // A new level or an undone remesh comes over a slice a frame; the old one stays on screen until it's whole.
-                if r.pump_stream(&rs.queue, &self.mesh, crate::renderer::STREAM_BYTES) {
+                if r.pump_stream(&rs.device, &rs.queue, &self.mesh, crate::renderer::STREAM_BYTES) {
                     self.drawn = None;
                 } else {
                     ctx.request_repaint();
@@ -1379,12 +1395,26 @@ impl BarroApp {
                 r.begin_indices(&rs.device, &self.mesh);
             }
             if r.indexing() {
-                if r.pump_indices(&rs.queue, &self.mesh, crate::renderer::STREAM_BYTES) {
+                if r.pump_indices(&rs.device, &rs.queue, &self.mesh, crate::renderer::STREAM_BYTES) {
                     self.drawn = None;
                 } else {
                     ctx.request_repaint();
                 }
                 self.stats.upload_bytes += r.last_index_upload;
+            }
+            // Let go of the old model once the card has the new one and a moment has gone by with no stroke: the memory going back to the
+            // system slows every frame that asks for a fresh page (the last frame of a stream drew 25 ms with it going at once, 8 without).
+            if r.streaming() {
+                self.graveyard_since = None;
+            } else if !self.graveyard.is_empty() {
+                let since = *self.graveyard_since.get_or_insert_with(Instant::now);
+                if since.elapsed() > Duration::from_millis(700) && self.active.is_none() {
+                    let old = std::mem::take(&mut self.graveyard);
+                    self.graveyard_since = None;
+                    std::thread::spawn(move || drop(old));
+                } else {
+                    ctx.request_repaint_after(Duration::from_millis(250));
+                }
             }
             self.dirty.begin(self.mesh.pos.len());
             let aspect = rect.width() / rect.height().max(1.0);
@@ -1637,6 +1667,7 @@ impl eframe::App for BarroApp {
         self.cut_frame(&ctx);
         self.extract_frame(&ctx);
         self.sets_frame(&ctx);
+        self.prim_frame(&ctx);
         self.dyntopo_frame(&ctx);
         let saving = Instant::now();
         self.files_frame(&ctx);

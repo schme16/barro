@@ -26,6 +26,8 @@ use crate::theme::{self, pal};
 #[derive(Clone)]
 pub enum After {
     NewSphere(u32),
+    /// A new scene that is this shape, still open to its settings.
+    NewShape(crate::primitives::Kind),
     Open,
     /// Open this file (from the recent list).
     OpenPath(PathBuf),
@@ -110,7 +112,6 @@ pub(super) struct Loaded {
     /// The mesh's points in pages, ready for the first save to share.
     pub(super) pos_cache: PageCache<Vec3>,
     pub(super) name: String,
-    pub(super) layers: Vec<Layer>,
     pub(super) view: Option<View>,
     pub(super) settings: serde_json::Value,
     pub(super) origin: Option<String>,
@@ -240,6 +241,14 @@ impl Files {
         self.edits.reset();
     }
 
+    /// A new model is the work now: no file, no recovery copy, nothing unsaved.
+    pub(super) fn untitled(&mut self) {
+        self.drop_recovery();
+        self.path = None;
+        self.name = "Untitled".into();
+        self.edits.reset();
+    }
+
     fn drop_recovery(&mut self) {
         if let Some(p) = self.recovery.take() {
             let _ = std::fs::remove_file(p);
@@ -288,27 +297,26 @@ fn load(path: &Path, progress: &Progress) -> anyhow::Result<Loaded> {
     }
     let Scene { name, pos, tris, layers, view, settings, origin, multires, hidden, sets, props, more, active, thumb: _ } = scene;
     let first_name = if props.name.is_empty() { name.clone() } else { props.name.clone() };
-    let mut parts = vec![(first_name, props, mesh_of(format, pos, tris, multires, &hidden, &sets, Vec::new()), layers)];
+    // Every object's mask is applied here, on the worker, in its mesh's vertex order: the window only swaps meshes in.
+    let mut parts = vec![(first_name, props, mesh_of(format, pos, tris, multires, &hidden, &sets, layers))];
     for s in more {
-        let mesh = mesh_of(format, s.pos, s.tris, s.multires, &s.hidden, &s.sets, Vec::new());
-        parts.push((s.name, s.props, mesh, s.layers));
+        let mesh = mesh_of(format, s.pos, s.tris, s.multires, &s.hidden, &s.sets, s.layers);
+        parts.push((s.name, s.props, mesh));
     }
     let at = active.min(parts.len() - 1);
     let mut others = Vec::new();
     let mut mine = None;
-    for (k, (object, props, mut mesh, layers)) in parts.into_iter().enumerate() {
+    for (k, (object, props, mesh)) in parts.into_iter().enumerate() {
         if k == at {
-            mine = Some((object, props, mesh, layers));
+            mine = Some((object, props, mesh));
         } else {
-            // A parked object's mask is applied here; the one in hand gets its own in `apply_loaded`.
-            mesh.mask = crate::mask::Mask::from_layers(layers, mesh.pos.len());
             let pos_cache = PageCache::build(&mesh.pos);
             others.push(Placed { at: k, name: object, props, mesh, pos_cache });
         }
     }
-    let (object, props, mesh, layers) = mine.expect("one of the objects is the one in hand");
+    let (object, props, mesh) = mine.expect("one of the objects is the one in hand");
     let pos_cache = PageCache::build(&mesh.pos);
-    Ok(Loaded { mesh, pos_cache, name, layers, view, settings, origin, format, notes, object, props, at, others })
+    Ok(Loaded { mesh, pos_cache, name, view, settings, origin, format, notes, object, props, at, others })
 }
 
 impl BarroApp {
@@ -382,20 +390,11 @@ impl BarroApp {
     }
 
     fn apply_loaded(&mut self, mut l: Loaded, path: Option<PathBuf>, recovered: bool) {
-        self.mesh = l.mesh;
-        self.files.pos_cache = l.pos_cache;
-        self.files.mask_cache = PageCache::default();
         self.level = 0;
-        self.mesh_new = true;
-        self.stream_new = std::env::var_os("BARRO_NO_STREAM").is_none();
-        self.stream_blank = self.stream_new;
+        self.install_mesh(l.mesh, l.pos_cache, true, true);
         self.levels.cancel();
-        self.dirty.begin(self.mesh.pos.len());
+        self.prims.cancel();
         self.history.clear();
-        self.active = None;
-        // Layers (the mask, later paint) are applied here, in the mesh's vertex order.
-        self.mesh.mask = crate::mask::Mask::from_layers(l.layers, self.mesh.pos.len());
-        self.mask_tools.reset();
         self.sets.reset();
         self.pending = None;
         self.assemble_scene(l.object.clone(), &l.props, l.at, std::mem::take(&mut l.others));
@@ -588,14 +587,9 @@ impl BarroApp {
     /// Does what was asked, now that nothing unsaved is in the way.
     fn proceed(&mut self, ctx: &Context, what: After) {
         match what {
-            After::NewSphere(level) => {
-                self.new_sphere(level, true);
-                let f = &mut self.files;
-                f.drop_recovery();
-                f.path = None;
-                f.name = "Untitled".into();
-                f.edits.reset();
-            }
+            // Made on a worker; the file's own state is put back to Untitled when the shape arrives (`prim_arrived`).
+            After::NewSphere(level) => self.prim_new_sphere(ctx, level),
+            After::NewShape(kind) => self.prim_new_scene(ctx, kind),
             After::Open => self.pick(ctx, Purpose::Open),
             After::OpenPath(path) => self.start_open(ctx, path, false),
             After::Restart => {
@@ -616,8 +610,10 @@ impl BarroApp {
     /// Asks first if closing over this would lose work.
     pub fn replace_with(&mut self, ctx: &Context, what: After) {
         if !self.files.on {
-            if let After::NewSphere(level) = what {
-                self.new_sphere(level, true);
+            match what {
+                After::NewSphere(level) => self.new_sphere(level, true),
+                After::NewShape(kind) => self.prim_new_scene(ctx, kind),
+                _ => {}
             }
             return;
         }
@@ -839,7 +835,7 @@ impl BarroApp {
             let verb = match what {
                 After::Quit => "closing",
                 After::Restart => "restarting",
-                After::NewSphere(_) => "starting a new sphere",
+                After::NewSphere(_) | After::NewShape(_) => "starting a new model",
                 After::Open | After::OpenPath(_) => "opening another file",
             };
             let mut choice = None;
@@ -943,10 +939,18 @@ impl BarroApp {
             }
             ui.add_enabled_ui(idle, |ui| {
                 let label = super::LEVELS.iter().find(|l| l.0 == self.level).map_or("?", |l| l.1);
-                ui.menu_button(if self.level == 0 { "New sphere".to_string() } else { format!("New sphere ({label})") }, |ui| {
-                    for (level, name) in super::LEVELS {
-                        if ui.selectable_label(level == self.level, format!("{name} triangles")).clicked() {
-                            self.replace_with(&ctx, After::NewSphere(level));
+                ui.menu_button("New", |ui| {
+                    ui.menu_button(if self.level == 0 { "Sphere".to_string() } else { format!("Sphere ({label})") }, |ui| {
+                        for (level, name) in super::LEVELS {
+                            if ui.selectable_label(level == self.level, format!("{name} triangles")).clicked() {
+                                self.replace_with(&ctx, After::NewSphere(level));
+                                ui.close();
+                            }
+                        }
+                    });
+                    for kind in crate::primitives::Kind::ALL.into_iter().filter(|k| *k != crate::primitives::Kind::Sphere) {
+                        if ui.button(kind.name()).on_hover_text(kind.hint()).clicked() {
+                            self.replace_with(&ctx, After::NewShape(kind));
                             ui.close();
                         }
                     }

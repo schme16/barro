@@ -132,21 +132,29 @@ pub(super) fn short_count(n: usize) -> String {
 impl BarroApp {
     /// What stops a step starting or sculpting going on: one under way, or the card still being sent the last.
     pub(super) fn swapping(&self) -> bool {
-        self.levels.busy() || self.remesh.busy() || self.decimate.busy() || self.cut.busy() || self.sets.busy() || self.renderer.as_ref().is_some_and(|r| r.streaming())
+        self.levels.busy() || self.remesh.busy() || self.decimate.busy() || self.cut.busy() || self.sets.busy() || self.prims.busy() || self.renderer.as_ref().is_some_and(|r| r.streaming())
+    }
+
+    /// Puts a mesh a worker built in the model's place, as the whole model: the old one (and the save caches that held its points) are
+    /// let go of on a thread, the card is told to take the new one a slice a frame (`stream`) and everything that knew the old one is reset.
+    /// `blank` leaves nothing on screen until the new one is whole (a different model, not a changed one).
+    pub(super) fn install_mesh(&mut self, mesh: SculptMesh, pos_cache: PageCache<Vec3>, stream: bool, blank: bool) {
+        let old = (std::mem::replace(&mut self.mesh, mesh), std::mem::replace(&mut self.files.pos_cache, pos_cache), std::mem::take(&mut self.files.mask_cache));
+        // Letting go of a few hundred megabytes takes a moment, and while the memory is being given back to the system every frame that
+        // asks for a fresh page waits behind it (a frame that sends the card its first slice went from 3 ms to 12): it is let go of on a
+        // thread once the card has the new model (see `bury`).
+        self.graveyard.push(Box::new(old));
+        self.mesh_new = true;
+        self.stream_new = stream && std::env::var_os("BARRO_NO_STREAM").is_none();
+        self.stream_blank = self.stream_new && blank;
+        self.dirty.begin(self.mesh.pos.len());
+        self.active = None;
+        self.mask_tools.reset();
     }
 
     /// Swaps in a mesh a worker built (a level, a remesh) and keeps both sides for undo; the card gets it a slice a frame.
     pub(super) fn adopt_mesh(&mut self, mesh: SculptMesh, pos_cache: PageCache<Vec3>, before: MeshData, after: MeshData) {
-        let old = std::mem::replace(&mut self.mesh, mesh);
-        // Letting go of a few hundred megabytes takes a moment; not the frame's.
-        std::thread::spawn(move || drop(old));
-        self.files.pos_cache = pos_cache;
-        self.files.mask_cache = Default::default();
-        self.mesh_new = true;
-        self.stream_new = std::env::var_os("BARRO_NO_STREAM").is_none();
-        self.dirty.begin(self.mesh.pos.len());
-        self.active = None;
-        self.mask_tools.reset();
+        self.install_mesh(mesh, pos_cache, true, false);
         self.history.push_topology(before, after);
         self.files.changed();
     }

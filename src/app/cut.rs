@@ -29,7 +29,7 @@ struct Done {
     pos_cache: PageCache<Vec3>,
     before: MeshData,
     after: MeshData,
-    piece: Option<SculptMesh>,
+    piece: Option<(SculptMesh, PageCache<Vec3>)>,
     report: cutparts::Report,
     worker_ms: f32,
 }
@@ -188,7 +188,10 @@ impl BarroApp {
                     let mesh = into_mesh(out.main);
                     let after = MeshData::of(&mesh);
                     let pos_cache = PageCache::build(&mesh.pos);
-                    let piece = out.piece.map(into_mesh);
+                    let piece = out.piece.map(into_mesh).map(|m| {
+                        let cache = PageCache::build(&m.pos);
+                        (m, cache)
+                    });
                     p.set(1.0);
                     Ok(Done { mesh, pos_cache, before, after, piece, report: out.report, worker_ms: t.elapsed().as_secs_f32() * 1000.0 })
                 })
@@ -233,10 +236,10 @@ impl BarroApp {
             What::Split => "Split off",
         };
         self.history.label(format!("{step_name} with {}", job.drawn_with));
-        if let Some(piece) = piece {
+        if let Some((piece, piece_cache)) = piece {
             // The new object is part of that step: undo takes it away and redo brings it back (`splitlink.rs`).
             let step = self.history.newest();
-            let id = self.add_piece(&name, piece);
+            let id = self.add_piece(&name, piece, piece_cache);
             if let Some(step) = step {
                 self.splits.add(parent, step, id);
             }

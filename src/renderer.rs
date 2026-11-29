@@ -127,9 +127,82 @@ struct IndexStream {
     written: usize,
 }
 
-/// How much of a new model one frame sends (indices and vertices together). 8 MB of copying is a
-/// couple of milliseconds, so a 5 million triangle model comes over in 14 frames.
-pub const STREAM_BYTES: usize = 8 << 20;
+/// The most a frame sends of a new model (indices and vertices together), and how long it may spend at it. A slice goes through
+/// `Uploads`, two buffers kept mapped for the life of the window, rather than `Queue::write_buffer`: that one asks the driver for
+/// fresh staging memory whenever the last frame's has been let go, and the first 4 MB of fresh memory cost 11 to 17 ms in one write
+/// (one frame in the middle of a stream, whatever the slice's size). The whole model of 5.2 million triangles comes over in about thirty frames.
+pub const STREAM_BYTES: usize = UPLOAD_BYTES;
+const STREAM_MS: f32 = 2.5;
+const UPLOAD_BYTES: usize = 4 << 20;
+
+/// Two buffers the window writes into and the card copies from, a frame each in turn. A buffer is mapped for writing when it is free;
+/// the slice is written into it, it is unmapped, the copies are submitted, and it is mapped again (the card finishes the copies first, then
+/// says so). No memory is asked of the driver after the start.
+struct Uploads {
+    bufs: Vec<(wgpu::Buffer, std::sync::Arc<std::sync::atomic::AtomicBool>)>,
+    batch: Option<Batch>,
+}
+
+struct Batch {
+    at_buf: usize,
+    at: usize,
+    enc: wgpu::CommandEncoder,
+}
+
+impl Uploads {
+    fn new(device: &wgpu::Device) -> Uploads {
+        let bufs = (0..2)
+            .map(|_| {
+                let buf = device.create_buffer(&wgpu::BufferDescriptor { label: Some("uploads"), size: UPLOAD_BYTES as u64, usage: wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: true });
+                // Written once now: the first touch of every page of memory the driver mapped costs 10 ms in all, and that is better spent before the window shows than in the middle of a stream.
+                if let Ok(mut view) = buf.slice(..).get_mapped_range_mut() {
+                    view.copy_from_slice(&vec![0u8; UPLOAD_BYTES]);
+                }
+                (buf, std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)))
+            })
+            .collect();
+        Uploads { bufs, batch: None }
+    }
+
+    /// Starts a slice if a buffer is free. False when both are still with the card.
+    fn begin(&mut self, device: &wgpu::Device) -> bool {
+        if self.batch.is_some() {
+            return true;
+        }
+        let _ = device.poll(wgpu::PollType::Poll);
+        let Some(at_buf) = self.bufs.iter().position(|(_, free)| free.load(std::sync::atomic::Ordering::Acquire)) else { return false };
+        self.batch = Some(Batch { at_buf, at: 0, enc: device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("upload") }) });
+        true
+    }
+
+    /// How many bytes are still free in this slice's buffer.
+    fn room(&self) -> usize {
+        self.batch.as_ref().map_or(0, |b| UPLOAD_BYTES - b.at)
+    }
+
+    /// Writes `bytes` into the buffer and has the card copy them to `dst` at `to`. They must fit (`room`).
+    fn push(&mut self, bytes: &[u8], dst: &wgpu::Buffer, to: u64) {
+        let Some(b) = &mut self.batch else { return };
+        let up = &self.bufs[b.at_buf].0;
+        if let Ok(mut view) = up.slice(b.at as u64..(b.at + bytes.len()) as u64).get_mapped_range_mut() {
+            view.copy_from_slice(bytes);
+        }
+        b.enc.copy_buffer_to_buffer(up, b.at as u64, dst, to, bytes.len() as u64);
+        // A mapped range starts on a multiple of eight.
+        b.at = (b.at + bytes.len()).next_multiple_of(8);
+    }
+
+    /// Sends the slice: the buffer is unmapped, the copies go to the card, and the buffer is mapped again once the card has done them.
+    fn finish(&mut self, queue: &wgpu::Queue) {
+        let Some(b) = self.batch.take() else { return };
+        let (buf, free) = &self.bufs[b.at_buf];
+        buf.unmap();
+        queue.submit([b.enc.finish()]);
+        free.store(false, std::sync::atomic::Ordering::Release);
+        let free = free.clone();
+        buf.slice(..).map_async(wgpu::MapMode::Write, move |r| free.store(r.is_ok(), std::sync::atomic::Ordering::Release));
+    }
+}
 
 /// One object to draw: the active one (`None`) or a parked one by id, solid or as a ghost.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -202,6 +275,8 @@ pub struct Renderer {
     parked: Vec<(u64, Buffers)>,
     targets: Option<Targets>,
     scratch: Vec<GpuVertex>,
+    /// The way a new model goes to the card a slice a frame.
+    uploads: Uploads,
     /// Triangles gathered for a write.
     gathered: Vec<[u32; 3]>,
     /// Bytes of vertices sent last time `upload_pages` ran.
@@ -433,7 +508,7 @@ impl Renderer {
             multiview_mask: None,
             cache: None,
         });
-        Renderer { pipeline, ghost_pipeline, preview_pipeline, preview: None, wire_pipeline, wire_layout, globals, bind_group, cur: Buffers::default(), parked: Vec::new(), targets: None, scratch: Vec::new(), gathered: Vec::new(), last_upload: 0, last_index_upload: 0, time_draws: false, last_draw_ms: 0.0, last_gpu_ms: None, timer: device.features().contains(wgpu::Features::TIMESTAMP_QUERY).then(|| GpuTimer::new(device, queue)), corner: None, corner_globals, corner_bind, corner_timer: device.features().contains(wgpu::Features::TIMESTAMP_QUERY).then(|| GpuTimer::new(device, queue)), last_corner_ms: None, thumb: None }
+        Renderer { pipeline, ghost_pipeline, preview_pipeline, preview: None, wire_pipeline, wire_layout, globals, bind_group, cur: Buffers::default(), parked: Vec::new(), targets: None, scratch: Vec::new(), uploads: Uploads::new(device), gathered: Vec::new(), last_upload: 0, last_index_upload: 0, time_draws: false, last_draw_ms: 0.0, last_gpu_ms: None, timer: device.features().contains(wgpu::Features::TIMESTAMP_QUERY).then(|| GpuTimer::new(device, queue)), corner: None, corner_globals, corner_bind, corner_timer: device.features().contains(wgpu::Features::TIMESTAMP_QUERY).then(|| GpuTimer::new(device, queue)), last_corner_ms: None, thumb: None }
     }
 
     /// Fresh buffers for a mesh, and the bind group the wireframe reads them through. Nothing is sent yet.
@@ -533,10 +608,10 @@ impl Renderer {
     }
 
     /// Sends the next `budget` bytes of a parked object's mesh. True when it's whole (or wasn't being sent).
-    pub fn pump_parked(&mut self, queue: &wgpu::Queue, id: u64, mesh: &SculptMesh, budget: usize) -> bool {
+    pub fn pump_parked(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, id: u64, mesh: &SculptMesh, budget: usize) -> bool {
         let Some(at) = self.parked.iter().position(|(i, _)| *i == id) else { return true };
         std::mem::swap(&mut self.cur, &mut self.parked[at].1);
-        let done = self.pump_stream(queue, mesh, budget);
+        let done = self.pump_stream(device, queue, mesh, budget);
         std::mem::swap(&mut self.cur, &mut self.parked[at].1);
         done
     }
@@ -567,16 +642,20 @@ impl Renderer {
         self.cur.index_stream.is_some()
     }
 
-    /// Sends the next `budget` bytes of the new list, and once it's whole swaps it in. True when that happened (or none was on its way).
-    pub fn pump_indices(&mut self, queue: &wgpu::Queue, mesh: &SculptMesh, budget: usize) -> bool {
+    /// Sends the next slice of the new list (at most `budget` bytes), and once it's whole swaps it in. True when that happened (or none was on its way).
+    pub fn pump_indices(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, mesh: &SculptMesh, budget: usize) -> bool {
         let Some(s) = &mut self.cur.index_stream else { return true };
         self.last_index_upload = 0;
-        self.gathered.clear();
-        s.tris_done = gather(mesh, s.tris_done, budget / 12, &mut self.gathered);
-        if !self.gathered.is_empty() {
-            queue.write_buffer(&s.ibuf, (s.written * 12) as u64, bytemuck::cast_slice(&self.gathered));
-            s.written += self.gathered.len();
-            self.last_index_upload = self.gathered.len() * 12;
+        if s.tris_done < mesh.tris.len() && self.uploads.begin(device) {
+            let want = budget.min(self.uploads.room());
+            self.gathered.clear();
+            s.tris_done = gather(mesh, s.tris_done, (want / 12).max(1), &mut self.gathered);
+            if !self.gathered.is_empty() {
+                self.uploads.push(bytemuck::cast_slice(&self.gathered), &s.ibuf, (s.written * 12) as u64);
+                s.written += self.gathered.len();
+                self.last_index_upload = self.gathered.len() * 12;
+            }
+            self.uploads.finish(queue);
         }
         if s.tris_done < mesh.tris.len() {
             return false;
@@ -598,46 +677,49 @@ impl Renderer {
         self.cur.stream.is_some()
     }
 
-    /// Sends the next `budget` bytes of the mesh that `begin_stream` started on, and once it's all
-    /// there makes it the one on screen. True when that happened (or nothing was streaming).
-    pub fn pump_stream(&mut self, queue: &wgpu::Queue, mesh: &SculptMesh, budget: usize) -> bool {
+    /// Sends the next slice of the mesh that `begin_stream` started on (at most `budget` bytes and `STREAM_MS` milliseconds, but always
+    /// a piece of it if a buffer is free), and once it's all there makes it the one on screen. True when that happened (or nothing was streaming).
+    pub fn pump_stream(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, mesh: &SculptMesh, budget: usize) -> bool {
         let Some(s) = &mut self.cur.stream else { return true };
         self.last_upload = 0;
-        let mut left = budget;
-        if left > 0 && s.tris_done < mesh.tris.len() {
-            self.gathered.clear();
-            s.tris_done = gather(mesh, s.tris_done, (left / 12).max(1), &mut self.gathered);
-            if !self.gathered.is_empty() {
-                queue.write_buffer(&s.ibuf, (s.written * 12) as u64, bytemuck::cast_slice(&self.gathered));
-                s.written += self.gathered.len();
+        let started = std::time::Instant::now();
+        if (s.tris_done < mesh.tris.len() || s.pages_done < mesh.pages.len()) && self.uploads.begin(device) {
+            let limit = budget.min(self.uploads.room());
+            if s.tris_done < mesh.tris.len() {
+                self.gathered.clear();
+                s.tris_done = gather(mesh, s.tris_done, (limit / 12).max(1), &mut self.gathered);
+                if !self.gathered.is_empty() {
+                    self.uploads.push(bytemuck::cast_slice(&self.gathered), &s.ibuf, (s.written * 12) as u64);
+                    s.written += self.gathered.len();
+                    self.last_upload += self.gathered.len() * 12;
+                }
             }
-            left = left.saturating_sub(self.gathered.len() * 12);
-            self.last_upload += self.gathered.len() * 12;
-        }
-        let page_bytes = PAGE * std::mem::size_of::<GpuVertex>();
-        while left > 0 && s.pages_done < mesh.pages.len() {
-            let pages = (left / page_bytes).clamp(1, mesh.pages.len() - s.pages_done);
-            let start = s.pages_done * PAGE;
-            let end = ((s.pages_done + pages) * PAGE).min(mesh.pos.len());
-            let make = |v: usize| gpu_vertex(mesh.pos[v], mesh.nrm[v], mesh.mask.get(v), mesh.sets.slot(v));
-            if end - start >= 32 * PAGE {
-                // A pose or a whole-model smooth sends millions: the points are made up on every core, a page a piece.
-                use rayon::prelude::*;
-                self.scratch.resize(end - start, GpuVertex::zeroed());
-                self.scratch.par_chunks_mut(PAGE).enumerate().for_each(|(k, chunk)| {
-                    for (j, out) in chunk.iter_mut().enumerate() {
-                        *out = make(start + k * PAGE + j);
-                    }
-                });
-            } else {
-                self.scratch.clear();
-                self.scratch.extend((start..end).map(make));
+            let page_bytes = PAGE * std::mem::size_of::<GpuVertex>();
+            // The vertices are put together a few pages at a time, so a slow frame stops at the time it was given.
+            while s.tris_done >= mesh.tris.len() && s.pages_done < mesh.pages.len() && self.uploads.room() >= page_bytes + 8 && self.last_upload + page_bytes <= limit.max(page_bytes) && (self.last_upload == 0 || started.elapsed().as_secs_f32() * 1000.0 < STREAM_MS) {
+                let pages = ((limit - self.last_upload).min(self.uploads.room()) / page_bytes).clamp(1, 256).min(mesh.pages.len() - s.pages_done);
+                let start = s.pages_done * PAGE;
+                let end = ((s.pages_done + pages) * PAGE).min(mesh.pos.len());
+                let make = |v: usize| gpu_vertex(mesh.pos[v], mesh.nrm[v], mesh.mask.get(v), mesh.sets.slot(v));
+                if end - start >= 32 * PAGE {
+                    // A big piece is made up on every core, a page a piece.
+                    use rayon::prelude::*;
+                    self.scratch.resize(end - start, GpuVertex::zeroed());
+                    self.scratch.par_chunks_mut(PAGE).enumerate().for_each(|(k, chunk)| {
+                        for (j, out) in chunk.iter_mut().enumerate() {
+                            *out = make(start + k * PAGE + j);
+                        }
+                    });
+                } else {
+                    self.scratch.clear();
+                    self.scratch.extend((start..end).map(make));
+                }
+                let bytes: &[u8] = bytemuck::cast_slice(&self.scratch);
+                self.uploads.push(bytes, &s.vbuf, (start * std::mem::size_of::<GpuVertex>()) as u64);
+                s.pages_done += pages;
+                self.last_upload += bytes.len();
             }
-            let bytes: &[u8] = bytemuck::cast_slice(&self.scratch);
-            queue.write_buffer(&s.vbuf, (start * std::mem::size_of::<GpuVertex>()) as u64, bytes);
-            s.pages_done += pages;
-            left = left.saturating_sub(bytes.len());
-            self.last_upload += bytes.len();
+            self.uploads.finish(queue);
         }
         if s.tris_done < mesh.tris.len() || s.pages_done < mesh.pages.len() {
             return false;

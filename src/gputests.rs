@@ -260,3 +260,29 @@ fn gpu_a_thumbnail_is_drawn_apart_from_the_view_and_comes_back_without_anyone_wa
     // The view itself wasn't drawn into by this: it has no picture yet.
     assert!(r.texture_id().is_none());
 }
+
+#[test]
+fn gpu_a_mesh_streamed_a_slice_a_frame_draws_the_same_picture_as_one_sent_whole() {
+    let _one_at_a_time = GPU.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(rs) = card() else { return };
+    // Level 7 is 330 thousand triangles, 7 MB: a few slices through the upload buffers, not one.
+    let mesh = SculptMesh::icosphere(7, 1.0);
+    let cam = framed(&mesh);
+    let mut whole = Renderer::new(&rs.device, &rs.queue);
+    whole.set_mesh(&rs.device, &rs.queue, &mesh);
+    let a = draw_sphere(&rs, &cam, &mut whole);
+    // The same mesh coming over onto a card that already has a different one (as a new level does).
+    let mut streamed = Renderer::new(&rs.device, &rs.queue);
+    streamed.set_mesh(&rs.device, &rs.queue, &SculptMesh::icosphere(3, 1.0));
+    streamed.begin_stream(&rs.device, &mesh);
+    let mut frames = 0;
+    while !streamed.pump_stream(&rs.device, &rs.queue, &mesh, crate::renderer::STREAM_BYTES) {
+        frames += 1;
+        assert!(frames < 200, "the stream never finished");
+        // A slice a frame: the card gets to say a buffer is free again.
+        let _ = rs.device.poll(eframe::wgpu::PollType::wait_indefinitely());
+    }
+    assert!(frames >= 1, "a mesh this size should come over in more than one slice");
+    let b = draw_sphere(&rs, &cam, &mut streamed);
+    assert_eq!(a, b, "the streamed mesh draws a different picture");
+}

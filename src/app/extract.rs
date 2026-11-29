@@ -393,7 +393,7 @@ impl BarroApp {
             if !std::mem::replace(started, true) {
                 r.park_stream(&rs.device, *id, &built.mesh);
             }
-            if r.pump_parked(&rs.queue, *id, &built.mesh, STREAM_BYTES) {
+            if r.pump_parked(&rs.device, &rs.queue, *id, &built.mesh, STREAM_BYTES) {
                 let (id, built, _) = ex.staged.take().unwrap();
                 let old = ex.shown.replace((id, built));
                 r.preview = Some((id, model));

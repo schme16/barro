@@ -10,7 +10,7 @@ use glam::{Affine3A, Vec3};
 
 use super::BarroApp;
 use super::files::{Loaded, Placed};
-use crate::history::{History, MeshData};
+use crate::history::History;
 use crate::io::snapshot::PageCache;
 use crate::io::Props;
 use crate::mesh::{Bounds, SculptMesh};
@@ -218,9 +218,7 @@ impl BarroApp {
     /// A model read from a file joins the scene as a new object (or several, from a project of its own), and the first becomes the one in hand.
     pub(super) fn import_loaded(&mut self, l: Loaded) -> usize {
         let mut all: Vec<(usize, String, Props, SculptMesh, PageCache<Vec3>)> = l.others.into_iter().map(|p| (p.at, p.name, p.props, p.mesh, p.pos_cache)).collect();
-        let mut mine = l.mesh;
-        mine.mask = crate::mask::Mask::from_layers(l.layers, mine.pos.len());
-        all.push((l.at, l.object, l.props, mine, l.pos_cache));
+        all.push((l.at, l.object, l.props, l.mesh, l.pos_cache));
         all.sort_by_key(|a| a.0);
         let base = self.objs.active + 1;
         let count = all.len();
@@ -246,7 +244,7 @@ impl BarroApp {
             let Some(slot) = &self.objs.list[i].parked else { continue };
             if !r.knows(id) {
                 // Big ones come a slice a frame, so the view keeps turning while they do.
-                if slot.mesh.tris.len() > 300_000 {
+                if slot.mesh.tris.len() > 50_000 {
                     r.park_stream(&rs.device, id, &slot.mesh);
                 } else {
                     r.park_mesh(&rs.device, &rs.queue, id, &slot.mesh);
@@ -254,7 +252,7 @@ impl BarroApp {
                 self.drawn = None;
             }
             if r.parked_streaming(id) {
-                if !r.pump_parked(&rs.queue, id, &slot.mesh, crate::renderer::STREAM_BYTES) {
+                if !r.pump_parked(&rs.device, &rs.queue, id, &slot.mesh, crate::renderer::STREAM_BYTES) {
                     more = true;
                 }
                 self.drawn = None;
@@ -282,8 +280,7 @@ impl BarroApp {
     }
 
     /// A piece cut off the active object becomes an object of its own, next to it. The one in hand stays in hand.
-    pub(super) fn add_piece(&mut self, name: &str, mesh: SculptMesh) -> u64 {
-        let pos_cache = PageCache::build(&mesh.pos);
+    pub(super) fn add_piece(&mut self, name: &str, mesh: SculptMesh, pos_cache: PageCache<Vec3>) -> u64 {
         let slot = self.new_slot(mesh, pos_cache);
         let at = self.objs.add(name, slot);
         self.objs.list[at].transform = self.object;
@@ -291,24 +288,15 @@ impl BarroApp {
         self.objs.list[at].id
     }
 
-    pub(super) fn duplicate_object(&mut self, i: usize) {
+    /// Starts a copy of object `i`, which joins the scene when a worker has built it.
+    pub(super) fn duplicate_object(&mut self, ctx: &Context, i: usize) {
         if i >= self.objs.len() {
             return;
         }
-        let (mesh, name) = {
-            let m = self.mesh_of_object(i);
-            (MeshData::of(m).into_mesh(), format!("{} copy", self.objs.list[i].name))
-        };
-        let pos_cache = PageCache::build(&mesh.pos);
-        let slot = self.new_slot(mesh, pos_cache);
-        // The copy goes just after the one it's a copy of.
-        let at = self.objs.add(&name, slot);
         let from = &self.objs.list[i];
         let (visible, ghost, transform) = (from.visible, from.ghost, if i == self.objs.active { self.object } else { from.transform });
-        let o = &mut self.objs.list[at];
-        (o.visible, o.ghost, o.transform) = (visible, ghost, transform);
-        self.pending = Some(o.id);
-        self.files.changed();
+        let name = format!("{} copy", from.name);
+        self.prim_copy(ctx, i, name, visible, ghost, transform);
     }
 
     pub(super) fn delete_object(&mut self, i: usize) {
@@ -357,13 +345,14 @@ impl BarroApp {
                     self.activate(i);
                 }
                 Action::Delete(i) => self.delete_object(i),
-                Action::Duplicate(i) => self.duplicate_object(i),
+                Action::Duplicate(i) => self.duplicate_object(ctx, i),
                 Action::Move(i, down) => {
                     self.objs.shift(i, down);
                     self.files.changed();
                 }
                 Action::Restore => self.restore_object(),
                 Action::Import => self.import_pick(ctx),
+                Action::Shape(kind, replace) => self.prim_chosen(ctx, kind, replace, None),
                 Action::Changed => {
                     self.drawn = None;
                     self.files.changed();

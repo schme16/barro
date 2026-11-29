@@ -41,6 +41,7 @@ mod pen;
 mod pencurve;
 mod penprefs;
 mod pills;
+mod primitives;
 mod recent;
 mod pose;
 mod remesh;

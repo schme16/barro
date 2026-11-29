@@ -30,6 +30,7 @@ struct Done {
     before: MeshData,
     after: MeshData,
     piece: SculptMesh,
+    piece_cache: PageCache<Vec3>,
 }
 
 struct SplitJob {
@@ -378,8 +379,9 @@ impl BarroApp {
                     let piece = MeshData { pos: cut.pos.clone(), tris: Arc::new(cut.tris.clone()), mask: cut.points(&mask), hidden: Arc::new(cut.bits(&scene.hidden)), sets: Default::default(), multi: None }.into_mesh();
                     let after = MeshData::of(&mesh);
                     let pos_cache = PageCache::build(&mesh.pos);
+                    let piece_cache = PageCache::build(&piece.pos);
                     p.set(1.0);
-                    Ok(Done { mesh, pos_cache, before, after, piece })
+                    Ok(Done { mesh, pos_cache, before, after, piece, piece_cache })
                 })
             }));
             let done = done.unwrap_or_else(|_| Err("something went wrong inside Barro while doing this".to_string()));
@@ -399,7 +401,7 @@ impl BarroApp {
                     self.sets.job = None;
                     match result {
                         Err(why) => self.files.problem = Some(format!("Couldn't split this set off: {why}.\n\nIt's as it was.")),
-                        Ok(Done { mesh, pos_cache, before, after, piece }) => {
+                        Ok(Done { mesh, pos_cache, before, after, piece, piece_cache }) => {
                             let t = Instant::now();
                             let name = format!("{} part", self.objs.current().name);
                             let parent = self.objs.current().id;
@@ -407,7 +409,7 @@ impl BarroApp {
                             self.history.label("Split off a set");
                             // The new object is part of that step: undo takes it away and redo brings it back (`splitlink.rs`).
                             let step = self.history.newest();
-                            let piece = self.add_piece(&name, piece);
+                            let piece = self.add_piece(&name, piece, piece_cache);
                             if let Some(step) = step {
                                 self.splits.add(parent, step, piece);
                             }

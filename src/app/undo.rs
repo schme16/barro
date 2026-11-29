@@ -5,7 +5,6 @@ use std::time::Instant;
 
 use super::BarroApp;
 use crate::history::{self, Built, MB};
-use crate::io::snapshot::PageCache;
 
 /// The sizes the menu offers, in megabytes.
 const CHOICES: [u64; 7] = [256, 512, 1024, 2048, 4096, 8192, 16384];
@@ -58,15 +57,8 @@ impl BarroApp {
 
     /// A mesh the worker rebuilt for a topology step takes the model's place, as a new sphere or an opened file does.
     fn install_built(&mut self, built: Built) {
-        self.mesh = built.mesh;
-        self.files.pos_cache = built.pos_cache;
-        self.files.mask_cache = PageCache::default();
         self.level = 0;
-        self.mesh_new = true;
-        self.stream_new = true;
-        self.dirty.begin(self.mesh.pos.len());
-        self.active = None;
-        self.mask_tools.reset();
+        self.install_mesh(built.mesh, built.pos_cache, true, false);
     }
 
     /// Every history there is: the active object's, the parked objects', the deleted one's (it can come back) and the pieces held away by an undone split.
