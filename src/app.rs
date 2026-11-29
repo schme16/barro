@@ -124,6 +124,8 @@ struct Stats {
     frame_ms: f32,
     /// What the window's thread spent on the whole frame, from the start of `ui` to its end (the level bench reads it).
     work_ms: f32,
+    /// Of `work_ms`, what the window's thread waited for the card to finish drawing (only when the bench times the card, which makes it wait).
+    waited_ms: f32,
     last_frame: Option<Instant>,
 }
 
@@ -1473,6 +1475,9 @@ impl BarroApp {
                 self.drawn_draws.clone_from(&draws);
                 let id = r.render(rs, size, &globals, [bg.r() as f64, bg.g() as f64, bg.b() as f64], self.view.wire, &draws);
                 self.stats.draw_ms = r.last_draw_ms;
+                if r.timing_draws() {
+                    self.stats.waited_ms += r.last_draw_ms;
+                }
                 self.stats.draw_gpu_ms = r.last_gpu_ms;
                 Some(id)
             };
@@ -1698,6 +1703,7 @@ impl eframe::App for BarroApp {
         let ctx = ui.ctx().clone();
         self.pen.feed_touches(&ctx);
         self.stats.undo_ms = 0.0;
+        self.stats.waited_ms = 0.0;
         if self.pen_demo {
             self.play_demo_pen(&ctx);
         }

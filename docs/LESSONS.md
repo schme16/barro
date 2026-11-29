@@ -134,6 +134,11 @@ at level 9 that is 356 draws in 2020 frames, about 0.7 ms a frame on average.
 - Compare runs taken back to back. A game running beside it skews everything: check
   `nvidia-smi` first. Umber's GPU tests failed in dozens when the GPU was busy; run them with
   `--test-threads=1`.
+- The card slows itself down when it's idle, and a bench that draws now and then leaves it idle: on the RTX 4080 the clock went from
+  2595 MHz to 255 in the middle of a drag that drew five frames a second, and the same draw of the same model timed 0.7 ms at the start
+  and 6.6 ms at the end. A draw timed that way also makes the window wait for it (the bench polls the card until it's done), so the
+  window's frame is the card's clock. Read a card time against the model alone in the same run (the extract preview costs about half
+  again what the 5.2 million triangles do, at either clock), and read the window's own time without the wait (`waited_ms`).
 - Bench on the integrated GPU now and then (`bench-igpu.sh` in Umber): it catches costs the
   RTX hides.
 - Debug builds: dependencies at opt-level 2 so working on the app isn't miserable. Barro's own

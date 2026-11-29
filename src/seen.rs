@@ -34,10 +34,16 @@ pub struct Seen {
 impl Seen {
     /// The grid for what `shape` covers of the view. None when the outline is off the view altogether.
     pub fn build(mesh: &SculptMesh, shape: &Shape, sight: &Sight) -> Option<Seen> {
-        let edge = mean_edge(mesh);
+        let hidden = mesh.hide.any();
+        let (lo, hi) = shape.bounds();
+        Seen::over(&mesh.pos, &mesh.tris, lo, hi, sight, mean_edge(mesh), &|t| hidden && mesh.hide.tri(t), &|v| hidden && mesh.hide.vert(v))
+    }
+
+    /// The same for a plain list of points and triangles (the cut's, whose points the camera sees through the matrices of `sight`),
+    /// over the screen box `lo` to `hi`. `edge` is about how long the triangles' edges are; hidden triangles and points don't count as in front.
+    pub fn over(pos: &[Vec3], tris: &[[u32; 3]], lo: Vec2, hi: Vec2, sight: &Sight, edge: f32, hidden_tri: &(dyn Fn(usize) -> bool + Sync), hidden_vert: &(dyn Fn(usize) -> bool + Sync)) -> Option<Seen> {
         // Cells about as wide as the points are far apart, so each holds one or more of them.
         let cell = (edge / sight.world_per_point.max(1e-9)).clamp(2.0, 10.0);
-        let (lo, hi) = shape.bounds();
         let (lo, hi) = (lo.max(sight.origin), hi.min(sight.origin + sight.size));
         if lo.x >= hi.x || lo.y >= hi.y {
             return None;
@@ -50,12 +56,11 @@ impl Seen {
         let put = |c: usize, depth: f32| {
             grid[c].fetch_min(depth.to_bits(), Ordering::Relaxed);
         };
-        let hidden = mesh.hide.any();
-        (0..mesh.pos.len()).into_par_iter().for_each(|v| {
-            if hidden && mesh.hide.vert(v) {
+        (0..pos.len()).into_par_iter().for_each(|v| {
+            if hidden_vert(v) {
                 return;
             }
-            if let Some((s, depth)) = sight.project(mesh.pos[v])
+            if let Some((s, depth)) = sight.project(pos[v])
                 && let Some(c) = at(s)
             {
                 put(c, depth);
@@ -63,12 +68,12 @@ impl Seen {
         });
         // The triangles bigger than a cell cover cells no point sits in.
         let half = cell * 0.5;
-        (0..mesh.tris.len()).into_par_iter().for_each(|t| {
-            if hidden && mesh.hide.tri(t) {
+        (0..tris.len()).into_par_iter().for_each(|t| {
+            if hidden_tri(t) {
                 return;
             }
-            let [a, b, c] = mesh.tris[t];
-            let (Some((sa, da)), Some((sb, db)), Some((sc, dc))) = (sight.project(mesh.pos[a as usize]), sight.project(mesh.pos[b as usize]), sight.project(mesh.pos[c as usize])) else { return };
+            let [a, b, c] = tris[t];
+            let (Some((sa, da)), Some((sb, db)), Some((sc, dc))) = (sight.project(pos[a as usize]), sight.project(pos[b as usize]), sight.project(pos[c as usize])) else { return };
             let (tl, br) = (sa.min(sb).min(sc), sa.max(sb).max(sc));
             if br.x < lo.x || br.y < lo.y || tl.x > hi.x || tl.y > hi.y {
                 return;
@@ -104,6 +109,16 @@ impl Seen {
     pub fn sees(&self, shape: &Shape, p: Vec3, normal: Vec3) -> bool {
         let Some((s, depth)) = self.sight.project(p) else { return false };
         self.sees_at(shape, s, depth, p, normal)
+    }
+
+    /// Whether nothing is in front of a point of the surface with this normal, wherever it is on the screen (the outline is the caller's business).
+    pub fn visible(&self, p: Vec3, normal: Vec3) -> bool {
+        let Some((s, depth)) = self.sight.project(p) else { return false };
+        if !(s.cmpge(self.lo).all() && s.cmple(self.hi).all()) {
+            return false;
+        }
+        let c = ((s.y - self.lo.y) / self.cell) as usize * self.cols + ((s.x - self.lo.x) / self.cell) as usize;
+        self.nearest.get(c).is_some_and(|&front| depth <= front + self.allowance(p, normal))
     }
 
     /// The same, for a point already projected to `s` at view depth `depth`.

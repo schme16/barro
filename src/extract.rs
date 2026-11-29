@@ -67,11 +67,13 @@ pub struct Params {
     pub rim: u32,
     /// The same for the points inside the outline.
     pub shell: u32,
+    /// Whether the shell keeps the mask the clay had (each point takes the mask of the point it stands on). Off, the shell is free to sculpt.
+    pub keep_mask: bool,
 }
 
 impl Default for Params {
     fn default() -> Params {
-        Params { level: 0.5, thickness: 0.05, side: Side::Out, rim: 0, shell: 0 }
+        Params { level: 0.5, thickness: 0.05, side: Side::Out, rim: 0, shell: 0, keep_mask: false }
     }
 }
 
@@ -83,6 +85,8 @@ pub struct Shell {
     pub sets: Vec<u16>,
     /// The point of the model each point stands on or came from.
     pub from: Vec<u32>,
+    /// The mask of each point, or empty when it isn't kept.
+    pub mask: Vec<f32>,
     /// How many of the model's triangles were taken.
     pub picked: usize,
     /// How many rows the band has, and how many triangles it has in all.
@@ -100,7 +104,7 @@ impl Shell {
     /// The mesh, with its sets and `layers` (the model's, carried over by point; none when the model has none).
     pub fn into_mesh(self, layers: &Layers) -> SculptMesh {
         let carried = carry_layers(layers, &self.from);
-        let data = MeshData { pos: self.pos, tris: Arc::new(self.tris), mask: Vec::new(), hidden: Arc::default(), sets: Arc::new(self.sets), multi: None };
+        let data = MeshData { pos: self.pos, tris: Arc::new(self.tris), mask: self.mask, hidden: Arc::default(), sets: Arc::new(self.sets), multi: None };
         let mut mesh = data.into_mesh();
         mesh.layers = carried;
         mesh
@@ -493,7 +497,8 @@ pub fn build(src: &Source, p: &Params, ctl: &Ctl) -> Result<Shell, Stop> {
     sets.resize(tris.len(), rim_set);
     say(0.9);
     stopped(ctl)?;
-    Ok(Shell { pos: all, tris, sets, from, picked: m, rows, band_tris, inside_set, rim_set })
+    let mask: Vec<f32> = if p.keep_mask && !src.mask.is_empty() { from.par_iter().map(|&v| src.mask.get(v as usize).copied().unwrap_or(0.0)).collect() } else { Vec::new() };
+    Ok(Shell { pos: all, tris, sets, from, mask, picked: m, rows, band_tris, inside_set, rim_set })
 }
 
 #[cfg(test)]
@@ -516,6 +521,20 @@ mod tests {
             Err(Stop::Failed(why)) => panic!("{why}"),
             Err(Stop::Cancelled) => panic!("cancelled"),
         }
+    }
+
+    #[test]
+    fn the_mask_comes_along_when_asked_and_not_otherwise() {
+        let src = capped(3, 0.4);
+        let plain = make(&src, &Params { thickness: 0.05, ..Params::default() });
+        assert!(plain.mask.is_empty(), "off, the shell is free to sculpt");
+        let kept = make(&src, &Params { thickness: 0.05, keep_mask: true, ..Params::default() });
+        assert_eq!(kept.mask.len(), kept.pos.len());
+        for (v, &m) in kept.mask.iter().enumerate() {
+            assert_eq!(m, src.mask[kept.from[v] as usize], "point {v} takes the mask of the point it stands on");
+        }
+        let mesh = kept.into_mesh(&Layers::default());
+        assert!(!mesh.mask.is_empty() && mesh.mask.values().iter().any(|&m| m > 0.9));
     }
 
     /// Every edge of a closed manifold surface has two triangles, one each way.

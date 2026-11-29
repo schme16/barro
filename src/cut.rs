@@ -21,10 +21,12 @@
 
 use std::collections::HashMap;
 
-use glam::{DMat4, DVec2, Vec3};
+use glam::{DMat4, DVec2, Vec2, Vec3};
 use rayon::prelude::*;
 
+use crate::maskops::{Eye, Sight};
 use crate::mesh::is_blank;
+use crate::seen::Seen;
 
 /// Nearer the camera than this a point isn't projected, and a triangle with one is left alone.
 const W_MIN: f64 = 1e-6;
@@ -261,6 +263,14 @@ pub struct Volume {
     pub origin: DVec2,
     pub size: DVec2,
     pub poly: Polygon,
+    /// What the camera sees through the model's own matrix, for cutting only what shows (`Work::cut` with `only_seen`): the matrices
+    /// that take a point of the mesh to view space and to the screen, where the eye is in the mesh's units, and how the lens scales.
+    view: glam::Mat4,
+    view_proj: glam::Mat4,
+    eye: Eye,
+    /// Half the height of the view in world units at depth 1 (a perspective lens) or in all (an orthographic one), over the view's height in points.
+    wpp_per_depth: f32,
+    ortho: bool,
 }
 
 impl Volume {
@@ -270,7 +280,21 @@ impl Volume {
         let (v, vp) = (view.as_dmat4(), view_proj.as_dmat4());
         let proj = vp * v.inverse();
         let turn = DMat4::from_rotation_x(3.1e-5) * DMat4::from_rotation_y(2.3e-5);
-        Volume { clip: proj * turn * v * model.as_dmat4(), origin: origin.as_dvec2(), size: size.as_dvec2(), poly }
+        let (to_view, to_screen) = (view * model, view_proj * model);
+        let (eye_at, ahead) = (view.inverse().w_axis.truncate(), -view.inverse().z_axis.truncate());
+        let back = model.inverse();
+        let lens = (view_proj * view.inverse()).to_cols_array_2d();
+        let ortho = lens[2][3].abs() < 1e-6;
+        let eye = if ortho { Eye::Along(back.transform_vector3(ahead).normalize_or_zero()) } else { Eye::Point(back.transform_point3(eye_at)) };
+        let wpp_per_depth = 2.0 / (lens[1][1].abs().max(1e-9) * size.y.max(1.0));
+        Volume { clip: proj * turn * v * model.as_dmat4(), origin: origin.as_dvec2(), size: size.as_dvec2(), poly, view: to_view, view_proj: to_screen, eye, wpp_per_depth, ortho }
+    }
+
+    /// What the camera sees, as `Seen` wants it, with the lens scale worked out at the depth of `centre` (the model's middle).
+    fn sight(&self, centre: Vec3) -> Sight {
+        let depth = -(self.view * centre.extend(1.0)).z;
+        let world_per_point = if self.ortho { self.wpp_per_depth } else { self.wpp_per_depth * depth.max(1e-6) };
+        Sight { view: self.view, view_proj: self.view_proj, eye: self.eye, origin: Vec2::new(self.origin.x as f32, self.origin.y as f32), size: Vec2::new(self.size.x as f32, self.size.y as f32), world_per_point }
     }
 
     /// The screen point and the depth (clip w) of a point of the mesh, when it's in front of the camera.
@@ -353,7 +377,7 @@ impl Work {
 
     /// Cuts every triangle the outline passes through, and tells the triangles inside it from those outside. `say` hears how
     /// far along it is (0 to 1) and returns whether to stop.
-    pub fn cut(&mut self, vol: &Volume, say: &dyn Fn(f32) -> bool) -> Option<Stats> {
+    pub fn cut(&mut self, vol: &Volume, only_seen: bool, say: &dyn Fn(f32) -> bool) -> Option<Stats> {
         let poly = &vol.poly;
         let mut stats = Stats::default();
         let mut scr: Vec<[f64; 3]> = self.pos.par_iter().map(|p| vol.project(*p)).collect();
@@ -523,7 +547,9 @@ impl Work {
         let total = self.tris.len() - cands.len() + locals.iter().map(|l| l.tris.len()).sum::<usize>();
         let mut tris = Vec::with_capacity(total);
         let mut parent = Vec::with_capacity(total);
-        let mut inside = Vec::with_capacity(total);
+        // What this pass takes in (`taken`), and what was already in from the passes before it (`before`).
+        let mut taken = Vec::with_capacity(total);
+        let mut before = Vec::with_capacity(total);
         for t in 0..self.tris.len() {
             if gone[t] {
                 continue;
@@ -531,24 +557,62 @@ impl Work {
             let tri = self.tris[t];
             tris.push(tri);
             parent.push(self.parent[t]);
-            let all = tri.iter().all(|&v| cls[v as usize]);
-            inside.push(self.inside[t] || all);
+            taken.push(tri.iter().all(|&v| cls[v as usize]));
+            before.push(self.inside[t]);
         }
         for ((c, l), at) in cands.iter().zip(&locals).zip(&offsets) {
             let (p, was) = (self.parent[c.t as usize], self.inside[c.t as usize]);
             for (tri, side) in &l.tris {
                 tris.push(tri.map(|v| resolve(*at, v)));
                 parent.push(p);
-                inside.push(was || *side);
+                taken.push(*side);
+                before.push(was);
             }
         }
         stats.made = locals.iter().map(|l| l.tris.len()).sum();
+        // Only what shows: the outline went through the whole model, but a triangle with something in front of it from the camera stays
+        // out of what's taken, so the back of the model (and a fold behind a fold) is left as it was. Triangles the outline's line
+        // went through there are cut along it all the same (a crack between the two would be worse), and stay on the side they were.
+        if only_seen && taken.iter().any(|&t| t) {
+            let centre = self.pos.iter().fold(Vec3::ZERO, |s, p| s + *p) / self.pos.len().max(1) as f32;
+            let sight = vol.sight(centre);
+            let edge = mean_edge_of(&self.pos, &tris);
+            let seen = Seen::over(&self.pos, &tris, Vec2::new(poly.lo.x as f32, poly.lo.y as f32), Vec2::new(poly.hi.x as f32, poly.hi.y as f32), &sight, edge, &|_| false, &|_| false);
+            if let Some(seen) = seen {
+                let pos = &self.pos;
+                let keep: Vec<bool> = (0..tris.len())
+                    .into_par_iter()
+                    .map(|t| {
+                        if !taken[t] || before[t] {
+                            return taken[t];
+                        }
+                        let [a, b, c] = tris[t].map(|v| pos[v as usize]);
+                        let n = (b - a).cross(c - a).normalize_or_zero();
+                        seen.visible((a + b + c) / 3.0, n)
+                    })
+                    .collect();
+                taken = keep;
+            } else {
+                taken.iter_mut().for_each(|t| *t = false);
+            }
+        }
+        let inside: Vec<bool> = taken.iter().zip(&before).map(|(&t, &b)| t || b).collect();
         self.tris = tris;
         self.parent = parent;
         self.inside = inside;
         say(1.0);
         Some(stats)
     }
+}
+
+/// About how long the edges of a list of triangles are, from a spread of them.
+fn mean_edge_of(pos: &[Vec3], tris: &[[u32; 3]]) -> f32 {
+    let step = (tris.len() / 4096).max(1);
+    let (sum, n) = tris.iter().step_by(step).fold((0.0f64, 0u32), |(s, n), t| {
+        let p = t.map(|v| pos[v as usize]);
+        (s + ((p[0] - p[1]).length() + (p[1] - p[2]).length() + (p[2] - p[0]).length()) as f64 / 3.0, n + 1)
+    });
+    if n == 0 { 1.0 } else { (sum / n as f64) as f32 }
 }
 
 /// The weights of the three corners (in the order given) of a point inside the triangle on the screen, when it's strictly inside.
@@ -944,7 +1008,7 @@ mod tests {
                 vec![(190.0, 190.0), (230.0, 195.0), (200.0, 230.0)],
             ] {
                 let mut w = Work::new(&m.pos, &m.tris, &[]);
-                let stats = w.cut(&volume(ortho, lasso(&shape)), &|_| false).unwrap();
+                let stats = w.cut(&volume(ortho, lasso(&shape)), false, &|_| false).unwrap();
                 assert!(stats.cut > 0);
                 let all = area(&w.pos, &w.tris);
                 assert!((all - before).abs() < before * 1e-4, "area {all} against {before}");
@@ -961,7 +1025,7 @@ mod tests {
         let mut w = Work::new(&m.pos, &m.tris, &[]);
         // The right of a line going down the middle of the view (screen y down, so right of "down" is -x... whichever: half the sphere).
         let poly = half_plane_polygon(DVec2::new(200.0, 0.0), DVec2::new(200.0, 400.0), 4000.0).unwrap();
-        w.cut(&volume(true, poly), &|_| false).unwrap();
+        w.cut(&volume(true, poly), false, &|_| false).unwrap();
         closed(&w.tris).unwrap();
         let inside: f64 = w.tris.iter().zip(&w.inside).filter(|(_, i)| **i).map(|(t, _)| area(&w.pos, std::slice::from_ref(t))).sum();
         let all = area(&w.pos, &w.tris);
@@ -978,7 +1042,7 @@ mod tests {
         let (pos, tris) = cube(1.0, 1);
         let mut w = Work::new(&pos, &tris, &[]);
         let poly = lasso(&[(150.0, 100.0), (260.0, 130.0), (250.0, 300.0), (130.0, 260.0)]);
-        w.cut(&volume(true, poly), &|_| false).unwrap();
+        w.cut(&volume(true, poly), false, &|_| false).unwrap();
         closed(&w.tris).unwrap();
         assert!((area(&w.pos, &w.tris) - 24.0).abs() < 1e-3);
     }
@@ -988,7 +1052,7 @@ mod tests {
         let (pos, tris) = cube(1.0, 1);
         let mut w = Work::new(&pos, &tris, &[]);
         let poly = lasso(&[(190.0, 190.0), (215.0, 195.0), (205.0, 215.0)]);
-        w.cut(&volume(true, poly), &|_| false).unwrap();
+        w.cut(&volume(true, poly), false, &|_| false).unwrap();
         closed(&w.tris).unwrap();
         assert!(w.inside.iter().any(|i| *i) && w.inside.iter().any(|i| !*i));
         assert!((area(&w.pos, &w.tris) - 24.0).abs() < 1e-3);
@@ -1001,7 +1065,7 @@ mod tests {
             let mut w = Work::new(&pos, &tris, &[]);
             // The square is about 150 to 250 on the screen; this is well off its diagonal.
             let poly = lasso(&[(160.0, 232.0), (176.0, 236.0), (166.0, 246.0)]);
-            let stats = w.cut(&volume(ortho, poly), &|_| false).unwrap();
+            let stats = w.cut(&volume(ortho, poly), false, &|_| false).unwrap();
             assert!(stats.points >= 2, "the triangles it's in are split");
             closed(&w.tris).unwrap();
             assert!(w.inside.iter().any(|i| *i) && w.inside.iter().any(|i| !*i));
@@ -1030,7 +1094,7 @@ mod tests {
             for (pos, tris, want) in [(&sphere.pos, &**sphere.tris, area(&sphere.pos, &sphere.tris)), (&cpos, &ctris[..], 24.0)] {
                 let mut w = Work::new(pos, tris, &[]);
                 let poly = Polygon::new(&pts.iter().map(|p| DVec2::new(p.0, p.1)).collect::<Vec<_>>()).unwrap();
-                w.cut(&volume(ortho, poly), &|_| false).unwrap();
+                w.cut(&volume(ortho, poly), false, &|_| false).unwrap();
                 let got = area(&w.pos, &w.tris);
                 assert!((got - want).abs() < want * 1e-4, "round {round}: area {got} against {want}, {pts:?}");
                 closed(&w.tris).unwrap_or_else(|e| panic!("round {round}, ortho {ortho}: {e}, {pts:?}"));

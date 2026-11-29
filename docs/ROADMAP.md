@@ -652,15 +652,22 @@ Turns the masked part into a shell of its own: plates, capes, collars, boots.
   and consistently wound, which is what remesh, Loop levels and dynamic topology need.
 - **Smoothing.** Rim: Taubin steps along the outline only. Shell: Taubin steps over the points inside, the outline held.
 - **Sets and layers.** The outside keeps the sets it had; the inside and the rim each get one after the highest in use. Layers go
-  by point, so the inside and the band take the row of the point they stand on. The mask doesn't go, so the new object is free to sculpt.
+  by point, so the inside and the band take the row of the point they stand on. The mask doesn't go by default, so the new object is free
+  to sculpt; **Keep the mask on the shell** takes it (each point the mask of the point it stands on, so the shell is masked where the clay was).
+  Hidden triangles aren't taken (they're left out of what's picked), so there are none to carry; a shell is flat, so it has no levels.
 - **Live.** The model is flattened once on a worker when the panel opens (again if the model changes under it); each build starts from
   that. The finished mesh is sent to the card a slice a frame as a parked mesh under one of two ids that take turns, and the renderer
   draws it last, tinted, blended and tested against nothing (`Renderer::preview`), so a shell pushed in under the clay shows through
-  it. A slider moved mid-build doesn't stop the build; the next one starts from where the sliders are when it ends. **Make it** takes
-  the preview's own mesh when it's what the sliders ask for, else builds on a worker, and adds the object through the same parked-slot
-  path a split piece uses (`scene_upkeep` streams it), then makes it the one in hand.
-- **Not here yet.** No undo step on the model it came from (nothing of it changes); the new object has its own history, and deleting
-  it is how you undo the extract. It doesn't carry the mask, hidden triangles or levels.
+  it. A slider moved mid-build doesn't stop the build; the next one starts from where the sliders are when it ends.
+- **The card.** A build that lands while the last is still being sent waits its turn (`ready`; a newer one takes its place) and no build
+  starts while one waits, so a drag makes no more previews than the card can take (before, every build replaced the one on its way and
+  nothing showed until the drag ended). The slices go through the two upload buffers (`Renderer::pump_parked`), into buffers the two ids
+  keep for the next build (`park_stream_again`: reused when big enough, else made with a fifth to spare), so a build costs the driver no
+  new memory and no frame waits for memory to be given back; the meshes the window lets go of are dropped on a thread (`bury`).
+- **Make it.** Takes the preview's own mesh when it's what the sliders ask for (38 to 51 ms on 5.2M), else builds on a worker, and adds
+  the object as a parked slot (`add_piece`, as a split's piece is). It's **one undo step**: a marker step on the model's history
+  (`History::push_marker`: it changes nothing in the model) with the shell linked to it (`splitlink.rs`), so undo takes the shell away
+  and redo brings it back with its own history. The model stays the one in hand, as after Split off; the shell is a click away in Objects.
 ## Tube and Lathe (`curve.rs`, `rings.rs`, `tube.rs`, `lathe.rs`, `curvetool.rs`, `app/curve.rs`)
 
 Two tools that make a new object from a curve drawn in the view. They share the curve, the editor, the preview and the commit; they
@@ -721,17 +728,32 @@ exact cuts against triangles, holes capped, and a result that remesh, multires a
 - **What keeps flat views honest.** The camera is turned by a hair (3e-5 radians) so a face seen exactly edge on has a width to cut;
   the maths is in f64; an outline wholly inside one triangle first splits that triangle in three round a point inside it; the
   outline's self-crossings are made corners (even-odd, like the mask's lasso). Triangles with a point behind the camera are left alone.
-- **Caps.** The rings the cut leaves (boundary edges of one side whose points are both new, followed head to tail) are each laid on
+- **Caps.** (Even triangles are the default fill, which the look on the first cut picked over the flat cap.) The rings the cut leaves (boundary edges of one side whose points are both new, followed head to tail) are each laid on
   their own best-fit plane and ear-clipped, then edges are flipped until every one passes the Delaunay test (the ring's own
   edges are never flipped). A cap edge that would double an edge the surface already has between two ring points (where the cut
   narrows to a single triangle) is split at its middle, so no edge ever has four faces. Even density puts a hex lattice of points
   inside, `spread` times the model's edge length apart (the edge of the triangles that were cut, since the ring's own pieces run
-  across triangles and are shorter), and relaxes them. The cap's points lie on the plane, so a bent ring gets a flat cap.
-- **Rings inside rings.** A ring that goes the other way round, is smaller, lies on about the same plane (within half the outer
-  one's radius) and has its middle inside another is a hole of it: the two are joined by a bridge of two edges from the hole's
-  right-most point to a point of the outer ring it can see, and clipped as one. A donut sliced flat is capped as a ring.
-- **Not yet.** Rings that bend away from each other (a lasso crossing itself on a curved surface) are each capped on their own;
-  open surfaces (a cloth) are cut but their open chains aren't capped.
+  across triangles and are shorter), and relaxes them in the plane.
+- **A ring that bends.** The ring's points keep their own heights off its best-fit plane, and each new point inside is let down or up
+  to the mean of its neighbours' heights (conjugate gradients on the cap's own graph, a quarter of a second at the most, held between
+  the ring's lowest and highest), so a saddle ring gets a saddle cap and a ring on a curved surface a dome, not a flat disc cutting
+  across. A flat ring skips it. (Only an even cap has points to lower; a flat cap is just the ring's own points joined.)
+- **Rings inside rings.** A ring that goes the other way round (up to a right angle off), is smaller, stands within the outer one's
+  radius of its plane and has all of itself inside it, seen along the outer one's normal, is a hole of it: the two are joined by a
+  bridge of two edges from the hole's right-most point to a point of the outer ring it can see, and clipped as one. A donut sliced
+  flat is capped as a ring, and so is a hole on a curved surface whose ring tilts away from the outer one's plane.
+- **Open surfaces.** A cloth or a bowl has edges only one triangle has. A cut chain that runs out against one isn't a ring of cut
+  points, so when a chain doesn't come round (or when only what shows is cut) every half-edge of the model is sorted (`find_boundary`,
+  about the cost of a remesh's edge pass, and only then), and the ring is followed along the model's own open edge too. Such a ring
+  is **left open and counted**: the line that says what was cut says how many ("2 holes left open against the model's own edge")
+  and **Cap open surfaces too** closes them with the same cap. A closed model never takes this path, and is cut as before.
+- **Only what shows.** **Only what shows** in the Cut menu cuts the surface the camera sees (`Work::cut` with `only_seen`, through
+  `Seen::over`, the depth grid the mask's box uses, made for a plain list of triangles): after the cut every piece the outline took in
+  that has something in front of it is given back to the side it was on, judged at its middle against the nearest depth in the cell
+  with a slope allowance. The back of the model, and anything behind a fold, is left as it was (the line the outline's prism makes
+  through it is cut all the same, since a crack between a cut triangle and one not cut would be worse). The hole is bounded by cut
+  points and by triangles of the model's own (where the visible part ends), so it takes the open-surface ring path; a point where the
+  hole touches itself (a strip of front no wider than a triangle) is given a copy for each fan (`unpinch`), so the result stays manifold.
 - **Where it runs.** `app/cut.rs` works like decimate's: a snapshot, `cutparts::run` on the levels pool, `adopt_mesh`, a pill with
   Cancel. A split takes its piece as a new object linked to the step (`splitlink.rs`). The bench is `BARRO_BENCH_CUT`.
 

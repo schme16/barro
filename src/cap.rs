@@ -78,7 +78,9 @@ pub fn plane_of(ring: &[Vec3]) -> Option<(DVec3, DVec3, DVec3, DVec3)> {
 /// triangles). `chords` are pairs of places (lower first) that the open surface already has an edge between (where it narrows to
 /// one triangle's width): a cap edge on one of them would be a fourth face on it, so each is split at its middle.
 pub fn cap(outer: &[Vec3], holes: &[&[Vec3]], even: bool, edge: f32, spread: f32, chords: &HashSet<(u32, u32)>) -> Option<Cap> {
-    let (centre, e1, e2, _) = plane_of(outer)?;
+    let (centre, e1, e2, normal) = plane_of(outer)?;
+    // How far each of the ring's points stands off its best-fit plane: a ring that bends is capped by a surface that follows it.
+    let off: Vec<f64> = outer.iter().chain(holes.iter().flat_map(|h| h.iter())).map(|p| (p.as_dvec3() - centre).dot(normal)).collect();
     let mut q: Vec<DVec2> = outer.iter().chain(holes.iter().flat_map(|h| h.iter())).map(|p| {
         let d = p.as_dvec3() - centre;
         DVec2::new(d.dot(e1), d.dot(e2))
@@ -129,10 +131,80 @@ pub fn cap(outer: &[Vec3], holes: &[&[Vec3]], even: bool, edge: f32, spread: f32
             mesh.split(&mut q, a, b);
         }
     }
-    let extra: Vec<Vec3> = q[n..].iter().map(|p| (centre + e1 * p.x + e2 * p.y).as_vec3()).collect();
+    // The new points lie on the plane to start with; they're then let down or up to where the ring's own heights would hold a stretched skin
+    // (each the mean of its neighbours, so no peak or dip the ring doesn't have: a minimal surface to a good enough degree for a cap).
+    // BARRO_CAP_FLAT=1 keeps the new points on the plane, as caps were before they followed their ring (for a before and after capture).
+    let rise = if std::env::var_os("BARRO_CAP_FLAT").is_some() { vec![0.0; q.len() - n] } else { lift(&mesh.tris, n, &off, q.len() - n) };
+    let extra: Vec<Vec3> = q[n..].iter().enumerate().map(|(i, p)| (centre + e1 * p.x + e2 * p.y + normal * rise[i]).as_vec3()).collect();
     // The ring's edges run one way in the open surface, so the cap runs the other.
     let tris = mesh.tris.iter().map(|t| [t[0], t[2], t[1]]).collect();
     Some(Cap { extra, tris })
+}
+
+/// How far above the plane the `extra` new points (numbered from `n`, after the ring's) stand: each is the mean of its neighbours' heights,
+/// the ring's points being held at `off`. Found by conjugate gradients on the neighbours' graph (uniform weights; the cap's triangles are
+/// even), for as long as it takes or a fraction of a second; a flat ring (every height alike) takes none of it.
+fn lift(tris: &[[u32; 3]], n: usize, off: &[f64], extra: usize) -> Vec<f64> {
+    let (lo, hi) = off.iter().fold((f64::MAX, f64::MIN), |(l, h), &x| (l.min(x), h.max(x)));
+    let mean = off.iter().sum::<f64>() / off.len().max(1) as f64;
+    if extra == 0 || hi - lo < 1e-9 {
+        return vec![mean; extra];
+    }
+    let mut near: Vec<Vec<u32>> = vec![Vec::new(); extra];
+    for t in tris {
+        for k in 0..3 {
+            let (a, b) = (t[k] as usize, t[(k + 1) % 3] as usize);
+            if a >= n {
+                near[a - n].push(b as u32);
+            }
+            if b >= n {
+                near[b - n].push(a as u32);
+            }
+        }
+    }
+    for v in &mut near {
+        v.sort_unstable();
+        v.dedup();
+    }
+    // A x = b: x_i * (neighbours) - the other new points' heights = the ring's heights next to it.
+    let rhs: Vec<f64> = near.iter().map(|v| v.iter().filter(|&&j| (j as usize) < n).map(|&j| off[j as usize]).sum()).collect();
+    let apply = |x: &[f64], out: &mut [f64]| {
+        for (i, v) in near.iter().enumerate() {
+            out[i] = v.len() as f64 * x[i] - v.iter().filter(|&&j| j as usize >= n).map(|&j| x[j as usize - n]).sum::<f64>();
+        }
+    };
+    let mut x = vec![mean; extra];
+    let mut ax = vec![0.0; extra];
+    apply(&x, &mut ax);
+    let mut r: Vec<f64> = rhs.iter().zip(&ax).map(|(b, a)| b - a).collect();
+    let mut d = r.clone();
+    let mut rr: f64 = r.iter().map(|v| v * v).sum();
+    let stop = rr * 1e-10 + 1e-30;
+    let started = std::time::Instant::now();
+    let mut ad = vec![0.0; extra];
+    for k in 0..4000 {
+        if rr <= stop || (k % 16 == 0 && started.elapsed().as_millis() > 250) {
+            break;
+        }
+        apply(&d, &mut ad);
+        let dad: f64 = d.iter().zip(&ad).map(|(a, b)| a * b).sum();
+        if dad <= 0.0 {
+            break;
+        }
+        let alpha = rr / dad;
+        for i in 0..extra {
+            x[i] += alpha * d[i];
+            r[i] -= alpha * ad[i];
+        }
+        let next: f64 = r.iter().map(|v| v * v).sum();
+        let beta = next / rr;
+        for i in 0..extra {
+            d[i] = r[i] + beta * d[i];
+        }
+        rr = next;
+    }
+    // Held to what the ring itself spans, whatever the iteration left.
+    x.iter().map(|v| v.clamp(lo, hi)).collect()
 }
 
 /// Joins `hole` (a ring going the other way round) into `ring` by two edges between the hole's right-most point and a point
@@ -210,19 +282,23 @@ pub fn nest(rings: &[Vec<Vec3>]) -> Vec<Option<usize>> {
     (0..rings.len())
         .map(|b| {
             let pb = planes[b].as_ref()?;
-            let mean = rings[b].iter().map(|p| p.as_dvec3()).sum::<DVec3>() / rings[b].len() as f64;
             let mut best: Option<(f64, usize)> = None;
             for (a, pa) in planes.iter().enumerate() {
                 let Some(pa) = pa else { continue };
-                if a == b || pa.normal.dot(pb.normal) > -0.3 || pa.area <= pb.area || best.is_some_and(|(area, _)| area <= pa.area) {
+                // A hole goes the other way round, but a surface that bends takes its rings round with it: up to a right angle off still counts.
+                if a == b || pa.normal.dot(pb.normal) > 0.0 || pa.area <= pb.area || best.is_some_and(|(area, _)| area <= pa.area) {
                     continue;
                 }
                 let radius = (pa.area / std::f64::consts::PI).sqrt();
-                if (pb.centre - pa.centre).dot(pa.normal).abs() > 0.5 * radius {
+                if (pb.centre - pa.centre).dot(pa.normal).abs() > radius {
                     continue;
                 }
-                let d = mean - pa.centre;
-                if pa.poly.as_ref().is_some_and(|poly| poly.contains(DVec2::new(d.dot(pa.e1), d.dot(pa.e2)))) {
+                // All of it inside, seen along the outer ring's normal (its middle alone would let a ring that only brushes it in).
+                let inside = |p: &Vec3| {
+                    let d = p.as_dvec3() - pa.centre;
+                    pa.poly.as_ref().is_some_and(|poly| poly.contains(DVec2::new(d.dot(pa.e1), d.dot(pa.e2))))
+                };
+                if rings[b].iter().all(inside) {
                     best = Some((pa.area, a));
                 }
             }
@@ -597,13 +673,57 @@ mod tests {
     }
 
     #[test]
-    fn a_ring_bent_out_of_flat_gets_a_flat_cap_inside_it() {
+    fn a_ring_with_a_wiggle_gets_a_cap_that_stays_between_its_heights() {
         let mut ring = circle(48, 1.0);
         for (i, p) in ring.iter_mut().enumerate() {
             p.z = 0.1 * (i as f32 * 0.5).sin();
         }
         let cap = cap(&ring, &[], true, 0.0, 1.0, &HashSet::new()).unwrap();
-        assert!(cap.extra.iter().all(|p| p.z.abs() < 0.05), "inner points lie on the ring's plane");
+        assert!(cap.extra.iter().all(|p| p.z.abs() <= 0.1 + 1e-6), "no peak or dip the ring doesn't have");
+    }
+
+    /// A ring bent like a saddle (two opposite sides up, two down): a flat cap would cut through the middle, a minimal surface curves with it.
+    #[test]
+    fn a_saddle_ring_gets_a_cap_that_curves_with_it() {
+        let mut ring = circle(96, 1.0);
+        for (i, p) in ring.iter_mut().enumerate() {
+            p.z = 0.3 * (2.0 * i as f32 / 96.0 * std::f32::consts::TAU).cos();
+        }
+        let cap = cap(&ring, &[], true, 0.0, 1.0, &HashSet::new()).unwrap();
+        assert!(cap.extra.len() > 100);
+        // Harmonic: z = 0.3 r^2 cos 2t (r the distance from the middle), so a point out at r = 0.8 on the x axis stands near 0.19.
+        let mut worst = 0.0f32;
+        let mut raised = 0;
+        for p in &cap.extra {
+            let expect = 0.3 * (p.x * p.x - p.y * p.y);
+            worst = worst.max((p.z - expect).abs());
+            if p.z.abs() > 0.05 {
+                raised += 1;
+            }
+        }
+        assert!(raised > cap.extra.len() / 4, "only {raised} of {} points are off the plane", cap.extra.len());
+        assert!(worst < 0.04, "the cap is {worst} from the surface z = 0.3 (x^2 - y^2)");
+    }
+
+    #[test]
+    fn a_hole_ring_that_bends_away_from_its_outer_ring_is_still_its_hole() {
+        // An outer ring, and a smaller ring inside it going the other way round and tilted 50 degrees, as on a curved surface.
+        let outer = circle(48, 1.0);
+        let mut hole = circle(24, 0.4);
+        hole.reverse();
+        let (s, c) = (50f32.to_radians().sin(), 50f32.to_radians().cos());
+        for p in &mut hole {
+            let (y, z) = (p.y * c - p.z * s, p.y * s + p.z * c);
+            p.y = y;
+            p.z = z + 0.1;
+        }
+        let rings = vec![outer.clone(), hole.clone()];
+        assert_eq!(nest(&rings), vec![None, Some(0)]);
+        // And the two are capped together, with the hole left open.
+        let cap = cap(&outer, &[&hole], true, 0.0, 1.0, &HashSet::new()).unwrap();
+        let total = outer.len() + hole.len();
+        assert!(cap.tris.iter().all(|t| t.iter().all(|&i| (i as usize) < total + cap.extra.len())));
+        assert!(cap.tris.len() > total, "an even cap of a ring and its hole");
     }
 
     #[test]

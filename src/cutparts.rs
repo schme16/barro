@@ -48,6 +48,10 @@ pub struct Options {
     pub spread: f32,
     /// The face set the caps' triangles are put in (0: none).
     pub cap_set: u16,
+    /// Cut only what the camera sees: what has something in front of it from the camera is left as it was (see `Work::cut`).
+    pub visible_only: bool,
+    /// Cap the loops that close against the model's own open edge too (a bowl's rim, a cloth's border), not only the ones the cut made.
+    pub cap_open: bool,
 }
 
 pub struct Input<'a> {
@@ -79,6 +83,8 @@ pub struct Report {
     pub caps: usize,
     pub cap_tris: usize,
     pub cap_points: usize,
+    /// Rings that close against the model's own open edge and were left open (see `Options::cap_open`).
+    pub left_open: usize,
 }
 
 pub struct Output {
@@ -99,7 +105,7 @@ pub fn run(input: &Input, volumes: &[Volume], opts: &Options, ctl: &Ctl) -> Resu
             (ctl.say)((i as f32 + f) / n * 0.6);
             ctl.cancel.load(Ordering::Relaxed)
         };
-        let stats = w.cut(v, &say).ok_or(Stop::Cancelled)?;
+        let stats = w.cut(v, opts.visible_only, &say).ok_or(Stop::Cancelled)?;
         report.cut += stats.cut;
     }
     let inside = w.inside.iter().filter(|i| **i).count();
@@ -158,7 +164,18 @@ fn join(a: &mut Part, b: Part, input: &Input) {
 /// The triangles on one side of the outline as a model of their own, with the holes capped.
 fn assemble(w: &Work, side: bool, input: &Input, opts: &Options, report: &mut Report) -> Part {
     let keep: Vec<u32> = (0..w.tris.len() as u32).into_par_iter().filter(|&t| w.inside[t as usize] == side).collect();
-    let (loops, surface, edge) = if opts.fill == Fill::Open { (Vec::new(), Vec::new(), 0.0) } else { find_loops(w, &keep, input) };
+    let (mut loops, mut surface, mut edge, mut touches_edge) = (Vec::new(), Vec::new(), 0.0, Vec::new());
+    if opts.fill != Fill::Open {
+        let found = find_loops(w, &keep, input);
+        (loops, surface, edge) = (found.0, found.1, found.2);
+        // A chain that ran out against the model's own edge, or a cut of only what shows (whose hole is bounded by triangles of the
+        // model's own too), needs every half-edge looked at, not just the ones between the cut's points.
+        if found.3 || opts.visible_only {
+            let b = find_boundary(w, &keep, input);
+            (loops, surface, edge, touches_edge) = (b.loops, b.surface, b.edge, b.touches_edge);
+        }
+        touches_edge.resize(loops.len(), false);
+    }
     let mut used = vec![false; w.pos.len()];
     for &t in &keep {
         for &v in &w.tris[t as usize] {
@@ -194,6 +211,11 @@ fn assemble(w: &Work, side: bool, input: &Input, opts: &Options, report: &mut Re
     let parent = cap::nest(&rings);
     for (i, outer) in loops.iter().enumerate() {
         if parent[i].is_some() {
+            continue;
+        }
+        // A ring that closes against the model's own open edge is a cloth's or a bowl's: capped only when asked.
+        if touches_edge[i] && !opts.cap_open {
+            report.left_open += 1;
             continue;
         }
         let holes: Vec<usize> = (0..loops.len()).filter(|&j| parent[j] == Some(i)).collect();
@@ -233,12 +255,85 @@ fn assemble(w: &Work, side: bool, input: &Input, opts: &Options, report: &mut Re
             sets.resize(tris.len(), 0);
         }
     }
+    // Where only what shows is cut, the hole can touch itself at a point of the model's own (a strip of the front no wider than a triangle),
+    // and the point would then be one fan of triangles of the surface and another of the cap: it becomes two.
+    if opts.visible_only {
+        let touched: Vec<u32> = loops.iter().flatten().map(|&v| remap[v as usize]).filter(|&v| v != u32::MAX).collect();
+        unpinch(&mut pos, &mut mask, &mut tris, &touched);
+    }
     Part { pos, tris, mask, hidden, sets }
+}
+
+/// Gives each separate fan of triangles round a point of `touched` a point of its own (a copy where the first one stands), so no point is
+/// shared by two sheets that only meet there.
+fn unpinch(pos: &mut Vec<Vec3>, mask: &mut Vec<f32>, tris: &mut [[u32; 3]], touched: &[u32]) {
+    let mut flag = vec![false; pos.len()];
+    for &v in touched {
+        flag[v as usize] = true;
+    }
+    let mut round: HashMap<u32, Vec<usize>> = HashMap::new();
+    for (t, tri) in tris.iter().enumerate() {
+        for &v in tri {
+            if flag[v as usize] {
+                round.entry(v).or_default().push(t);
+            }
+        }
+    }
+    let mut points: Vec<u32> = round.keys().copied().collect();
+    points.sort_unstable();
+    for v in points {
+        let ts = &round[&v];
+        // Triangles that share an edge at `v` (a second point in common) are one fan.
+        let mut fan: Vec<usize> = (0..ts.len()).collect();
+        fn root(fan: &mut [usize], mut i: usize) -> usize {
+            while fan[i] != i {
+                fan[i] = fan[fan[i]];
+                i = fan[i];
+            }
+            i
+        }
+        for i in 0..ts.len() {
+            for j in i + 1..ts.len() {
+                let (a, b) = (tris[ts[i]], tris[ts[j]]);
+                if a.iter().any(|&x| x != v && b.contains(&x)) {
+                    let (ri, rj) = (root(&mut fan, i), root(&mut fan, j));
+                    fan[ri] = rj;
+                }
+            }
+        }
+        // The first fan keeps the point; each other gets a copy of it.
+        let mut copies: Vec<(usize, u32)> = Vec::new();
+        let first = root(&mut fan, 0);
+        for i in 0..ts.len() {
+            let r = root(&mut fan, i);
+            if r == first {
+                continue;
+            }
+            let at = match copies.iter().find(|c| c.0 == r) {
+                Some(c) => c.1,
+                None => {
+                    let new = pos.len() as u32;
+                    pos.push(pos[v as usize]);
+                    if !mask.is_empty() {
+                        mask.push(mask[v as usize]);
+                    }
+                    copies.push((r, new));
+                    new
+                }
+            };
+            for c in &mut tris[ts[i]] {
+                if *c == v {
+                    *c = at;
+                }
+            }
+        }
+    }
 }
 
 /// The rings of the cut's points that a side's triangles leave open, each in the order the side's own edges go.
 /// the edges (lower point first) the side already has between the cut's points, and how long the model's own edges are where it was cut.
-fn find_loops(w: &Work, keep: &[u32], input: &Input) -> (Vec<Vec<u32>>, Vec<(u32, u32)>, f32) {
+/// The last is whether a chain of cut edges ran out before it came round (the model has an open edge there: see `find_boundary`).
+fn find_loops(w: &Work, keep: &[u32], input: &Input) -> (Vec<Vec<u32>>, Vec<(u32, u32)>, f32, bool) {
     let first = w.first_new;
     let mut have: HashMap<(u32, u32), ()> = HashMap::new();
     let (mut edge_sum, mut edge_n) = (0.0f64, 0u32);
@@ -261,9 +356,16 @@ fn find_loops(w: &Work, keep: &[u32], input: &Input) -> (Vec<Vec<u32>>, Vec<(u32
         }
     }
     let surface: Vec<(u32, u32)> = have.keys().filter(|&&(a, b)| a < b || !have.contains_key(&(b, a))).map(|&(a, b)| (a.min(b), a.max(b))).collect();
+    let edges: Vec<(u32, u32)> = have.keys().copied().filter(|&(a, b)| !have.contains_key(&(b, a))).collect();
+    let (out, dangling) = rings_of(edges);
+    (out, surface, if edge_n > 0 { (edge_sum / edge_n as f64) as f32 } else { 0.0 }, dangling > 0)
+}
+
+/// Joins directed edges into rings (a point where the outline crossed itself makes a ring of its own). The second is how many chains ran out
+/// before they came back to where they started: the surface is open there.
+fn rings_of(mut edges: Vec<(u32, u32)>) -> (Vec<Vec<u32>>, usize) {
     let mut next: HashMap<u32, Vec<u32>> = HashMap::new();
     let mut starts: Vec<u32> = Vec::new();
-    let mut edges: Vec<(u32, u32)> = have.keys().copied().filter(|&(a, b)| !have.contains_key(&(b, a))).collect();
     edges.sort_unstable();
     for (a, b) in edges {
         let e = next.entry(a).or_default();
@@ -273,6 +375,7 @@ fn find_loops(w: &Work, keep: &[u32], input: &Input) -> (Vec<Vec<u32>>, Vec<(u32
         e.push(b);
     }
     let mut out = Vec::new();
+    let mut dangling = 0;
     for a in starts {
         while let Some(b) = next.get_mut(&a).and_then(|e| e.pop()) {
             let mut ring = vec![a];
@@ -298,10 +401,106 @@ fn find_loops(w: &Work, keep: &[u32], input: &Input) -> (Vec<Vec<u32>>, Vec<(u32
             }
             if closed && ring.len() >= 3 {
                 out.push(ring);
+            } else if !closed {
+                dangling += 1;
             }
         }
     }
-    (out, surface, if edge_n > 0 { (edge_sum / edge_n as f64) as f32 } else { 0.0 })
+    (out, dangling)
+}
+
+/// What `find_boundary` found.
+struct Boundary {
+    loops: Vec<Vec<u32>>,
+    /// Whether each ring runs along an edge only one triangle of the model has (a cloth's border, a bowl's rim).
+    touches_edge: Vec<bool>,
+    surface: Vec<(u32, u32)>,
+    edge: f32,
+}
+
+/// The rings a side leaves open, from every half-edge of the model: an edge of a kept triangle that no other kept triangle has is on a
+/// ring, whether the other side has it (the cut, or where a cut of only what shows stops) or nobody does (the model's own open edge,
+/// which the ring then runs along: `touches_edge`). Slower than `find_loops` (all the model's edges are sorted), so it's for the two
+/// cases that need it.
+fn find_boundary(w: &Work, keep: &[u32], input: &Input) -> Boundary {
+    let mut kept = vec![false; w.tris.len()];
+    for &t in keep {
+        kept[t as usize] = true;
+    }
+    let mut edges: Vec<(u64, u32)> = (0..w.tris.len() as u32)
+        .into_par_iter()
+        .flat_map_iter(|t| {
+            let tri = w.tris[t as usize];
+            (0..3u32).map(move |k| {
+                let (a, b) = (tri[k as usize], tri[(k as usize + 1) % 3]);
+                (((a.min(b) as u64) << 32) | a.max(b) as u64, t * 3 + k)
+            })
+        })
+        .collect();
+    edges.par_sort_unstable();
+    let mut ring_edges: Vec<(u32, u32)> = Vec::new();
+    let mut open_edges: HashSet<(u32, u32)> = HashSet::new();
+    let mut i = 0;
+    while i < edges.len() {
+        let mut j = i + 1;
+        while j < edges.len() && edges[j].0 == edges[i].0 {
+            j += 1;
+        }
+        let mine = edges[i..j].iter().filter(|e| kept[(e.1 / 3) as usize]).count();
+        if mine > 0 && (mine < j - i || j - i == 1) {
+            for e in &edges[i..j] {
+                if kept[(e.1 / 3) as usize] {
+                    let tri = w.tris[(e.1 / 3) as usize];
+                    let (a, b) = (tri[(e.1 % 3) as usize], tri[(e.1 % 3 + 1) as usize % 3]);
+                    ring_edges.push((a, b));
+                    if j - i == 1 {
+                        open_edges.insert((a, b));
+                    }
+                }
+            }
+        }
+        i = j;
+    }
+    drop(edges);
+    let (loops, _) = rings_of(ring_edges);
+    let touches_edge: Vec<bool> = loops.iter().map(|r| (0..r.len()).any(|k| open_edges.contains(&(r[k], r[(k + 1) % r.len()])))).collect();
+    // The edges the side already has between the ring's points (the cap mustn't make a third face on one), and how long the model's own edges are there.
+    let mut on = vec![false; w.pos.len()];
+    for r in &loops {
+        for &v in r {
+            on[v as usize] = true;
+        }
+    }
+    let (mut surface, edge_sum, edge_n) = keep
+        .par_iter()
+        .fold(
+            || (Vec::new(), 0.0f64, 0u32),
+            |(mut es, mut sum, mut n), &t| {
+                let tri = w.tris[t as usize];
+                if tri.iter().filter(|&&v| on[v as usize]).count() < 2 {
+                    return (es, sum, n);
+                }
+                for k in 0..3 {
+                    let (a, b) = (tri[k], tri[(k + 1) % 3]);
+                    if on[a as usize] && on[b as usize] {
+                        es.push((a.min(b), a.max(b)));
+                    }
+                }
+                if let Some(src) = input.tris.get(w.parent[t as usize] as usize) {
+                    let p = |i: usize| input.pos[src[i] as usize];
+                    sum += ((p(0) - p(1)).length() + (p(1) - p(2)).length() + (p(2) - p(0)).length()) as f64 / 3.0;
+                    n += 1;
+                }
+                (es, sum, n)
+            },
+        )
+        .reduce(|| (Vec::new(), 0.0, 0), |(mut a, s1, n1), (b, s2, n2)| {
+            a.extend(b);
+            (a, s1 + s2, n1 + n2)
+        });
+    surface.sort_unstable();
+    surface.dedup();
+    Boundary { loops, touches_edge, surface, edge: if edge_n > 0 { (edge_sum / edge_n as f64) as f32 } else { 0.0 } }
 }
 
 #[cfg(test)]
@@ -383,7 +582,7 @@ mod tests {
     }
 
     fn opts(what: What, fill: Fill) -> Options {
-        Options { what, remove_inside: true, fill, spread: 1.0, cap_set: 5 }
+        Options { what, remove_inside: true, fill, spread: 1.0, cap_set: 5, visible_only: false, cap_open: false }
     }
 
     const BLOB: [(f64, f64); 6] = [(120.0, 140.0), (260.0, 110.0), (310.0, 220.0), (250.0, 300.0), (150.0, 280.0), (100.0, 210.0)];
@@ -509,6 +708,81 @@ mod tests {
         SculptMesh::new(pos, tris)
     }
 
+    /// A flat sheet of `n` by `n` squares from -1 to 1 in the xy plane, facing +z (towards the camera): a cloth, an open surface.
+    fn sheet(n: usize) -> SculptMesh {
+        let pos: Vec<Vec3> = (0..(n + 1) * (n + 1)).map(|k| Vec3::new(-1.0 + 2.0 * (k % (n + 1)) as f32 / n as f32, -1.0 + 2.0 * (k / (n + 1)) as f32 / n as f32, 0.0)).collect();
+        let at = |i: usize, j: usize| (j * (n + 1) + i) as u32;
+        let mut tris = Vec::new();
+        for j in 0..n {
+            for i in 0..n {
+                tris.push([at(i, j), at(i + 1, j), at(i + 1, j + 1)]);
+                tris.push([at(i, j), at(i + 1, j + 1), at(i, j + 1)]);
+            }
+        }
+        SculptMesh::new(pos, tris)
+    }
+
+    #[test]
+    fn a_cut_across_a_cloth_leaves_its_open_end_open_and_says_so_or_caps_it_when_asked() {
+        let m = sheet(12);
+        let line = || crate::cut::half_plane_polygon(DVec2::new(213.0, 0.0), DVec2::new(213.0, 400.0), 4000.0).unwrap();
+        let open = go(&m, line(), opts(What::Trim, Fill::Flat)).unwrap();
+        assert_eq!((open.report.caps, open.report.left_open), (0, 1), "the ring runs along the cloth's own border, so it's left, and counted");
+        assert!(closed(&open.main).is_err());
+        assert!(open.main.tris.len() < m.tris.len() + open.report.cut * 2, "nothing is made up over the cut");
+        let capped = go(&m, line(), Options { cap_open: true, ..opts(What::Trim, Fill::Flat) }).unwrap();
+        assert_eq!((capped.report.caps, capped.report.left_open), (1, 0));
+        closed(&capped.main).unwrap();
+        // A slice leaves both halves, each with its ring.
+        let both = go(&m, line(), Options { cap_open: true, ..opts(What::Slice, Fill::Even) }).unwrap();
+        assert_eq!(both.report.caps, 2);
+        closed(&both.main).unwrap();
+    }
+
+    #[test]
+    fn a_closed_model_is_cut_as_before_whatever_the_open_surface_choice() {
+        let m = SculptMesh::icosphere(4, 1.0);
+        let a = go(&m, lasso(&BLOB), opts(What::Trim, Fill::Flat)).unwrap();
+        let b = go(&m, lasso(&BLOB), Options { cap_open: true, ..opts(What::Trim, Fill::Flat) }).unwrap();
+        assert_eq!((a.main.tris.len(), a.report.caps, a.report.left_open), (b.main.tris.len(), b.report.caps, b.report.left_open));
+    }
+
+    #[test]
+    fn a_cut_of_only_what_shows_leaves_the_back_of_the_model_alone() {
+        let m = SculptMesh::icosphere(5, 1.0);
+        let through = go(&m, lasso(&BLOB), opts(What::Trim, Fill::Flat)).unwrap();
+        let front = go(&m, lasso(&BLOB), Options { visible_only: true, ..opts(What::Trim, Fill::Flat) }).unwrap();
+        closed(&front.main).unwrap();
+        manifold(&front.main).unwrap();
+        assert_eq!((through.report.caps, front.report.caps), (2, 1), "through the whole model it comes out both sides; only the near side has a hole to cap");
+        // The camera is at +z: every point of the far side of the sphere is still there.
+        let have: HashSet<[u32; 3]> = front.main.pos.iter().map(|p| [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]).collect();
+        let gone = m.pos.iter().filter(|p| p.z < -0.3 && !have.contains(&[p.x.to_bits(), p.y.to_bits(), p.z.to_bits()])).count();
+        assert_eq!(gone, 0, "{gone} points of the back went");
+        let through_have: HashSet<[u32; 3]> = through.main.pos.iter().map(|p| [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]).collect();
+        assert!(m.pos.iter().any(|p| p.z < -0.3 && !through_have.contains(&[p.x.to_bits(), p.y.to_bits(), p.z.to_bits()])), "the cut through the model takes part of the back");
+        // What's cut away at the front is about what the cut through took there.
+        let near = |p: &Part| p.pos.iter().filter(|v| v.z > 0.3).count();
+        assert!(near(&front.main) < m.pos.iter().filter(|v| v.z > 0.3).count());
+    }
+
+    #[test]
+    fn a_cut_of_only_what_shows_stops_at_a_fold_in_front() {
+        // A bowl turned to face the camera, with a second skin in front of its middle: only the skin nearest is cut.
+        let m = SculptMesh::icosphere(4, 1.0);
+        let mut pos = m.pos.clone();
+        let mut tris = m.tris.to_vec();
+        let n = pos.len() as u32;
+        pos.extend(m.pos.iter().map(|p| *p * 0.5));
+        tris.extend(m.tris.iter().map(|t| [t[0] + n, t[1] + n, t[2] + n]));
+        let both = SculptMesh::new(pos, tris);
+        let o = Options { visible_only: true, ..opts(What::Trim, Fill::Flat) };
+        let out = go(&both, lasso(&BLOB), o).unwrap();
+        // The inner sphere sits wholly behind the outer one, so none of it is cut: every one of its points is still there.
+        let have: HashSet<[u32; 3]> = out.main.pos.iter().map(|p| [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]).collect();
+        assert!(m.pos.iter().all(|p| have.contains(&[(p.x * 0.5).to_bits(), (p.y * 0.5).to_bits(), (p.z * 0.5).to_bits()])));
+    }
+
     #[test]
     fn a_ring_sliced_flat_is_capped_as_a_ring_with_its_hole_left_open() {
         let m = torus(1.0, 0.4, 90, 36);
@@ -578,6 +852,37 @@ mod tests {
             done += 1;
         }
         assert!(done > 100, "{done} of 150 cut");
+    }
+
+    #[test]
+    fn random_outlines_of_only_what_shows_still_leave_closed_models() {
+        let mut seed = 7u64;
+        let mut next = move || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((seed >> 33) as f64) / (1u64 << 31) as f64
+        };
+        let m = SculptMesh::icosphere(4, 1.0);
+        let mut done = 0;
+        for round in 0..150 {
+            let n = 3 + (next() * 7.0) as usize;
+            // A star-shaped outline round a middle point: simple, whatever the radii.
+            let (cx, cy) = (150.0 + next() * 100.0, 150.0 + next() * 100.0);
+            let pts: Vec<(f64, f64)> = (0..n).map(|i| {
+                let a = std::f64::consts::TAU * (i as f64 + next() * 0.8) / n as f64;
+                let r = 20.0 + next() * 90.0;
+                (cx + r * a.cos(), cy + r * a.sin())
+            }).collect();
+            let what = [What::Trim, What::Slice, What::Split][round % 3];
+            let fill = [Fill::Flat, Fill::Even][(round / 3) % 2];
+            let Ok(out) = go(&m, lasso(&pts), Options { remove_inside: round % 2 == 0, visible_only: true, ..opts(what, fill) }) else { continue };
+            closed(&out.main).unwrap_or_else(|e| panic!("visible round {round} {what:?} {fill:?}: {e}, {pts:?}"));
+            manifold(&out.main).unwrap_or_else(|e| panic!("visible round {round} {what:?} {fill:?}: {e}, {pts:?}"));
+            if let Some(p) = &out.piece {
+                closed(p).unwrap_or_else(|e| panic!("visible round {round} piece {what:?} {fill:?}: {e}, {pts:?}"));
+            }
+            done += 1;
+        }
+        assert!(done > 90, "{done} of 150 cut");
     }
 
     /// `BARRO_BENCH=9 cargo test --release cut_timing -- --ignored --nocapture`: a lasso trim, a line trim and a split of a sphere, with its caps.

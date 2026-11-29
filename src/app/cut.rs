@@ -43,6 +43,8 @@ struct Request {
     fill: Fill,
     spread: f32,
     cap_set: u16,
+    visible_only: bool,
+    cap_open: bool,
     view: Mat4,
     view_proj: Mat4,
     origin: Vec2,
@@ -142,6 +144,8 @@ impl BarroApp {
             fill: t.fill,
             spread: t.spread,
             cap_set: if own && top < u16::MAX { top + 1 } else { 0 },
+            visible_only: t.visible_only,
+            cap_open: t.cap_open,
             view,
             view_proj: cam.projection(aspect) * view,
             origin: Vec2::new(rect.min.x, rect.min.y),
@@ -183,7 +187,7 @@ impl BarroApp {
                     if volumes.is_empty() {
                         return Err(Stop::Failed("the outline has no area".to_string()));
                     }
-                    let opts = Options { what: req.what, remove_inside: req.remove_inside, fill: req.fill, spread: req.spread, cap_set: req.cap_set };
+                    let opts = Options { what: req.what, remove_inside: req.remove_inside, fill: req.fill, spread: req.spread, cap_set: req.cap_set, visible_only: req.visible_only, cap_open: req.cap_open };
                     let out = cutparts::run(&Input { pos: &scene.pos, tris: &scene.tris, mask: &mask, hidden: &scene.hidden, sets: &scene.sets }, &volumes, &opts, &Ctl { say: &say, cancel: &c })?;
                     let mesh = into_mesh(out.main);
                     let after = MeshData::of(&mesh);
@@ -254,6 +258,9 @@ impl BarroApp {
         let mut say = format!("{verb}: {} triangles down to {}", short_count(report.from), short_count(tris));
         if report.caps > 0 {
             say += &format!(", {} {} capped", report.caps, if report.caps == 1 { "hole" } else { "holes" });
+        }
+        if report.left_open > 0 {
+            say += &format!("; {} {} left open against the model's own edge (Cap open surfaces too closes {})", report.left_open, if report.left_open == 1 { "hole" } else { "holes" }, if report.left_open == 1 { "it" } else { "them" });
         }
         self.cut.said = Some((Instant::now(), say));
     }
@@ -348,6 +355,7 @@ impl BarroApp {
                     ui.selectable_value(&mut t.inside, false, "the outside").on_hover_text("Everything but what's inside the outline");
                 });
             }
+            ui.checkbox(&mut t.visible_only, "Only what shows").on_hover_text("Cut only the surface the camera sees (the front faces, with nothing in front of them). The back of the model, and anything behind a fold, is left as it was, and the hole is capped where the cut stops");
             ui.separator();
             ui.label(RichText::new("The hole").color(pal().text_2));
             for f in Fill::ALL {
@@ -360,6 +368,7 @@ impl BarroApp {
                 });
             }
             if t.fill != Fill::Open {
+                ui.checkbox(&mut t.cap_open, "Cap open surfaces too").on_hover_text("When the cut runs out against the model's own open edge (a cloth's border, a bowl's rim), close the hole there as well. Off, those holes are left open and the line that says what was cut tells you so");
                 ui.checkbox(&mut t.own_set, "Cap in a face set of its own").on_hover_text("The cap's triangles get their own face set, so you can hide, mask or work on the cap alone");
             }
             ui.separator();

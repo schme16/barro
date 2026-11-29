@@ -16,6 +16,8 @@ pub struct CutBench {
     phase: Phase,
     working: Vec<f32>,
     sending: Vec<f32>,
+    /// The same frames without the wait for the card (the bench times each draw, which makes the window wait for it).
+    sending_free: Vec<f32>,
 }
 
 enum Phase {
@@ -36,7 +38,7 @@ fn pct(v: &mut [f32], p: f32) -> f32 {
 impl CutBench {
     pub fn from_env() -> Option<CutBench> {
         let variants: Vec<String> = std::env::var("BARRO_BENCH_CUT").ok()?.split(';').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
-        (!variants.is_empty()).then_some(CutBench { variants, next: 0, phase: Phase::Warm(20), working: Vec::new(), sending: Vec::new() })
+        (!variants.is_empty()).then_some(CutBench { variants, next: 0, phase: Phase::Warm(20), working: Vec::new(), sending: Vec::new(), sending_free: Vec::new() })
     }
 }
 
@@ -60,6 +62,7 @@ impl BarroApp {
     pub(super) fn cut_bench_step(&mut self, ctx: &Context, rect: Rect) -> bool {
         let Some(mut b) = self.cut_bench.take() else { return false };
         let dt = self.stats.work_ms;
+        let free = (dt - self.stats.waited_ms).max(0.0);
         let timing = self.cut.last.take();
         match b.phase {
             Phase::Warm(0) => {
@@ -69,6 +72,7 @@ impl BarroApp {
                 }
                 b.working.clear();
                 b.sending.clear();
+                b.sending_free.clear();
                 self.cut.tool = CutTool::from_words(&b.variants[b.next]);
                 let drawn = outline_through_the_middle(self.cut.tool.outline, rect);
                 self.cut_drawn(ctx, rect, drawn, false);
@@ -83,6 +87,7 @@ impl BarroApp {
             Phase::Working => {
                 if let Some(t) = timing {
                     b.sending.push(dt);
+                    b.sending_free.push(free);
                     b.phase = Phase::Sending;
                     println!(
                         "cut {}: {} -> {} triangles ({} cut, {} caps of {} triangles): worker {:.0} ms ({:.0} ms from the release), swap on the window {:.2} ms, {} frames while it worked (median {:.1}, p95 {:.1}, worst {:.1} ms)",
@@ -101,9 +106,11 @@ impl BarroApp {
             }
             Phase::Sending => {
                 b.sending.push(dt);
+                b.sending_free.push(free);
                 if !self.renderer.as_ref().is_some_and(|r| r.streaming()) {
                     let mut s = b.sending.clone();
-                    println!("cut:   sent to the card over {} frames: median {:.1}, p95 {:.1}, worst {:.1} ms", s.len(), pct(&mut s, 0.5), pct(&mut s, 0.95), pct(&mut s, 1.0));
+                    let mut f = b.sending_free.clone();
+                    println!("cut:   sent to the card over {} frames: median {:.1}, p95 {:.1}, worst {:.1} ms; without the wait for the card median {:.1}, p95 {:.1}, worst {:.1} ms", s.len(), pct(&mut s, 0.5), pct(&mut s, 0.95), pct(&mut s, 1.0), pct(&mut f, 0.5), pct(&mut f, 0.95), pct(&mut f, 1.0));
                     self.history.request(false);
                     b.phase = Phase::Undoing(10);
                 }

@@ -179,6 +179,46 @@ mod tests {
     }
 
     #[test]
+    fn a_marker_step_carries_an_extracted_shell_away_and_back() {
+        // An extract changes nothing in the model: its step is a marker, and the shell comes and goes with it all the same.
+        let mut objs = Objects::new("Model");
+        let mut hist = History::new(1 << 30, || {});
+        hist.push_marker("Extract as a shell");
+        let step = hist.newest().expect("the marker step");
+        let at = objs.add("Model shell", slot());
+        let (parent, shell) = (objs.list[0].id, objs.list[at].id);
+        let mut splits = Splits::default();
+        splits.add(parent, step, shell);
+        for _ in 0..2 {
+            go(&mut hist, false);
+            assert_eq!(splits.sync(&mut objs, &hist), Moved { taken: vec![shell], returned: vec![] });
+            assert_eq!(objs.len(), 1);
+            go(&mut hist, true);
+            assert_eq!(splits.sync(&mut objs, &hist), Moved { taken: vec![], returned: vec![shell] });
+            assert_eq!(objs.len(), 2);
+        }
+    }
+
+    #[test]
+    fn marker_steps_pack_and_walk_like_any_other() {
+        // The first marker is packed once a second step lands on it; it must come back from that as it went in.
+        let mut hist = History::new(1 << 30, || {});
+        hist.push_marker("one");
+        let first = hist.newest().unwrap();
+        hist.push_marker("two");
+        let second = hist.newest().unwrap();
+        for _ in 0..2 {
+            go(&mut hist, false);
+        }
+        assert_eq!((hist.place(first), hist.place(second)), (Place::Undone, Place::Undone));
+        for _ in 0..2 {
+            go(&mut hist, true);
+        }
+        assert_eq!((hist.place(first), hist.place(second)), (Place::Done, Place::Done));
+        assert_eq!((hist.name_at(0), hist.name_at(1)), ("one", "two"));
+    }
+
+    #[test]
     fn the_piece_keeps_its_place_and_the_active_object_stays_active() {
         let (mut objs, mut hist, parent, step, piece) = split_scene();
         // A third object after the piece, and the parent in hand.

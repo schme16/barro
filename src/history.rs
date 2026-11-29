@@ -1074,6 +1074,16 @@ impl History {
         self.enforce();
     }
 
+    /// A step that changes nothing in this object but stands for work done beside it (an object made from it): undone and redone like any
+    /// other, so whoever follows it with [`History::place`] can do their part when it goes (`splitlink.rs`).
+    pub fn push_marker(&mut self, name: &str) {
+        self.new_work();
+        let id = self.id();
+        self.undo.push_back(Entry { id, name: name.to_string(), flips: false, topo_prev: 0, body: Body::Hot(Delta::default()), bytes: 16 });
+        self.tidy();
+        self.enforce();
+    }
+
     pub fn push_hide(&mut self, change: Change) {
         if change.is_empty() {
             return;

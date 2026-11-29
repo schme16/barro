@@ -118,17 +118,21 @@ pub struct CutTool {
     pub mirror: bool,
     /// Put the caps in a face set of their own.
     pub own_set: bool,
+    /// Cut only what the camera sees: the front of the model, and the back is left as it was.
+    pub visible_only: bool,
+    /// Cap a hole that closes against the model's own open edge too (a bowl's rim, a cloth's border).
+    pub cap_open: bool,
     drag: Option<Vec<Pos2>>,
 }
 
 impl Default for CutTool {
     fn default() -> CutTool {
-        CutTool { what: What::Trim, outline: Outline::Lasso, inside: true, fill: Fill::Flat, spread: 1.0, mirror: false, own_set: true, drag: None }
+        CutTool { what: What::Trim, outline: Outline::Lasso, inside: true, fill: Fill::Even, spread: 1.0, mirror: false, own_set: true, visible_only: false, cap_open: false, drag: None }
     }
 }
 
 impl CutTool {
-    /// `BARRO_CUT=slice,line,even` opens with those choices (any of trim, slice, split; lasso, line, box; open, flat, even; outside; mirror), for the bench and the captures.
+    /// `BARRO_CUT=slice,line,even` opens with those choices (any of trim, slice, split; lasso, line, box; open, flat, even; outside; mirror; visible; capopen), for the bench and the captures.
     pub fn from_env() -> CutTool {
         CutTool::from_words(&std::env::var("BARRO_CUT").unwrap_or_default())
     }
@@ -149,6 +153,8 @@ impl CutTool {
                 "even" => t.fill = Fill::Even,
                 "outside" => t.inside = false,
                 "mirror" => t.mirror = true,
+                "visible" => t.visible_only = true,
+                "capopen" => t.cap_open = true,
                 _ => {}
             }
         }

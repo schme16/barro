@@ -88,6 +88,8 @@ pub struct Extract {
     pub side: Side,
     pub rim: u32,
     pub shell: u32,
+    /// Whether the shell keeps the clay's mask.
+    pub keep_mask: bool,
     key: Option<Key>,
     source: Option<Arc<Source>>,
     radius: f32,
@@ -97,6 +99,9 @@ pub struct Extract {
     asked: Option<Params>,
     /// Being sent to the card, and what is on it now (each with the id it has there).
     staged: Option<(u64, Built, bool)>,
+    /// A build that landed while the card was still being sent the last: it waits there for its turn (a newer one takes its place), and no
+    /// build starts while it waits, so a drag makes no more previews than the card can take.
+    ready: Option<Built>,
     shown: Option<(u64, Built)>,
     /// The card's copies are to go (the panel closed, or the model changed so there's nothing to show).
     clear_card: bool,
@@ -109,18 +114,18 @@ pub struct Extract {
 
 impl Default for Extract {
     fn default() -> Extract {
-        Extract { open: false, level: 0.5, thick: 0.03, side: Side::Out, rim: 2, shell: 0, key: None, source: None, radius: 1.0, prepare: None, job: None, asked: None, staged: None, shown: None, clear_card: false, problem: None, making: None, last: None, ids: None }
+        Extract { open: false, level: 0.5, thick: 0.03, side: Side::Out, rim: 2, shell: 0, keep_mask: false, key: None, source: None, radius: 1.0, prepare: None, job: None, asked: None, staged: None, ready: None, shown: None, clear_card: false, problem: None, making: None, last: None, ids: None }
     }
 }
 
 impl Extract {
     /// Whether the preview on the card is the whole of what the sliders ask for.
     pub fn settled(&self) -> bool {
-        self.open && self.prepare.is_none() && self.job.is_none() && self.staged.is_none() && self.making.is_none() && self.shown.as_ref().is_some_and(|(_, b)| b.params == self.params())
+        self.open && self.prepare.is_none() && self.job.is_none() && self.staged.is_none() && self.ready.is_none() && self.making.is_none() && self.shown.as_ref().is_some_and(|(_, b)| b.params == self.params())
     }
 
     fn params(&self) -> Params {
-        Params { level: self.level, thickness: self.thick * self.radius, side: self.side, rim: self.rim, shell: self.shell }
+        Params { level: self.level, thickness: self.thick * self.radius, side: self.side, rim: self.rim, shell: self.shell, keep_mask: self.keep_mask }
     }
 
     /// Shuts the panel and lets go of everything: workers are told to stop and the card's copies go.
@@ -135,10 +140,20 @@ impl Extract {
         self.source = None;
         self.key = None;
         self.asked = None;
-        self.staged = None;
-        self.shown = None;
+        bury(self.staged.take());
+        bury(self.ready.take());
+        bury(self.shown.take());
         self.problem = None;
         self.clear_card = true;
+    }
+}
+
+/// Lets go of a finished preview's memory on a thread: a shell of 2.7 million triangles is a few hundred megabytes, and giving it back to
+/// the system on the window's thread held a frame for 7 ms or more (every frame that asks for a fresh page waits while it goes, too, which
+/// is why this is a thread of its own and not the end of a frame).
+fn bury<T: Send + 'static>(old: Option<T>) {
+    if let Some(old) = old {
+        std::thread::spawn(move || drop(old));
     }
 }
 
@@ -249,17 +264,17 @@ impl BarroApp {
                         Ok(built) => {
                             self.extract.problem = None;
                             self.extract.last = Some(Timing { picked: built.picked, tris: built.tris, rows: built.rows, worker_ms: built.worker_ms, wall_ms: job.started.elapsed().as_secs_f32() * 1000.0 });
-                            // The next free id: the one that isn't on screen.
-                            let on = self.extract.shown.as_ref().map(|s| s.0);
-                            let id = PREVIEW_IDS.into_iter().find(|&i| Some(i) != on).unwrap();
-                            self.extract.staged = Some((id, built, false));
+                            // The card is still being sent the last one: this waits its turn (and a newer one takes its place).
+                            bury(self.extract.ready.replace(built));
                         }
                         Err(Stop::Cancelled) => self.extract.asked = None,
                         Err(Stop::Failed(why)) => {
                             // Nothing to show at these settings: the old preview goes, and the message stands until they change.
                             self.extract.problem = Some(why);
-                            self.extract.staged = None;
-                            if self.extract.shown.take().is_some() {
+                            bury(self.extract.staged.take());
+                            bury(self.extract.ready.take());
+                            if let Some(old) = self.extract.shown.take() {
+                                bury(Some(old));
                                 self.extract.clear_card = true;
                             }
                         }
@@ -267,6 +282,14 @@ impl BarroApp {
                     ctx.request_repaint();
                 }
             }
+        }
+        // The next one goes to the card once the last is there. Two ids take turns: the one that isn't on screen.
+        if self.extract.staged.is_none()
+            && let Some(built) = self.extract.ready.take()
+        {
+            let on = self.extract.shown.as_ref().map(|s| s.0);
+            let id = PREVIEW_IDS.into_iter().find(|&i| Some(i) != on).unwrap();
+            self.extract.staged = Some((id, built, false));
         }
         if let Some(job) = &self.extract.making {
             match job.rx.try_recv() {
@@ -291,9 +314,13 @@ impl BarroApp {
         let key = self.extract_key();
         if self.mesh.mask.is_empty() {
             // Nothing to take: the preview goes, and there's no copy to make.
-            if self.extract.shown.take().is_some() || self.extract.staged.take().is_some() {
+            let (shown, staged) = (self.extract.shown.take(), self.extract.staged.take());
+            if shown.is_some() || staged.is_some() {
                 self.extract.clear_card = true;
             }
+            bury(shown);
+            bury(staged);
+            bury(self.extract.ready.take());
             self.extract.problem = Some("nothing is masked".to_string());
             self.extract.key = Some(key);
             self.extract.source = None;
@@ -312,7 +339,7 @@ impl BarroApp {
             }
             return;
         }
-        if self.extract.job.is_some() {
+        if self.extract.job.is_some() || self.extract.ready.is_some() {
             return;
         }
         let params = self.extract.params();
@@ -357,6 +384,7 @@ impl BarroApp {
         let layers = self.mesh.layers.clone();
         if layers.is_empty()
             && self.extract.staged.is_none()
+            && self.extract.ready.is_none()
             && let Some((_, b)) = self.extract.shown.take_if(|(_, b)| b.params == params)
         {
             self.extract_add(b);
@@ -366,17 +394,19 @@ impl BarroApp {
         self.extract.making = Some(spawn_build(src, params, Some(layers), ctx));
     }
 
-    /// The shell joins the scene as an object after the one it was taken from, and becomes the one in hand once the card has it.
+    /// The shell joins the scene as an object after the one it was taken from. Taking it is a step of the model's own history that changes
+    /// nothing in the model, with the new object tied to it (`splitlink.rs`): undo takes the shell away again and redo brings it back. The
+    /// model stays in hand, as it does after Split off; the shell is one click away in the Objects list.
     fn extract_add(&mut self, built: Built) {
         let Built { mesh, pos_cache, tris, .. } = built;
         let name = format!("{} shell", self.objs.current().name);
-        let slot = self.new_slot(mesh, pos_cache);
-        let at = self.objs.add(&name, slot);
-        self.objs.list[at].transform = self.object;
-        let id = self.objs.list[at].id;
-        self.pending = Some(id);
-        self.files.changed();
-        self.files.say(format!("Extracted {} triangles as {}", short_count(tris), self.objs.list[at].name));
+        let parent = self.objs.current().id;
+        let id = self.add_piece(&name, mesh, pos_cache);
+        self.history.push_marker("Extract as a shell");
+        if let Some(step) = self.history.newest() {
+            self.splits.add(parent, step, id);
+        }
+        self.files.say(format!("Extracted {} triangles as {}", short_count(tris), name));
         self.extract.close();
     }
 
@@ -395,15 +425,14 @@ impl BarroApp {
         if let Some((id, built, started)) = &mut ex.staged {
             // A newer build replaces one still on its way, so its buffers are made afresh (the old ones were sized for the old mesh).
             if !std::mem::replace(started, true) {
-                r.park_stream(&rs.device, *id, &built.mesh);
+                r.park_stream_again(&rs.device, *id, &built.mesh);
             }
             if r.pump_parked(&rs.device, &rs.queue, *id, &built.mesh, STREAM_BYTES) {
                 let (id, built, _) = ex.staged.take().unwrap();
                 let old = ex.shown.replace((id, built));
                 r.preview = Some((id, model));
-                if let Some((old, _)) = old {
-                    r.forget(old);
-                }
+                // The one that was on screen keeps its buffers on the card for the build after next (see `park_stream_again`).
+                bury(old);
                 self.drawn = None;
             } else {
                 ctx.request_repaint();
@@ -472,6 +501,7 @@ impl BarroApp {
                     ui.selectable_value(&mut ex.side, s, name).on_hover_text(tip);
                 }
             });
+            ui.checkbox(&mut ex.keep_mask, "Keep the mask on the shell").on_hover_text("The shell takes the mask the clay has under it, so it can't be sculpted until you clear it. Off, it's free to sculpt. Hidden triangles aren't taken either way");
             ui.add_space(6.0);
             if let Some(job) = ex.job.as_ref().filter(|_| ex.shown.is_none()).or(ex.making.as_ref()) {
                 ui.add(egui::ProgressBar::new(job.progress.get()).text("Building...").desired_width(280.0));

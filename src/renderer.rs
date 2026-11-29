@@ -645,6 +645,30 @@ impl Renderer {
         self.parked.push((id, made));
     }
 
+    /// The same, for an object that is sent again and again (the extract's preview, which two ids take turns in): the id's buffers from the
+    /// last time are used again when they are big enough, and new ones are made with a fifth to spare when they aren't, so a stream of
+    /// builds that vary a little in size asks the driver for memory (and gives it back, which a frame waits for) only the first time.
+    pub fn park_stream_again(&mut self, device: &wgpu::Device, id: u64, mesh: &SculptMesh) {
+        let (need_v, need_i) = ((mesh.pos.len() * std::mem::size_of::<GpuVertex>()) as u64, (drawn_tris(mesh).max(1) * 12) as u64);
+        let at = self.parked.iter().position(|(i, b)| *i == id && b.stream.is_none() && b.vbuf.as_ref().is_some_and(|v| v.size() >= need_v) && b.ibuf.as_ref().is_some_and(|x| x.size() >= need_i) && b.wire_bind.is_some());
+        let Some(at) = at else {
+            // Not there, or too small: made afresh, with room.
+            let room = |n: u64| (n + n / 5).next_multiple_of(256);
+            let make = |label: &str, size: u64, usage: wgpu::BufferUsages| device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage: usage | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+            let vbuf = make("vertices", room(need_v), wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC);
+            let ibuf = make("indices", room(need_i), wgpu::BufferUsages::INDEX | wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC);
+            let wire_bind = self.wire_bind_for(device, &vbuf, &ibuf);
+            let stream = Stream { vbuf, ibuf, wire_bind, index_count: drawn_tris(mesh) as u32 * 3, slot_order: slot_order(mesh), tris_done: 0, written: 0, pages_done: 0 };
+            self.parked.retain(|(i, _)| *i != id);
+            self.parked.push((id, Buffers { stream: Some(stream), ..Buffers::default() }));
+            return;
+        };
+        let b = &mut self.parked[at].1;
+        let stream = Stream { vbuf: b.vbuf.take().unwrap(), ibuf: b.ibuf.take().unwrap(), wire_bind: b.wire_bind.take().unwrap(), index_count: drawn_tris(mesh) as u32 * 3, slot_order: slot_order(mesh), tris_done: 0, written: 0, pages_done: 0 };
+        b.index_stream = None;
+        b.stream = Some(stream);
+    }
+
     /// Whether this parked object is still being sent.
     pub fn parked_streaming(&self, id: u64) -> bool {
         self.parked.iter().any(|(i, b)| *i == id && b.stream.is_some())
@@ -714,6 +738,11 @@ impl Renderer {
     /// Draws nothing until the model that is being streamed is whole (a different model is coming, so the old one would be wrong to keep showing).
     pub fn hide(&mut self) {
         self.cur.index_count = 0;
+    }
+
+    /// Whether a draw makes the window wait for the card (the bench times it that way).
+    pub fn timing_draws(&self) -> bool {
+        self.time_draws
     }
 
     pub fn streaming(&self) -> bool {
@@ -950,9 +979,31 @@ impl Renderer {
         let size = [size[0].max(1), size[1].max(1)];
         self.ensure_targets(rs, size);
         let t = self.targets.as_ref().unwrap();
-        write_slots(&rs.queue, &self.globals, globals, draws);
+        // The globals of each draw (and the preview's) go through the upload buffers when one is free, not `Queue::write_buffer`: that one
+        // asks the driver for fresh staging memory whenever the last frame's has been let go, and a frame drawn after a quiet moment (the
+        // first with a new preview over it) waited 4 to 7 ms for it.
+        let mut entries: Vec<(u64, Globals)> = draws
+            .iter()
+            .take(MAX_DRAWS)
+            .enumerate()
+            .map(|(k, d)| {
+                let g = globals.placed(d.model);
+                (k as u64 * SLOT, if d.ghost { g.as_ghost(GHOST_ALPHA) } else { g })
+            })
+            .collect();
         if let Some((_, model)) = self.preview {
-            rs.queue.write_buffer(&self.globals, MAX_DRAWS as u64 * SLOT, bytemuck::bytes_of(&globals.placed(model).as_preview(PREVIEW_ALPHA)));
+            entries.push((MAX_DRAWS as u64 * SLOT, globals.placed(model).as_preview(PREVIEW_ALPHA)));
+        }
+        let size = std::mem::size_of::<Globals>().next_multiple_of(8);
+        if self.uploads.begin(&rs.device) && self.uploads.room() >= entries.len() * size {
+            for (at, g) in &entries {
+                self.uploads.push(bytemuck::bytes_of(g), &self.globals, *at);
+            }
+            self.uploads.finish(&rs.queue);
+        } else {
+            for (at, g) in &entries {
+                rs.queue.write_buffer(&self.globals, *at, bytemuck::bytes_of(g));
+            }
         }
         let started = std::time::Instant::now();
         let timer = self.timer.as_ref().filter(|_| self.time_draws);
