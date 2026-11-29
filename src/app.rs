@@ -38,6 +38,8 @@ mod history_bench;
 mod pose_bench;
 mod levels_bench;
 mod open_bench;
+mod cut;
+mod cut_bench;
 mod decimate;
 mod decimate_bench;
 mod remesh;
@@ -136,8 +138,11 @@ pub struct BarroApp {
     remesh: remesh::Remesh,
     /// Decimate: how many triangles to keep, and one under way on a worker (`app/decimate.rs`).
     decimate: decimate::Decimate,
+    /// The Cut tool: what's chosen, the outline being drawn, and a cut under way on a worker (`app/cut.rs`).
+    cut: cut::Cut,
     remesh_bench: Option<remesh_bench::RemeshBench>,
     decimate_bench: Option<decimate_bench::DecimateBench>,
+    cut_bench: Option<cut_bench::CutBench>,
     open_bench: Option<open_bench::OpenBench>,
     cam: OrbitCamera,
     /// The axis gizmo, the saved views and the snap-while-turning aim (`app/cameraview.rs`).
@@ -306,8 +311,10 @@ impl BarroApp {
             pose_bench: None,
             remesh: Default::default(),
             decimate: Default::default(),
+            cut: Default::default(),
             remesh_bench: None,
             decimate_bench: None,
+            cut_bench: None,
             open_bench: None,
             cam,
             camui: Default::default(),
@@ -391,6 +398,7 @@ impl BarroApp {
         app.levels_bench = app.bench.as_ref().and_then(|_| levels_bench::LevelsBench::from_env());
         app.remesh_bench = app.bench.as_ref().and_then(|_| remesh_bench::RemeshBench::from_env());
         app.decimate_bench = app.bench.as_ref().and_then(|_| decimate_bench::DecimateBench::from_env());
+        app.cut_bench = app.bench.as_ref().and_then(|_| cut_bench::CutBench::from_env());
         app.open_bench = app.bench.as_ref().and_then(|_| open_bench::OpenBench::from_env());
         app.files_start(&cc.egui_ctx);
         app.update_start(&cc.egui_ctx);
@@ -413,6 +421,7 @@ impl BarroApp {
         self.levels.cancel();
         self.remesh.cancel();
         self.decimate.cancel();
+        self.cut.cancel();
         self.dirty.begin(self.mesh.pos.len());
         self.history.clear();
         self.active = None;
@@ -884,6 +893,7 @@ impl BarroApp {
             }
         }
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.cut.tool.cancel();
             self.mask_tools.hide_arm = None;
         }
         let typing = ctx.egui_wants_keyboard_input();
@@ -949,6 +959,7 @@ impl BarroApp {
             auto.response.on_hover_text("Let each stroke protect what it shouldn't touch, without painting the mask");
             self.levels_menu(ui);
             self.remesh_menu(ui);
+            self.cut_menu(ui);
             self.view_menu(ui);
             ui.add_space(16.0);
             let size_label = ui.add(egui::Label::new("Size").sense(Sense::click()));
@@ -1207,6 +1218,11 @@ impl BarroApp {
                 if let Some(i) = self.object_under(rect, p) {
                     self.activate(i);
                 }
+            } else if self.tool == Tool::Cut && !space && !self.gizmo.on {
+                // The Cut tool: the drag draws an outline to cut along, and nothing sculpts.
+                if self.editable() {
+                    self.cut.tool.press(p);
+                }
             } else if !space && (!self.gizmo.on || masking) && self.hit(rect, p).is_some() {
                 if self.editable() {
                     self.begin_stroke(&ctx, rect, p);
@@ -1226,6 +1242,14 @@ impl BarroApp {
             }
             if !down {
                 self.mask_tools.release(&self.mesh, &self.ocam(), rect, mods.alt);
+            }
+        }
+        if self.cut.tool.dragging() {
+            if let Some(p) = ctx.input(|i| i.pointer.latest_pos()) {
+                self.cut.tool.drag_to(p);
+            }
+            if !down && let Some(drawn) = self.cut.tool.release() {
+                self.cut_drawn(&ctx, rect, drawn, mods.alt);
             }
         }
         if !down {
@@ -1424,7 +1448,10 @@ impl BarroApp {
         // The brush ring, lying on the clay where it would land, and a fainter one at each symmetry copy.
         let proj = surfring::Projector::new(&self.ocam(), rect);
         let toward = self.ocam().view().row(0).truncate();
-        let shown = hover.is_some() && (!self.gizmo.on || mods.ctrl || self.tool == Tool::Mask) && !(self.brushes.over || self.objpanel.over) && !self.camui.gizmo.over && !self.corner.over && self.nav.is_none() && !self.mask_tools.dragging() && !self.adjust.live();
+        let shown = hover.is_some() && (!self.gizmo.on || mods.ctrl || self.tool == Tool::Mask) && !(self.brushes.over || self.objpanel.over) && !self.camui.gizmo.over && !self.corner.over && self.nav.is_none() && !self.mask_tools.dragging() && !self.adjust.live() && self.tool != Tool::Cut;
+        if self.tool == Tool::Cut && hover.is_some() && !(self.brushes.over || self.objpanel.over) && self.nav.is_none() {
+            ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
+        }
         let hover_hit = hover.filter(|_| shown).and_then(|p| self.hit(rect, p));
         let mut landed: Option<(surfring::Spot, surfring::Look)> = None;
         if let Some(p) = hover
@@ -1469,6 +1496,7 @@ impl BarroApp {
 
         self.mask_tools.paint(ui.painter(), mods.alt);
         self.gizmo_paint(ui, rect, hover);
+        self.cut.tool.paint(ui.painter(), rect, mods.alt);
         self.camera_gizmo(ui, rect);
 
         // The pills, over everything else in the view. A click on one lands on it and not on the model beneath, which egui settles from the last frame's layout.
@@ -1492,7 +1520,7 @@ impl BarroApp {
 
         // The brushes, over the view at the left; the pills above sit clear of them (from last frame's width).
         let mut in_hand = crate::toolpanel::SetInHand { current: self.sets.current, new: false };
-        self.brushes.show(&ctx, rect, &mut self.tool, &mut self.strengths[Tool::Smooth as usize], &mut self.lock_plane, &mut in_hand);
+        self.brushes.show(&ctx, rect, &mut self.tool, &mut self.strengths[Tool::Smooth as usize], &mut self.lock_plane, &mut in_hand, &mut self.cut.tool);
         self.shape_panel(&ctx, rect);
         self.brushes.over |= self.shapes.over;
         self.timeline_ui(&ctx);
@@ -1591,6 +1619,7 @@ impl eframe::App for BarroApp {
         self.levels_ui(&ctx);
         self.remesh_frame(&ctx);
         self.decimate_frame(&ctx);
+        self.cut_frame(&ctx);
         self.sets_frame(&ctx);
         self.dyntopo_frame(&ctx);
         let saving = Instant::now();

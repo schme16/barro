@@ -109,6 +109,8 @@ middles and triangle centres to the old surface, and from the old mesh's points 
 the worst is). `DECIMATE_OUT=<dir> BARRO_BENCH=8 cargo test --release decimate_models -- --ignored` writes the model and its copies as
 OBJs; `scripts/captures/decimate.sh <obj>` opens one and shoots it solid and in wireframe (`MENU=1` shoots the **Remesh** menu instead).
 
+`BARRO_BENCH_CUT="trim,lasso,flat;trim,line;split,lasso,flat"` (with `BARRO_BENCH`) makes each cut through the middle of the sphere (the words are `BARRO_CUT`'s: trim, slice, split; lasso, line, box; open, flat, even; outside), undoing each, and says the worker's time, the triangles cut and capped, the window's swap and its frames while the worker ran and while the card was sent the result. `BARRO_BENCH=9 cargo test --release cut_timing -- --ignored --nocapture` times the cut alone (no window). `scripts/captures/cut.sh` (its first lines say how; `BARRO_TOOL=cut BARRO_CUT=...`) draws a lasso or a line and shoots the result solid and in wireframe.
+
 The machine is shared, so one run is a guess. `BARRO_BENCH_RUNS=5` sculpts a fresh sphere five
 times in one go; the usual lines then pool every frame, and a spread below them gives, for each
 number, the min, median, p95 and worst of the runs' medians and again of their p95s. Quote the

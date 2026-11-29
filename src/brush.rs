@@ -51,10 +51,12 @@ pub enum Tool {
     SnakeHook,
     /// Drags a broad, springy area the way a lump of rubber gives: the middle follows the pointer and the clay round it follows less and less, without pinching or losing volume.
     ElasticGrab,
+    /// Not a brush: a lasso, line or box drawn in the view trims, slices or splits the model along it (see `cut.rs`).
+    Cut,
 }
 
 impl Tool {
-    pub const ALL: [Tool; 17] = [Tool::Draw, Tool::Clay, Tool::ClayBuildup, Tool::Inflate, Tool::Smooth, Tool::Flatten, Tool::Scrape, Tool::Polish, Tool::Pinch, Tool::DamStandard, Tool::Crease, Tool::Grab, Tool::ElasticGrab, Tool::SnakeHook, Tool::Mask, Tool::FaceSet, Tool::History];
+    pub const ALL: [Tool; 18] = [Tool::Draw, Tool::Clay, Tool::ClayBuildup, Tool::Inflate, Tool::Smooth, Tool::Flatten, Tool::Scrape, Tool::Polish, Tool::Pinch, Tool::DamStandard, Tool::Crease, Tool::Grab, Tool::ElasticGrab, Tool::SnakeHook, Tool::Mask, Tool::FaceSet, Tool::History, Tool::Cut];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -75,6 +77,7 @@ impl Tool {
             Tool::History => "History",
             Tool::SnakeHook => "Snake hook",
             Tool::ElasticGrab => "Elastic grab",
+            Tool::Cut => "Cut",
         }
     }
 
@@ -106,6 +109,7 @@ impl Tool {
             Tool::History => T,
             Tool::SnakeHook => K,
             Tool::ElasticGrab => E,
+            Tool::Cut => L,
         })
     }
 
@@ -1259,7 +1263,7 @@ impl Stroke {
                     Tool::Smooth => smooth_target(mesh, v as u32, pos, w * dab.strength.max(0.05)),
                     // The hook carries what's under it along the step this dab makes, the middle all of it and the rim none.
                     Tool::SnakeHook => pos + heading * (w * dab.strength),
-                    Tool::Grab | Tool::ElasticGrab | Tool::Mask | Tool::FaceSet | Tool::History => continue,
+                    Tool::Grab | Tool::ElasticGrab | Tool::Mask | Tool::FaceSet | Tool::History | Tool::Cut => continue,
                 };
                 out.push(Move { v: v as u32, d: new - pos, w_sum: w, w_max: w, fresh });
             }

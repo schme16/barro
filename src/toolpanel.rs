@@ -15,10 +15,11 @@ pub enum Group {
     Shape,
     Carve,
     Move,
+    Cut,
 }
 
 impl Group {
-    pub const ALL: [Group; 4] = [Group::Build, Group::Shape, Group::Carve, Group::Move];
+    pub const ALL: [Group; 5] = [Group::Build, Group::Shape, Group::Carve, Group::Move, Group::Cut];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -26,6 +27,7 @@ impl Group {
             Group::Shape => "Shape",
             Group::Carve => "Carve",
             Group::Move => "Move and mask",
+            Group::Cut => "Cut",
         }
     }
 }
@@ -38,6 +40,7 @@ impl Tool {
             Tool::Smooth | Tool::Flatten | Tool::Scrape | Tool::Polish | Tool::Pinch => Group::Shape,
             Tool::DamStandard | Tool::Crease => Group::Carve,
             Tool::Grab | Tool::ElasticGrab | Tool::SnakeHook | Tool::Mask | Tool::FaceSet | Tool::History => Group::Move,
+            Tool::Cut => Group::Cut,
         }
     }
 
@@ -56,6 +59,7 @@ impl Tool {
             Tool::ElasticGrab => "Drags a broad area the way rubber gives: the middle follows the pointer and the clay round it follows less and less, reaching about two rings out, with no pinching and no change in volume. For changing proportions, not detail",
             Tool::SnakeHook => "Pulls what's under the brush along as you go, drawing out a tendril: horns, tentacles, hair, branches. Best with Dynamic topology on, which makes the points a long pull needs; with it off the pull stops about three rings out",
             Tool::FaceSet => "Paints the current face set onto the triangles under the brush, to hide, mask or split them off as a part; hold Alt to take them out of any set. Right click a patch to pick its set",
+            Tool::Cut => "Draws a lasso, a line or a box through the model along the way you look, and trims what's inside, slices it in two or splits it off as an object of its own; the hole is capped. Alt takes the other side. Choose which in the Cut menu or below",
             Tool::Scrape => "Planes off what stands above the plane under the brush and leaves hollows alone, for rock, armour and hair; hold Alt to fill hollows instead. Lock plane (at the panel's foot) holds the plane from where the stroke began",
             Tool::Polish => "Smooths without rounding creases or corners and without shrinking the shape",
             Tool::History => "Paints the points you pinned in the History panel back into place, with the brush's falloff and strength; masked clay stays put. Pin first, sculpt on, then brush back what you want to keep from before. It can't paint once a remesh or a new level has changed the shape",
@@ -97,9 +101,9 @@ impl Panel {
     /// Draws the panel at the top left of `vp`. `smooth` is Smooth's strength, which the panel
     /// keeps handy because Shift uses it with every brush; `lock_plane` is Scrape's, shown beside it
     /// while Scrape is in hand.
-    pub fn show(&mut self, ctx: &egui::Context, vp: Rect, tool: &mut Tool, smooth: &mut f32, lock_plane: &mut bool, set: &mut SetInHand) {
+    pub fn show(&mut self, ctx: &egui::Context, vp: Rect, tool: &mut Tool, smooth: &mut f32, lock_plane: &mut bool, set: &mut SetInHand, cut: &mut crate::cuttool::CutTool) {
         // On a short window the group names go, and the panel is just the brushes.
-        let tall = 4.0 + 28.0 + Tool::ALL.len() as f32 * ROW + Group::ALL.len() as f32 * 20.0 + 56.0 + if *tool == Tool::Scrape || *tool == Tool::FaceSet { 30.0 } else { 0.0 };
+        let tall = 4.0 + 28.0 + Tool::ALL.len() as f32 * ROW + Group::ALL.len() as f32 * 20.0 + 56.0 + if *tool == Tool::Scrape || *tool == Tool::FaceSet { 30.0 } else { 0.0 } + if *tool == Tool::Cut { 40.0 } else { 0.0 };
         let labels = vp.height() - 32.0 >= tall;
         let folded = self.folded;
         let resp = Area::new(Id::unique("brush panel")).order(Order::Foreground).fixed_pos(vp.min + Vec2::splat(16.0)).show(ctx, |ui| {
@@ -169,7 +173,13 @@ impl Panel {
                     });
                     ui.add_space(4.0);
                 }
-                if *tool != Tool::Smooth {
+                if *tool == Tool::Cut {
+                    cut.rows(ui);
+                    ui.horizontal(|ui| {
+                        ui.add_space(6.0);
+                        ui.label(egui::RichText::new("Alt takes the other side. More in the Cut menu").font(theme::medium(11.0)).color(pal().text_3));
+                    });
+                } else if *tool != Tool::Smooth {
                     ui.horizontal(|ui| {
                         ui.add_space(6.0);
                         ui.label(egui::RichText::new("Shift smooths").font(theme::medium(11.5)).color(pal().text_2));

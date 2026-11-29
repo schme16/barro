@@ -52,6 +52,12 @@ stack, its look and its lessons (`docs/LESSONS.md`).
 - `src/decimate.rs`: decimate: quadric error edge collapse that keeps sharp edges (creases, the rims of holes, the borders of
   face sets and of what's hidden), optionally holding the mask still or thinning only it; cut into regions for the cores and
   put back together; GPU-free, on a worker, and `decimate_copy` is the call for an exporter that wants a thinned copy
+- `src/cut.rs`: cutting along an outline drawn on the screen: the outline as a polygon (a line is a half plane cut to a
+  polygon; self-crossings made into corners), every triangle it passes through split exactly, each crossing of a mesh edge
+  one shared point so the pieces stay watertight, and each piece told inside from outside; GPU-free, a pass per symmetry copy
+- `src/cap.rs`: capping a hole: the ring laid flat on its best-fit plane, ear clipping, Delaunay flips, and for the even option
+  points inside it, relaxed; `src/cutparts.rs`: a whole trim, slice or split without a window (the parts, the rings, the caps)
+- `src/cuttool.rs`: the Cut tool's choices, the outline while it's dragged and its rows in the panel and menu
 - `src/mask.rs`: the per-vertex mask (0 free, 1 protected), allocated on the first mask stroke; brushes
   skip masked clay, and the vertex's fourth normal slot carries it to the shader
 - `src/hide.rs`: hidden triangles (a bit each, and a bit a point when all its triangles are), the hide operations as chunked
@@ -117,6 +123,9 @@ stack, its look and its lessons (`docs/LESSONS.md`).
   the question about dropping levels; `remesh_bench.rs` is its bench (`BARRO_BENCH_REMESH`)
 - `src/app/decimate.rs`: the **Decimate** section of the **Remesh** menu (how much to keep, sharp edges, the mask), the worker, the
   progress pill with Cancel and the question about dropping levels; `decimate_bench.rs` is its bench (`BARRO_BENCH_DECIMATE`)
+- `src/app/cut.rs`: the **Cut** menu, what a drag does with the Cut tool in hand, the worker, the pill with Cancel and the question
+  about dropping levels, and the swap (one undo step named "Trim with a lasso"; a split adds its object the way a face set's does);
+  `cut_bench.rs` is its bench (`BARRO_BENCH_CUT`)
 - `src/app/dyntopo.rs`: the **Dynamic topology** switch and its detail in the **Remesh** menu, the pill, the question about
   levels, and the hook that starts a stroke with it
 - `src/app/files.rs`: the window's side of it: the **File** menu, Ctrl+O, Ctrl+S and
@@ -581,6 +590,37 @@ Takes triangles away and keeps the shape, for printing and game engines.
   (sharp edges and the mask can hold it above the target) and says so.
 - **For the exporter.** `decimate::decimate_copy(pos, tris, &Options, &Ctl)` works on slices and returns a new pair, leaving the
   scene alone.
+
+## Cutting
+
+The **Cut** tool (**L**) trims, slices and splits the model along a lasso, a line or a box drawn in the view. The task asked for
+exact cuts against triangles, holes capped, and a result that remesh, multires and dynamic topology accept.
+
+- **The outline goes through everything.** It's taken along the way you look (a pyramid from the eye, or a prism in an orthographic
+  lens) through the whole model, front and back, like Nomad's trim. A line is a half plane (a polygon that reaches twelve views out).
+- **Exact, and watertight.** Every point is inside or outside the polygon. A triangle with all three on one side and no outline
+  piece across it is left alone (a bin of the outline's pieces finds the ones that are across it). The rest are cut: each edge
+  of the triangle is crossed by the outline in a few places, found once per mesh edge from its two points in number order, so the
+  two triangles that share the edge find the very same new point to the last bit. In a triangle the outline's pieces and its
+  sides are a small planar graph in the triangle's own corner coordinates; its faces are told inside from outside by walking across
+  the outline's pieces from a corner whose side is known, and each face is triangulated by ear clipping (the widest narrowest angle
+  first). Faces keep the parent's winding, face set and hidden bit; the mask is carried by the points (new ones lie between).
+- **What keeps flat views honest.** The camera is turned by a hair (3e-5 radians) so a face seen exactly edge on has a width to cut;
+  the maths is in f64; an outline wholly inside one triangle first splits that triangle in three round a point inside it; the
+  outline's self-crossings are made corners (even-odd, like the mask's lasso). Triangles with a point behind the camera are left alone.
+- **Caps.** The rings the cut leaves (boundary edges of one side whose points are both new, followed head to tail) are each laid on
+  their own best-fit plane and ear-clipped, then edges are flipped until every one passes the Delaunay test (the ring's own
+  edges are never flipped). A cap edge that would double an edge the surface already has between two ring points (where the cut
+  narrows to a single triangle) is split at its middle, so no edge ever has four faces. Even density puts a hex lattice of points
+  inside, `spread` times the model's edge length apart (the edge of the triangles that were cut, since the ring's own pieces run
+  across triangles and are shorter), and relaxes them. The cap's points lie on the plane, so a bent ring gets a flat cap.
+- **Rings inside rings.** A ring that goes the other way round, is smaller, lies on about the same plane (within half the outer
+  one's radius) and has its middle inside another is a hole of it: the two are joined by a bridge of two edges from the hole's
+  right-most point to a point of the outer ring it can see, and clipped as one. A donut sliced flat is capped as a ring.
+- **Not yet.** Rings that bend away from each other (a lasso crossing itself on a curved surface) are each capped on their own;
+  open surfaces (a cloth) are cut but their open chains aren't capped.
+- **Where it runs.** `app/cut.rs` works like decimate's: a snapshot, `cutparts::run` on the levels pool, `adopt_mesh`, a pill with
+  Cancel. A split takes its piece as a new object linked to the step (`splitlink.rs`). The bench is `BARRO_BENCH_CUT`.
 
 ## Research
 
