@@ -702,12 +702,14 @@ impl BarroApp {
     /// Where the ray through a point of the view meets the object in hand (in its own space), if it shows solid and nothing else is in front of it.
     fn hit(&self, rect: Rect, p: Pos2) -> Option<Vec3> {
         let (o, d) = self.ray(rect, p);
-        if !self.objs.reachable(self.objs.active) {
-            return None;
-        }
+        let found = if self.objs.reachable(self.objs.active) { self.mesh.raycast(o, d) } else { None };
+        self.hit_found(rect, p, o, d, found)
+    }
+
+    /// `hit` once the ray (`o`, `d`) has been cast: `found` is what it met on the object in hand.
+    fn hit_found(&self, rect: Rect, p: Pos2, o: Vec3, d: Vec3, found: Option<(f32, u32)>) -> Option<Vec3> {
         let scale = self.object.matrix3.x_axis.length();
-        self.mesh
-            .raycast(o, d)
+        found
             .filter(|(t, _)| {
                 if !self.objs.many() {
                     return true;
@@ -843,13 +845,36 @@ impl BarroApp {
     /// Where a dab at `p` lands on the clay as it is now, and how big it is there.
     fn dab_site(&self, rect: Rect, p: Pos2, spot: &Spot) -> Option<(Vec3, f32)> {
         let centre = self.hit(rect, p)?;
-        let depth = self.ocam().depth_of(centre);
-        Some((centre, sizemode::world_radius(self.world_size, self.radius * spot.size, self.ocam().world_per_point(depth, rect.height()))))
+        Some((centre, self.dab_radius(rect, centre, spot)))
     }
 
-    /// One dab. `ahead` is the reach walked for it as its frame began, if there was one (see `Stroke::walks_ahead`).
-    fn dab_at(&mut self, rect: Rect, p: Pos2, invert: bool, spot: &Spot, boost: f32, ahead: Vec<Option<Reach>>) {
-        let Some((centre, radius)) = self.dab_site(rect, p, spot) else { return };
+    /// How wide a dab at `centre` is in the model's space.
+    fn dab_radius(&self, rect: Rect, centre: Vec3, spot: &Spot) -> f32 {
+        let depth = self.ocam().depth_of(centre);
+        sizemode::world_radius(self.world_size, self.radius * spot.size, self.ocam().world_per_point(depth, rect.height()))
+    }
+
+    /// `dab_site` for each of a frame's spots, the rays cast side by side (a ray looks at every page's box, which on a big model is about a tenth of a millisecond, and a frame has a dozen or more).
+    fn dab_sites(&self, rect: Rect, spots: &[&Spot]) -> Vec<Option<(Vec3, f32)>> {
+        use rayon::prelude::*;
+        let rays: Vec<(Vec3, Vec3)> = spots.iter().map(|s| self.ray(rect, s.at)).collect();
+        let mesh = &self.mesh;
+        let found: Vec<Option<(f32, u32)>> = if self.objs.reachable(self.objs.active) { rays.par_iter().map(|&(o, d)| mesh.raycast(o, d)).collect() } else { vec![None; rays.len()] };
+        spots
+            .iter()
+            .zip(rays)
+            .zip(found)
+            .map(|((spot, (o, d)), found)| {
+                let centre = self.hit_found(rect, spot.at, o, d, found)?;
+                Some((centre, self.dab_radius(rect, centre, spot)))
+            })
+            .collect()
+    }
+
+    /// One dab. `ahead` is the reach walked for it as its frame began, if there was one (see `Stroke::walks_ahead`), and `site` the place
+    /// and radius that walk was made for (the pick is a ray down the tree, about a tenth of a millisecond on a big model, so it isn't made twice).
+    fn dab_at(&mut self, rect: Rect, p: Pos2, invert: bool, spot: &Spot, boost: f32, site: Option<(Vec3, f32)>, ahead: Vec<Option<Reach>>) {
+        let Some((centre, radius)) = site.or_else(|| self.dab_site(rect, p, spot)) else { return };
         let lean = self.lean(spot.tilt);
         if let Some(a) = &mut self.active {
             let strength = self.strengths[a.stroke.tool as usize] * spot.pressure;
@@ -966,7 +991,7 @@ impl BarroApp {
             self.stamp_begin(ctx, rect, p, &spot);
         } else if !tool.drags() {
             let invert = self.inverting(ctx);
-            self.dab_at(rect, p, invert, &spot, 1.0, Vec::new());
+            self.dab_at(rect, p, invert, &spot, 1.0, None, Vec::new());
         }
     }
 
@@ -1050,15 +1075,17 @@ impl BarroApp {
         self.active.as_mut().unwrap().walker.walk(&spots, spacing, px, max, &mut dabs);
         let timed = Instant::now();
         // With Topological on, every dab's reach along the surface is walked now, side by side, and each dab takes its own.
+        // The dabs then land where the walks were made for (as the frame began), not picked again.
+        let mut sites: Vec<Option<(Vec3, f32)>> = Vec::new();
         let mut ahead = match &self.active {
             Some(a) if self.auto.topological => {
-                let sites: Vec<Option<(Vec3, f32)>> = dabs.iter().map(|(spot, _)| self.dab_site(rect, spot.at, spot)).collect();
+                sites = self.dab_sites(rect, &dabs.iter().map(|(spot, _)| spot).collect::<Vec<_>>());
                 a.stroke.walks_ahead(&self.mesh, &sites)
             }
             _ => (0..dabs.len()).map(|_| Vec::new()).collect(),
         };
         for (i, &(spot, boost)) in dabs.iter().enumerate() {
-            self.dab_at(rect, spot.at, invert, &spot, boost, std::mem::take(&mut ahead[i]));
+            self.dab_at(rect, spot.at, invert, &spot, boost, sites.get(i).copied().flatten(), std::mem::take(&mut ahead[i]));
         }
         // What a dab costs here and now (this card, this brush size, this mesh), for next frame's budget.
         if dabs.len() >= 4 {
@@ -1089,7 +1116,7 @@ impl BarroApp {
         let max = strokepath::dabs_in(DAB_BUDGET_MS, self.dab_ms);
         self.active.as_mut().unwrap().walker.walk(&[spot], spacing, px, max, &mut dabs);
         for &(s, boost) in &dabs {
-            self.dab_at(rect, s.at, invert, &s, boost, Vec::new());
+            self.dab_at(rect, s.at, invert, &s, boost, None, Vec::new());
         }
     }
 

@@ -5,7 +5,7 @@
 //!
 //! The walk is a bounded fast march (a Dijkstra that cuts across each triangle) over the mesh. It never leaves the ball the brush
 //! would reach through the air (a path along the surface is never shorter than the air), so it
-//! costs about a quarter of a microsecond for each vertex in the ball, whatever the model's size, and is
+//! costs about an eighth of a microsecond for each vertex in the ball, whatever the model's size, and is
 //! skipped altogether where the surface under the brush can't double back on itself (see `OPEN_DOT`).
 
 use std::sync::Arc;
@@ -22,32 +22,34 @@ use crate::mesh::{SculptMesh, par_collect, DAB_PAR, PAGE};
 /// far as the air does and only a surface that has to go round something reaches less.
 pub const STRETCH: f32 = 1.03;
 
-/// How far `c` is from the start by a straight line across the triangle (`c`, `a`, `b`), the front
-/// having reached `a` at `da` and `b` at `db` (the update of the fast marching method). `None`
-/// when the line doesn't come down inside the triangle, where the way along an edge is the shortest.
-fn across(c: Vec3, a: Vec3, da: f32, b: Vec3, db: f32, lb: f32) -> Option<f32> {
-    // la is the side from c to b, lb (given) the side from c to a, lc2 the square of the edge between them.
-    let (la, lc2) = (c.distance(b), a.distance_squared(b));
-    if la < 1e-9 || lb < 1e-9 || lc2 < 1e-12 {
-        return None;
-    }
-    let u = db - da;
-    let (la2, lb2) = (la * la, lb * lb);
+/// What the front can offer the corner `c` of the triangle (`c`, `a`, `b`) as the walk settles `a` at `g`: the way along the edge from `a`,
+/// or a straight line across the triangle from the front, which has reached `b` at `gb` (the update of the fast marching method).
+/// `known` is how far `c` is already, `lb2` the square of the side from `c` to `a`, `la2` of the side from `c` to `b` and `lc2` of the
+/// side between `a` and `b`. Infinity when it's no nearer than `known` or past `limit`, or `c` is settled already (`known` no more than `g`).
+///
+/// The line across has to come down inside the triangle, or the edge is the shortest way. Every test is made and the answer picked at
+/// the end, with no branch for the predictor to guess (which side a line falls is a coin toss) and nothing but arithmetic on plain
+/// numbers, so a vertex's whole fan goes through this in a loop the compiler makes four lanes wide.
+#[inline(always)]
+fn offer(g: f32, limit: f32, known: f32, gb: f32, lb2: f32, la2: f32, lc2: f32) -> f32 {
+    let along = g + lb2.sqrt();
+    let u = gb - g;
     // la * lb * cos of the angle at c, by the law of cosines, so no division is needed to compare against it.
     let m = 0.5 * (la2 + lb2 - lc2);
     let qb = 2.0 * u * (m - lb2);
     let qc = lb2 * (u * u - la2) + m * m;
     let disc = qb * qb - 4.0 * lc2 * qc;
-    if disc < 0.0 {
-        return None;
-    }
-    let t = (-qb + disc.sqrt()) / (2.0 * lc2);
-    // The line has to come down between a and b (the update's own test), and arrive from the right side:
-    // where it meets the edge, `lb (t - u) / t` along from c, is past `la cos` and short of `la / cos`.
-    if t <= u || t <= 0.0 || lb2 * (t - u) <= m * t || (m > 1e-6 * la * lb && (t - u) * m >= la2 * t) {
-        return None;
-    }
-    Some(t + da)
+    let t = (-qb + (if disc > 0.0 { disc } else { 0.0 }).sqrt()) / (2.0 * lc2);
+    let sides = (la2 >= 1e-18) & (lb2 >= 1e-18) & (lc2 >= 1e-12) & (disc >= 0.0);
+    // The line has to come down between a and b, and arrive from the right side: where it meets the edge,
+    // `lb (t - u) / t` along from c, is past `la cos` and short of `la / cos`.
+    let inside = (t > u) & (t > 0.0) & (lb2 * (t - u) > m * t);
+    let past = (m > 0.0) & (m * m > 1e-12 * la2 * lb2) & ((t - u) * m >= la2 * t);
+    // A way across a triangle always comes out longer than the far side's own distance, so one past what's known or the edge is no use.
+    let useful = (gb < known) & (gb < along);
+    let cut = if sides & inside & !past & useful { g + t } else { f32::INFINITY };
+    let best = if cut < along { cut } else { along };
+    if (known > g) & (best < known) & (best < limit) { best } else { f32::INFINITY }
 }
 
 /// How far a vertex's normal may turn from the dab's own, among the vertices in the brush's ball,
@@ -60,13 +62,15 @@ const OPEN_DOT: f32 = 0.25;
 
 /// Balls of at least this many pages are walked by the pool, a page to a thread, rounds of them until
 /// nothing improves; smaller ones are cheaper walked straight through on the one thread (a walk
-/// takes about a quarter of a microsecond a vertex, so a page is a quarter of a millisecond).
+/// takes about an eighth of a microsecond a vertex, so a page is an eighth of a millisecond).
 const PAR_PAGES: usize = 12;
 
 /// No distance yet: the bits of infinity, which sort above every real distance, so a distance only
 /// ever goes down by `fetch_min` on its bits.
 const FAR: u32 = f32::INFINITY.to_bits();
 const NO_SLOT: u32 = u32::MAX;
+/// How many corners a vertex's triangles are weighed for at once: two to a triangle, so eight triangles, which is more than a regular mesh gives a vertex.
+const LANES: usize = 16;
 const BANDS: usize = 6;
 
 /// How far each vertex in the ball's pages is along the surface, in a block of its own for each
@@ -125,9 +129,33 @@ struct Queue {
 const BUCKETS: usize = 256;
 const NIL: u32 = u32::MAX;
 
+thread_local! {
+    /// The queue this thread last finished with, kept for the next page or walk (a fresh one is a block of a kilobyte to clear and 12 to ask for).
+    static SPARE: std::cell::RefCell<Option<Queue>> = const { std::cell::RefCell::new(None) };
+}
+
 impl Queue {
     fn new(limit: f32) -> Queue {
         Queue { head: vec![NIL; BUCKETS], items: Vec::with_capacity(PAGE), scale: BUCKETS as f32 / limit, at: BUCKETS }
+    }
+
+    /// An empty queue for distances up to `limit`: this thread's spare one if it has one.
+    fn take(limit: f32) -> Queue {
+        match SPARE.with(|s| s.borrow_mut().take()) {
+            Some(mut q) => {
+                q.head.fill(NIL);
+                q.items.clear();
+                q.scale = BUCKETS as f32 / limit;
+                q.at = BUCKETS;
+                q
+            }
+            None => Queue::new(limit),
+        }
+    }
+
+    /// Keeps the queue for this thread's next walk.
+    fn give(self) {
+        SPARE.with(|s| *s.borrow_mut() = Some(self));
     }
 
     #[inline]
@@ -172,6 +200,12 @@ impl Walk<'_> {
     #[inline]
     fn lower(&self, v: u32, d: f32) -> bool {
         let Some(c) = self.field.cell(v) else { return false };
+        self.lower_cell(c, d)
+    }
+
+    /// The same for a vertex whose place in the field is known.
+    #[inline]
+    fn lower_cell(&self, c: usize, d: f32) -> bool {
         let cell = &self.field.dist[c];
         if self.alone {
             if d < f32::from_bits(cell.load(Relaxed)) {
@@ -199,34 +233,54 @@ impl Walk<'_> {
             // flat over the triangle, which is what keeps the distance within a few per cent of the
             // true one where walking edge by edge would be a sixth too long.
             let at = mesh.pos[v as usize];
-            for &t in mesh.tris_of(v) {
-                let tri = mesh.tris[t as usize];
-                let k = tri.iter().position(|&x| x == v).unwrap_or(0);
-                for (a, b) in [(tri[(k + 1) % 3], tri[(k + 2) % 3]), (tri[(k + 2) % 3], tri[(k + 1) % 3])] {
-                    // `a` is the vertex to reach, from `v` and, when it has been reached, `b`.
-                    // Nothing round a triangle comes out shorter than the vertex it came from, so one already no
-                    // further than this is done with.
-                    let known = self.field.get(a);
-                    if known <= g {
-                        continue;
-                    }
-                    let to = mesh.pos[a as usize];
-                    if !balls.iter().any(|&(c, r2)| to.distance_squared(c) < r2) {
-                        continue;
-                    }
-                    let edge = at.distance(to);
-                    let along_edge = g + edge;
-                    let gb = self.field.get(b);
-                    // A way across a triangle always comes out longer than the far side's own distance, so one already past what's known is no use.
-                    let next = if gb < known.min(along_edge) { across(to, at, g, mesh.pos[b as usize], gb, edge).map_or(along_edge, |c| c.min(along_edge)) } else { along_edge };
-                    if next >= self.limit || next >= known {
-                        continue;
-                    }
-                    if self.lower(a, next) {
-                        if next < horizon && mine(a) {
-                            heap.push(next, a);
-                        } else {
-                            elsewhere(a, next);
+            // Most of the vertices round `v` are on its page, whose block of the field is already in hand.
+            let page = v as usize / PAGE;
+            let base = self.field.slot[page] as usize * PAGE;
+            let cell_of = |a: u32| if a as usize / PAGE == page { Some(base + a as usize % PAGE) } else { self.field.cell(a) };
+            let known_at = |c: Option<usize>| c.map_or(f32::INFINITY, |c| f32::from_bits(self.field.dist[c].load(Relaxed)));
+            // The corners of the triangles round `v` are each a vertex to reach, from `v` and, when it has been reached, the other
+            // corner of its triangle. A vertex of a regular mesh has six triangles; one with more goes through in more than one go.
+            for fan in mesh.tris_of(v).chunks(LANES / 2) {
+                let mut who = [0u32; LANES];
+                let mut cell = [usize::MAX; LANES];
+                // A lane nobody fills is a vertex settled already, which comes out as nothing to do.
+                let (mut known, mut gb, mut lb2, mut lc2, mut la2) = ([-1.0f32; LANES], [f32::INFINITY; LANES], [1.0f32; LANES], [1.0f32; LANES], [1.0f32; LANES]);
+                for (i, &t) in fan.iter().enumerate() {
+                    let tri = mesh.tris[t as usize];
+                    let (p, q) = if tri[0] == v { (tri[1], tri[2]) } else if tri[1] == v { (tri[2], tri[0]) } else { (tri[0], tri[1]) };
+                    let (cp, cq) = (cell_of(p), cell_of(q));
+                    let (kp, kq) = (known_at(cp), known_at(cq));
+                    let (pp, pq) = (mesh.pos[p as usize], mesh.pos[q as usize]);
+                    let (ep2, eq2, between) = (at.distance_squared(pp), at.distance_squared(pq), pp.distance_squared(pq));
+                    let (i, j) = (2 * i, 2 * i + 1);
+                    (who[i], who[j]) = (p, q);
+                    (cell[i], cell[j]) = (cp.unwrap_or(usize::MAX), cq.unwrap_or(usize::MAX));
+                    // A corner outside the field can't be reached, which is as good as settled.
+                    (known[i], known[j]) = (if cp.is_some() { kp } else { -1.0 }, if cq.is_some() { kq } else { -1.0 });
+                    (gb[i], gb[j]) = (kq, kp);
+                    (lb2[i], lb2[j]) = (ep2, eq2);
+                    (lc2[i], lc2[j]) = (eq2, ep2);
+                    (la2[i], la2[j]) = (between, between);
+                }
+                let mut next = [f32::INFINITY; LANES];
+                for i in 0..LANES {
+                    next[i] = offer(g, self.limit, known[i], gb[i], lb2[i], la2[i], lc2[i]);
+                }
+                for i in 0..fan.len() * 2 {
+                    // The distances were read before any of them was lowered: a corner in two triangles is offered twice, and the nearer wins.
+                    if next[i] < f32::INFINITY && next[i] < f32::from_bits(self.field.dist[cell[i]].load(Relaxed)) {
+                        let a = who[i];
+                        // The ball is asked last: most offers are no nearer than what's known and never get this far.
+                        let to = mesh.pos[a as usize];
+                        if !balls.iter().any(|&(c, r2)| to.distance_squared(c) < r2) {
+                            continue;
+                        }
+                        if self.lower_cell(cell[i], next[i]) {
+                            if next[i] < horizon && mine(a) {
+                                heap.push(next[i], a);
+                            } else {
+                                elsewhere(a, next[i]);
+                            }
                         }
                     }
                 }
@@ -248,9 +302,10 @@ impl Walk<'_> {
 
     /// The whole ball on this thread.
     fn straight(&self) {
-        let mut heap = Queue::new(self.limit);
+        let mut heap = Queue::take(self.limit);
         self.seeds(|v, d| heap.push(d, v));
         self.settle(&mut heap, f32::INFINITY, |_| true, |_, _| {});
+        heap.give();
     }
 
     /// The ball a page to a thread, a band of distances at a time. Each page walks its own vertices from
@@ -264,51 +319,59 @@ impl Walk<'_> {
         let n = self.mesh.pos.len();
         let changed: Vec<AtomicBool> = (0..pages.len() * PAGE).map(|_| AtomicBool::new(false)).collect();
         let dirty: Vec<AtomicBool> = (0..pages.len()).map(|_| AtomicBool::new(false)).collect();
+        // The nearest of the distances a page's changed vertices were marked at (`FAR` when it has none), so a round finds the pages with
+        // something to do by looking at one number each, not at every vertex of the ball. A mark that lags behind a vertex's distance is
+        // only ever too high for that vertex, and one that has gone stale just sends the page round once to find nothing.
+        let pending: Vec<AtomicU32> = (0..pages.len()).map(|_| AtomicU32::new(FAR)).collect();
         let slot_of = |v: u32| self.field.slot[v as usize / PAGE] as usize;
-        self.seeds(|v, _| {
-            changed[self.field.cell(v).unwrap_or(0)].store(true, Relaxed);
-        });
+        let mark = |c: usize, d: f32| {
+            changed[c].store(true, Relaxed);
+            pending[c / PAGE].fetch_min(d.to_bits(), Relaxed);
+        };
+        self.seeds(|v, d| mark(self.field.cell(v).unwrap_or(0), d));
         let step = self.limit / BANDS as f32;
         let mut horizon = step;
         loop {
-            // The pages with something changed inside the band, and whether anything is waiting outside it.
-            let looked: Vec<(bool, bool)> = (0..pages.len())
-                .into_par_iter()
-                .map(|s| {
-                    let (mut inside, mut beyond) = (false, false);
-                    for c in s * PAGE..(s + 1) * PAGE {
-                        if changed[c].load(Relaxed) {
-                            if f32::from_bits(self.field.dist[c].load(Relaxed)) < horizon { inside = true } else { beyond = true }
-                        }
-                    }
-                    (inside, beyond)
-                })
-                .collect();
-            if !looked.iter().any(|&(i, b)| i || b) {
+            if pending.iter().all(|p| p.load(Relaxed) == FAR) {
                 break;
             }
-            let mut active: Vec<usize> = (0..pages.len()).filter(|&s| looked[s].0).collect();
+            // The pages with something changed inside the band.
+            let mut active: Vec<usize> = (0..pages.len()).filter(|&s| f32::from_bits(pending[s].load(Relaxed)) < horizon).collect();
             while !active.is_empty() {
                 active.par_iter().for_each(|&s| {
                     let page = pages[s];
                     let first = page * PAGE;
-                    let mut heap = Queue::new(self.limit);
+                    let mut heap = Queue::take(self.limit);
+                    // Taken before the vertices are looked at: a mark made after is either seen below or leaves the page for the next round.
+                    pending[s].swap(FAR, Relaxed);
+                    let mut left = FAR;
                     for v in first..(first + PAGE).min(n) {
                         let c = s * PAGE + (v - first);
-                        if f32::from_bits(self.field.dist[c].load(Relaxed)) < horizon && changed[c].swap(false, Relaxed) {
-                            // The distance is read after the mark is taken: a neighbouring page that lowers it lowers it first and marks it after, so
-                            // reading it before would queue an old distance that the walk then drops as stale, and the lowering would never go on.
-                            heap.push(f32::from_bits(self.field.dist[c].load(Relaxed)), v as u32);
+                        if changed[c].load(Relaxed) {
+                            let d = self.field.dist[c].load(Relaxed);
+                            if f32::from_bits(d) < horizon {
+                                if changed[c].swap(false, Relaxed) {
+                                    // The distance is read after the mark is taken: a neighbouring page that lowers it lowers it first and marks it after, so
+                                    // reading it before would queue an old distance that the walk then drops as stale, and the lowering would never go on.
+                                    heap.push(f32::from_bits(self.field.dist[c].load(Relaxed)), v as u32);
+                                }
+                            } else {
+                                left = left.min(d);
+                            }
                         }
+                    }
+                    if left != FAR {
+                        pending[s].fetch_min(left, Relaxed);
                     }
                     self.settle(&mut heap, horizon, |a| a as usize / PAGE == page, |a, next| {
                         if let Some(c) = self.field.cell(a) {
-                            changed[c].store(true, Relaxed);
+                            mark(c, next);
                             if next < horizon {
                                 dirty[slot_of(a)].store(true, Relaxed);
                             }
                         }
                     });
+                    heap.give();
                 });
                 active = (0..pages.len()).filter(|&s| dirty[s].swap(false, Relaxed)).collect();
             }
@@ -426,6 +489,15 @@ impl Reach {
             Reach::Nothing => Reach::Nothing,
             Reach::Open => Reach::Open,
             _ => Reach::Shared(anchor.clone(), back),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn checksum(&self) -> u64 {
+        match self {
+            Reach::Walked(field) => field.dist.iter().map(|d| d.load(Relaxed)).enumerate().fold(0u64, |a, (i, d)| a.wrapping_add((d as u64).wrapping_mul(i as u64 | 1))),
+            Reach::Shared(inner, _) => inner.checksum(),
+            _ => 0,
         }
     }
 
@@ -626,6 +698,33 @@ mod tests {
     }
 
     #[test]
+    fn a_vertex_with_more_triangles_than_a_go_takes_still_walks_out_every_way() {
+        // A hub of twelve triangles, a ring of twelve round it at one and another at two.
+        let (mut pos, mut tris) = (vec![Vec3::ZERO], Vec::new());
+        for ring in 1..=2 {
+            for k in 0..12 {
+                let a = std::f32::consts::TAU * k as f32 / 12.0;
+                pos.push(Vec3::new(a.cos(), a.sin(), 0.0) * ring as f32);
+            }
+        }
+        let at = |ring: u32, k: u32| 1 + (ring - 1) * 12 + k % 12;
+        for k in 0..12 {
+            tris.push([0, at(1, k), at(1, k + 1)]);
+            tris.push([at(1, k), at(2, k), at(2, k + 1)]);
+            tris.push([at(1, k), at(2, k + 1), at(1, k + 1)]);
+        }
+        let m = SculptMesh::new(pos, tris);
+        assert!(m.tris_of(0).len() > LANES / 2);
+        let reach = Reach::walk_unless(&m, &[0], &[(Vec3::ZERO, 2.5)], 2.0, usize::MAX);
+        for ring in 1..=2u32 {
+            for k in 0..12 {
+                let d = reach.reach_of(at(ring, k) as usize, 0.0).expect("reached");
+                assert!(d >= ring as f32 * 0.95 && d < ring as f32 * 1.1, "ring {ring} is {d} away");
+            }
+        }
+    }
+
+    #[test]
     fn nothing_is_reached_from_the_air() {
         let m = SculptMesh::icosphere(3, 1.0);
         let centre = Vec3::new(0.0, 0.0, 3.0);
@@ -685,6 +784,42 @@ mod tests {
         }
         report("one walk a dab", dabs.iter().map(|&d| vec![d]).collect());
         report("runs as grouped", groups(&dabs).iter().map(|g| g.dabs.iter().map(|&t| dabs[t]).collect()).collect());
+    }
+
+    /// One thread, the runs of a stroke's frame as grouped: the median of 15 and a checksum of the distances (it must not change when the walk is made cheaper).
+    #[test]
+    #[ignore]
+    fn walk_point_cost() {
+        let level = std::env::var("BARRO_BENCH").ok().and_then(|v| v.parse().ok()).unwrap_or(9);
+        let mut m = SculptMesh::icosphere(level, 1.0);
+        for p in m.pos.iter_mut() {
+            let q = *p * 9.0;
+            *p *= 1.0 + 0.03 * (q.x.sin() * q.y.cos() + q.z.sin());
+        }
+        let all: Vec<u32> = (0..m.pos.len() as u32).collect();
+        m.refresh_normals(&all);
+        m.refit(&(0..m.pages.len()).collect::<Vec<_>>(), &all);
+        let r = std::env::var("RADIUS").ok().and_then(|v| v.parse().ok()).unwrap_or(0.2f32);
+        let dabs: Vec<(Vec3, f32)> = (0..13).map(|i| (Vec3::new((i as f32 - 6.0) * 0.4 * r, 0.0, 1.0).normalize(), r)).collect();
+        let runs: Vec<Vec<(Vec3, f32)>> = groups(&dabs).iter().map(|g| g.dabs.iter().map(|&t| dabs[t]).collect()).collect();
+        let pages: Vec<Vec<usize>> = runs.iter().map(|b| {
+            let mut p: Vec<usize> = b.iter().flat_map(|&(c, r)| m.pages_near(c, r)).collect();
+            p.sort_unstable();
+            p.dedup();
+            p
+        }).collect();
+        // The thread's own run time (not the clock's), so other work on the machine doesn't count against it.
+        let cpu = || std::fs::read_to_string("/proc/thread-self/schedstat").ok().and_then(|s| s.split_whitespace().next()?.parse::<u64>().ok()).unwrap_or(0) as f32 / 1e6;
+        let (mut times, mut reached, mut sum) = (Vec::new(), 0, 0u64);
+        for _ in 0..21 {
+            let started = cpu();
+            let walks: Vec<Reach> = runs.iter().zip(&pages).map(|(b, p)| Reach::walk_unless(&m, p, b, 2.0, usize::MAX)).collect();
+            times.push(cpu() - started);
+            reached = walks.iter().map(|w| w.len()).sum::<usize>();
+            sum = walks.iter().map(|w| w.checksum()).fold(0u64, |a, b| a.wrapping_add(b));
+        }
+        times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!("level {level} radius {r}: {} walks, {reached} reached, checksum {sum}, {:.2} ms thread time median, {:.2} min, {:.1} ns a point at the median", runs.len(), times[10], times[0], times[10] * 1e6 / reached as f32);
     }
 
     #[test]
