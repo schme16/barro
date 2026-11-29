@@ -69,6 +69,7 @@ mod lathe;
 mod topo;
 mod renderer;
 mod stabiliser;
+mod starters;
 mod surfring;
 mod seen;
 #[allow(dead_code)]

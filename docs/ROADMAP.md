@@ -69,7 +69,8 @@ stack, its look and its lessons (`docs/LESSONS.md`).
 - `src/curve.rs`: a curve through points that each have a radius, a twist and a corner flag (centripetal Catmull-Rom, resampled an even
   step apart with the corners kept as samples), and rotation-minimising frames along it; `src/rings.rs`: surfaces made of rings (a
   zipper that stitches rings of different counts into even triangles, the round, square, flat and star profiles, dome and flat caps,
-  mirrored copies); `src/tube.rs` and `src/lathe.rs`: a tube along a curve and a side outline spun about an axis; all GPU-free
+  mirrored copies); `src/tube.rs` and `src/lathe.rs`: a tube along a curve (open, or a ring) and a side outline spun about an axis (a whole
+  turn or a slice); all GPU-free
 - `src/curvetool.rs`: the curve editor the Tube and the Lathe share: the pen's stroke simplified to points, picking, moving, inserting
   and removing points, snapping, its own undo, and the drawing of it over the view
 - `src/mask.rs`: the per-vertex mask (0 free, 1 protected), allocated on the first mask stroke; brushes
@@ -154,6 +155,11 @@ stack, its look and its lessons (`docs/LESSONS.md`).
 - `src/primitives.rs`: the shapes (sphere, rounded cube, capsule, cylinder, torus, plane) made from [`Settings`]: quad grids cut into
   triangles along the shorter diagonal, GPU-free and tested; `src/app/primitives.rs`: starting one (File > New, the Objects panel's Add,
   Shift+A at the pointer), the worker that builds it again while a slider moves, the popover, and **Make it clay**
+- `src/starters.rs`: the starter figures (male, female, child, dog, cat, bird): each a list of parts (round cones and ellipsoids, each in a
+  face set) joined with the blend's smooth minimum into one distance field on the folded point `(|x|, y, z)`, walked on a lattice into surface
+  nets and relaxed along the skin; the face sets come from the part nearest each triangle. GPU-free; 75 to 95 thousand triangles each, built
+  in 220 to 540 ms on a worker (the one slow one needs a second try on a shifted lattice, because a surface-nets cell can pinch to a hair at a
+  thin wrist or ankle and leave two quads on one edge; the retry is checked, so every figure is one closed skin). Symmetric on X to the last digit. They are `Kind::Male` to `Kind::Bird`, so File > New, the Objects panel's Add and Shift+A all have them
 - `src/app/remesh.rs`: the **Remesh** menu, V held and dragged, Ctrl+R, the worker, the progress pill with Cancel and
   the question about dropping levels; `remesh_bench.rs` is its bench (`BARRO_BENCH_REMESH`)
 - `src/app/decimate.rs`: the **Decimate** section of the **Remesh** menu (how much to keep, sharp edges, the mask), the worker, the
@@ -727,10 +733,23 @@ fixed once the first point is down) and in what is built from it.
   Ctrl+Z and Ctrl+Shift+Z walk the points' own undo while the tool is in hand and fall through to the model's when it has nothing to undo.
   A point within ten points of a mirror plane snaps onto it (the lathe's snap is to its axis, which makes a pole).
 - **Make it clay** adds the surface as a new object after the one in hand, placed as it is, with its own undo, and puts the Draw brush in
-  hand. The tube is made in the object's own space, so on a moved object it is drawn where the curve was. Joining it to the model waits for
-  the booleans (task 36); until they land it is a separate object, which is what a boolean join would start from anyway.
-- Not done: closed loops (a ring or a torus is two tubes for now), a sweep angle for the lathe, a per-point corner on tubes, radius from
-  pen pressure, and a tube that avoids folding where it bends tighter than its own radius.
+  hand. The tube is made in the object's own space, so on a moved object it is drawn where the curve was. **Join to the model** (Make it
+  clay and join) then hands the new object to the Boolean tool's join (`boolean_join_with` in `app/boolean.rs`), exact or with the smooth
+  blend (a little over half the thickest radius wide; a lathe's is a twentieth of its reach); it leaves the Boolean panel's own choices as they
+  were, and when the model has levels it asks about dropping them the way the panel does. Undo takes the join back and the tube with it.
+- **Rings.** A closed tube (`Edit::closed`, `Params::closed`) samples the curve round (`curve::sample_loop`: the Catmull-Rom wraps, a corner
+  at the first point counts) and has no caps. A frame carried round a loop comes back turned about the curve (more on a bent loop), so
+  `curve::frames_loop` also says by how much, and each ring's profile is turned back by that share of it so the seam has no step, whatever
+  the profile. It is a torus (Euler number 0), facing out.
+- **Corners on tubes.** A point marked a corner is a sample (`Sample::corner`); its ring is stretched across the turn by one over the cosine
+  of the half angle (never past 2.5), so the tube keeps its thickness through the bend instead of pinching on the inside.
+- **Part turns.** A lathe with a **Turn** under 360 degrees makes each ring a pie slice's edge (the rim for that many degrees and the two
+  straight runs in to the axis); those corners sit at the same share of the run in every ring, so the flat faces at the sides are the strips
+  between rings, and the ends are capped by slices that shrink to the axis. Closed, facing out, and a whole turn is the old surface exactly.
+- **Pen pressure.** Drawing a tube with a pen, each point of the stroke has the radius its pressure asks for (the pen's size curve when that
+  is on, else its strength curve; never under a tenth), and the stroke keeps extra points where the pressure strays more than 0.12 from a
+  straight run between the kept ones (`curvetool::with_pressure`, at most 48), so a swell survives the simplifying. A mouse draws at the Radius.
+- Not done: a tube that avoids folding where it bends tighter than its own radius.
 
 ## Cutting
 

@@ -77,7 +77,7 @@ pub struct Menu {
 
 pub struct Prims {
     /// Each shape's own settings, kept for the next time.
-    all: [Settings; 6],
+    all: [Settings; 12],
     live: Option<Live>,
     job: Option<Job>,
     /// The settings moved while a build was under way: one more is wanted when it's done.
@@ -90,7 +90,7 @@ pub struct Prims {
 
 impl Default for Prims {
     fn default() -> Prims {
-        Prims { all: Kind::ALL.map(Settings::starting), live: None, job: None, again: false, menu: None, ids: None, startup: std::env::var("BARRO_SHAPE").ok().and_then(|n| Kind::ALL.into_iter().find(|k| k.name().eq_ignore_ascii_case(n.trim()))) }
+        Prims { all: Kind::EVERY.map(Settings::starting), live: None, job: None, again: false, menu: None, ids: None, startup: std::env::var("BARRO_SHAPE").ok().and_then(|n| Kind::EVERY.into_iter().find(|k| k.name().eq_ignore_ascii_case(n.trim()))) }
     }
 }
 
@@ -279,7 +279,8 @@ impl BarroApp {
                 let id = self.objs.list[at].id;
                 // It is made the one in hand once the card has it; until then it is the one being edited, with nothing to commit.
                 self.pending = Some(id);
-                self.prims.live = Some(Live { kind, replaced: false, object: Some(id), before: None, after, steps: 0 });
+                // A starter figure has no sliders to keep it live for.
+                self.prims.live = kind.figure().is_none().then(|| Live { kind, replaced: false, object: Some(id), before: None, after, steps: 0 });
                 self.files.changed();
                 ctx.request_repaint();
             }
@@ -298,7 +299,7 @@ impl BarroApp {
                     r.clear_parked();
                 }
                 self.files.untitled();
-                self.prims.live = live.then(|| Live { kind, replaced: false, object: Some(self.objs.current().id), before: None, after, steps: self.history.len() });
+                self.prims.live = (live && kind.figure().is_none()).then(|| Live { kind, replaced: false, object: Some(self.objs.current().id), before: None, after, steps: self.history.len() });
                 let b = self.mesh.bounds();
                 self.cam.frame(b.centre(), b.radius());
             }
@@ -482,8 +483,11 @@ fn settings_ui(ui: &mut egui::Ui, s: &mut Settings) {
             row(ui, "Width", &mut s.size.x, lo..=hi * 2.0, true, "Left to right");
             row(ui, "Depth", &mut s.size.z, lo..=hi * 2.0, true, "Front to back");
         }
+        _ => {
+            ui.label(RichText::new("Made of parts, so there is nothing to slide. Isolate one in the Face sets panel, and remesh or subdivide it to change how fine it is.").size(11.5).color(pal().text_3));
+        }
     }
-    if s.kind != Kind::Sphere {
+    if s.kind != Kind::Sphere && s.kind.figure().is_none() {
         count_row(ui, "Detail", &mut s.detail, MIN_DETAIL..=MAX_DETAIL, "How many quads along the longest side. They are all about the same size, so it is the same fineness all over");
     }
 }

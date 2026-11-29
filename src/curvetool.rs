@@ -46,17 +46,21 @@ pub struct Hooks<'a> {
     /// The radius a new point has, and how far it sits off the clay (in radii).
     pub radius: f32,
     pub lift: f32,
+    /// How hard the pen is pressing, as a share of the radius (a mouse is a whole one). A stroke's points take it as they go down.
+    pub size: f32,
 }
 
 enum Drag {
     Point { i: usize, moved: bool },
-    Pen { raw: Vec<Pos2>, placed: Vec<(Vec3, bool)>, on_clay: bool },
+    Pen { raw: Vec<Pos2>, placed: Vec<(Vec3, bool)>, sizes: Vec<f32>, on_clay: bool },
 }
 
 #[derive(Default)]
 pub struct Edit {
     pub pts: Vec<CurvePt>,
     pub sel: Option<usize>,
+    /// The curve goes on from the last point back to the first (a ring). It needs three points to be one.
+    pub closed: bool,
     drag: Option<Drag>,
     undo: Vec<(Vec<CurvePt>, Option<usize>)>,
     redo: Vec<(Vec<CurvePt>, Option<usize>)>,
@@ -92,6 +96,33 @@ pub fn simplify(line: &[Pos2], fit: f32) -> Vec<usize> {
     (0..line.len()).filter(|&k| keep[k]).collect()
 }
 
+/// How much a pen's pressure may stray from a straight run between two kept points before the stroke keeps another point where it strays most.
+const PRESSURE_FIT: f32 = 0.12;
+/// The most points a stroke is let to keep for its pressure.
+const MOST_KEPT: usize = 48;
+
+/// `keep` (the points of a stroke that hold its shape) with the points added where the pen's pressure (`sizes`, a number for each point
+/// of the stroke) changes more than a straight run between the kept ones would say, so a stroke drawn with a swell in it keeps its swell.
+pub fn with_pressure(mut keep: Vec<usize>, sizes: &[f32]) -> Vec<usize> {
+    while keep.len() < MOST_KEPT {
+        let mut worst: Option<(f32, usize)> = None;
+        for w in keep.windows(2) {
+            let (a, b) = (w[0], w[1]);
+            for k in a + 1..b {
+                let t = (k - a) as f32 / (b - a) as f32;
+                let off = (sizes[k] - (sizes[a] + (sizes[b] - sizes[a]) * t)).abs();
+                if off > PRESSURE_FIT && worst.is_none_or(|(o, _)| off > o) {
+                    worst = Some((off, k));
+                }
+            }
+        }
+        let Some((_, k)) = worst else { break };
+        let at = keep.partition_point(|&x| x < k);
+        keep.insert(at, k);
+    }
+    keep
+}
+
 fn v2(p: Pos2) -> Vec2 {
     Vec2::new(p.x, p.y)
 }
@@ -103,6 +134,16 @@ impl Edit {
 
     pub fn is_empty(&self) -> bool {
         self.pts.is_empty()
+    }
+
+    /// Whether the curve is a ring now: asked for, and with the three points one needs.
+    pub fn closed(&self) -> bool {
+        self.closed && self.pts.len() >= 3
+    }
+
+    /// How many stretches the curve has between points: one fewer than the points, or as many as there are on a ring.
+    fn stretches(&self) -> usize {
+        if self.closed() { self.pts.len() } else { self.pts.len().saturating_sub(1) }
     }
 
     pub fn clear(&mut self) {
@@ -209,7 +250,7 @@ impl Edit {
             return None;
         }
         const STEPS: usize = 16;
-        let line = curve::polyline(&self.pts, STEPS);
+        let line = curve::polyline(&self.pts, STEPS, self.closed());
         let shown: Vec<(usize, Vec2, Vec3, usize)> = line.iter().enumerate().filter_map(|(j, (p, seg))| (h.project)(*p).map(|s| (j, v2(s), *p, *seg))).collect();
         let flat: Vec<Vec2> = shown.iter().map(|s| s.1).collect();
         let (k, d, t) = curve::nearest_on_polyline(&flat, v2(at))?;
@@ -221,7 +262,7 @@ impl Edit {
         if b.0 != a.0 + 1 {
             return None;
         }
-        let seg = a.3.min(self.pts.len() - 2);
+        let seg = a.3.min(self.stretches() - 1);
         let first = line.iter().position(|(_, s)| *s == seg).unwrap_or(0);
         let f = ((a.0 - first) as f32 + t) / STEPS as f32;
         Some((seg, a.2.lerp(b.2, t), f.clamp(0.0, 1.0)))
@@ -242,7 +283,7 @@ impl Edit {
         }
         if !ctrl && let Some((seg, p, f)) = self.curve_at(h, at) {
             self.checkpoint();
-            let (a, b) = (self.pts[seg], self.pts[seg + 1]);
+            let (a, b) = (self.pts[seg], self.pts[(seg + 1) % self.pts.len()]);
             let new = CurvePt { p, radius: a.radius + (b.radius - a.radius) * f, twist: a.twist + (b.twist - a.twist) * f, surface: a.surface && b.surface, sharp: false };
             self.pts.insert(seg + 1, new);
             self.sel = Some(seg + 1);
@@ -253,7 +294,7 @@ impl Edit {
         let on_clay = !alt && h.plane.is_none() && (h.hit)(at).is_some();
         let reference = self.pts.last().map(|p| p.p);
         let (p, surface) = self.place(h, at, reference, on_clay);
-        self.drag = Some(Drag::Pen { raw: vec![at], placed: vec![(p, surface)], on_clay });
+        self.drag = Some(Drag::Pen { raw: vec![at], placed: vec![(p, surface)], sizes: vec![h.size], on_clay });
         true
     }
 
@@ -271,14 +312,15 @@ impl Edit {
                 }
                 self.drag = Some(Drag::Point { i, moved });
             }
-            Some(Drag::Pen { mut raw, mut placed, on_clay }) => {
+            Some(Drag::Pen { mut raw, mut placed, mut sizes, on_clay }) => {
                 if raw.last().is_none_or(|l| (v2(*l) - v2(at)).length() >= 2.0) {
                     let reference = placed.last().map(|p| p.0).or(self.pts.last().map(|p| p.p));
                     let (p, surface) = self.place(h, at, reference, on_clay);
                     raw.push(at);
                     placed.push((p, surface));
+                    sizes.push(h.size);
                 }
-                self.drag = Some(Drag::Pen { raw, placed, on_clay });
+                self.drag = Some(Drag::Pen { raw, placed, sizes, on_clay });
             }
             other => self.drag = other,
         }
@@ -297,9 +339,14 @@ impl Edit {
                 }
                 true
             }
-            Some(Drag::Pen { raw, placed, .. }) => {
+            Some(Drag::Pen { raw, placed, sizes, .. }) => {
                 let travel: f32 = raw.windows(2).map(|w| (v2(w[1]) - v2(w[0])).length()).sum();
-                let kept: Vec<(Vec3, bool)> = if travel < STROKE_LEAST { vec![placed[0]] } else { simplify(&raw, STROKE_FIT).into_iter().map(|k| placed[k]).collect() };
+                let kept: Vec<(Vec3, bool, f32)> = if travel < STROKE_LEAST {
+                    vec![(placed[0].0, placed[0].1, sizes[0])]
+                } else {
+                    let keep = with_pressure(simplify(&raw, STROKE_FIT), &sizes);
+                    keep.into_iter().map(|k| (placed[k].0, placed[k].1, sizes[k])).collect()
+                };
                 self.add_points(&kept, h.radius);
                 true
             }
@@ -308,18 +355,18 @@ impl Edit {
     }
 
     /// Puts down points after the last one (before the first, if that's the one picked and there are others), the last of them picked.
-    pub fn add_points(&mut self, pts: &[(Vec3, bool)], radius: f32) {
+    pub fn add_points(&mut self, pts: &[(Vec3, bool, f32)], radius: f32) {
         if pts.is_empty() {
             return;
         }
         self.checkpoint();
         let mut new: Vec<CurvePt> = Vec::with_capacity(pts.len());
-        for &(p, surface) in pts {
+        for &(p, surface, size) in pts {
             // Two in the same place are one.
             if new.last().is_some_and(|l| (l.p - p).length() < 1e-6) {
                 continue;
             }
-            new.push(CurvePt { surface, ..CurvePt::at(p, radius) });
+            new.push(CurvePt { surface, ..CurvePt::at(p, radius * size) });
         }
         // The stroke goes on at whichever end of the curve it was drawn from, the end of it that's nearer joining the curve.
         if self.sel == Some(0) && self.pts.len() > 1 {
@@ -348,7 +395,7 @@ impl Edit {
         let shadow = Color32::from_black_alpha(140);
         // The curve.
         if self.pts.len() >= 2 {
-            let pts: Vec<Pos2> = curve::polyline(&self.pts, 12).iter().filter_map(|(q, _)| (h.project)(*q)).collect();
+            let pts: Vec<Pos2> = curve::polyline(&self.pts, 12, self.closed()).iter().filter_map(|(q, _)| (h.project)(*q)).collect();
             painter.add(egui::Shape::line(pts.clone(), Stroke::new(3.5, shadow)));
             painter.add(egui::Shape::line(pts, Stroke::new(1.5, line)));
         }
@@ -386,7 +433,7 @@ mod tests {
     use super::*;
 
     fn hooks<'a>(ray: &'a dyn Fn(Pos2) -> (Vec3, Vec3), project: &'a dyn Fn(Vec3) -> Option<Pos2>, hit: &'a dyn Fn(Pos2) -> Option<(Vec3, Vec3)>, snap: &'a dyn Fn(Vec3) -> Vec3) -> Hooks<'a> {
-        Hooks { rect: Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0)), ray, project, hit, forward: Vec3::NEG_Z, right: Vec3::X, pivot: Vec3::ZERO, snap, plane: None, radius: 0.1, lift: 0.0 }
+        Hooks { rect: Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0)), ray, project, hit, forward: Vec3::NEG_Z, right: Vec3::X, pivot: Vec3::ZERO, snap, plane: None, radius: 0.1, lift: 0.0, size: 1.0 }
     }
 
     // A flat camera looking down -Z from z = 10: a screen point (x, y) is the world point (x / 100, -y / 100).
@@ -586,6 +633,43 @@ mod tests {
         e.sel = None;
         e.set_radius(0.2);
         assert!(e.pts.iter().all(|p| (p.radius - 0.2).abs() < 1e-6));
+    }
+
+    #[test]
+    fn a_stroke_keeps_the_swell_in_the_pen_pressure() {
+        // A straight line of 40 points whose pressure swells in the middle and eases off.
+        let sizes: Vec<f32> = (0..40).map(|i| 0.3 + 0.7 * (1.0 - ((i as f32 - 20.0) / 20.0).abs())).collect();
+        let keep = with_pressure(vec![0, 39], &sizes);
+        assert!(keep.len() >= 3 && keep.len() < 20, "{keep:?}");
+        assert!(keep.iter().any(|&k| (15..=25).contains(&k)), "{keep:?}");
+        assert!(keep.windows(2).all(|w| w[0] < w[1]));
+        // Even pressure keeps nothing extra.
+        assert_eq!(with_pressure(vec![0, 39], &[0.7; 40]), vec![0, 39]);
+    }
+
+    #[test]
+    fn a_pen_stroke_gives_each_point_the_radius_its_pressure_asked_for() {
+        let mut e = Edit::default();
+        let pts = [(Vec3::new(0.0, 0.0, 0.0), false, 0.25), (Vec3::new(1.0, 0.0, 0.0), false, 1.0), (Vec3::new(2.0, 0.0, 0.0), false, 0.5)];
+        e.add_points(&pts, 0.2);
+        let r: Vec<f32> = e.pts.iter().map(|p| p.radius).collect();
+        assert!((r[0] - 0.05).abs() < 1e-6 && (r[1] - 0.2).abs() < 1e-6 && (r[2] - 0.1).abs() < 1e-6, "{r:?}");
+    }
+
+    #[test]
+    fn a_press_on_the_closing_stretch_of_a_ring_puts_a_point_between_the_last_and_the_first() {
+        let h = hooks(&ray, &project, &nothing, &same);
+        let mut e = Edit::default();
+        for p in [(100.0, 100.0), (500.0, 100.0), (500.0, 400.0)] {
+            click(&mut e, &h, Pos2::new(p.0, p.1));
+        }
+        e.closed = true;
+        assert!(e.closed());
+        // The line from (500, 400) back to (100, 100) passes (300, 250).
+        assert!(e.press(&h, Pos2::new(300.0, 250.0), false, false));
+        e.release(&h);
+        assert_eq!(e.pts.len(), 4);
+        assert_eq!(e.sel, Some(3));
     }
 
     #[test]

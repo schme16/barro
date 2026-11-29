@@ -15,11 +15,13 @@ pub struct Params {
     pub segments: u32,
     /// Cap an end that isn't on the axis (otherwise it is left open).
     pub close_ends: bool,
+    /// How far round it goes, in radians: a whole turn (`TAU`) is a vase, less is a slice of one, with a flat face where it stops at each side.
+    pub sweep: f32,
 }
 
 impl Default for Params {
     fn default() -> Params {
-        Params { segments: 48, close_ends: true }
+        Params { segments: 48, close_ends: true, sweep: std::f32::consts::TAU }
     }
 }
 
@@ -29,6 +31,50 @@ pub const MAX_TRIS: usize = 4_000_000;
 /// The widest the outline reaches from the axis.
 pub fn widest(outline: &[CurvePt]) -> f32 {
     outline.iter().map(|p| p.p.x.abs()).fold(0.0, f32::max)
+}
+
+/// A ring for a slice of a turn: from the axis out to the rim along the first side, round the rim for `sweep` radians, and back to the axis
+/// along the second. Each point's `u` is how far round that is as a share of the whole run (which is in proportion to the radius, so the
+/// corners sit at the same `u` in every ring, whatever its size, and the strips between rings line up).
+fn wedge_ring(s: &mut Solid, r: f32, y: f32, sweep: f32, edge: f32) -> Ring {
+    let spoke = ((r / edge).round() as usize).max(1);
+    let arc = ((r * sweep / edge).round() as usize).max(1);
+    let whole = 2.0 + sweep;
+    let first = s.pos.len() as u32;
+    let mut u = Vec::with_capacity(2 * spoke + arc);
+    let at = |angle: f32, reach: f32| Vec3::new(reach * angle.cos(), y, -reach * angle.sin());
+    for j in 0..spoke {
+        let f = j as f32 / spoke as f32;
+        s.add(at(0.0, r * f));
+        u.push(std::f32::consts::TAU * f / whole);
+    }
+    for j in 0..=arc {
+        let a = sweep * j as f32 / arc as f32;
+        s.add(at(a, r));
+        u.push(std::f32::consts::TAU * (1.0 + a) / whole);
+    }
+    for j in 1..spoke {
+        let f = j as f32 / spoke as f32;
+        s.add(at(sweep, r * (1.0 - f)));
+        u.push(std::f32::consts::TAU * (1.0 + sweep + f) / whole);
+    }
+    Ring { first, u }
+}
+
+/// Closes the end of a slice with a flat face: slices the same shape and smaller and smaller, down to a point on the axis.
+fn wedge_cap(s: &mut Solid, ring: &Ring, r: f32, y: f32, sweep: f32, edge: f32, last: bool) {
+    let flip = !last;
+    let ring_step = edge * 0.87;
+    let rings = ((r / ring_step).round() as usize).max(1);
+    let mut prev = ring.clone();
+    for j in 1..rings {
+        let f = j as f32 / rings as f32;
+        let next = wedge_ring(s, r * (1.0 - f), y, sweep, edge);
+        rings::stitch(s, &prev, &next, flip);
+        prev = next;
+    }
+    let pole = Ring::pole(s, Vec3::new(0.0, y, 0.0));
+    rings::stitch(s, &prev, &pole, flip);
 }
 
 /// The surface of the outline spun about Y, or why there isn't one.
@@ -44,7 +90,7 @@ pub fn build(outline: &[CurvePt], p: &Params) -> Result<Solid, String> {
     let segments = p.segments.max(3);
     let edge = std::f32::consts::TAU * reach / segments as f32;
     let ring_step = edge * 0.87;
-    let guess = curve::length(&pts) / ring_step * segments as f32 * 2.0;
+    let guess = curve::length(&pts, false) / ring_step * segments as f32 * 2.0;
     if guess > MAX_TRIS as f32 {
         return Err("that is more triangles than a lathe can have (turn the segments down)".to_string());
     }
@@ -55,10 +101,16 @@ pub fn build(outline: &[CurvePt], p: &Params) -> Result<Solid, String> {
     let mut s = Solid::default();
     let mut rings_: Vec<Ring> = Vec::with_capacity(samples.len());
     let on_axis = |r: f32| r < edge * 0.15;
+    // Less than a whole turn: each ring is a pie slice's edge (the arc, and the two straight runs in to the axis), and the flat faces
+    // at the sides are the strips between them.
+    let sweep = p.sweep.clamp(0.05, std::f32::consts::TAU);
+    let slice = sweep < std::f32::consts::TAU - 1e-3;
     for smp in &samples {
         let r = smp.p.x.max(0.0);
         let ring = if on_axis(r) {
             Ring::pole(&mut s, Vec3::new(0.0, smp.p.y, 0.0))
+        } else if slice {
+            wedge_ring(&mut s, r, smp.p.y, sweep, edge)
         } else {
             let n = rings::count_for(std::f32::consts::TAU * r, edge, 3);
             let first = s.pos.len() as u32;
@@ -84,6 +136,10 @@ pub fn build(outline: &[CurvePt], p: &Params) -> Result<Solid, String> {
         }
         if !p.close_ends {
             closed = false;
+            continue;
+        }
+        if slice {
+            wedge_cap(&mut s, &rings_[i], r, samples[i].p.y, sweep, edge, after);
             continue;
         }
         let at = CapAt { ring: rings_[i].clone(), centre: Vec3::new(0.0, samples[i].p.y, 0.0), across: Vec3::X, up: -Vec3::Z, out: Vec3::Y, radius: r, twist: 0.0 };
@@ -141,7 +197,7 @@ mod tests {
     #[test]
     fn a_ball_outline_makes_a_ball_whichever_way_it_was_drawn() {
         for up in [true, false] {
-            let s = build(&ball(up), &Params { segments: 64, close_ends: true }).unwrap();
+            let s = build(&ball(up), &Params { segments: 64, close_ends: true, ..Params::default() }).unwrap();
             assert!(is_closed(&s.tris), "up={up} is not closed");
             let v = s.volume();
             assert!((v - 4.0 / 3.0 * PI).abs() / (4.0 / 3.0 * PI) < 0.05, "volume {v}");
@@ -152,13 +208,47 @@ mod tests {
     #[test]
     fn a_column_with_flat_ends_is_capped_and_the_cap_is_even() {
         let o = vec![corner(0.0, 0.0), corner(1.0, 0.0), corner(1.0, 3.0), corner(0.0, 3.0)];
-        let s = build(&o, &Params { segments: 48, close_ends: true }).unwrap();
+        let s = build(&o, &Params { segments: 48, close_ends: true, ..Params::default() }).unwrap();
         assert!(is_closed(&s.tris));
         let v = s.volume();
         assert!((v - PI * 3.0).abs() / (PI * 3.0) < 0.02, "volume {v}");
         assert!(edges(&s) < 3.0);
         let top = s.pos.iter().map(|p| p.y).fold(f32::MIN, f32::max);
         assert!((top - 3.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn a_slice_of_a_column_is_closed_and_holds_its_share_of_the_volume() {
+        let o = vec![corner(0.0, 0.0), corner(1.0, 0.0), corner(1.0, 3.0), corner(0.0, 3.0)];
+        for (turns, name) in [(0.25f32, "quarter"), (0.5, "half"), (0.75, "three quarters")] {
+            let s = build(&o, &Params { segments: 64, close_ends: true, sweep: std::f32::consts::TAU * turns }).unwrap();
+            assert!(is_closed(&s.tris), "the {name} is not closed");
+            let want = PI * 3.0 * turns as f64;
+            assert!((s.volume() - want).abs() / want < 0.03, "the {name} holds {} against {want}", s.volume());
+            assert!(edges(&s) < 3.5, "the {name} has an edge {} times the mean", edges(&s));
+        }
+    }
+
+    #[test]
+    fn a_slice_of_a_vase_is_closed_with_flat_faces_at_its_two_sides() {
+        let o = vec![at(0.5, 0.0), at(0.8, 0.2), at(1.0, 1.0), at(0.6, 2.0), at(0.7, 2.6)];
+        let s = build(&o, &Params { segments: 48, close_ends: true, sweep: std::f32::consts::PI * 1.2 }).unwrap();
+        assert!(is_closed(&s.tris));
+        assert!(s.volume() > 0.0);
+        // The start side lies in the outline's own plane (z = 0, x >= 0) and nothing sticks out the back of it.
+        let flat: usize = s.pos.iter().filter(|p| p.z.abs() < 1e-5 && p.x > -1e-5).count();
+        assert!(flat > 40, "{flat}");
+        // The same slice built twice is the same.
+        let again = build(&o, &Params { segments: 48, close_ends: true, sweep: std::f32::consts::PI * 1.2 }).unwrap();
+        assert_eq!(s.tris, again.tris);
+    }
+
+    #[test]
+    fn a_whole_turn_is_the_same_as_before() {
+        let o = vec![corner(0.0, 0.0), corner(1.0, 0.0), corner(1.0, 3.0), corner(0.0, 3.0)];
+        let a = build(&o, &Params::default()).unwrap();
+        let b = build(&o, &Params { sweep: std::f32::consts::TAU * 2.0, ..Params::default() }).unwrap();
+        assert_eq!(a.tris, b.tris);
     }
 
     #[test]
@@ -201,7 +291,7 @@ mod tests {
     #[test]
     fn the_triangles_are_close_to_equilateral_even_at_the_poles() {
         for (name, o) in [("ball", ball(true)), ("column", vec![corner(0.0, 0.0), corner(1.0, 0.0), corner(1.0, 3.0), corner(0.0, 3.0)])] {
-            let s = build(&o, &Params { segments: 64, close_ends: true }).unwrap();
+            let s = build(&o, &Params { segments: 64, close_ends: true, ..Params::default() }).unwrap();
             let mut q = crate::rings::shapes(&s);
             q.sort_by(f32::total_cmp);
             let mean = q.iter().sum::<f32>() / q.len() as f32;
@@ -213,7 +303,7 @@ mod tests {
 
     #[test]
     fn rings_have_fewer_points_as_they_narrow() {
-        let s = build(&ball(true), &Params { segments: 64, close_ends: true }).unwrap();
+        let s = build(&ball(true), &Params { segments: 64, close_ends: true, ..Params::default() }).unwrap();
         // Count the points at each height: the widest ring has about 64 and the poles one.
         let mut by_height: std::collections::BTreeMap<i32, usize> = Default::default();
         for p in &s.pos {

@@ -194,7 +194,7 @@ impl Panel {
                     }
                     let mut shape = None;
                     ui.add_enabled_ui(busy.is_none(), |ui| {
-                        ui.menu_button("Add", |ui| crate::primitives::shape_menu(ui, &mut shape)).response.on_hover_text(busy.unwrap_or("Add a sphere, a rounded cube, a capsule, a cylinder, a torus or a plane as a new object (Shift+A in the view puts it where the pointer is)"));
+                        ui.menu_button("Add", |ui| crate::primitives::shape_menu(ui, &mut shape)).response.on_hover_text(busy.unwrap_or("Add a sphere, a rounded cube, a capsule, a cylinder, a torus, a plane or a starter figure (man, woman, child, dog, cat, bird) as a new object (Shift+A in the view puts it where the pointer is)"));
                     });
                     if let Some((kind, replace)) = shape {
                         out.push(Action::Shape(kind, replace));

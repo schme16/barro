@@ -977,6 +977,14 @@ impl BarroApp {
                             ui.close();
                         }
                     }
+                    ui.menu_button("Starter figures", |ui| {
+                        for kind in crate::primitives::Kind::STARTERS {
+                            if ui.button(kind.name()).on_hover_text(kind.hint()).clicked() {
+                                self.replace_with(&ctx, After::NewShape(kind));
+                                ui.close();
+                            }
+                        }
+                    });
                 });
                 ui.menu_button("Export", |ui| {
                     for (f, label, tip) in [

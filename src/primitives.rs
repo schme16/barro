@@ -13,6 +13,7 @@
 use glam::Vec3;
 
 use crate::mesh::SculptMesh;
+use crate::starters::Figure;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
@@ -22,13 +23,44 @@ pub enum Kind {
     Cylinder,
     Torus,
     Plane,
+    /// The starter figures (`starters.rs`): not shapes with sliders, but bodies to sculpt from.
+    Male,
+    Female,
+    Child,
+    Dog,
+    Cat,
+    Bird,
 }
 
 impl Kind {
     pub const ALL: [Kind; 6] = [Kind::Sphere, Kind::RoundedCube, Kind::Capsule, Kind::Cylinder, Kind::Torus, Kind::Plane];
 
+    /// The six starter figures.
+    pub const STARTERS: [Kind; 6] = [Kind::Male, Kind::Female, Kind::Child, Kind::Dog, Kind::Cat, Kind::Bird];
+    /// Every kind there is, shapes first.
+    pub const EVERY: [Kind; 12] = [Kind::Sphere, Kind::RoundedCube, Kind::Capsule, Kind::Cylinder, Kind::Torus, Kind::Plane, Kind::Male, Kind::Female, Kind::Child, Kind::Dog, Kind::Cat, Kind::Bird];
+
+    /// The figure, when this is one of the starters.
+    pub fn figure(self) -> Option<Figure> {
+        match self {
+            Kind::Male => Some(Figure::Male),
+            Kind::Female => Some(Figure::Female),
+            Kind::Child => Some(Figure::Child),
+            Kind::Dog => Some(Figure::Dog),
+            Kind::Cat => Some(Figure::Cat),
+            Kind::Bird => Some(Figure::Bird),
+            _ => None,
+        }
+    }
+
     pub fn name(self) -> &'static str {
         match self {
+            Kind::Male => "Male",
+            Kind::Female => "Female",
+            Kind::Child => "Child",
+            Kind::Dog => "Dog",
+            Kind::Cat => "Cat",
+            Kind::Bird => "Bird",
             Kind::Sphere => "Sphere",
             Kind::RoundedCube => "Rounded cube",
             Kind::Capsule => "Capsule",
@@ -40,7 +72,11 @@ impl Kind {
 
     /// A line for the menu.
     pub fn hint(self) -> &'static str {
+        if let Some(f) = self.figure() {
+            return f.hint();
+        }
         match self {
+            Kind::Male | Kind::Female | Kind::Child | Kind::Dog | Kind::Cat | Kind::Bird => "",
             Kind::Sphere => "Even triangles all over, the way Barro starts",
             Kind::RoundedCube => "A box with its edges and corners rounded off, as far as a sphere when the rounding is as big as the box",
             Kind::Capsule => "A tube with a round end each side",
@@ -96,6 +132,7 @@ impl Settings {
             Kind::Cylinder => (s.radius, s.size.y) = (0.7, 1.6),
             Kind::Torus => (s.radius, s.thickness) = (1.0, 0.35),
             Kind::Plane => (s.size.x, s.size.z) = (2.4, 2.4),
+            _ => {}
         }
         s.fitted()
     }
@@ -129,6 +166,7 @@ impl Settings {
             Kind::Cylinder => s.radius * side + s.size.y * 0.5 * n.y,
             Kind::Torus => s.radius * side + s.thickness,
             Kind::Plane => 0.02,
+            _ => s.kind.figure().map_or(0.0, |f| f.half_extent().dot(n)),
         }
     }
 
@@ -142,6 +180,7 @@ impl Settings {
         let s = self.fitted();
         match s.kind {
             Kind::Sphere => 20 * 4usize.pow(s.level),
+            k if k.figure().is_some() => k.figure().map_or(0, |f| f.triangles()),
             _ => shape(&s).tris,
         }
     }
@@ -152,6 +191,7 @@ impl Settings {
         let s = self.fitted();
         match s.kind {
             Kind::Sphere => SculptMesh::icosphere(s.level, s.radius),
+            k if k.figure().is_some() => crate::starters::build(k.figure().expect("checked")),
             _ => {
                 let (pos, tris) = raw(&s);
                 SculptMesh::new(pos, tris)
@@ -168,9 +208,17 @@ pub fn shape_menu(ui: &mut egui::Ui, chosen: &mut Option<(Kind, bool)>) {
             ui.close();
         }
     }
+    ui.menu_button("Starter figures", |ui| {
+        for kind in Kind::STARTERS {
+            if ui.button(kind.name()).on_hover_text(kind.hint()).clicked() {
+                *chosen = Some((kind, false));
+                ui.close();
+            }
+        }
+    });
     ui.separator();
     ui.menu_button("Replace the object in hand with", |ui| {
-        for kind in Kind::ALL {
+        for kind in Kind::ALL.into_iter().chain(Kind::STARTERS) {
             if ui.button(kind.name()).on_hover_text(kind.hint()).clicked() {
                 *chosen = Some((kind, true));
                 ui.close();
@@ -199,6 +247,7 @@ pub fn raw(s: &Settings) -> (Vec<Vec3>, Vec<[u32; 3]>) {
         Kind::Cylinder => cylinder(s.radius, s.size.y, s.caps, edge(&s)),
         Kind::Torus => torus(s.radius, s.thickness, edge(&s)),
         Kind::Plane => plane(s.size.x, s.size.z, edge(&s)),
+        k => crate::starters::solid(k.figure().expect("a figure")),
     }
 }
 
@@ -211,6 +260,7 @@ fn edge(s: &Settings) -> f32 {
         Kind::Cylinder => s.size.y.max(s.radius * 2.0),
         Kind::Torus => (s.radius + s.thickness) * 2.0,
         Kind::Plane => s.size.x.max(s.size.z),
+        _ => 1.0,
     };
     longest / s.detail as f32
 }
@@ -236,6 +286,7 @@ fn shape(s: &Settings) -> Shape {
         }
         Kind::Torus => ring_count(s.radius, e) * ring_count(s.thickness, e),
         Kind::Plane => steps(s.size.x, e) * steps(s.size.z, e),
+        k => k.figure().map_or(0, |f| f.triangles() / 2),
     };
     Shape { tris: quads * 2 }
 }
@@ -629,5 +680,19 @@ mod tests {
     fn settings_stay_inside_what_a_shape_can_be() {
         let s = Settings { rounding: 5.0, thickness: 9.0, radius: 1.0, size: Vec3::new(1.0, 2.0, 3.0), detail: 100_000, level: 40, ..Settings::starting(Kind::Capsule) }.fitted();
         assert!(s.rounding <= 0.5 && s.thickness < s.radius && s.detail == MAX_DETAIL && s.level == MAX_LEVEL && s.size.y >= s.radius * 2.0);
+    }
+
+    #[test]
+    fn the_starter_figures_are_kinds_that_build_with_their_face_sets() {
+        for kind in Kind::STARTERS {
+            let f = kind.figure().expect("a starter is a figure");
+            assert_eq!(Kind::EVERY[kind as usize], kind);
+            let mesh = Settings::starting(kind).build();
+            assert!(mesh.sets.any(), "{} has no face sets", kind.name());
+            assert_eq!(mesh.sets.highest() as usize, f.parts().len(), "{}", kind.name());
+            assert!(Settings::starting(kind).support(Vec3::Y) > 0.1);
+            assert!(!kind.hint().is_empty());
+        }
+        assert!(Kind::ALL.iter().all(|k| k.figure().is_none()));
     }
 }

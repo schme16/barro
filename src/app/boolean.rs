@@ -239,6 +239,34 @@ impl BarroApp {
         Ok(())
     }
 
+    /// Joins the object `id` (just made: a tube or a lathe) to the one in hand, exactly or with a smooth blend of this width, and uses it up.
+    /// It leaves the panel's own choices as they were. Says why when it can't.
+    pub(super) fn boolean_join_with(&mut self, ctx: &Context, id: u64, blend: Option<f32>) -> Result<(), &'static str> {
+        let b = &mut self.boolean;
+        let was = (b.op, b.smooth, b.radius, b.chosen.0, b.keep, b.second);
+        (b.op, b.smooth, b.keep, b.second) = (Op::Join, blend.is_some(), false, Some(id));
+        if let Some(r) = blend {
+            (b.radius, b.chosen.0) = (r, true);
+        }
+        let restore = |app: &mut BarroApp| {
+            let b = &mut app.boolean;
+            (b.op, b.smooth, b.radius, b.chosen.0, b.keep) = (was.0, was.1, was.2, was.3, was.4);
+        };
+        if let Err(why) = self.can_boolean() {
+            restore(self);
+            self.boolean.second = was.5;
+            return Err(why);
+        }
+        if self.mesh.multi.is_some() {
+            // It asks whether to drop the levels first, with these settings, which stay until it is answered.
+            self.boolean.confirm = true;
+            return Ok(());
+        }
+        let started = self.boolean_start(ctx);
+        restore(self);
+        if started { Ok(()) } else { Err("the join wouldn't start") }
+    }
+
     /// Picks a second object if none is, and works out the defaults the sliders start from.
     fn boolean_prepare(&mut self) {
         if self.second_index().is_none() {

@@ -17,11 +17,13 @@ pub struct Params {
     pub end: End,
     /// Which way is up for the first frame (the profile's thin side is across it), so a flat tube lies the same way each time.
     pub up: Vec3,
+    /// The curve goes round and meets itself: a ring (a torus, a bangle), with no ends to close.
+    pub closed: bool,
 }
 
 impl Default for Params {
     fn default() -> Params {
-        Params { profile: Profile::Round, detail: 24, start: End::Round, end: End::Round, up: Vec3::Y }
+        Params { profile: Profile::Round, detail: 24, start: End::Round, end: End::Round, up: Vec3::Y, closed: false }
     }
 }
 
@@ -34,8 +36,27 @@ pub fn edge_for(pts: &[CurvePt], p: &Params) -> f32 {
     p.profile.perimeter() * widest / p.detail.max(3) as f32
 }
 
+/// Stretches a ring across a corner of the curve (where it turns without rounding), so the tube is as thick through the bend as along
+/// its sides: the ring is square to the way the tube runs on average, which a turn of the curve makes thin on the inside.
+fn mitre(s: &mut Solid, ring: &Ring, centre: Vec3, t: Vec3, d0: Vec3, d1: Vec3) {
+    let turn = d1 - d0;
+    let turn = (turn - t * turn.dot(t)).try_normalize();
+    let cos = d0.dot(t).abs().max(0.4);
+    let Some(turn) = turn else { return };
+    if ring.u.len() < 3 {
+        return;
+    }
+    let grow = 1.0 / cos - 1.0;
+    for k in 0..ring.u.len() {
+        let p = &mut s.pos[ring.first as usize + k];
+        let v = *p - centre;
+        *p += turn * (v.dot(turn) * grow);
+    }
+}
+
 /// The tube round `pts`, or why there isn't one.
 pub fn build(pts: &[CurvePt], p: &Params) -> Result<Solid, String> {
+    let closed = p.closed && pts.len() >= 3;
     if pts.len() < 2 {
         return Err("a tube needs two points".to_string());
     }
@@ -45,48 +66,62 @@ pub fn build(pts: &[CurvePt], p: &Params) -> Result<Solid, String> {
     }
     let edge = edge_for(pts, p);
     let ring_step = edge * 0.87;
-    let length = curve::length(pts);
+    let length = curve::length(pts, closed);
     let guess = (length / ring_step) * p.detail as f32 * 2.0;
     if guess > MAX_TRIS as f32 {
         return Err("that is more triangles than a tube can have (turn the detail down, or make the radius bigger)".to_string());
     }
-    let samples = curve::sample(pts, ring_step);
-    if samples.len() < 2 {
+    let samples = if closed { curve::sample_loop(pts, ring_step) } else { curve::sample(pts, ring_step) };
+    if samples.len() < if closed { 3 } else { 2 } {
         return Err("the points are all in one place".to_string());
     }
-    let frames = curve::frames(&samples, p.up);
+    let n = samples.len();
+    // Round a ring the frame comes back turned; the profile is turned back a little at each sample so the seam closes.
+    let (frames, turned) = if closed { curve::frames_loop(&samples, p.up) } else { (curve::frames(&samples, p.up), 0.0) };
     let mut s = Solid::default();
-    let mut rings: Vec<Ring> = Vec::with_capacity(samples.len());
-    for (smp, (_, across, up)) in samples.iter().zip(&frames) {
+    let mut rings: Vec<Ring> = Vec::with_capacity(n);
+    for (i, (smp, (t, across, up))) in samples.iter().zip(&frames).enumerate() {
         // A ring too small for three points is a point.
         let ring = if smp.radius * p.profile.perimeter() < edge * 0.25 {
             Ring::pole(&mut s, smp.p)
         } else {
-            let n = rings::count_for(p.profile.perimeter() * smp.radius, edge, p.profile.least());
-            rings::profile_ring(&mut s, p.profile, n, smp.p, *across, *up, smp.radius, smp.twist)
+            let count = rings::count_for(p.profile.perimeter() * smp.radius, edge, p.profile.least());
+            let twist = smp.twist - turned * i as f32 / n as f32;
+            rings::profile_ring(&mut s, p.profile, count, smp.p, *across, *up, smp.radius, twist)
         };
+        if smp.corner {
+            let (before, after) = (samples[(i + n - 1) % n].p, samples[(i + 1) % n].p);
+            let (first, last) = (i == 0 && !closed, i == n - 1 && !closed);
+            if !first && !last && let (Some(d0), Some(d1)) = ((smp.p - before).try_normalize(), (after - smp.p).try_normalize()) {
+                mitre(&mut s, &ring, smp.p, *t, d0, d1);
+            }
+        }
         rings.push(ring);
     }
     for w in rings.windows(2) {
         rings::stitch(&mut s, &w[0], &w[1], false);
     }
-    let last = samples.len() - 1;
-    let ends = [(0usize, p.start, false, -1.0f32), (last, p.end, true, 1.0f32)];
-    for (i, end, after, sign) in ends {
-        let (t, across, up) = frames[i];
-        let r = samples[i].radius;
-        // A ring that is a point has nothing to close.
-        if rings[i].u.len() < 3 || r * p.profile.perimeter() < edge * 0.25 {
-            continue;
+    if closed {
+        rings::stitch(&mut s, &rings[n - 1], &rings[0], false);
+    } else {
+        let last = n - 1;
+        let ends = [(0usize, p.start, false, -1.0f32), (last, p.end, true, 1.0f32)];
+        for (i, end, after, sign) in ends {
+            let (t, across, up) = frames[i];
+            let r = samples[i].radius;
+            // A ring that is a point has nothing to close.
+            if rings[i].u.len() < 3 || r * p.profile.perimeter() < edge * 0.25 {
+                continue;
+            }
+            let at = CapAt { ring: rings[i].clone(), centre: samples[i].p, across, up, out: t * sign, radius: r, twist: samples[i].twist };
+            rings::cap(&mut s, &at, end, p.profile, edge, after);
         }
-        let at = CapAt { ring: rings[i].clone(), centre: samples[i].p, across, up, out: t * sign, radius: r, twist: samples[i].twist };
-        rings::cap(&mut s, &at, end, p.profile, edge, after);
     }
     if s.tris.len() > MAX_TRIS {
         return Err("that is more triangles than a tube can have".to_string());
     }
     // A tube that doubled back through itself, or whose ends are open, is left as it came; a closed one that faces in is turned out.
-    if p.start != End::Open && p.end != End::Open && s.volume() < 0.0 {
+    if (closed || (p.start != End::Open && p.end != End::Open)) && s.volume() < 0.0 {
         s.flip();
     }
     Ok(s)
@@ -222,6 +257,84 @@ mod tests {
         let s = build(&c, &Params { detail: 48, ..Params::default() }).unwrap();
         let exact = std::f64::consts::PI * 0.25 * 4.0 + 4.0 / 3.0 * std::f64::consts::PI * 0.125;
         assert!((s.volume() - exact).abs() / exact < 0.03, "{} against {exact}", s.volume());
+    }
+
+    /// A circle of `n` points in the XZ plane, `big` across, as the points of a ring.
+    fn circle(n: usize, big: f32, r: f32) -> Vec<CurvePt> {
+        (0..n)
+            .map(|i| {
+                let a = std::f32::consts::TAU * i as f32 / n as f32;
+                CurvePt::at(Vec3::new(a.cos() * big, 0.0, a.sin() * big), r)
+            })
+            .collect()
+    }
+
+    /// Euler's number V - E + F, for a solid.
+    fn euler(s: &Solid) -> i64 {
+        let mut seen = std::collections::HashSet::new();
+        for t in &s.tris {
+            for k in 0..3 {
+                seen.insert((t[k].min(t[(k + 1) % 3]), t[k].max(t[(k + 1) % 3])));
+            }
+        }
+        s.pos.len() as i64 - seen.len() as i64 + s.tris.len() as i64
+    }
+
+    #[test]
+    fn a_ring_is_a_closed_torus_with_no_seam_and_no_ends() {
+        for profile in Profile::ALL {
+            let s = build(&circle(8, 2.0, 0.3), &Params { closed: true, profile, detail: 16, ..Params::default() }).unwrap();
+            assert!(is_closed(&s.tris), "{} ring is not closed", profile.name());
+            assert_eq!(euler(&s), 0, "{} ring is not a torus", profile.name());
+            assert!(s.volume() > 0.0, "{} ring faces in", profile.name());
+            let (_, longest) = edges(&s);
+            assert!(longest < 4.5, "{} ring has an edge {longest} times the mean", profile.name());
+        }
+    }
+
+    #[test]
+    fn a_ring_in_the_round_has_the_volume_of_a_torus() {
+        let s = build(&circle(12, 2.0, 0.3), &Params { closed: true, detail: 32, ..Params::default() }).unwrap();
+        let torus = 2.0 * std::f64::consts::PI.powi(2) * 2.0 * 0.3f64.powi(2);
+        assert!((s.volume() - torus).abs() < torus * 0.03, "{} against {torus}", s.volume());
+    }
+
+    #[test]
+    fn a_ring_that_climbs_and_twists_still_closes_with_no_step_at_the_seam() {
+        // A loop that rises and falls out of the plane (a bent loop carries its frame back turned).
+        let c: Vec<CurvePt> = (0..14)
+            .map(|i| {
+                let a = std::f32::consts::TAU * i as f32 / 14.0;
+                CurvePt::at(Vec3::new(a.cos() * 2.0, (a * 2.0).sin() * 0.8, a.sin() * 2.0 + a.cos()), 0.2)
+            })
+            .collect();
+        let s = build(&c, &Params { closed: true, profile: Profile::Square, detail: 20, ..Params::default() }).unwrap();
+        assert!(is_closed(&s.tris));
+        assert_eq!(euler(&s), 0);
+        let (_, longest) = edges(&s);
+        assert!(longest < 4.5, "an edge {longest} times the mean: the seam has a step");
+    }
+
+    #[test]
+    fn a_corner_keeps_the_tube_as_thick_as_it_is_along_its_sides() {
+        // An L: along X, then up Y, with a corner between.
+        let mut c = vec![CurvePt::at(Vec3::new(-2.0, 0.0, 0.0), 0.2), CurvePt::at(Vec3::ZERO, 0.2), CurvePt::at(Vec3::new(0.0, 2.0, 0.0), 0.2)];
+        c[1].sharp = true;
+        let s = build(&c, &Params { detail: 16, ..Params::default() }).unwrap();
+        assert!(is_closed(&s.tris));
+        // Every point is within a mitre of the line (the outside of the bend reaches out to the corner of a square, no further), and the
+        // tube is its full width a little way in from the corner on the straight, so the corner doesn't pinch.
+        let line = |p: Vec3| {
+            let on = |a: Vec3, b: Vec3| {
+                let ab = b - a;
+                (a + ab * ((p - a).dot(ab) / ab.length_squared()).clamp(0.0, 1.0) - p).length()
+            };
+            on(c[0].p, c[1].p).min(on(c[1].p, c[2].p))
+        };
+        let far = s.pos.iter().map(|p| line(*p)).fold(0.0f32, f32::max);
+        assert!(far > 0.19 && far < 0.3, "{far}");
+        let side = s.pos.iter().filter(|p| (p.x + 0.4).abs() < 0.03).map(|p| line(*p)).fold(0.0f32, f32::max);
+        assert!(side > 0.19, "{side}");
     }
 
     #[test]

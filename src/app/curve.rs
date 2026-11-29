@@ -177,6 +177,14 @@ pub struct Curve {
     pub axis: Axis,
     pub segments: u32,
     pub close_ends: bool,
+    /// How far round the lathe goes, in degrees (360 is a whole turn).
+    pub sweep: f32,
+    /// A tube's radius follows how hard the pen presses while a curve is drawn.
+    pub pen_radius: bool,
+    /// **Make it clay** joins the new object to the one in hand (the Boolean tool's join) instead of leaving it beside it, and whether
+    /// the join is the smooth blend.
+    pub join: bool,
+    pub blend: bool,
     pub plane: Option<Plane>,
     job: Option<Job>,
     asked: Option<Spec>,
@@ -209,6 +217,10 @@ impl Default for Curve {
             axis: Axis::Y,
             segments: 48,
             close_ends: true,
+            sweep: 360.0,
+            pen_radius: true,
+            join: false,
+            blend: false,
             plane: None,
             job: None,
             asked: None,
@@ -264,7 +276,7 @@ impl Curve {
 
     /// The tube a worker would build now, if there are points enough.
     pub fn tube_spec(&self, copies: Vec<Affine3A>, up: Vec3) -> Option<Spec> {
-        (self.tube.pts.len() >= 2).then(|| Spec::Tube { pts: self.tube.pts.clone(), params: tube::Params { profile: self.profile, detail: self.detail, start: self.start, end: self.end, up }, copies })
+        (self.tube.pts.len() >= 2).then(|| Spec::Tube { pts: self.tube.pts.clone(), params: tube::Params { profile: self.profile, detail: self.detail, start: self.start, end: self.end, up, closed: self.tube.closed() }, copies })
     }
 
     /// The lathe a worker would build now, if there are points enough.
@@ -272,7 +284,7 @@ impl Curve {
         let plane = self.plane?;
         (self.lathe.pts.len() >= 2).then(|| {
             let outline = self.lathe.pts.iter().map(|c| CurvePt { p: plane.local(c.p), radius: 0.0, twist: 0.0, ..*c }).collect();
-            Spec::Lathe { outline, params: lathe::Params { segments: self.segments, close_ends: self.close_ends }, plane }
+            Spec::Lathe { outline, params: lathe::Params { segments: self.segments, close_ends: self.close_ends, sweep: self.sweep.to_radians() }, plane }
         })
     }
 }
@@ -370,10 +382,18 @@ impl BarroApp {
             plane: plane.map(|p| (p.origin, p.normal())),
             radius: self.curve.radius * self.curve_scale(),
             lift: self.curve.lift,
+            size: if kind == Kind::Tube && self.curve.pen_radius { self.pen_share() } else { 1.0 },
         };
         let out = f(&mut edit, &hooks);
         *self.curve.edit_mut(kind) = edit;
         out
+    }
+
+    /// How hard the pen is pressing, as a share of a full radius (1 for a mouse, or a pen that isn't down); never under a tenth, so a
+    /// light touch still draws a thin tube. It follows the pen's size curve when that is on, and its strength curve when it isn't.
+    fn pen_share(&self) -> f32 {
+        let r = self.current();
+        (if self.prefs.size_on { r.size } else { r.strength }).clamp(0.1, 1.0)
     }
 
     /// A press in the view while the Tube or the Lathe is in hand.
@@ -537,7 +557,7 @@ impl BarroApp {
                 Ok(result) => {
                     self.curve.making = None;
                     match result {
-                        Ok(built) => self.curve_add(built),
+                        Ok(built) => self.curve_add(built, ctx),
                         Err(why) => self.files.problem = Some(format!("Couldn't make it: {why}.")),
                     }
                 }
@@ -553,26 +573,42 @@ impl BarroApp {
             return;
         }
         if self.curve.staged.is_none() && let Some((_, b)) = self.curve.shown.take_if(|(_, b)| b.spec == spec) {
-            self.curve_add(b);
+            self.curve_add(b, ctx);
             return;
         }
         self.curve.making = Some(spawn_build(spec, ctx));
     }
 
     /// The surface joins the scene as an object after the one in hand (placed as it is), and becomes the one in hand once the card has it.
-    fn curve_add(&mut self, built: Built) {
+    fn curve_add(&mut self, built: Built, ctx: &Context) {
         let Built { mesh, pos_cache, tris, spec, .. } = built;
         let (name, kind) = match spec {
             Spec::Tube { .. } => ("Tube", Kind::Tube),
             Spec::Lathe { .. } => ("Lathe", Kind::Lathe),
         };
+        // How wide a smooth join's blend is: a little over half the thickest the tube gets (the lathe's, a twentieth of its reach).
+        let reach = match &spec {
+            Spec::Tube { pts, .. } => pts.iter().map(|c| c.radius).fold(0.0f32, f32::max) * 0.6,
+            Spec::Lathe { outline, .. } => lathe::widest(outline) * 0.05,
+        };
         let slot = self.new_slot(mesh, pos_cache);
         let at = self.objs.add(name, slot);
         self.objs.list[at].transform = self.object;
         let id = self.objs.list[at].id;
-        self.pending = Some(id);
+        let (join, blend) = (self.curve.join, self.curve.blend);
+        let joined = if join { self.boolean_join_with(ctx, id, blend.then_some(reach)) } else { Err("") };
+        match joined {
+            Ok(()) => self.files.say(format!("Made {} triangles and joining them to the model", short_count(tris))),
+            Err(why) => {
+                self.pending = Some(id);
+                if join {
+                    self.files.say(format!("Made {} triangles as {}, but couldn't join it: {}", short_count(tris), self.objs.list[at].name, why.to_lowercase()));
+                } else {
+                    self.files.say(format!("Made {} triangles as {}", short_count(tris), self.objs.list[at].name));
+                }
+            }
+        }
         self.files.changed();
-        self.files.say(format!("Made {} triangles as {}", short_count(tris), self.objs.list[at].name));
         self.curve.edit_mut(kind).reset();
         self.curve.plane = None;
         self.curve.put_away();
@@ -697,6 +733,10 @@ impl BarroApp {
                     cv.segments = d.round() as u32;
                     ui.label(RichText::new(format!("{}", cv.segments)).font(theme::mono(12.0)).color(p.text));
                     ui.end_row();
+                    ui.label(RichText::new("Turn").color(p.text_2));
+                    ui.add(egui::Slider::new(&mut cv.sweep, 15.0..=360.0).show_value(false)).on_hover_text("How far round it goes: 360 is a whole turn, less is a slice of one (a wedge, a quarter pipe) with a flat face at each side");
+                    ui.label(RichText::new(format!("{:.0}\u{b0}", cv.sweep)).font(theme::mono(12.0)).color(p.text));
+                    ui.end_row();
                 }
             });
             ui.add_space(4.0);
@@ -719,6 +759,14 @@ impl BarroApp {
                         ui.selectable_value(&mut cv.end, e, e.name());
                     }
                 });
+                let ring_ok = cv.tube.pts.len() >= 3;
+                let tip = if ring_ok { "Join the last point back to the first, so it is a ring with no ends (a bangle, a loop of rope, a torus)" } else { "A ring needs three points" };
+                ui.add_enabled(ring_ok, egui::Checkbox::new(&mut cv.tube.closed, "Close it into a ring")).on_hover_text(tip);
+                let mut corner = sel.is_some_and(|i| cv.tube.pts[i].sharp);
+                if ui.add_enabled(sel.is_some(), egui::Checkbox::new(&mut corner, "Corner at the picked point")).on_hover_text("A sharp turn in the tube (a bent wire, the corner of a frame) instead of a smooth bend").changed() && let Some(i) = sel {
+                    cv.tube.pts[i].sharp = corner;
+                }
+                ui.checkbox(&mut cv.pen_radius, "Radius from pen pressure").on_hover_text("Drawing with a pen, the harder you press the thicker the tube is at that point. A mouse always draws at the Radius above");
                 if sym_on {
                     ui.checkbox(&mut cv.mirror, "Make the symmetry's copies too").on_hover_text("Builds a copy of the tube for each mirror or radial copy of the symmetry. Points close to a mirror plane snap onto it");
                 }
@@ -745,10 +793,15 @@ impl BarroApp {
             } else {
                 ui.label(RichText::new(" ").color(p.text_2));
             }
+            ui.add_space(4.0);
+            ui.checkbox(&mut cv.join, "Join to the model").on_hover_text("Make it clay, then join it to the clay you are sculpting (the Boolean tool's join), so it becomes part of the model. Undo takes the join back");
+            if cv.join {
+                ui.checkbox(&mut cv.blend, "Blend the seam").on_hover_text("A smooth fillet where they meet, as wide as about half the tube (the Boolean tool's smooth blend; slower, and it remeshes the model)");
+            }
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 let can = cv.edit(kind).pts.len() >= 2 && problem.is_none() && !busy;
-                let b = ui.add_enabled(can, egui::Button::new("Make it clay"));
+                let b = ui.add_enabled(can, egui::Button::new(if cv.join { "Make it clay and join" } else { "Make it clay" }));
                 make = (if can { b.on_hover_text("Add it as a new object, next to this one, with its own undo (Enter). The clay you are sculpting isn't touched") } else { b.on_disabled_hover_text("Draw a curve first") }).clicked();
                 start_again = ui.add_enabled(!cv.edit(kind).is_empty(), egui::Button::new("Start again")).on_hover_text("Throw the curve away and begin another (Ctrl+Z gets it back)").clicked();
                 let e = cv.edit_mut(kind);
@@ -849,6 +902,28 @@ mod tests {
     }
 
     #[test]
+    fn a_closed_spec_builds_a_ring_and_a_slice_spec_a_slice() {
+        let pts: Vec<CurvePt> = (0..8).map(|i| {
+            let a = std::f32::consts::TAU * i as f32 / 8.0;
+            CurvePt::at(Vec3::new(a.cos(), 0.0, a.sin()), 0.15)
+        }).collect();
+        let ring = Spec::Tube { pts: pts.clone(), params: tube::Params { closed: true, ..tube::Params::default() }, copies: vec![Affine3A::IDENTITY] };
+        let open = Spec::Tube { pts, params: tube::Params::default(), copies: vec![Affine3A::IDENTITY] };
+        assert_ne!(ring, open);
+        let (r, o) = (ring.solid().unwrap(), open.solid().unwrap());
+        assert!(is_closed(&r.tris) && is_closed(&o.tris));
+        // A ring has no caps: fewer triangles than the same points as an open tube with its two domes.
+        assert!(r.tris.len() != o.tris.len());
+        let pl = Plane { origin: Vec3::ZERO, axis: Vec3::Y, radial: Vec3::X };
+        let outline: Vec<CurvePt> = [(0.0, 0.0), (1.0, 0.0), (1.0, 2.0), (0.0, 2.0)].iter().map(|&(x, y)| CurvePt { sharp: true, ..CurvePt::at(Vec3::new(x, y, 0.0), 0.0) }).collect();
+        let half = Spec::Lathe { outline: outline.clone(), params: lathe::Params { sweep: std::f32::consts::PI, ..lathe::Params::default() }, plane: pl };
+        let whole = Spec::Lathe { outline, params: lathe::Params::default(), plane: pl };
+        let (h, w) = (half.solid().unwrap(), whole.solid().unwrap());
+        assert!(is_closed(&h.tris));
+        assert!((h.volume() * 2.0 - w.volume()).abs() < w.volume() * 0.03);
+    }
+
+    #[test]
     fn the_same_spec_is_the_same_spec() {
         assert_eq!(spec_tube(vec![Affine3A::IDENTITY]), spec_tube(vec![Affine3A::IDENTITY]));
         let mut b = spec_tube(vec![Affine3A::IDENTITY]);
@@ -880,7 +955,7 @@ mod tests {
     fn a_lathe_spun_about_x_comes_out_there_and_closed() {
         let pl = Plane::facing(Vec3::new(0.0, 0.0, 1.0), Vec3::X, Vec3::Z, Vec3::X, Vec3::Y);
         let at = |r: f32, t: f32| CurvePt::at(pl.local(pl.origin + pl.radial * r + pl.axis * t), 0.0);
-        let spec = Spec::Lathe { outline: vec![at(0.0, 0.0), at(1.0, 0.5), at(1.0, 2.0), at(0.0, 2.5)], params: lathe::Params { segments: 32, close_ends: true }, plane: pl };
+        let spec = Spec::Lathe { outline: vec![at(0.0, 0.0), at(1.0, 0.5), at(1.0, 2.0), at(0.0, 2.5)], params: lathe::Params { segments: 32, close_ends: true, sweep: std::f32::consts::TAU }, plane: pl };
         let s = spec.solid().unwrap();
         assert!(is_closed(&s.tris));
         assert!(s.volume() > 0.0);

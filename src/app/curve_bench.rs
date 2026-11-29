@@ -188,13 +188,13 @@ mod tests {
     use crate::{lathe, tube};
 
     fn tube_spec(n: usize, detail: u32, profile: Profile) -> Spec {
-        Spec::Tube { pts: spiral(n, 1.15, 0.03), params: tube::Params { profile, detail, start: End::Round, end: End::Round, up: Vec3::Y }, copies: vec![glam::Affine3A::IDENTITY] }
+        Spec::Tube { pts: spiral(n, 1.15, 0.03), params: tube::Params { profile, detail, start: End::Round, end: End::Round, up: Vec3::Y, closed: false }, copies: vec![glam::Affine3A::IDENTITY] }
     }
 
     fn lathe_spec(segments: u32) -> Spec {
         let pl = Plane::facing(Vec3::ZERO, Vec3::Y, Vec3::Z, Vec3::X, Vec3::Y);
         let outline = [(0.0, -1.2), (0.7, -1.15), (1.0, -0.6), (0.8, 0.0), (0.45, 0.4), (0.6, 0.9), (0.85, 1.2), (0.8, 1.25)];
-        Spec::Lathe { outline: outline.iter().map(|&(x, y)| CurvePt::at(Vec3::new(x, y, 0.0), 0.0)).collect(), params: lathe::Params { segments, close_ends: true }, plane: pl }
+        Spec::Lathe { outline: outline.iter().map(|&(x, y)| CurvePt::at(Vec3::new(x, y, 0.0), 0.0)).collect(), params: lathe::Params { segments, close_ends: true, sweep: std::f32::consts::TAU }, plane: pl }
     }
 
     /// Times the surface and the whole build (the surface and the mesh made of it), without a window:
