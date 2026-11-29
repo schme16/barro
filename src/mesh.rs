@@ -542,6 +542,18 @@ impl SculptMesh {
         }
     }
 
+    /// Refits the bounds of these pages and these picking pages (both listed ahead of time, as a pose does), on every core.
+    pub fn refit_listed(&mut self, pages: &[usize], tri_pages: &[usize]) {
+        let fresh = par_collect(pages, REFIT_PAR, |&p| (p, self.page_bounds(p)));
+        for (p, b) in fresh {
+            self.pages[p] = b;
+        }
+        let fresh = par_collect(tri_pages, REFIT_PAR, |&p| (p, self.tri_page_bounds(p)));
+        for (p, b) in fresh {
+            self.tri_pages[p] = b;
+        }
+    }
+
     /// The nearest hit along a ray: distance and triangle. Hidden triangles aren't there.
     pub fn raycast(&self, origin: Vec3, dir: Vec3) -> Option<(f32, u32)> {
         let inv = dir.recip();

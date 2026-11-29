@@ -167,6 +167,9 @@ pub struct Dirty {
     pub hide_changed: bool,
     /// Triangle slots dynamic topology wrote this frame (repeats and all): the card is sent just those.
     pub tri_slots: Vec<u32>,
+    /// Undo or redo moved the object itself: the bits of its placement (12 numbers) xor what they were, for the window to carry out
+    /// (the placement lives in the window, not the mesh). All zeros while nothing moved it.
+    pub place: [u32; 12],
 }
 
 impl Dirty {
@@ -185,6 +188,7 @@ impl Dirty {
         self.mask_pages.clear();
         self.hide_changed = false;
         self.tri_slots.clear();
+        self.place = [0; 12];
     }
 
     /// Room for `verts` vertices, mid-frame, when dynamic topology adds a page of them.
@@ -197,6 +201,13 @@ impl Dirty {
     /// Triangle slot `t` was written.
     pub fn note_tri(&mut self, t: u32) {
         self.tri_slots.push(t);
+    }
+
+    /// The object's placement changed by this xor (see `place`); two in a frame come to the one that joins them.
+    pub fn note_place(&mut self, xor: &[u32; 12]) {
+        for (a, b) in self.place.iter_mut().zip(xor) {
+            *a ^= b;
+        }
     }
 
     /// Triangles were hidden or shown.

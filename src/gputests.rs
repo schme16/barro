@@ -47,7 +47,7 @@ fn framed(mesh: &SculptMesh) -> OrbitCamera {
 
 /// The mesh seen through `cam`, read back as RGBA bytes.
 fn draw_sphere(rs: &RenderState, cam: &OrbitCamera, r: &mut Renderer) -> Vec<u8> {
-    draw_objects(rs, cam, r, &[Draw { id: None, ghost: false }])
+    draw_objects(rs, cam, r, &[Draw { id: None, ghost: false, model: glam::Mat4::IDENTITY }])
 }
 
 /// The same for these objects (the active one is `id: None`).
@@ -162,9 +162,9 @@ fn gpu_a_parked_object_is_drawn_beside_the_active_one() {
     let _one_at_a_time = GPU.lock().unwrap_or_else(|e| e.into_inner());
     let Some(rs) = card() else { return };
     let (mut r, cam, _a, _b) = two_balls(&rs);
-    let alone = not_ground(&draw_objects(&rs, &cam, &mut r, &[Draw { id: None, ghost: false }]));
-    let both = not_ground(&draw_objects(&rs, &cam, &mut r, &[Draw { id: None, ghost: false }, Draw { id: Some(7), ghost: false }]));
-    let only_parked = not_ground(&draw_objects(&rs, &cam, &mut r, &[Draw { id: Some(7), ghost: false }]));
+    let alone = not_ground(&draw_objects(&rs, &cam, &mut r, &[Draw { id: None, ghost: false, model: glam::Mat4::IDENTITY }]));
+    let both = not_ground(&draw_objects(&rs, &cam, &mut r, &[Draw { id: None, ghost: false, model: glam::Mat4::IDENTITY }, Draw { id: Some(7), ghost: false, model: glam::Mat4::IDENTITY }]));
+    let only_parked = not_ground(&draw_objects(&rs, &cam, &mut r, &[Draw { id: Some(7), ghost: false, model: glam::Mat4::IDENTITY }]));
     assert!(alone > 500 && only_parked > 500, "each ball is on its own: {alone}, {only_parked}");
     assert!(both > alone + only_parked * 9 / 10, "both together cover about the two of them: {both} against {alone} and {only_parked}");
     // Nothing to draw is the ground alone.
@@ -176,10 +176,10 @@ fn gpu_switching_the_active_object_keeps_every_object_on_the_card() {
     let _one_at_a_time = GPU.lock().unwrap_or_else(|e| e.into_inner());
     let Some(rs) = card() else { return };
     let (mut r, cam, _a, _b) = two_balls(&rs);
-    let before = draw_objects(&rs, &cam, &mut r, &[Draw { id: None, ghost: false }, Draw { id: Some(7), ghost: false }]);
+    let before = draw_objects(&rs, &cam, &mut r, &[Draw { id: None, ghost: false, model: glam::Mat4::IDENTITY }, Draw { id: Some(7), ghost: false, model: glam::Mat4::IDENTITY }]);
     // Object 7 becomes the active one and the first (which was the active one, call it 3) is parked: the same picture, drawn the other way round.
     r.switch(3, 7);
-    let after = draw_objects(&rs, &cam, &mut r, &[Draw { id: Some(3), ghost: false }, Draw { id: None, ghost: false }]);
+    let after = draw_objects(&rs, &cam, &mut r, &[Draw { id: Some(3), ghost: false, model: glam::Mat4::IDENTITY }, Draw { id: None, ghost: false, model: glam::Mat4::IDENTITY }]);
     assert_eq!(before, after, "the same two balls, with no upload between");
     // An object the card has never heard of leaves the active slot empty, for the window to fill.
     r.switch(7, 99);
@@ -191,8 +191,8 @@ fn gpu_a_ghost_covers_the_same_pixels_but_shows_less_of_itself() {
     let _one_at_a_time = GPU.lock().unwrap_or_else(|e| e.into_inner());
     let Some(rs) = card() else { return };
     let (mut r, cam, _a, _b) = two_balls(&rs);
-    let solid = draw_objects(&rs, &cam, &mut r, &[Draw { id: Some(7), ghost: false }]);
-    let ghost = draw_objects(&rs, &cam, &mut r, &[Draw { id: Some(7), ghost: true }]);
+    let solid = draw_objects(&rs, &cam, &mut r, &[Draw { id: Some(7), ghost: false, model: glam::Mat4::IDENTITY }]);
+    let ghost = draw_objects(&rs, &cam, &mut r, &[Draw { id: Some(7), ghost: true, model: glam::Mat4::IDENTITY }]);
     let ground = pixel(&solid, 0, 0);
     // The middle of the parked ball, which sits at the right of the picture.
     let (x, y) = (SIZE[0] * 3 / 4, SIZE[1] / 2);
@@ -216,7 +216,7 @@ fn gpu_a_thumbnail_is_drawn_apart_from_the_view_and_comes_back_without_anyone_wa
     let size = [crate::io::THUMB_WIDTH, 192];
     let globals = Globals::new(cam.projection(size[0] as f32 / size[1] as f32) * view, view, [0.50, 0.40, 0.33], 0.8, &View::default());
     assert!(r.thumb_take(&rs.device).is_none(), "nothing was asked for");
-    r.render_thumb(&rs, size, &globals, GROUND, &[Draw { id: None, ghost: false }]);
+    r.render_thumb(&rs, size, &globals, GROUND, &[Draw { id: None, ghost: false, model: glam::Mat4::IDENTITY }]);
     // Asking again and again never waits; the picture is there within a few polls (at most a couple of seconds).
     let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
     let (w, h, px) = loop {

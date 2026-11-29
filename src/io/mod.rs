@@ -82,6 +82,21 @@ impl Default for Props {
 
 impl Scene {
     /// The scene's objects as one mesh (a copy; this scene when it has only the one). Layers other than the first object's are left out.
+    /// Whether this object or any after it has been moved, turned or scaled.
+    pub fn any_placed(&self) -> bool {
+        std::iter::once(self).chain(&self.more).any(|s| glam::Affine3A::from_cols_array(&s.props.transform) != glam::Affine3A::IDENTITY)
+    }
+
+    /// The same scene with every object's placement carried out on its points, so a file for another program shows each object where it stands.
+    pub fn placed(&self) -> Scene {
+        let bake = |s: &Scene| {
+            let m = glam::Affine3A::from_cols_array(&s.props.transform);
+            let pos = s.pos.iter().map(|&p| m.transform_point3(p)).collect();
+            Scene { pos, props: Props { transform: glam::Affine3A::IDENTITY.to_cols_array(), ..s.props.clone() }, more: Vec::new(), ..s.clone() }
+        };
+        Scene { more: self.more.iter().map(bake).collect(), ..bake(self) }
+    }
+
     pub fn joined(&self) -> std::borrow::Cow<'_, Scene> {
         if self.more.is_empty() {
             return std::borrow::Cow::Borrowed(self);
@@ -190,6 +205,9 @@ pub fn export(path: &Path, scene: &Scene, progress: &Progress) -> Result<()> {
     let Some(format) = Format::from_path(path) else {
         bail!("Barro writes .obj, .stl and .glb files, and this isn't one of them");
     };
+    // A file for another program has no placements to follow: each object goes out where it stands.
+    let placed = (format != Format::Barro && scene.any_placed()).then(|| scene.placed());
+    let scene = placed.as_ref().unwrap_or(scene);
     // The empty slots dynamic topology leaves aren't part of the model: a file for another program gets only the surface.
     let tidy = if format == Format::Barro || scene.multires.is_some() { None } else { crate::topo::compact(&scene.pos, &scene.tris, &scene.hidden, &scene.sets) }.map(|c| Scene {
         pos: c.pos,
@@ -261,6 +279,22 @@ pub(crate) mod tests {
             sets: Default::default(),
             ..Scene::default()
         }
+    }
+
+    /// A file for another program has each object where it stands, and the project keeps its own placement and its own points.
+    #[test]
+    fn export_puts_each_object_where_it_stands() {
+        let mut a = sample();
+        let mut b = sample();
+        b.props.transform = glam::Affine3A::from_scale_rotation_translation(Vec3::splat(2.0), glam::Quat::from_rotation_y(0.5), Vec3::new(1.0, 2.0, 3.0)).to_cols_array();
+        a.more = vec![b.clone()];
+        assert!(a.any_placed() && !sample().any_placed());
+        let baked = a.placed();
+        let m = glam::Affine3A::from_cols_array(&b.props.transform);
+        assert_eq!(baked.pos, a.pos);
+        assert!(baked.more[0].pos.iter().zip(&b.pos).all(|(g, p)| g.abs_diff_eq(m.transform_point3(*p), 1e-5)));
+        assert!(!baked.any_placed());
+        assert!(a.any_placed(), "the project's own scene is left as it was");
     }
 
     /// An imported model gets the same paging as the sphere: tight pages, normals, picking.

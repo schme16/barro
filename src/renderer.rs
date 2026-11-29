@@ -55,6 +55,15 @@ impl Globals {
         Globals { view_proj: view_proj.to_cols_array_2d(), view: view.to_cols_array_2d(), clay: [clay[0], clay[1], clay[2], 1.0], look: [cavity, 0.6, 0.0, 0.0], show: shown.shader_numbers(), grid: [0.0; 4], sets: [0.0; 4], ghost: [0.0; 4] }
     }
 
+    /// The same, for an object placed by `model`: its points and normals are turned into the scene on the card.
+    pub fn placed(mut self, model: Mat4) -> Globals {
+        if model != Mat4::IDENTITY {
+            self.view_proj = (Mat4::from_cols_array_2d(&self.view_proj) * model).to_cols_array_2d();
+            self.view = (Mat4::from_cols_array_2d(&self.view) * model).to_cols_array_2d();
+        }
+        self
+    }
+
     /// The same, with the face sets tinted (or not).
     pub fn with_sets(mut self, on: bool) -> Globals {
         self.sets = [if on { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0];
@@ -121,6 +130,29 @@ pub const STREAM_BYTES: usize = 8 << 20;
 pub struct Draw {
     pub id: Option<u64>,
     pub ghost: bool,
+    /// Where the object is in the scene (its own space to the scene's), applied by the card, so a moved object costs no upload.
+    pub model: Mat4,
+}
+
+/// Each draw's globals sit one slot apart in one buffer (the bind group picks the slot with a dynamic offset), so every object
+/// carries its own transform through the same pass. The alignment the card asks for is at most 256.
+const SLOT: u64 = 256;
+/// The most objects one view draws.
+const MAX_DRAWS: usize = 128;
+
+fn slot_binding(buffer: &wgpu::Buffer) -> wgpu::BindingResource<'_> {
+    wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer, offset: 0, size: std::num::NonZeroU64::new(std::mem::size_of::<Globals>() as u64) })
+}
+
+/// Writes one slot of globals per draw: the view's own, turned by the draw's transform, and faint for a ghost.
+fn write_slots(queue: &wgpu::Queue, buffer: &wgpu::Buffer, globals: &Globals, draws: &[Draw]) {
+    for (k, d) in draws.iter().take(MAX_DRAWS).enumerate() {
+        let mut g = globals.placed(d.model);
+        if d.ghost {
+            g = g.as_ghost(GHOST_ALPHA);
+        }
+        queue.write_buffer(buffer, k as u64 * SLOT, bytemuck::bytes_of(&g));
+    }
 }
 
 /// How much of a ghosted object shows through.
@@ -152,9 +184,6 @@ pub struct Renderer {
     wire_layout: wgpu::BindGroupLayout,
     globals: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
-    /// The same numbers with the ghost switch on, for the ghosted objects.
-    ghost_globals: wgpu::Buffer,
-    ghost_bind: wgpu::BindGroup,
     /// The active object's buffers, and the parked objects' by id.
     cur: Buffers,
     parked: Vec<(u64, Buffers)>,
@@ -251,7 +280,7 @@ impl Renderer {
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
                     visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: true, min_binding_size: None },
                     count: None,
                 },
                 wgpu::BindGroupLayoutEntry {
@@ -274,7 +303,7 @@ impl Renderer {
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor { label: Some("matcap sampler"), mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, address_mode_u: wgpu::AddressMode::ClampToEdge, address_mode_v: wgpu::AddressMode::ClampToEdge, ..Default::default() });
         let globals = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("globals"),
-            size: std::mem::size_of::<Globals>() as u64,
+            size: SLOT * MAX_DRAWS as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -282,27 +311,17 @@ impl Renderer {
             label: Some("globals"),
             layout: &layout,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: globals.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 0, resource: slot_binding(&globals) },
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&matcaps) },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&sampler) },
             ],
         });
-        let corner_globals = device.create_buffer(&wgpu::BufferDescriptor { label: Some("corner globals"), size: std::mem::size_of::<Globals>() as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let corner_globals = device.create_buffer(&wgpu::BufferDescriptor { label: Some("corner globals"), size: SLOT * MAX_DRAWS as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         let corner_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("corner globals"),
             layout: &layout,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: corner_globals.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&matcaps) },
-                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&sampler) },
-            ],
-        });
-        let ghost_globals = device.create_buffer(&wgpu::BufferDescriptor { label: Some("ghost globals"), size: std::mem::size_of::<Globals>() as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-        let ghost_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("ghost globals"),
-            layout: &layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: ghost_globals.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 0, resource: slot_binding(&corner_globals) },
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&matcaps) },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&sampler) },
             ],
@@ -398,7 +417,7 @@ impl Renderer {
             multiview_mask: None,
             cache: None,
         });
-        Renderer { pipeline, ghost_pipeline, wire_pipeline, wire_layout, globals, bind_group, ghost_globals, ghost_bind, cur: Buffers::default(), parked: Vec::new(), targets: None, scratch: Vec::new(), gathered: Vec::new(), last_upload: 0, last_index_upload: 0, time_draws: false, last_draw_ms: 0.0, last_gpu_ms: None, timer: device.features().contains(wgpu::Features::TIMESTAMP_QUERY).then(|| GpuTimer::new(device, queue)), corner: None, corner_globals, corner_bind, corner_timer: device.features().contains(wgpu::Features::TIMESTAMP_QUERY).then(|| GpuTimer::new(device, queue)), last_corner_ms: None, thumb: None }
+        Renderer { pipeline, ghost_pipeline, wire_pipeline, wire_layout, globals, bind_group, cur: Buffers::default(), parked: Vec::new(), targets: None, scratch: Vec::new(), gathered: Vec::new(), last_upload: 0, last_index_upload: 0, time_draws: false, last_draw_ms: 0.0, last_gpu_ms: None, timer: device.features().contains(wgpu::Features::TIMESTAMP_QUERY).then(|| GpuTimer::new(device, queue)), corner: None, corner_globals, corner_bind, corner_timer: device.features().contains(wgpu::Features::TIMESTAMP_QUERY).then(|| GpuTimer::new(device, queue)), last_corner_ms: None, thumb: None }
     }
 
     /// Fresh buffers for a mesh, and the bind group the wireframe reads them through. Nothing is sent yet.
@@ -584,8 +603,20 @@ impl Renderer {
             let pages = (left / page_bytes).clamp(1, mesh.pages.len() - s.pages_done);
             let start = s.pages_done * PAGE;
             let end = ((s.pages_done + pages) * PAGE).min(mesh.pos.len());
-            self.scratch.clear();
-            self.scratch.extend((start..end).map(|v| gpu_vertex(mesh.pos[v], mesh.nrm[v], mesh.mask.get(v), mesh.sets.slot(v))));
+            let make = |v: usize| gpu_vertex(mesh.pos[v], mesh.nrm[v], mesh.mask.get(v), mesh.sets.slot(v));
+            if end - start >= 32 * PAGE {
+                // A pose or a whole-model smooth sends millions: the points are made up on every core, a page a piece.
+                use rayon::prelude::*;
+                self.scratch.resize(end - start, GpuVertex::zeroed());
+                self.scratch.par_chunks_mut(PAGE).enumerate().for_each(|(k, chunk)| {
+                    for (j, out) in chunk.iter_mut().enumerate() {
+                        *out = make(start + k * PAGE + j);
+                    }
+                });
+            } else {
+                self.scratch.clear();
+                self.scratch.extend((start..end).map(make));
+            }
             let bytes: &[u8] = bytemuck::cast_slice(&self.scratch);
             queue.write_buffer(&s.vbuf, (start * std::mem::size_of::<GpuVertex>()) as u64, bytes);
             s.pages_done += pages;
@@ -759,10 +790,7 @@ impl Renderer {
         let size = [size[0].max(1), size[1].max(1)];
         self.ensure_targets(rs, size);
         let t = self.targets.as_ref().unwrap();
-        rs.queue.write_buffer(&self.globals, 0, bytemuck::bytes_of(globals));
-        if draws.iter().any(|d| d.ghost) {
-            rs.queue.write_buffer(&self.ghost_globals, 0, bytemuck::bytes_of(&(*globals).as_ghost(GHOST_ALPHA)));
-        }
+        write_slots(&rs.queue, &self.globals, globals, draws);
         let started = std::time::Instant::now();
         let timer = self.timer.as_ref().filter(|_| self.time_draws);
         let mut enc = rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("view") });
@@ -783,18 +811,19 @@ impl Renderer {
                 }),
                 ..Default::default()
             });
-            for d in draws {
+            for (k, d) in draws.iter().take(MAX_DRAWS).enumerate() {
                 let Some(b) = self.buffers(d.id) else { continue };
                 let (Some(v), Some(i)) = (&b.vbuf, &b.ibuf) else { continue };
+                let at = [(k as u64 * SLOT) as u32];
                 if d.ghost {
                     pass.set_pipeline(&self.ghost_pipeline);
-                    pass.set_bind_group(0, &self.ghost_bind, &[]);
+                    pass.set_bind_group(0, &self.bind_group, &at);
                     pass.set_vertex_buffer(0, v.slice(..));
                     pass.set_index_buffer(i.slice(..), wgpu::IndexFormat::Uint32);
                     pass.draw_indexed(0..b.index_count, 0, 0..1);
                     continue;
                 }
-                pass.set_bind_group(0, &self.bind_group, &[]);
+                pass.set_bind_group(0, &self.bind_group, &at);
                 if let (true, Some(mesh)) = (wire, &b.wire_bind) {
                     pass.set_pipeline(&self.wire_pipeline);
                     pass.set_bind_group(1, mesh, &[]);
@@ -829,7 +858,7 @@ impl Renderer {
             self.corner = Some(make_targets(rs, size, self.corner.as_ref().map(|t| t.egui_id)));
         }
         let t = self.corner.as_ref().unwrap();
-        rs.queue.write_buffer(&self.corner_globals, 0, bytemuck::bytes_of(globals));
+        write_slots(&rs.queue, &self.corner_globals, globals, draws);
         let timer = self.corner_timer.as_ref().filter(|_| self.time_draws);
         let mut enc = rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("corner") });
         {
@@ -850,10 +879,10 @@ impl Renderer {
                 ..Default::default()
             });
             pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &self.corner_bind, &[]);
-            for d in draws {
+            for (k, d) in draws.iter().take(MAX_DRAWS).enumerate() {
                 let Some(b) = self.buffers(d.id) else { continue };
                 let (Some(v), Some(i)) = (&b.vbuf, &b.ibuf) else { continue };
+                pass.set_bind_group(0, &self.corner_bind, &[(k as u64 * SLOT) as u32]);
                 pass.set_vertex_buffer(0, v.slice(..));
                 pass.set_index_buffer(i.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..b.index_count, 0, 0..1);
@@ -879,7 +908,8 @@ impl Renderer {
         let size = [size[0].max(1), size[1].max(1)];
         // Drawn through the corner's globals (it draws in the same frame, but queue writes keep their order).
         let targets = make_targets(rs, size, None);
-        rs.queue.write_buffer(&self.corner_globals, 0, bytemuck::bytes_of(globals));
+        let solid: Vec<Draw> = draws.iter().filter(|d| !d.ghost).copied().collect();
+        write_slots(&rs.queue, &self.corner_globals, globals, &solid);
         let mut enc = rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("thumbnail") });
         {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -895,11 +925,11 @@ impl Renderer {
                 ..Default::default()
             });
             pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &self.corner_bind, &[]);
             // The objects that show, solid (a ghost is a way of looking, left out of the picture).
-            for d in draws.iter().filter(|d| !d.ghost) {
+            for (k, d) in solid.iter().take(MAX_DRAWS).enumerate() {
                 let Some(b) = self.buffers(d.id) else { continue };
                 let (Some(v), Some(i)) = (&b.vbuf, &b.ibuf) else { continue };
+                pass.set_bind_group(0, &self.corner_bind, &[(k as u64 * SLOT) as u32]);
                 pass.set_vertex_buffer(0, v.slice(..));
                 pass.set_index_buffer(i.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..b.index_count, 0, 0..1);

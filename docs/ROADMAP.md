@@ -61,6 +61,12 @@ stack, its look and its lessons (`docs/LESSONS.md`).
   and the separation that cuts a set off as two meshes (`app/sets.rs` is the window's side: the menus and the split's worker)
 - `src/objects.rs`: the scene (see **Objects** below): a list of objects with an eye, solo, lock and ghost each, which show solid or ghosted,
   which the brush and picks can reach, which are exported; GPU-free
+- `src/gizmo.rs`: the gizmo's maths (handle places on the screen, which handle a point is on, what a drag on each asks for, snapping,
+  the object's new placement, a pose change put in the object's own space); GPU-free, tested with plain numbers
+- `src/pose.rs`: posing through the mask: the points with something free taken hold of once, then turned, moved or stretched by their
+  own share (the mask's weight, eased) a frame at a time on every core, with normals, bounds and the pages for the card done for just
+  those; the undo step is the points as they began
+- `src/app/transform.rs`: the gizmo in the window (drawing, the press, the drag, the panel with the pivot and the numbers, the pivots)
 - `src/objpanel.rs`: the Objects panel, floating at the bottom right, folding like the brush panel
 - `src/app/scene.rs`: making another object active (a swap), adding, copying, deleting and bringing back, importing, picking across
   objects, parked objects' uploads
@@ -278,8 +284,8 @@ the project. `BARRO_AUTO=backface+peaks` (or `topological`) opens with them on (
 
 The **Symmetry** menu mirrors across X, Y and Z (any mix) and copies round an axis (**Radial**, 2 to 16
 copies, about X, Y or Z); they stack, so X with radial 6 is twelve copies. **World** works about the scene's
-axes, **Local** about the model's own (a transform on the app that is an identity until the model can be
-moved; task 29's gizmo will set it). Every brush lands each copy the same way: Grab drags each copy its own
+axes, **Local** about the model's own (the object's placement, which the gizmo sets; brushes work in the object's own space, so
+**Local** is the identity there and **World** is the scene's axes seen through the object: `Symmetry::copies_in`). Every brush lands each copy the same way: Grab drags each copy its own
 way, Clay's height cap and Clay buildup's square tip turn with the copy, and Mask paints in every copy. Copies
 that reach one another (a dab near a plane) are worked out from the same mesh and merged per vertex, averaged
 by brush weight at the strongest's strength, so the seam is done once and not twice. A faint sheet marks each
@@ -364,7 +370,35 @@ untouched and one object costs what it always did. Switching waits for a stroke,
 - **One undo budget.** Each object has a history, and `history::share_budget` lets the oldest step of any of them go while they hold more
   than the one budget between them (step numbers are counted across histories, so ages compare; each keeps its newest step, and pins count).
   The window runs it once a frame (`undo.rs`); the Undo hover, its menu and the corner line show the total.
-- Not yet: moving an object (the transform is kept and saved, an identity until task 29), mirror, merge and folders.
+- An object has a placement (a move, a turn and one scale, `Object::transform`, the live one in `BarroApp::object` for the active object),
+  set by the gizmo (see **Gizmo and pose**). The card applies it per draw (`Draw::model`, one slot of the globals buffer a draw, picked with a
+  dynamic offset), so a moved object costs no upload. Everything that turns the view into the clay works in the object's own space: the
+  camera is seen through the placement (`OrbitCamera::in_frame`), so rays, depths, the brush size, the ring, the guides and the mask's box
+  and lasso need no change; only picks across objects (`app/scene.rs`) carry a ray into each object's space. Export writes each object where it
+  stands (`Scene::placed`); the project keeps the placement and the points apart.
+- Not yet: mirror, merge and folders.
+
+## Gizmo and pose
+
+**B** puts the gizmo on the view, **Shift+B** swaps **Object** for **Pose**. It stands at a pivot (object centre, middle or bottom of the box,
+middle of the masked or the free clay, the scene's origin, a point clicked on the clay, or a point clicked anywhere) and has arrows, plane
+squares, rings, scale boxes and a middle box, each sized in screen points (120 across, hit within 14 to 16), so it is as easy to take far off as
+near and a pen's tip can find it. With it on, a press off its handles turns the view (no stray dents); Ctrl and drag still paints the mask.
+
+- **Object:** a drag sets the object's placement about the pivot (`Delta::placed`); the card draws it there, brushes and symmetry follow, one
+  scale for the whole object (the three boxes and the middle do the same). One undo step per drag, or per typed number (`Delta::place`, the old
+  placement xor the new, 12 words, so undo and redo are exact and the window carries them out from `Dirty::place`).
+- **Pose:** a drag works the active object's points, each by `weight(1 - mask)` (eased with a smoothstep; hidden clay never moves): a point gets
+  that share of the angle, the move and the stretch, so a soft mask bends and a hard one hinges. `pose::Session::begin` takes hold of the free
+  points once, in pages on every core (about 12 ms on 2.6 million points), then each frame works the points out from where they began (so a drag
+  never drifts and a snapped number lands exactly), refreshes the normals of the moving points and the held ones beside them, refits the listed
+  pages and sends them. The undo step is the points as they began, packed like a stroke's. **Pose it** in the panel does the same by typing.
+- Measured at level 9 (2.6 million points, 5.2 million triangles, the lower part masked so 1.56 million move, quiet machine): a frame of a pose
+  turn is 19.8 ms median, 22.3 p95, 22.5 worst (the apply alone, points and normals and bounds, 10.4 ms); with nothing masked, so all 2.62
+  million move and 52 MB goes to the card each frame, 28 to 36 ms median and 32 to 49 worst. A busy machine (other jobs on the cores) doubles that.
+  Brushes on a moved, turned and scaled object cost what they do unplaced: Draw 0.87 ms against 0.88 and 0.86 (symmetry off), 1.68 against
+  1.86 with Local mirror X, fast zigzags 5.3 against 5.6 and 5.7.
+- Snapping with Ctrl: a round grid (a power of ten times 1, 2 or 5 near a quarter of an arrow), 15 degrees, tenths of scale.
 
 ## Undo
 

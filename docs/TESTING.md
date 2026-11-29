@@ -89,6 +89,8 @@ frame, as opening used to. `BARRO_WRITE_PROJECT=<file> BARRO_BENCH=9 cargo test 
 
 `BARRO_BENCH_OBJECTS=<n>` (with `BARRO_BENCH`) puts n objects in the scene, each a sphere at the bench's level, side by side, so `draw ms (card)` can be read with several (the strokes still sculpt the first). `BARRO_WRITE_SCENE=<file> BARRO_BENCH=<level> cargo test --release write_a_scene_project -- --ignored` writes a project of three objects to open in a capture; `scripts/captures/objects.sh` opens it and shows the Objects panel, ghosting, solo, lock and picking.
 
+`BARRO_BENCH_PLACE=1` (with `BARRO_BENCH`) moves, turns and scales the sphere (1.3 times, a quarter turn about Y and a bit about X, off to one side) and frames it, so its brush times can be set back to back beside an identity's: the brushes work in the object's own space, so they should match. `BARRO_BENCH_POSE=<frames>` (with `BARRO_BENCH`; `BARRO_BENCH_POSE_ALL=1` leaves nothing masked, so every point moves) masks the lower part of the sphere, takes hold of the free clay as a gizmo drag does, turns it a little more each frame through the real frame (normals, bounds, the card) and prints what taking hold cost and the frame's median, p95 and worst. `cargo test --release pose` and `gizmo` cover the maths without a window.
+
 `BARRO_BENCH_REMESH=<size>,<size>,...` (with `BARRO_BENCH`) first remeshes the sphere at each voxel size, undoing each so every
 one starts from the same model, and prints for each what the worker took, the triangles it made, what the window spent
 swapping the mesh in, and the window's frame cost while the worker ran and while the card was sent the new mesh. `cargo test

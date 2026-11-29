@@ -203,6 +203,22 @@ impl OrbitCamera {
         self.rot * Vec3::NEG_Z
     }
 
+    /// This camera as an object sees the world, for an object placed by `object` (its own space to the scene's): the same view, so a
+    /// ray, a depth or a point on the screen worked out with it is in the object's own units and needs no turning back. The transform is
+    /// a move, a turn and one scale, so the result is an ordinary orbit camera.
+    pub fn in_frame(&self, object: glam::Affine3A) -> OrbitCamera {
+        if object.abs_diff_eq(glam::Affine3A::IDENTITY, 1e-7) {
+            return self.clone();
+        }
+        let scale = object.matrix3.x_axis.length().max(1e-9);
+        let turn = Quat::from_mat3a(&(object.matrix3 * (1.0 / scale))).normalize();
+        let mut c = self.clone();
+        c.target = object.inverse().transform_point3(self.target);
+        c.rot = (turn.inverse() * self.rot).normalize();
+        c.distance = self.distance / scale;
+        c
+    }
+
     pub fn view(&self) -> Mat4 {
         Mat4::from_rotation_translation(self.rot, self.eye()).inverse()
     }
@@ -633,5 +649,21 @@ mod soak {
             cam.turn(0.0, 1e-7, pivot, Turning::Free);
             assert!(cam.rot.is_finite() && cam.target.is_finite(), "tiny {i}");
         }
+    }
+
+    #[test]
+    fn an_object_sees_the_view_in_its_own_units() {
+        let cam = OrbitCamera { target: Vec3::new(0.5, 0.2, -0.1), distance: 6.0, ..OrbitCamera::default() };
+        let object = glam::Affine3A::from_scale_rotation_translation(Vec3::splat(2.5), Quat::from_rotation_y(0.9) * Quat::from_rotation_x(0.3), Vec3::new(1.0, -2.0, 0.5));
+        let mine = cam.in_frame(object);
+        // A point of the object lands on the same pixel through either camera.
+        let local = Vec3::new(0.4, -0.3, 0.2);
+        let (a, b) = (cam.projection(1.5) * cam.view() * object.transform_point3(local).extend(1.0), mine.projection(1.5) * mine.view() * local.extend(1.0));
+        assert!(((a.truncate() / a.w) - (b.truncate() / b.w)).length() < 1e-4);
+        // Depth and size are the object's own: 2.5 times fewer units.
+        assert!((cam.depth_of(object.transform_point3(local)) / mine.depth_of(local) - 2.5).abs() < 1e-3);
+        assert!((cam.world_per_point(5.0, 700.0) / mine.world_per_point(5.0 / 2.5, 700.0) - 2.5).abs() < 1e-4);
+        // And an identity placement is the same camera.
+        assert!((cam.in_frame(glam::Affine3A::IDENTITY).view() - cam.view()).abs_diff_eq(glam::Mat4::ZERO, 1e-7));
     }
 }

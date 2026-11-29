@@ -997,6 +997,30 @@ mod timing {
         crate::io::save(Path::new(&path), &scene, false, &Progress::default()).unwrap();
     }
 
+    /// `BARRO_WRITE_POSE=<file> BARRO_BENCH=<level> cargo test --release write_a_pose_project -- --ignored`: a torso with an arm out to the
+    /// right and the mask painted over everything but the arm (soft from the shoulder), to pose in a capture.
+    #[test]
+    #[ignore]
+    fn write_a_pose_project() {
+        let path = std::env::var("BARRO_WRITE_POSE").expect("BARRO_WRITE_POSE names the file to write");
+        let level: u32 = std::env::var("BARRO_BENCH").ok().and_then(|v| v.parse().ok()).unwrap_or(7);
+        let m = crate::mesh::SculptMesh::icosphere(level, 1.0);
+        let smooth = |a: f32, b: f32, x: f32| {
+            let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
+        };
+        // The arm is the sphere pulled out along X and thinned to a limb, from the shoulder at x = 0.6.
+        let pos: Vec<Vec3> = m.pos.iter().map(|p| {
+            let k = smooth(0.35, 0.8, p.x);
+            let x = p.x + k * (p.x - 0.35) * 2.2;
+            Vec3::new(x, 0.4 + (p.y - 0.4) * (1.0 - 0.55 * k) - 0.0, p.z * (1.0 - 0.6 * k)) * Vec3::new(1.0, 1.0, 1.0)
+        }).collect();
+        // Held (1) across the body, easing to free (0) over the shoulder.
+        let mask: Vec<f32> = pos.iter().map(|p| 1.0 - smooth(0.7, 1.6, p.x)).collect();
+        let scene = Scene { name: "Torso and arm".into(), pos, tris: m.tris.clone(), layers: vec![Layer { name: "mask".into(), values: mask }], ..Scene::default() };
+        crate::io::save(Path::new(&path), &scene, false, &Progress::default()).unwrap();
+    }
+
     /// `cargo test --release timing -- --ignored --nocapture`: what saving and opening cost at the sizes the mesh goes to.
     #[test]
     #[ignore]

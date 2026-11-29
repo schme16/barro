@@ -21,6 +21,7 @@ impl BarroApp {
             self.history.note_cost(moved, ms + self.stats.finish_ms);
         }
         let update = self.history.update(&mut self.mesh, &mut self.dirty);
+        self.carry_out_place();
         if update.moved {
             if self.history.busy() {
                 self.walked = Some((self.dirty.moved.len(), started.elapsed().as_secs_f32() * 1000.0));

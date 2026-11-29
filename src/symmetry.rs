@@ -73,8 +73,25 @@ impl Symmetry {
 
     /// Every copy of a dab, the dab itself first. `frame` is the model's transform, used when
     /// symmetry is local.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn copies(&self, frame: Affine3A) -> Vec<Affine3A> {
-        let frame = if self.local { frame } else { Affine3A::IDENTITY };
+        self.copies_about(if self.local { frame } else { Affine3A::IDENTITY })
+    }
+
+    /// Where the planes and the axis sit, as the object's own space sees them: **local** is the object's own axes (the
+    /// identity there), **world** is the scene's, which the object's own space finds by undoing the object's placement.
+    /// `object` takes the object's space to the scene's.
+    pub fn frame_in(&self, object: Affine3A) -> Affine3A {
+        if self.local { Affine3A::IDENTITY } else { object.inverse() }
+    }
+
+    /// Every copy of a dab worked in an object's own space, where the brushes work (`frame_in`).
+    pub fn copies_in(&self, object: Affine3A) -> Vec<Affine3A> {
+        self.copies_about(self.frame_in(object))
+    }
+
+    /// Every copy of a dab with the planes and axis laid by `frame`, whatever the setting.
+    fn copies_about(&self, frame: Affine3A) -> Vec<Affine3A> {
         let inverse = frame.inverse();
         let turns = if self.radial { self.count.clamp(2, MAX_RADIAL) } else { 1 };
         let mut out: Vec<Affine3A> = Vec::new();
@@ -97,14 +114,32 @@ impl Symmetry {
     }
 
     /// The mirror planes as a point on each and its normal, for drawing.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn planes(&self, frame: Affine3A) -> Vec<(Axis, Vec3, Vec3)> {
-        let frame = if self.local { frame } else { Affine3A::IDENTITY };
+        self.planes_about(if self.local { frame } else { Affine3A::IDENTITY })
+    }
+
+    /// The planes as an object's own space sees them (`frame_in`).
+    pub fn planes_in(&self, object: Affine3A) -> Vec<(Axis, Vec3, Vec3)> {
+        self.planes_about(self.frame_in(object))
+    }
+
+    fn planes_about(&self, frame: Affine3A) -> Vec<(Axis, Vec3, Vec3)> {
         Axis::ALL.into_iter().filter(|a| self.mirror[*a as usize]).map(|a| (a, frame.translation.into(), frame.transform_vector3(a.dir()).normalize_or(a.dir()))).collect()
     }
 
     /// The radial axis as a point on it and its direction, when radial is on.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn radial_axis(&self, frame: Affine3A) -> Option<(Vec3, Vec3)> {
-        let frame = if self.local { frame } else { Affine3A::IDENTITY };
+        self.radial_axis_about(if self.local { frame } else { Affine3A::IDENTITY })
+    }
+
+    /// The axis as an object's own space sees it (`frame_in`).
+    pub fn radial_axis_in(&self, object: Affine3A) -> Option<(Vec3, Vec3)> {
+        self.radial_axis_about(self.frame_in(object))
+    }
+
+    fn radial_axis_about(&self, frame: Affine3A) -> Option<(Vec3, Vec3)> {
         self.radial.then(|| (frame.translation.into(), frame.transform_vector3(self.axis.dir()).normalize_or(self.axis.dir())))
     }
 
@@ -265,5 +300,28 @@ mod tests {
         assert_eq!(Symmetry::parse("radial8").unwrap().label(), "Radial 8 on Y");
         assert!(!Symmetry::parse("off").unwrap().is_on());
         assert_eq!(Symmetry::parse("banana"), None);
+    }
+
+    #[test]
+    fn a_moved_object_mirrors_about_its_own_planes_in_local_and_the_scenes_in_world() {
+        // An object turned a quarter about Z and lifted: in its own space (where brushes work) local mirror X is plain X.
+        let object = Affine3A::from_rotation_translation(glam::Quat::from_rotation_z(std::f32::consts::FRAC_PI_2), Vec3::new(0.0, 5.0, 0.0));
+        let local = Symmetry { local: true, ..on(true, false, false) };
+        let c = local.copies_in(object);
+        let p = Vec3::new(0.3, 0.5, -0.7);
+        assert!(c[1].transform_point3(p).abs_diff_eq(Vec3::new(-0.3, 0.5, -0.7), 1e-5));
+        // World mirror X is the scene's plane x = 0: for a point of the object, mirror it in the scene and bring it back.
+        let world = on(true, false, false);
+        let c = world.copies_in(object);
+        let in_scene = object.transform_point3(p);
+        let mirrored = Vec3::new(-in_scene.x, in_scene.y, in_scene.z);
+        assert!(c[1].transform_point3(p).abs_diff_eq(object.inverse().transform_point3(mirrored), 1e-4));
+        // With the object scaled too, the planes still sit where the scene's do.
+        let big = Affine3A::from_scale_rotation_translation(Vec3::splat(3.0), glam::Quat::from_rotation_y(0.4), Vec3::new(2.0, 0.0, 1.0));
+        let in_scene = big.transform_point3(p);
+        let want = big.inverse().transform_point3(Vec3::new(-in_scene.x, in_scene.y, in_scene.z));
+        assert!(world.copies_in(big)[1].transform_point3(p).abs_diff_eq(want, 1e-4));
+        let planes = world.planes_in(big);
+        assert!(big.transform_point3(planes[0].1).x.abs() < 1e-4, "the plane passes through the scene's origin");
     }
 }

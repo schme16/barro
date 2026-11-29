@@ -32,8 +32,10 @@ mod brushshape;
 mod cameraview;
 mod dyntopo;
 mod files;
+mod transform;
 mod levels;
 mod history_bench;
+mod pose_bench;
 mod levels_bench;
 mod open_bench;
 mod decimate;
@@ -129,6 +131,7 @@ pub struct BarroApp {
     levels: levels::Levels,
     levels_bench: Option<levels_bench::LevelsBench>,
     history_bench: Option<history_bench::HistoryBench>,
+    pose_bench: Option<pose_bench::PoseBench>,
     /// The voxel remesh: the size, and one under way on a worker (`app/remesh.rs`).
     remesh: remesh::Remesh,
     /// Decimate: how many triangles to keep, and one under way on a worker (`app/decimate.rs`).
@@ -222,6 +225,8 @@ pub struct BarroApp {
     /// Pieces split off an object, which go and come with the undo step that cut them (`splitlink.rs`).
     splits: crate::splitlink::Splits,
     objpanel: crate::objpanel::Panel,
+    /// The move, turn and scale gizmo, and the pose it makes through the mask (`app/transform.rs`).
+    gizmo: transform::State,
     /// An object just added or restored, made the one in hand as soon as it is on the card (`app/scene.rs`).
     pending: Option<u64>,
     egui_ctx: egui::Context,
@@ -238,6 +243,23 @@ fn size_menu(ui: &mut egui::Ui, world: bool, chosen: &mut Option<bool>) {
         *chosen = Some(true);
         ui.close();
     }
+}
+
+/// `BARRO_BENCH_PLACE=1`: the bench's sphere is moved, turned and scaled, so its brush times can be set beside an identity's.
+fn bench_placement() -> Option<Affine3A> {
+    std::env::var_os("BARRO_BENCH_PLACE")?;
+    Some(Affine3A::from_scale_rotation_translation(Vec3::splat(1.3), glam::Quat::from_rotation_y(0.7) * glam::Quat::from_rotation_x(0.4), Vec3::new(0.6, 0.3, -0.2)))
+}
+
+/// A ray through a point of the view as `cam` sees it: where it starts and its direction.
+fn view_ray(cam: &OrbitCamera, rect: Rect, p: Pos2) -> (Vec3, Vec3) {
+    let aspect = rect.width() / rect.height().max(1.0);
+    let inv = (cam.projection(aspect) * cam.view()).inverse();
+    let x = (p.x - rect.min.x) / rect.width() * 2.0 - 1.0;
+    let y = 1.0 - (p.y - rect.min.y) / rect.height() * 2.0;
+    let near = inv.project_point3(Vec3::new(x, y, 0.0));
+    let far = inv.project_point3(Vec3::new(x, y, 1.0));
+    (near, (far - near).normalize())
 }
 
 impl BarroApp {
@@ -281,6 +303,7 @@ impl BarroApp {
             levels: Default::default(),
             levels_bench: None,
             history_bench: None,
+            pose_bench: None,
             remesh: Default::default(),
             decimate: Default::default(),
             remesh_bench: None,
@@ -350,6 +373,7 @@ impl BarroApp {
             objs: Objects::new("Sphere"),
             splits: Default::default(),
             objpanel: Default::default(),
+            gizmo: transform::State::from_env(),
             pending: None,
             egui_ctx: cc.egui_ctx.clone(),
         };
@@ -359,6 +383,11 @@ impl BarroApp {
             app.bench_objects(n, level);
         }
         app.history_bench = app.bench.as_ref().and_then(|_| history_bench::HistoryBench::from_env());
+        app.pose_bench = app.bench.as_ref().and_then(|_| pose_bench::PoseBench::from_env());
+        if app.bench.is_some() {
+            app.object = bench_placement().unwrap_or(Affine3A::IDENTITY);
+            app.bench_frame();
+        }
         app.levels_bench = app.bench.as_ref().and_then(|_| levels_bench::LevelsBench::from_env());
         app.remesh_bench = app.bench.as_ref().and_then(|_| remesh_bench::RemeshBench::from_env());
         app.decimate_bench = app.bench.as_ref().and_then(|_| decimate_bench::DecimateBench::from_env());
@@ -392,34 +421,64 @@ impl BarroApp {
         self.objs.reset("Sphere");
         self.pending = None;
         self.object = Affine3A::IDENTITY;
+        self.gizmo.reset();
+        // (The bench is out of its place while it ends a run, so the switch is the setting, not `self.bench`.)
+        if let Some(placed) = bench_placement() {
+            self.object = placed;
+            self.objs.current_mut().transform = placed;
+            self.bench_frame();
+        }
         if let Some(r) = &mut self.renderer {
             r.clear_parked();
         }
     }
 
-    /// A ray through a point of the view.
-    fn ray(&self, rect: Rect, p: Pos2) -> (Vec3, Vec3) {
-        let aspect = rect.width() / rect.height().max(1.0);
-        let inv = (self.cam.projection(aspect) * self.cam.view()).inverse();
-        let x = (p.x - rect.min.x) / rect.width() * 2.0 - 1.0;
-        let y = 1.0 - (p.y - rect.min.y) / rect.height() * 2.0;
-        let near = inv.project_point3(Vec3::new(x, y, 0.0));
-        let far = inv.project_point3(Vec3::new(x, y, 1.0));
-        (near, (far - near).normalize())
+    /// The camera as the active object sees it, so everything a brush works out from the view (rays, depths, how big a point is)
+    /// comes out in the object's own units, and a moved or turned object is sculpted where it's drawn.
+    pub(crate) fn ocam(&self) -> OrbitCamera {
+        self.cam.in_frame(self.object)
     }
 
-    /// Where the ray through a point of the view meets the object in hand, if it shows solid and nothing else is in front of it.
+    /// With a placement for the bench, the camera looks at the sphere as big as an unplaced one looks, so the strokes cover the same part of it.
+    fn bench_frame(&mut self) {
+        if self.object != Affine3A::IDENTITY {
+            let b = self.mesh.bounds();
+            self.cam.frame(self.object.transform_point3(b.centre()), b.radius() * self.object.matrix3.x_axis.length());
+        }
+    }
+
+    /// A ray through a point of the view, in the scene.
+    fn world_ray(&self, rect: Rect, p: Pos2) -> (Vec3, Vec3) {
+        view_ray(&self.cam, rect, p)
+    }
+
+    /// A ray through a point of the view, in the active object's own space (where its clay is).
+    fn ray(&self, rect: Rect, p: Pos2) -> (Vec3, Vec3) {
+        view_ray(&self.ocam(), rect, p)
+    }
+
+    /// Where the ray through a point of the view meets the object in hand (in its own space), if it shows solid and nothing else is in front of it.
     fn hit(&self, rect: Rect, p: Pos2) -> Option<Vec3> {
         let (o, d) = self.ray(rect, p);
         if !self.objs.reachable(self.objs.active) {
             return None;
         }
-        self.mesh.raycast(o, d).filter(|(t, _)| !self.objs.many() || !self.covered_by_other(o, d, *t)).map(|(t, _)| o + d * t)
+        let scale = self.object.matrix3.x_axis.length();
+        self.mesh
+            .raycast(o, d)
+            .filter(|(t, _)| {
+                if !self.objs.many() {
+                    return true;
+                }
+                let (wo, wd) = self.world_ray(rect, p);
+                !self.covered_by_other(wo, wd, *t * scale)
+            })
+            .map(|(t, _)| o + d * t)
     }
 
     /// The object a click at this point of the view lands on: the nearest that shows solid.
     fn object_under(&self, rect: Rect, p: Pos2) -> Option<usize> {
-        let (o, d) = self.ray(rect, p);
+        let (o, d) = self.world_ray(rect, p);
         self.pick_object(o, d).map(|(i, _)| i)
     }
 
@@ -430,8 +489,8 @@ impl BarroApp {
 
     /// How many world units one point is worth at `p` on the view: at the clay under it, or at the middle of the model where there's none.
     fn per_point(&self, rect: Rect, p: Pos2) -> f32 {
-        let depth = self.hit(rect, p).map_or_else(|| self.cam.depth_of(self.mesh.bounds().centre()), |h| self.cam.depth_of(h));
-        self.cam.world_per_point(depth, rect.height())
+        let depth = self.hit(rect, p).map_or_else(|| self.ocam().depth_of(self.mesh.bounds().centre()), |h| self.ocam().depth_of(h));
+        self.ocam().world_per_point(depth, rect.height())
     }
 
     /// How many points across the brush ring is at `p`. On the screen that's the size; in the world it follows the zoom (and the clay's depth there).
@@ -533,7 +592,7 @@ impl BarroApp {
         if !self.prefs.tilt || l.length() < penprefs::LEAN_MIN {
             return None;
         }
-        let view = self.cam.view();
+        let view = self.ocam().view();
         let (right, up) = (view.row(0).truncate(), view.row(1).truncate());
         // Tilting right is right on the screen, towards you is down it.
         Some((right * l.x - up * l.y).clamp_length_max(1.0))
@@ -542,8 +601,8 @@ impl BarroApp {
     /// Where a dab at `p` lands on the clay as it is now, and how big it is there.
     fn dab_site(&self, rect: Rect, p: Pos2, spot: &Spot) -> Option<(Vec3, f32)> {
         let centre = self.hit(rect, p)?;
-        let depth = self.cam.depth_of(centre);
-        Some((centre, sizemode::world_radius(self.world_size, self.radius * spot.size, self.cam.world_per_point(depth, rect.height()))))
+        let depth = self.ocam().depth_of(centre);
+        Some((centre, sizemode::world_radius(self.world_size, self.radius * spot.size, self.ocam().world_per_point(depth, rect.height()))))
     }
 
     /// One dab. `ahead` is the reach walked for it as its frame began, if there was one (see `Stroke::walks_ahead`).
@@ -576,9 +635,9 @@ impl BarroApp {
         let before = std::mem::take(&mut self.spare);
         let mut stroke = Stroke::begin(tool, &self.mesh, before);
         stroke.auto_mask(self.auto, &self.mesh);
-        stroke.symmetry(self.sym.copies(self.object));
+        stroke.symmetry(self.sym.copies_in(self.object));
         stroke.lock_plane = self.lock_plane;
-        stroke.shaped(self.shapes.of(tool).clone(), self.cam.view().row(0).truncate());
+        stroke.shaped(self.shapes.of(tool).clone(), self.ocam().view().row(0).truncate());
         if let Some(pin) = pin {
             stroke.pinned(pin);
         }
@@ -594,8 +653,8 @@ impl BarroApp {
         if tool.drags()
             && let Some(centre) = self.hit(rect, p)
         {
-            grab_depth = self.cam.depth_of(centre);
-            let radius = sizemode::world_radius(self.world_size, self.radius, self.cam.world_per_point(grab_depth, rect.height()));
+            grab_depth = self.ocam().depth_of(centre);
+            let radius = sizemode::world_radius(self.world_size, self.radius, self.ocam().world_per_point(grab_depth, rect.height()));
             if tool == Tool::SnakeHook {
                 stroke.hook_begin(centre, radius);
                 stroke.grab_origin = centre;
@@ -634,7 +693,7 @@ impl BarroApp {
             let Some(&p) = points.last() else { return };
             let (o, d) = self.ray(rect, p);
             // Along the ray to the depth the grab began at.
-            let along = a.grab_depth / d.dot(self.cam.forward()).max(1e-4);
+            let along = a.grab_depth / d.dot(self.ocam().forward()).max(1e-4);
             let offset = o + d * along - a.stroke.grab_origin;
             let hook = a.stroke.tool == Tool::SnakeHook;
             let strength = self.strengths[a.stroke.tool as usize] * self.current().strength;
@@ -783,7 +842,7 @@ impl BarroApp {
 
     /// Asks for an undo or a redo; `history_frame` does it this frame, or when the step is ready.
     fn undo(&mut self, redo: bool) {
-        if self.active.is_none() && !self.swapping() && !self.mask_tools.busy() && self.editable() {
+        if self.active.is_none() && self.gizmo.live_is_none() && !self.swapping() && !self.mask_tools.busy() && self.editable() {
             self.history.request(redo);
         }
     }
@@ -827,10 +886,20 @@ impl BarroApp {
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.mask_tools.hide_arm = None;
         }
+        let typing = ctx.egui_wants_keyboard_input();
         ctx.input(|i| {
             for t in Tool::ALL {
                 if t.key().is_some_and(|k| i.key_pressed(k)) && i.modifiers.is_none() {
                     self.tool = t;
+                }
+            }
+            if i.key_pressed(egui::Key::B) && !typing && (i.modifiers.is_none() || i.modifiers.shift && !i.modifiers.command && !i.modifiers.alt) {
+                // B puts the gizmo on or away; Shift+B, with it on, swaps placing the object for posing the clay.
+                if i.modifiers.shift && self.gizmo.on {
+                    self.gizmo.pose = !self.gizmo.pose;
+                } else if !i.modifiers.shift {
+                    self.gizmo.on = !self.gizmo.on;
+                    self.gizmo.arming = false;
                 }
             }
             if i.key_pressed(egui::Key::X) && i.modifiers.is_none() {
@@ -855,7 +924,7 @@ impl BarroApp {
                 self.show_stats = !self.show_stats;
             }
             if i.key_pressed(egui::Key::F) && i.modifiers.is_none() {
-                let b = self.mesh.bounds();
+                let b = scene::placed_bounds(&self.mesh, self.object);
                 self.cam.frame(b.centre(), b.radius());
             }
         });
@@ -895,6 +964,10 @@ impl BarroApp {
             ui.add_space(8.0);
             let sym = ui.menu_button(if self.sym.is_on() { "Symmetry \u{2022}" } else { "Symmetry" }, |ui| sym_ui::menu(ui, &mut self.sym));
             sym.response.on_hover_text("Sculpt more than one place at once: mirror across X, Y or Z, or copy round an axis (X mirrors)");
+            ui.add_space(8.0);
+            let tf_label = if self.gizmo.on { "Gizmo \u{2022}" } else { "Gizmo" };
+            let tf = ui.toggle_value(&mut self.gizmo.on, tf_label);
+            tf.on_hover_text("Move, turn and scale the object, or pose the clay the mask leaves free (B)");
             ui.add_space(8.0);
             self.undo_buttons(ui);
         });
@@ -1029,8 +1102,8 @@ impl BarroApp {
     /// Where the brush lands at `h` on the clay: how far it reaches, which way the clay faces under it, and which way its square tip
     /// and the pen's lean point (Clay buildup turns with the pen's lean, else with the stroke's heading).
     fn landing(&self, rect: Rect, h: Vec3, tool: Tool) -> surfring::Spot {
-        let radius = sizemode::world_radius(self.world_size, self.radius, self.cam.world_per_point(self.cam.depth_of(h), rect.height()));
-        let (normal, bend) = surfring::footprint(&self.mesh, h, radius).unwrap_or_else(|| (self.cam.towards_eye(h), None));
+        let radius = sizemode::world_radius(self.world_size, self.radius, self.ocam().world_per_point(self.ocam().depth_of(h), rect.height()));
+        let (normal, bend) = surfring::footprint(&self.mesh, h, radius).unwrap_or_else(|| (self.ocam().towards_eye(h), None));
         let pen = self.pen.status();
         let lean = if pen.active { self.lean(pen.sample.tilt) } else { None };
         let heading = self.active.as_ref().and_then(|a| a.stroke.heading());
@@ -1040,8 +1113,8 @@ impl BarroApp {
             lean.or(heading)
         } else if stamping {
             match self.shapes.of(tool).spin {
-                crate::shape::Spin::View => Some(self.cam.view().row(0).truncate()),
-                crate::shape::Spin::Stroke => lean.or(heading).or(Some(self.cam.view().row(0).truncate())),
+                crate::shape::Spin::View => Some(self.ocam().view().row(0).truncate()),
+                crate::shape::Spin::Stroke => lean.or(heading).or(Some(self.ocam().view().row(0).truncate())),
             }
         } else {
             heading
@@ -1101,6 +1174,10 @@ impl BarroApp {
         }
         let adjusting = self.adjust.active();
         let pressed = pressed && !adjusting;
+        // The gizmo takes a press that lands on one of its handles (or sets its pivot), before a stroke or the view can.
+        let gizmo_took = pressed && resp.hovered() && hover.is_some_and(|p| self.gizmo_press(rect, p));
+        let pressed = pressed && !gizmo_took;
+        self.gizmo_frame(&ctx, rect);
         // Painting the mask with a box or lasso: Ctrl and the Mask menu's pick, or Ctrl+Shift for a box from anywhere.
         let masking = mods.ctrl || self.tool == Tool::Mask;
         let selecting = masking && (self.mask_tools.pick != Pick::Brush || (mods.ctrl && mods.shift));
@@ -1130,7 +1207,7 @@ impl BarroApp {
                 if let Some(i) = self.object_under(rect, p) {
                     self.activate(i);
                 }
-            } else if !space && self.hit(rect, p).is_some() {
+            } else if !space && (!self.gizmo.on || masking) && self.hit(rect, p).is_some() {
                 if self.editable() {
                     self.begin_stroke(&ctx, rect, p);
                 }
@@ -1148,7 +1225,7 @@ impl BarroApp {
                 self.mask_tools.drag_to(p);
             }
             if !down {
-                self.mask_tools.release(&self.mesh, &self.cam, rect, mods.alt);
+                self.mask_tools.release(&self.mesh, &self.ocam(), rect, mods.alt);
             }
         }
         if !down {
@@ -1185,7 +1262,7 @@ impl BarroApp {
             let scroll = ctx.input(|i| i.smooth_scroll_delta.y);
             if scroll != 0.0 {
                 self.cam.cancel_snap();
-                let towards = hover.and_then(|p| self.hit(rect, p));
+                let towards = hover.and_then(|p| self.hit(rect, p).map(|h| self.object.transform_point3(h)));
                 self.cam.zoom(scroll / 50.0, towards);
             }
         }
@@ -1315,10 +1392,10 @@ impl BarroApp {
                         self.corner.model_changed();
                     }
                     let px = (crate::corner::SIZE * ppp).round() as u32;
-                    let b = scene::bounds(&self.objs, &self.mesh);
+                    let b = scene::bounds(&self.objs, &self.mesh, self.object);
                     let (now, gap) = (Instant::now(), crate::corner::gap(self.mesh.tris.len()));
                     if self.corner.wants_fit(now, gap) {
-                        self.corner.radius = scene::fit_radius(&self.objs, &self.mesh, b.centre());
+                        self.corner.radius = scene::fit_radius(&self.objs, &self.mesh, self.object, b.centre());
                     }
                     let framing = crate::corner::Framing::new(&self.cam, b.centre(), self.corner.radius);
                     let globals = Globals::new(framing.view_proj, framing.view, [0.50, 0.40, 0.33], 0.0, &View { silhouette: true, wire: false, ..self.view });
@@ -1336,7 +1413,7 @@ impl BarroApp {
                     if let Some(id) = r.corner_texture_id()
                         && self.corner.paint(ui, card, id, &framing, &self.cam, aspect)
                     {
-                        let b = scene::bounds(&self.objs, &self.mesh);
+                        let b = scene::bounds(&self.objs, &self.mesh, self.object);
                         self.cam.frame(b.centre(), b.radius());
                     }
                 }
@@ -1345,9 +1422,9 @@ impl BarroApp {
         }
 
         // The brush ring, lying on the clay where it would land, and a fainter one at each symmetry copy.
-        let proj = surfring::Projector::new(&self.cam, rect);
-        let toward = self.cam.view().row(0).truncate();
-        let shown = hover.is_some() && !(self.brushes.over || self.objpanel.over) && !self.camui.gizmo.over && !self.corner.over && self.nav.is_none() && !self.mask_tools.dragging() && !self.adjust.live();
+        let proj = surfring::Projector::new(&self.ocam(), rect);
+        let toward = self.ocam().view().row(0).truncate();
+        let shown = hover.is_some() && (!self.gizmo.on || mods.ctrl || self.tool == Tool::Mask) && !(self.brushes.over || self.objpanel.over) && !self.camui.gizmo.over && !self.corner.over && self.nav.is_none() && !self.mask_tools.dragging() && !self.adjust.live();
         let hover_hit = hover.filter(|_| shown).and_then(|p| self.hit(rect, p));
         let mut landed: Option<(surfring::Spot, surfring::Look)> = None;
         if let Some(p) = hover
@@ -1388,9 +1465,10 @@ impl BarroApp {
 
         // The mirror planes, and where each copy of the brush lands.
         let landing = landed.as_ref().filter(|_| self.sym.is_on() && self.nav.is_none() && !self.mask_tools.dragging()).map(|(s, l)| (s, l, toward));
-        self.guides.paint(&ui.painter().with_clip_rect(rect), rect, &self.cam, &self.mesh, &self.sym, self.object, self.rev, self.active.is_some(), landing);
+        self.guides.paint(&ui.painter().with_clip_rect(rect), rect, &self.ocam(), &self.mesh, &self.sym, self.object, self.rev, self.active.is_some(), landing);
 
         self.mask_tools.paint(ui.painter(), mods.alt);
+        self.gizmo_paint(ui, rect, hover);
         self.camera_gizmo(ui, rect);
 
         // The pills, over everything else in the view. A click on one lands on it and not on the model beneath, which egui settles from the last frame's layout.
@@ -1427,6 +1505,8 @@ impl BarroApp {
         let counts: Vec<usize> = (0..self.objs.len()).map(|i| self.tris_of_object(i)).collect();
         let actions = self.objpanel.show(&ctx, rect, 30.0, &mut self.objs, busy, &|i| counts[i]);
         self.objects_actions(&ctx, actions);
+
+        self.gizmo_panel(&ctx, rect);
 
         // The pen popover, hung from the top bar's Pen button.
         if self.pen_open {
@@ -1535,5 +1615,68 @@ impl eframe::App for BarroApp {
         self.bench_step(&ctx, rect);
         // Idle costs nothing: nothing here asks for another frame unless the bench runs, so
         // egui draws only when there's input.
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A click on a moved, turned and scaled object lands on the clay under it, in the object's own space: the ray through the screen point
+    /// a surface point is drawn at hits that very point.
+    #[test]
+    fn a_click_on_a_placed_object_finds_the_clay_under_it() {
+        let mesh = SculptMesh::icosphere(5, 1.0);
+        let object = bench_placement_for_test();
+        let mut cam = OrbitCamera::default();
+        let b = scene::placed_bounds(&mesh, object);
+        cam.frame(b.centre(), b.radius());
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(1000.0, 700.0));
+        let space = crate::gizmo::Space::new(&cam, rect);
+        let ocam = cam.in_frame(object);
+        for local in [Vec3::new(0.0, 0.0, 1.0), Vec3::new(0.6, 0.3, 0.74).normalize(), Vec3::new(-0.5, 0.5, 0.7).normalize()] {
+            let spot = space.at(object.transform_point3(local)).unwrap();
+            let (o, d) = view_ray(&ocam, rect, spot);
+            let (t, _) = mesh.raycast(o, d).expect("a ray through the drawn point hits the clay");
+            let got = o + d * t;
+            // Facing the camera or not, whatever it hits is on the line through the same screen point.
+            let back = object.transform_point3(got);
+            assert!((space.at(back).unwrap() - spot).length() < 0.5, "{local:?}");
+        }
+        // And the same ray in the scene meets the same clay once placed.
+        let (wo, wd) = view_ray(&cam, rect, space.at(object.transform_point3(Vec3::Z)).unwrap());
+        let inv = object.inverse();
+        let (t, _) = mesh.raycast(inv.transform_point3(wo), inv.transform_vector3(wd).normalize()).unwrap();
+        assert!(t > 0.0);
+    }
+
+    /// The bench's wavy strokes begin where they would on an unplaced sphere framed the same way.
+    #[test]
+    fn the_bench_strokes_land_on_a_placed_sphere_as_on_a_plain_one() {
+        let mesh = SculptMesh::icosphere(5, 1.0);
+        let rect = Rect::from_min_size(Pos2::new(0.0, 52.0), egui::vec2(1600.0, 948.0));
+        let hits = |object: Affine3A| {
+            let mut cam = OrbitCamera::default();
+            cam.frame(object.transform_point3(Vec3::ZERO), object.matrix3.x_axis.length());
+            let ocam = cam.in_frame(object);
+            let w = rect.height() * 0.17;
+            let c = rect.center();
+            let mut n = 0;
+            for stroke in 0..5 {
+                for k in 0..60 {
+                    let t = k as f32 / 59.0;
+                    let p = Pos2::new(c.x - w + 2.0 * w * t, c.y - w * 0.5 + stroke as f32 * w * 0.25 + (t * 12.0).sin() * 12.0);
+                    let (o, d) = view_ray(&ocam, rect, p);
+                    n += mesh.raycast(o, d).is_some() as u32;
+                }
+            }
+            n
+        };
+        assert_eq!(hits(Affine3A::IDENTITY), 300);
+        assert_eq!(hits(bench_placement_for_test()), 300);
+    }
+
+    fn bench_placement_for_test() -> Affine3A {
+        Affine3A::from_scale_rotation_translation(Vec3::splat(1.3), glam::Quat::from_rotation_y(0.7) * glam::Quat::from_rotation_x(0.4), Vec3::new(0.6, 0.3, -0.2))
     }
 }

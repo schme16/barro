@@ -185,6 +185,18 @@ pub struct Delta {
     pub tri: Vec<[u32; 3]>,
     /// The points' layers (`layers.rs`), a row a point of `verts`, old xor new.
     pub layers: Vec<f32>,
+    /// The object was moved, turned or scaled: the bits of its old placement xor its new (12 numbers), or `None`.
+    pub place: Option<[u32; 12]>,
+}
+
+/// A placement as the twelve numbers of its columns, for the xor a step keeps.
+pub fn place_bits(a: glam::Affine3A) -> [u32; 12] {
+    a.to_cols_array().map(f32::to_bits)
+}
+
+/// The placement `bits` make, which is how undo and redo carry a move out.
+pub fn place_from_bits(bits: [u32; 12]) -> glam::Affine3A {
+    glam::Affine3A::from_cols_array(&bits.map(f32::from_bits))
 }
 
 fn flip(a: f32, b: f32) -> f32 {
@@ -218,7 +230,7 @@ impl Delta {
             let now = mesh.tris[*s as usize];
             *t = [t[0] ^ now[0], t[1] ^ now[1], t[2] ^ now[2]];
         }
-        Delta { verts, pos, mask, hide: Change::default(), sets: crate::faceset::Change { tris: sets_tris, xor }, tris, tri, layers }
+        Delta { verts, pos, mask, hide: Change::default(), sets: crate::faceset::Change { tris: sets_tris, xor }, tris, tri, layers, place: None }
     }
 
     /// Takes the mesh to the other side of the step, whole. The changes join this frame's `dirty`.
@@ -274,6 +286,9 @@ impl Delta {
         if !self.hide.is_empty() {
             mesh.apply_hidden(&self.hide);
             dirty.note_hide();
+        }
+        if let Some(xor) = &self.place {
+            dirty.note_place(xor);
         }
         if !self.sets.is_empty() {
             for v in mesh.apply_face_sets(&self.sets) {
@@ -343,12 +358,14 @@ pub struct PackedStep {
     tris: Option<(Blob, Blob)>,
     /// The layers' rows, xor'd, and how wide a row is.
     layers: Option<(usize, Blob)>,
+    /// The object's placement, old xor new.
+    place: Option<[u32; 12]>,
 }
 
 impl PackedStep {
     pub fn pack(step: Delta) -> PackedStep {
         let n = step.verts.len();
-        let Delta { mut verts, mut pos, mut mask, hide, sets, mut tris, mut tri, mut layers } = step;
+        let Delta { mut verts, mut pos, mut mask, hide, sets, mut tris, mut tri, mut layers, place } = step;
         if !tris.windows(2).all(|w| w[0] < w[1]) {
             let mut order: Vec<u32> = (0..tris.len() as u32).collect();
             order.sort_unstable_by_key(|&i| tris[i as usize]);
@@ -397,6 +414,7 @@ impl PackedStep {
                 (Blob::pack(&gaps), Blob::pack(&planes))
             }),
             layers: (!layers.is_empty()).then(|| (layers.len() / n, Blob::pack(&floats(&layers)))),
+            place,
         }
     }
 
@@ -471,7 +489,7 @@ impl PackedStep {
             }
             None => Vec::new(),
         };
-        (verts.len() == self.n).then_some(Delta { verts, pos, mask, hide, sets, tris, tri, layers })
+        (verts.len() == self.n).then_some(Delta { verts, pos, mask, hide, sets, tris, tri, layers, place: self.place })
     }
 
     pub fn bytes(&self) -> usize {
@@ -1011,6 +1029,21 @@ impl History {
         let bytes = step.bytes();
         let id = self.id();
         self.undo.push_back(Entry { id, name: "Face sets".into(), flips: false, topo_prev: 0, body: Body::Hot(step), bytes });
+        self.tidy();
+        self.enforce();
+    }
+
+    /// The object was placed somewhere else: `old` and `new` are its placement before and after. One step, undone by putting it back.
+    pub fn push_place(&mut self, old: glam::Affine3A, new: glam::Affine3A, name: &'static str) {
+        let (a, b) = (place_bits(old), place_bits(new));
+        if a == b {
+            return;
+        }
+        self.new_work();
+        let step = Delta { place: Some(std::array::from_fn(|i| a[i] ^ b[i])), ..Delta::default() };
+        let bytes = step.bytes() + 48;
+        let id = self.id();
+        self.undo.push_back(Entry { id, name: name.to_string(), flips: false, topo_prev: 0, body: Body::Hot(step), bytes });
         self.tidy();
         self.enforce();
     }
@@ -2676,5 +2709,51 @@ mod tests {
         assert!(after <= budget, "{after} held of {budget}");
         assert!(objs.iter().map(|o| o.h.stats().undo).sum::<usize>() < steps_before, "the pin's weight cost some steps");
         assert_eq!(objs[0].h.stats().pin, pin, "and the pin stayed");
+    }
+
+    #[test]
+    fn moving_the_object_is_a_step_undone_and_redone_with_the_strokes_either_side() {
+        let mut mesh = SculptMesh::icosphere(3, 1.0);
+        let mut dirty = Dirty::default();
+        dirty.begin(mesh.pos.len());
+        let mut h = History::new(64 << 20, || {});
+        let mut object = glam::Affine3A::IDENTITY;
+        let step = nudge(&mut mesh, &mut dirty, Tool::Draw, Vec3::new(0.0, 0.0, 1.0), 0.4);
+        h.push(step, &mesh);
+        let placed = glam::Affine3A::from_rotation_translation(glam::Quat::from_rotation_x(0.5), Vec3::new(1.0, 2.0, 3.0));
+        h.push_place(object, placed, "Move");
+        object = placed;
+        let after = nudge(&mut mesh, &mut dirty, Tool::Draw, Vec3::new(0.0, 1.0, 0.0), 0.4);
+        h.push(after, &mesh);
+        // Back over the second stroke, the move, then the first stroke.
+        h.request(false);
+        settle_with(&mut h, &mut mesh, &mut dirty, &mut object);
+        assert_eq!(object, placed, "undoing the stroke leaves the object alone");
+        h.request(false);
+        settle_with(&mut h, &mut mesh, &mut dirty, &mut object);
+        assert_eq!(object, glam::Affine3A::IDENTITY, "undoing the move puts the object back, to the bit");
+        h.request(true);
+        settle_with(&mut h, &mut mesh, &mut dirty, &mut object);
+        assert_eq!(object, placed, "redoing it places it again, to the bit");
+        // A move that changes nothing isn't a step.
+        let n = h.stats().undo;
+        h.push_place(object, object, "Move");
+        assert_eq!(h.stats().undo, n);
+    }
+
+    /// `settle`, carrying the object's placement out of each update as the window does.
+    fn settle_with(h: &mut History, mesh: &mut SculptMesh, dirty: &mut Dirty, object: &mut glam::Affine3A) {
+        let end = Instant::now() + Duration::from_secs(30);
+        loop {
+            let u = h.update(mesh, dirty);
+            let bits = place_bits(*object);
+            *object = place_from_bits(std::array::from_fn(|i| bits[i] ^ dirty.place[i]));
+            dirty.finish(mesh);
+            dirty.begin(mesh.pos.len());
+            if h.idle() && !u.more {
+                return;
+            }
+            assert!(Instant::now() < end);
+        }
     }
 }

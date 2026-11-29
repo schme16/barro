@@ -29,21 +29,35 @@ fn mesh_in<'a>(objs: &'a Objects, mesh: &'a SculptMesh, i: usize) -> &'a SculptM
     if i == objs.active { mesh } else { &objs.list[i].parked.as_ref().expect("an object that isn't active is parked").mesh }
 }
 
-/// The box round every object that shows (the active one's mesh is passed in, since it lives in the window).
-pub(super) fn bounds(objs: &Objects, mesh: &SculptMesh) -> Bounds {
-    if !objs.many() {
-        return mesh.bounds();
+/// The box round a mesh once it's placed in the scene by `m`.
+pub(super) fn placed_bounds(mesh: &SculptMesh, m: Affine3A) -> Bounds {
+    let b = mesh.bounds();
+    if m.abs_diff_eq(Affine3A::IDENTITY, 1e-7) {
+        return b;
     }
-    let shown: Vec<Bounds> = (0..objs.len()).filter(|&i| objs.show(i) != Show::Hidden).map(|i| mesh_in(objs, mesh, i).bounds()).collect();
+    Bounds::of((0..8).map(|k| m.transform_point3(Vec3::new(if k & 1 == 0 { b.min.x } else { b.max.x }, if k & 2 == 0 { b.min.y } else { b.max.y }, if k & 4 == 0 { b.min.z } else { b.max.z }))))
+}
+
+/// The box round every object that shows (the active one's mesh is passed in, since it lives in the window).
+pub(super) fn bounds(objs: &Objects, mesh: &SculptMesh, active: Affine3A) -> Bounds {
+    let placed = |i: usize| placed_bounds(mesh_in(objs, mesh, i), if i == objs.active { active } else { objs.list[i].transform });
+    if !objs.many() {
+        return placed(objs.active);
+    }
+    let shown: Vec<Bounds> = (0..objs.len()).filter(|&i| objs.show(i) != Show::Hidden).map(placed).collect();
     if shown.is_empty() {
-        return mesh.bounds();
+        return placed(objs.active);
     }
     shown.iter().fold(Bounds::EMPTY, |b, x| Bounds { min: b.min.min(x.min), max: b.max.max(x.max) })
 }
 
 /// How far from `centre` the objects that show reach.
-pub(super) fn fit_radius(objs: &Objects, mesh: &SculptMesh, centre: Vec3) -> f32 {
-    (0..objs.len()).filter(|&i| objs.show(i) != Show::Hidden).map(|i| mesh_in(objs, mesh, i).fit_radius(centre)).fold(0.0, f32::max).max(1e-3)
+pub(super) fn fit_radius(objs: &Objects, mesh: &SculptMesh, active: Affine3A, centre: Vec3) -> f32 {
+    let reach = |i: usize| {
+        let m = if i == objs.active { active } else { objs.list[i].transform };
+        mesh_in(objs, mesh, i).fit_radius(m.inverse().transform_point3(centre)) * m.matrix3.x_axis.length()
+    };
+    (0..objs.len()).filter(|&i| objs.show(i) != Show::Hidden).map(reach).fold(0.0, f32::max).max(1e-3)
 }
 
 impl BarroApp {
@@ -132,7 +146,21 @@ impl BarroApp {
     /// The objects to draw, solid ones first and then the ghosts.
     pub(super) fn draws(&self) -> Vec<Draw> {
         let active = self.objs.active;
-        self.objs.draw_order().into_iter().map(|(i, show)| Draw { id: (i != active).then(|| self.objs.list[i].id), ghost: show == Show::Ghost }).collect()
+        self.objs.draw_order().into_iter().map(|(i, show)| Draw { id: (i != active).then(|| self.objs.list[i].id), ghost: show == Show::Ghost, model: glam::Mat4::from(self.transform_of(i)) }).collect()
+    }
+
+    /// Where object `i` is in the scene (the active one's is the window's own, which is the live one).
+    pub(super) fn transform_of(&self, i: usize) -> Affine3A {
+        if i == self.objs.active { self.object } else { self.objs.list[i].transform }
+    }
+
+    /// How far along a scene ray object `i` is hit, if it is: the ray goes into the object's own space for the test, and the distance
+    /// comes back in the scene's units.
+    fn raycast_object(&self, i: usize, origin: Vec3, dir: Vec3) -> Option<f32> {
+        let m = self.transform_of(i);
+        let inv = m.inverse();
+        let scale = m.matrix3.x_axis.length();
+        self.mesh_of_object(i).raycast(inv.transform_point3(origin), inv.transform_vector3(dir).normalize()).map(|(t, _)| t * scale)
     }
 
     fn mesh_of_object(&self, i: usize) -> &SculptMesh {
@@ -141,17 +169,17 @@ impl BarroApp {
 
     /// The nearest object a ray reaches among those that show solid, and how far along the ray.
     pub(super) fn pick_object(&self, origin: Vec3, dir: Vec3) -> Option<(usize, f32)> {
-        (0..self.objs.len()).filter(|&i| self.objs.reachable(i)).filter_map(|i| self.mesh_of_object(i).raycast(origin, dir).map(|(t, _)| (i, t))).min_by(|a, b| a.1.total_cmp(&b.1))
+        (0..self.objs.len()).filter(|&i| self.objs.reachable(i)).filter_map(|i| self.raycast_object(i, origin, dir).map(|t| (i, t))).min_by(|a, b| a.1.total_cmp(&b.1))
     }
 
     /// Whether an object other than the active one is nearer along this ray than `t`, so the clay at `t` isn't what shows there.
     pub(super) fn covered_by_other(&self, origin: Vec3, dir: Vec3, t: f32) -> bool {
-        (0..self.objs.len()).filter(|&i| i != self.objs.active && self.objs.reachable(i)).any(|i| self.mesh_of_object(i).raycast(origin, dir).is_some_and(|(o, _)| o < t))
+        (0..self.objs.len()).filter(|&i| i != self.objs.active && self.objs.reachable(i)).any(|i| self.raycast_object(i, origin, dir).is_some_and(|o| o < t))
     }
 
     /// The box round every object that shows, for framing and for the view's pivot.
     pub(super) fn scene_bounds(&self) -> Bounds {
-        bounds(&self.objs, &self.mesh)
+        bounds(&self.objs, &self.mesh, self.object)
     }
 
     pub(super) fn tris_of_object(&self, i: usize) -> usize {

@@ -107,7 +107,7 @@ fn across(normal: Vec3) -> (Vec3, Vec3) {
 impl Guides {
     /// Draws the planes, the axis and (when the brush is over the model) a ghost ring for each
     /// copy. `rev` changes whenever the model's shape does; `landing` is where the brush is on the
-    /// model, how it's dressed and which way is the screen's right in the world.
+    /// model, how it's dressed and which way is the screen's right in the world. Everything is in the object's own space: `cam` is the camera as the object sees it (`OrbitCamera::in_frame`) and `frame` is the object's placement, which says where the planes are.
     #[allow(clippy::too_many_arguments)]
     pub fn paint(&mut self, painter: &egui::Painter, rect: Rect, cam: &OrbitCamera, mesh: &SculptMesh, sym: &Symmetry, frame: Affine3A, rev: u64, stroking: bool, landing: Option<(&Spot, &Look, Vec3)>) {
         if !sym.is_on() {
@@ -117,7 +117,7 @@ impl Guides {
         let b = mesh.bounds();
         let (centre, reach) = (b.centre(), b.radius());
         if sym.show {
-            let planes = sym.planes(frame);
+            let planes = sym.planes_in(frame);
             let key = Key { rev, sym: *sym, frame };
             // The cut is found again after a stroke, not during one, so a stroke doesn't wait on it.
             if stroking {
@@ -145,7 +145,7 @@ impl Guides {
                     line_of(painter, rect, cam, cut);
                 }
             }
-            if let Some((o, d)) = sym.radial_axis(frame) {
+            if let Some((o, d)) = sym.radial_axis_in(frame) {
                 let along = (centre - o).dot(d);
                 let mid = o + d * along;
                 let ends = [mid - d * reach * 1.4, mid + d * reach * 1.4];
@@ -157,7 +157,7 @@ impl Guides {
         if let Some((spot, look, toward)) = landing {
             let proj = Projector::new(cam, rect);
             let mut shown = vec![spot.centre];
-            for t in sym.copies(frame).iter().skip(1) {
+            for t in sym.copies_in(frame).iter().skip(1) {
                 let copy = spot.through(t);
                 // A copy on a plane or the axis is the brush itself.
                 if shown.iter().any(|s| s.distance(copy.centre) < spot.radius * 0.02) {
