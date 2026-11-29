@@ -460,7 +460,7 @@ untouched and one object costs what it always did. Switching waits for a stroke,
   object can be seen and picked but nothing changes it (brush, mask, hide, face sets, levels, remesh and undo say why and refuse).
 - Picking: a ray takes the nearest object that shows solid; the brush acts on the active object only where nothing else is in front
   of it. **Shift+Alt click** on another object (or its name in the panel) makes it active.
-- `.barro` version 6 holds every object (version 8 when the panel has folders, see below): the first object's chunks as before, then `OBJT` and that object's chunks for each of the
+- `.barro` version 6 holds every object (version 8 when the panel has folders, 11 when one is inside another or ghosted, see below): the first object's chunks as before, then `OBJT` and that object's chunks for each of the
   others (see `io/barro.rs`); a file from before objects, or with one, opens as one object. Export writes the objects that show (or
   the soloed ones): OBJ as one `o` group each, STL and glTF joined into one mesh. **File > Import model** and the panel's
   **Import** add an OBJ, STL, glTF or project's objects to the scene.
@@ -495,27 +495,53 @@ untouched and one object costs what it always did. Switching waits for a stroke,
   the axis and every triangle's corners swap so it still faces out; the mask, hidden triangles and face sets stay with their points and
   triangles. A copy across the *scene's* plane stands at the mirror image of where the object does and turns the mirror image of the way it
   does (`combine::mirrored_placement`), so a placement stays a move, a turn and one scale and never needs a reflection. Across the object's
-  *own* plane the copy stays where the object is. Subdivision levels don't come along. The copy sits after its source, in its folder.
+  *own* plane the copy stays where the object is. The copy sits after its source, in its folder.
+  **Levels come along.** A level above the one on screen is kept as detail in each point's own frame, and a frame is made from the surface and the
+  order a point's neighbours are met in, which a flip changes (it swaps every triangle's corners), so the detail can't be copied as it is. The
+  worker builds each level above the screen's as it stands, flips it, and writes its detail again from the flipped surface
+  (`multires::mirror_levels`), so raising the copy gives the mirror image of what raising the source gives, to within rounding (a test checks
+  it on all three axes, with a mask and a hidden triangle at the top level). The mask's and the hidden triangles' detail are per point and per
+  triangle and the order of both is kept, so they go as they are. Memory is the price: it holds the adjacency of a level and of its flipped
+  twin at once, so a very dense model with levels above it needs that much more memory on the worker while the copy is made (not measured at level 9 yet). A model whose
+  levels carry sculpt layers gets a copy without levels, and the line on landing says so.
+- **Keys.** **Ctrl+Shift+M** merges the picked objects; **Ctrl+Shift+X**, **Y** or **Z** mirrors the object in hand across the scene's plane, and
+  with **Alt** too across its own (`compose_keys`). None is a brush's letter (see the list above), each says why when it can't, as the buttons do,
+  and each is in the button's hover words.
 - **Merge** joins the picked objects into the one in hand (or the first of them, which is made the one in hand): every object's points are
   brought into its space, the triangles end to end, the mask and hidden triangles carried over, and each source gets face sets of its own
   (each set it had becomes a set of its own too), so the parts can still be told apart and picked out. It is plain concatenation: two
   overlapping spheres are two shells in one mesh. **Join** (two picked) opens the Boolean panel set to join them into one watertight surface.
-  Locked objects can't be merged. Subdivision levels are dropped, and the line it says on landing says so.
+  Locked objects can't be merged.
+  **Levels are kept when every piece has them**, the same number of levels, on the same one, each level made the same way (Loop or simple),
+  and none has sculpt layers or face set detail: each level is then the pieces' levels end to end (`multires::merge_levels`), so every point has
+  the neighbours it had, keeps its detail, and the triangles' `made` order and the hidden-triangle detail count on from where the last piece
+  ends. A piece brought in with a scale has its detail scaled with it (a length); a mirroring move or a stretch stops the levels being kept.
+  Otherwise the levels are dropped, and the line it says on landing says so (undo brings them back). Face set detail stops it because the
+  merge numbers each piece's sets again, and detail kept as the xor of two numbers wouldn't mean the same afterwards. The merged object keeps the
+  first object's name; the board's question on 74-look had no answer beyond "looks good", so that stays.
 - **Folders.** **Folder** puts the picked objects in a new folder, named at once. A folder is only a way of holding objects: it has an eye, a
-  solo and a lock that work on every object in it (an object is on, soloed or locked when its own switch or its folder's says so; an
-  object's tip says when its folder is why), it opens and closes with a click, and it goes when its last object leaves. They don't nest.
-  Objects in a folder always sit together in the list, at the place of the first (`Objects::normalise`, after every change).
-- **Drag** an object (or all the picked ones, or a folder with its objects) to a place between rows or onto a folder's row; a line shows the
-  place, and over the set-in part below a folder's last object it means the end of the folder, otherwise the list (`objpanel::drop_at`).
-  A folder dragged never lands inside another. Escape lets it go.
+  solo, a lock and a ghost that work on every object in it (an object is on, soloed, locked or ghosted when its own switch or any folder it
+  is in says so; an object's tip says when a folder is why), it opens and closes with a click, and it goes when its last object leaves.
+  **Folders nest.** A folder is made inside the folder its objects all share, one dragged onto another's row goes inside it with all it holds,
+  and a folder whose objects are all picked goes into the new one whole, not flattened. A folder's switches reach the folders inside it; an
+  inner folder's own switch is kept but shows as the outer one's while that is on (its tip says so), and closing a folder closes the rows of
+  everything in it. Taking a folder apart lifts what was in it one folder up. A solo wins over a ghost, as it does for an object.
+  Objects in a folder always sit together in the list, folders inside it too, at the place of the first (`Objects::normalise`, after every
+  change); a folder's `parent` is a folder number, and a loop or a missing parent is put at the top.
+- **Drag** an object (or all the picked ones, or a folder with all it holds) to a place between rows or onto a folder's row; a line shows the
+  place. Under the last object of nested folders the pointer's place across the panel says which folder is meant: the further right (one step
+  of 14 points for each folder, past the icons), the deeper, as far as the folders that end there (`objpanel::drop_at`). A folder can go
+  inside another folder but never inside itself or what it holds. Escape lets it go.
 - **Each is one undo step.** The step is a mark on the history of the object in hand that changes nothing in it (`History::push_mark`), and
   the scene follows the mark through undo, redo and the timeline (`splitlink.rs`): a mirror's copy comes and goes with it (the way a split's
   piece does), a merge's sources are held away with their histories and come back (the way a boolean's second does), and a folder or a
   move puts the panel's order and folders back (`Objects::layout` and `restore`). A merge also puts the merged mesh on the object's history as a
   topology step, as a boolean does. Eyes, locks, solos, a folder's name or open state and a plain click aren't steps.
-- **In the file.** Each object's `props.folder` is its place in the first object's `folders` (their names, whether they are open, their eye and
-  lock; solo is a way of looking and isn't kept). A project with folders is version 8, which an older Barro refuses by name rather than show the
-  objects and lose the folders on its next save; one without stays at the version its objects need.
+- **In the file.** Each object's `props.folder` is its place in the first object's `folders` (their names, whether they are open, their eye,
+  lock and ghost, and `parent`, the place of the folder it is inside, always an earlier one since a folder is listed ahead of what is in it;
+  solo is a way of looking and isn't kept). A project with folders is version 8, and one with a folder inside another or a ghosted folder is
+  version 11; an older Barro refuses either by name rather than show the objects and lose the folders on its next save. One without folders
+  stays at the version its objects need.
 - **Numbers.** A mirror or a merge is a worker's job and the window pays the swap only (the same as a copy or a boolean). The panel adds no
   per-frame work beyond its rows.
 

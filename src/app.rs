@@ -1006,6 +1006,7 @@ impl BarroApp {
         self.levels_keys(ctx);
         self.remesh_keys(ctx);
         self.prim_keys(ctx);
+        self.compose_keys(ctx);
         self.curve_keys(ctx);
         let (undo, redo) = ctx.input_mut(|i| {
             let redo = i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::Z) || i.consume_key(egui::Modifiers::COMMAND, egui::Key::Y);

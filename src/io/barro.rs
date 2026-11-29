@@ -54,7 +54,7 @@
 //! mesh in it would open in version 1, but the levels would be lost on the next save, so the version
 //! says so); a file with hidden triangles is version 3 (an older Barro would show them all and lose
 //! what was hidden on the next save); one with a level made the simple way is version 4 (an older Barro would step
-//! through it with Loop and bend the model); a file with face sets is version 5 (an older Barro would drop them); a file with sculpt layers is version 7; a file with a skeleton to pose by is version 9 (an older Barro would drop its joints on the next save); a file with folders in the Objects panel is version 8 (an older Barro would show the objects and drop the folders on the next save); a file with reference pictures is version 10 (an older Barro would open it and lose the pictures on the next save); a file with more than one object is version 6 (an older Barro would show the first and lose the rest on the next save); a file with none of these is still written as version 1. New kinds of data arrive as new chunks. A tag that starts with a capital letter is one the work
+//! through it with Loop and bend the model); a file with face sets is version 5 (an older Barro would drop them); a file with sculpt layers is version 7; a file with a skeleton to pose by is version 9 (an older Barro would drop its joints on the next save); a file with folders in the Objects panel is version 8 (an older Barro would show the objects and drop the folders on the next save), and one with a folder inside another or a ghosted folder is version 11 (an older Barro would lay them out flat and lose the nesting and the ghost on the next save); a file with reference pictures is version 10 (an older Barro would open it and lose the pictures on the next save); a file with more than one object is version 6 (an older Barro would show the first and lose the rest on the next save); a file with none of these is still written as version 1. New kinds of data arrive as new chunks. A tag that starts with a capital letter is one the work
 //! depends on, so a Barro that doesn't know it refuses the file rather than quietly lose it; a
 //! tag that starts with a small letter (a thumbnail, say) is skipped. New fields in `HEAD` are
 //! ignored by older Barros.
@@ -77,7 +77,7 @@ const _: () = assert!(cfg!(target_endian = "little"), "the .barro format is litt
 pub const EXTENSION: &str = "barro";
 pub const MAGIC: [u8; 8] = *b"\x89BARRO\r\n";
 /// The newest version this Barro writes and the newest it reads.
-pub const VERSION: u32 = 10;
+pub const VERSION: u32 = 11;
 
 const RAW: u8 = 0;
 const LZ4: u8 = 1;
@@ -104,7 +104,7 @@ struct Head {
     props: Props,
     #[serde(default)]
     active: usize,
-    /// The panel's folders (version 8).
+    /// The panel's folders (version 8; nested or ghosted ones, 11).
     #[serde(default)]
     folders: Vec<FolderProps>,
     /// The skeleton the object is posed by (version 9).
@@ -194,8 +194,8 @@ pub fn write(w: &mut impl Write, scene: &Scene, progress: &Progress) -> Result<(
         }
     }
     w.write_all(&MAGIC)?;
-    // Only a file that needs a version says so, so a plain one still opens in an older Barro. Several objects are version 6, sculpt layers 7, folders 8, a skeleton 9 and reference pictures 10.
-    let version = all.iter().map(|s| needed_version(s)).max().unwrap_or(1).max(if scene.more.is_empty() { 1 } else { 6 }).max(if scene.folders.is_empty() { 1 } else { 8 }).max(if scene.skeleton.as_ref().is_none_or(|k| k.joints.is_empty()) { 1 } else { 9 }).max(if has_pictures(scene) { 10 } else { 1 });
+    // Only a file that needs a version says so, so a plain one still opens in an older Barro. Several objects are version 6, sculpt layers 7, folders 8, a skeleton 9, reference pictures 10, and nested or ghosted folders 11.
+    let version = all.iter().map(|s| needed_version(s)).max().unwrap_or(1).max(if scene.more.is_empty() { 1 } else { 6 }).max(if scene.folders.is_empty() { 1 } else if scene.folders.iter().any(|f| f.parent.is_some() || f.ghost) { 11 } else { 8 }).max(if scene.skeleton.as_ref().is_none_or(|k| k.joints.is_empty()) { 1 } else { 9 }).max(if has_pictures(scene) { 10 } else { 1 });
     w.write_all(&version.to_le_bytes())?;
     let head = Head {
         app: format!("Barro {}", env!("CARGO_PKG_VERSION")),
@@ -770,13 +770,20 @@ mod tests {
         let mut scene = sample();
         scene.more = vec![second()];
         assert_eq!(version(&scene), 6, "objects without folders stay version 6, so an older Barro still opens them");
-        scene.folders = vec![FolderProps { name: "Hats".into(), open: false, visible: false, locked: true }];
+        scene.folders = vec![FolderProps { name: "Hats".into(), open: false, visible: false, locked: true, ..FolderProps::default() }];
         scene.more[0].props.folder = Some(0);
         assert_eq!(version(&scene), 8);
         let back = round_trip(&scene);
         assert_eq!(back.folders, scene.folders);
         assert_eq!((back.props.folder, back.more[0].props.folder), (None, Some(0)));
         assert!(back.more[0].props.locked && !back.more[0].props.visible, "its own switches are kept beside its folder's");
+        // A folder inside another, or a ghosted one, says version 11.
+        scene.folders.push(FolderProps { name: "Top hats".into(), parent: Some(0), ghost: true, ..FolderProps::default() });
+        assert_eq!(version(&scene), 11);
+        let back = round_trip(&scene);
+        assert_eq!(back.folders, scene.folders, "a folder's place inside another and its ghost are kept");
+        scene.folders.pop();
+        assert_eq!(version(&scene), 8, "flat folders stay version 8, so an older Barro still opens them");
         // A project from the version before has no folders, and its objects are in none.
         let plain = round_trip(&{
             let mut s = sample();
@@ -1151,6 +1158,25 @@ mod timing {
         // BARRO_WRITE_SCENE_ARM=1 adds an arm off to one side, so a mirror copy of it is easy to tell from it.
         if std::env::var_os("BARRO_WRITE_SCENE_ARM").is_some() {
             scene.more.push(ball("Arm", 0.4, Vec3::new(1.5, 0.5, 0.0), Vec3::new(1.7, 0.45, 0.6)));
+        }
+        // BARRO_WRITE_SCENE_NEST=open|inner|outer|ghost makes it a snowman with nested folders: Snowman holds Head, Hat and Arms, which holds two arms.
+        // `inner` closes Arms, `outer` closes Snowman, `ghost` ghosts Arms (shown through the Snowman folder's open row).
+        if let Ok(how) = std::env::var("BARRO_WRITE_SCENE_NEST") {
+            scene.more = vec![
+                ball("Head", 0.62, Vec3::new(0.0, 1.45, 0.0), Vec3::ONE),
+                ball("Hat", 0.5, Vec3::new(0.0, 2.15, 0.0), Vec3::new(1.0, 0.55, 1.0)),
+                ball("Arm", 0.4, Vec3::new(1.5, 0.5, 0.0), Vec3::new(1.7, 0.45, 0.6)),
+                ball("Arm 2", 0.4, Vec3::new(-1.5, 0.5, 0.0), Vec3::new(1.7, 0.45, 0.6)),
+                ball("Button", 0.2, Vec3::new(0.0, 0.3, 0.95), Vec3::ONE),
+            ];
+            let places = [Some(0), Some(0), Some(1), Some(1), None];
+            for (o, f) in scene.more.iter_mut().zip(places) {
+                o.props.folder = f;
+            }
+            scene.folders = vec![
+                FolderProps { name: "Snowman".into(), open: how != "outer", ..FolderProps::default() },
+                FolderProps { name: "Arms".into(), open: how != "inner", ghost: how == "ghost", parent: Some(0), ..FolderProps::default() },
+            ];
         }
         crate::io::save(Path::new(&path), &scene, false, &Progress::default()).unwrap();
     }

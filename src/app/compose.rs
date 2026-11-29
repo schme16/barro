@@ -23,7 +23,7 @@ struct Done {
     pos_cache: PageCache<Vec3>,
     /// A merge also brings the object it replaced, as undo keeps it, and the new one.
     steps: Option<(MeshData, MeshData)>,
-    /// Whether any of what went in had subdivision levels, which the result doesn't keep.
+    /// Whether what went in had subdivision levels and the result doesn't (they were not alike enough to go on together).
     dropped_levels: bool,
 }
 
@@ -76,6 +76,29 @@ impl BarroApp {
         self.compose_blocked()
     }
 
+    /// The keys for Merge and Mirror: Ctrl+Shift+M merges the picked objects, Ctrl+Shift+X, Y or Z mirrors the object in hand across the scene's
+    /// plane, and with Alt too across its own. Each says why when it can't, as the buttons do.
+    pub(super) fn compose_keys(&mut self, ctx: &Context) {
+        use egui::{Key, Modifiers as M};
+        let (merge, mirror) = ctx.input_mut(|i| {
+            let mirror = [Key::X, Key::Y, Key::Z].iter().enumerate().find_map(|(axis, k)| {
+                if i.consume_key(M::COMMAND | M::SHIFT | M::ALT, *k) {
+                    Some((axis, false))
+                } else {
+                    i.consume_key(M::COMMAND | M::SHIFT, *k).then_some((axis, true))
+                }
+            });
+            (i.consume_key(M::COMMAND | M::SHIFT, Key::M), mirror)
+        });
+        if merge {
+            self.merge_picked(ctx);
+        }
+        if let Some((axis, world)) = mirror {
+            let i = self.objs.active;
+            self.mirror_object(ctx, i, axis, world);
+        }
+    }
+
     /// Starts a mirror copy of object `i`: across the scene's X, Y or Z plane (`world`), or the object's own.
     pub(super) fn mirror_object(&mut self, ctx: &Context, i: usize, axis: usize, world: bool) {
         if let Some(why) = self.compose_blocked() {
@@ -95,9 +118,11 @@ impl BarroApp {
             let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 pool().install(|| {
                     let data = scene_data(snap.into_scene());
+                    let had_levels = data.multi.is_some();
                     let mesh = combine::mirror(&data, axis).into_mesh();
                     let pos_cache = PageCache::build(&mesh.pos);
-                    Ok(Done { mesh, pos_cache, steps: None, dropped_levels: false })
+                    let dropped_levels = had_levels && mesh.multi.is_none();
+                    Ok(Done { mesh, pos_cache, steps: None, dropped_levels })
                 })
             }));
             let _ = tx.send(done.unwrap_or_else(|_| Err("something went wrong inside Barro while mirroring it".to_string())));
@@ -135,7 +160,7 @@ impl BarroApp {
                     let mut first = snap.into_scene();
                     let rest = std::mem::take(&mut first.more);
                     let scenes: Vec<crate::io::Scene> = std::iter::once(first).chain(rest).collect();
-                    let dropped_levels = scenes.iter().any(|s| s.multires.is_some());
+                    let had_levels = scenes.iter().any(|s| s.multires.is_some());
                     let into_target = place.inverse();
                     let mut pieces: Vec<Piece> = scenes
                         .into_iter()
@@ -150,6 +175,7 @@ impl BarroApp {
                     let mesh = combine::merge(pieces).into_mesh();
                     let after = MeshData::of(&mesh);
                     let pos_cache = PageCache::build(&mesh.pos);
+                    let dropped_levels = had_levels && mesh.multi.is_none();
                     Ok(Done { mesh, pos_cache, steps: Some((before, after)), dropped_levels })
                 })
             }));
@@ -180,6 +206,7 @@ impl BarroApp {
 
     fn mirror_land(&mut self, done: Done, source: u64, name: String, placement: Affine3A) {
         let Some(from) = self.objs.index_of(source) else { return };
+        let done_dropped = done.dropped_levels;
         let (folder, visible, ghost) = {
             let o = &self.objs.list[from];
             (o.folder, o.visible, o.ghost)
@@ -189,6 +216,7 @@ impl BarroApp {
         let o = &mut self.objs.list[at];
         (o.transform, o.folder, o.visible, o.ghost) = (placement, folder, visible, ghost);
         let (id, said) = (o.id, o.name.clone());
+        let dropped = done_dropped;
         self.objs.normalise();
         // The copy is part of one undo step on the object in hand: undoing it takes the copy away, redoing it brings it back.
         let parent = self.objs.current().id;
@@ -198,7 +226,8 @@ impl BarroApp {
             self.splits.add(parent, step, id);
         }
         self.files.changed();
-        self.files.say(format!("Made {said}"));
+        let more = if dropped { " (its subdivision levels carry sculpt layers, so the copy has none)" } else { "" };
+        self.files.say(format!("Made {said}{more}"));
     }
 
     fn merge_land(&mut self, done: Done, sources: Vec<u64>) {
@@ -272,5 +301,5 @@ fn scene_data(scene: crate::io::Scene) -> MeshData {
     let mask: Vec<f32> = scene.layers.iter().find(|l| l.name == crate::mask::LAYER).map(|l| l.values.clone()).unwrap_or_default();
     // An object that goes into a merge keeps its sculpt layers in its own side of the step, so undo has them.
     let layers = crate::sculptlayers::layers_from_files(&scene.layers, scene.pos.len()).map(std::sync::Arc::new);
-    MeshData { pos: scene.pos, tris: scene.tris, mask, hidden: scene.hidden, sets: scene.sets, multi: None, layers }
+    MeshData { pos: scene.pos, tris: scene.tris, mask, hidden: scene.hidden, sets: scene.sets, multi: scene.multires, layers }
 }

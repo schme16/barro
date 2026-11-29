@@ -12,7 +12,7 @@ use crate::theme::{self, pal};
 const WIDTH: f32 = 248.0;
 const ROW: f32 = 27.0;
 const ICON: f32 = 24.0;
-/// How far an object in a folder is set in.
+/// How far each folder an object is in sets it in.
 const INDENT: f32 = 14.0;
 /// Rows shown before the list scrolls.
 const ROWS_SHOWN: usize = 9;
@@ -44,8 +44,9 @@ pub enum Action {
     Group,
     /// The folder goes and its objects stay.
     Ungroup(u64),
-    /// Objects dragged: before this one (or to the end), into this folder (or out of every folder).
-    Relocate { ids: Vec<u64>, before: Option<u64>, folder: Option<u64> },
+    /// Objects dragged: before this one (or to the end), into this folder (or out of every folder). With `carry`, the objects are a folder's, and
+    /// it goes with its folders as they stand.
+    Relocate { ids: Vec<u64>, before: Option<u64>, folder: Option<u64>, carry: Option<u64> },
     /// Something the file keeps changed (an eye, a lock, a name), so it is saved again.
     Changed,
 }
@@ -78,54 +79,61 @@ pub struct Spot {
     pub bottom: f32,
 }
 
-/// Works out where a drag at height `y` would land. `inside` says the pointer is over the set-in part of the panel (so below the last
-/// object of a folder means the folder's end and not the list's), and `folder_drag` is the folder being dragged, which can't go inside another.
-pub fn drop_at(objs: &Objects, spots: &[Spot], y: f32, inside: bool, folder_drag: Option<u64>) -> Option<Drop> {
+/// Works out where a drag at height `y` would land. `depth` is how many folders deep the pointer's side-to-side place says (0 at the left edge,
+/// one more for each `INDENT` past the icons), which settles which folder a drop under the last object of nested folders means the end of.
+/// `folder_drag` is the folder being dragged, which can't go inside itself.
+pub fn drop_at(objs: &Objects, spots: &[Spot], y: f32, depth: usize, folder_drag: Option<u64>) -> Option<Drop> {
     let last = spots.last()?;
     let below = y >= last.bottom;
     let k = if below { spots.len() - 1 } else { spots.iter().position(|s| y < s.bottom).unwrap_or(0) };
     let s = spots[k];
     let frac = if below { 1.0 } else { ((y - s.top) / (s.bottom - s.top).max(1.0)).clamp(0.0, 1.0) };
+    // The gap above row `k`: before its object (or its folder's first), in the folder it is in.
+    let before_row = |k: usize| -> Drop {
+        match spots[k].row {
+            Row::Object(i) => Drop::Gap { before: Some(objs.list[i].id), folder: objs.chain(i).first().copied(), y: spots[k].top },
+            Row::Folder(f) => Drop::Gap { before: objs.members(f).first().map(|&m| objs.list[m].id), folder: objs.folder(f).and_then(|f| f.parent), y: spots[k].top },
+        }
+    };
     let gap = |k: usize, after: bool| -> Drop {
-        let folder_of = |row: Row| match row {
-            Row::Object(i) => objs.list[i].folder,
-            Row::Folder(_) => None,
-        };
-        // The first object at or after row `from`, whichever the rows.
-        let first_from = |from: usize| spots[from..].iter().find_map(|s| if let Row::Object(i) = s.row { Some(objs.list[i].id) } else { None });
-        let before_row = |k: usize| -> Drop {
-            match spots[k].row {
-                Row::Object(i) => Drop::Gap { before: Some(objs.list[i].id), folder: objs.list[i].folder, y: spots[k].top },
-                Row::Folder(f) => Drop::Gap { before: objs.members(f).first().map(|&m| objs.list[m].id), folder: None, y: spots[k].top },
-            }
-        };
         if !after {
             return before_row(k);
         }
-        let here = folder_of(spots[k].row);
-        match spots.get(k + 1) {
-            Some(next) => {
-                let same = matches!(next.row, Row::Object(j) if objs.list[j].folder == here) && here.is_some();
-                let root_pair = here.is_none() && matches!(next.row, Row::Object(_));
-                if same || root_pair || !inside || here.is_none() {
-                    before_row(k + 1)
-                } else {
-                    Drop::Gap { before: first_from(k + 1), folder: here, y: spots[k].bottom }
-                }
-            }
-            None => Drop::Gap { before: None, folder: if inside { here } else { None }, y: spots[k].bottom },
+        // An open folder's row is followed by what is in it, and that is where "after" it means.
+        if matches!(spots[k].row, Row::Folder(f) if objs.folder(f).is_some_and(|f| f.open)) && k + 1 < spots.len() {
+            return before_row(k + 1);
         }
+        // The folders the row above the gap is in, the outermost first: a drop under it can mean the end of any of them that end here.
+        let mut prev: Vec<u64> = match spots[k].row {
+            Row::Object(i) => objs.chain(i),
+            Row::Folder(f) => objs.ancestors(f),
+        };
+        prev.reverse();
+        let natural = match spots.get(k + 1) {
+            Some(_) => before_row(k + 1),
+            None => Drop::Gap { before: None, folder: None, y: spots[k].bottom },
+        };
+        let Drop::Gap { before, folder: n, .. } = natural else { return natural };
+        let mut around: Vec<u64> = n.map(|n| std::iter::once(n).chain(objs.ancestors(n)).collect()).unwrap_or_default();
+        around.reverse();
+        let shared = prev.iter().zip(&around).take_while(|(a, b)| a == b).count();
+        if shared < around.len() || shared == prev.len() {
+            return natural;
+        }
+        let at = depth.clamp(shared, prev.len());
+        if at == shared { natural } else { Drop::Gap { before, folder: Some(prev[at - 1]), y: spots[k].bottom } }
     };
+    let can_enter = |f: u64| folder_drag.is_none_or(|me| !objs.within(f, me));
     let drop = match s.row {
-        Row::Folder(f) if folder_drag.is_none() && !below && frac >= 0.25 => Drop::Into(f),
+        Row::Folder(f) if !below && frac >= 0.25 && can_enter(f) => Drop::Into(f),
         _ => gap(k, frac >= 0.5),
     };
-    // A folder doesn't go inside another: it lands in front of the one it was aimed into.
+    // A folder doesn't go inside itself: it lands where it was, ahead of its own first object.
     if let (Some(me), Drop::Gap { folder: Some(g), .. }) = (folder_drag, &drop)
-        && *g != me
-        && let Some(top) = spots.iter().find(|s| s.row == Row::Folder(*g)).map(|s| s.top)
+        && objs.within(*g, me)
     {
-        return Some(Drop::Gap { before: objs.members(*g).first().map(|&m| objs.list[m].id), folder: None, y: top });
+        let top = spots.iter().find(|s| s.row == Row::Folder(me)).map_or(s.top, |s| s.top);
+        return Some(Drop::Gap { before: objs.members(me).first().map(|&m| objs.list[m].id), folder: objs.folder(me).and_then(|f| f.parent), y: top });
     }
     Some(drop)
 }
@@ -325,10 +333,10 @@ impl Panel {
                     ui.add_space(2.0);
                     let a = objs.active;
                     ui.add_enabled_ui(gates.compose.is_none(), |ui| {
-                        ui.menu_button("Mirror", |ui| mirror_menu(ui, a, &mut out)).response.on_hover_text(gates.compose.unwrap_or("A mirror copy of the object in hand, as a new object: across the scene's X, Y or Z plane, or the object's own")).on_disabled_hover_text(gates.compose.unwrap_or(""));
+                        ui.menu_button("Mirror", |ui| mirror_menu(ui, a, &mut out)).response.on_hover_text(gates.compose.unwrap_or("A mirror copy of the object in hand, as a new object, with its subdivision levels: across the scene's X, Y or Z plane (Ctrl+Shift+X, Y or Z), or the object's own (add Alt)")).on_disabled_hover_text(gates.compose.unwrap_or(""));
                     });
                     let picked = objs.selected.len();
-                    let merge_tip = gates.merge.map(str::to_string).unwrap_or_else(|| format!("Join the {picked} picked objects into one mesh, keeping masks, hidden triangles and a face set for each one"));
+                    let merge_tip = gates.merge.map(str::to_string).unwrap_or_else(|| format!("Join the {picked} picked objects into one mesh, keeping masks, hidden triangles, subdivision levels they share and a face set for each one (Ctrl+Shift+M)"));
                     if ui.add_enabled(gates.merge.is_none(), egui::Button::new("Merge").small()).on_hover_text(merge_tip).on_disabled_hover_text(gates.merge.unwrap_or("")).clicked() {
                         out.push(Action::Merge);
                     }
@@ -376,7 +384,7 @@ impl Panel {
         let on = i == objs.active;
         let picked = objs.selected.contains(&id);
         let state = objs.show(i);
-        let indent = if objs.list[i].folder.is_some() { INDENT } else { 0.0 };
+        let indent = INDENT * objs.chain(i).len() as f32;
         let (rect, _) = ui.allocate_exact_size(Vec2::new(WIDTH, ROW), Sense::hover());
         let mut cell = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(rect.min + Vec2::new(indent, 0.0), rect.max)).layout(egui::Layout::left_to_right(egui::Align::Center)));
         cell.spacing_mut().item_spacing.x = 0.0;
@@ -391,8 +399,8 @@ impl Panel {
         let mut changed = false;
         // The eye. Hidden by the solo of another object, or by its folder, is a different thing from hidden by hand, and the tip says which.
         let o = &objs.list[i];
-        let by_folder = o.folder.and_then(|f| objs.folder(f)).is_some_and(|f| !f.visible);
-        let eye_tip = if by_folder { "Its folder is hidden: show the folder to see this object" } else if state == Show::Hidden { "Show this object" } else { "Hide this object" };
+        let by_folder = objs.hidden_by_folder(i);
+        let eye_tip = if by_folder { "A folder it is in is hidden: show that folder to see this object" } else if state == Show::Hidden { "Show this object" } else { "Hide this object" };
         let shown = o.visible && !by_folder;
         if button(&mut cell, shown, true, eye_tip, |p, c, col| eye(p, c, col, shown)).clicked() && !by_folder {
             objs.list[i].visible = !o.visible;
@@ -475,7 +483,7 @@ impl Panel {
                     ui.close();
                 }
                 if objs.list[i].folder.is_some() && ui.button("Take out of its folder").clicked() {
-                    out.push(Action::Relocate { ids: vec![id], before: None, folder: None });
+                    out.push(Action::Relocate { ids: vec![id], before: None, folder: None, carry: None });
                     ui.close();
                 }
                 if ui.add_enabled(i > 0, egui::Button::new("Move up")).clicked() {
@@ -494,23 +502,25 @@ impl Panel {
             });
         }
         let o = &objs.list[i];
-        let (is_solo, is_ghost) = (o.solo, o.ghost);
-        let locked_by_folder = objs.is_locked(i) && !o.locked;
+        let is_solo = o.solo;
+        let locked_by_folder = objs.locked_by_folder(i) && !o.locked;
         let is_locked = objs.is_locked(i);
-        let solo_by_folder = objs.is_solo(i) && !is_solo;
+        let solo_by_folder = objs.solo_by_folder(i) && !is_solo;
+        let ghost_by_folder = objs.ghost_by_folder(i) && !o.ghost;
+        let is_ghost = objs.is_ghost(i);
         let many = cell.input(|k| k.modifiers.ctrl);
-        let solo_tip = if solo_by_folder { "Its folder is soloed" } else if is_solo { "Stop soloing: show the others again" } else { "Solo: show only this object, the rest as ghosts (Ctrl adds to what's soloed)" };
+        let solo_tip = if solo_by_folder { "A folder it is in is soloed" } else if is_solo { "Stop soloing: show the others again" } else { "Solo: show only this object, the rest as ghosts (Ctrl adds to what's soloed)" };
         if button(&mut cell, is_solo || solo_by_folder, false, solo_tip, |p, c, col| solo(p, c, col)).clicked() && !solo_by_folder {
             objs.set_solo(i, !is_solo, many);
             changed = true;
         }
-        let lock_tip = if locked_by_folder { "Its folder is locked: unlock the folder to work on this object" } else if is_locked { "Unlock: let brushes and edits change it again" } else { "Lock: no brush, mask, remesh or level change can touch it" };
+        let lock_tip = if locked_by_folder { "A folder it is in is locked: unlock that folder to work on this object" } else if is_locked { "Unlock: let brushes and edits change it again" } else { "Lock: no brush, mask, remesh or level change can touch it" };
         if button(&mut cell, is_locked, false, lock_tip, |p, c, col| lock(p, c, col, is_locked)).clicked() && !locked_by_folder {
             objs.list[i].locked = !objs.list[i].locked;
             changed = true;
         }
-        let ghost_tip = if is_ghost { "Show solid again" } else { "Ghost: draw it faint and out of the brush's reach, to sculpt against" };
-        if button(&mut cell, is_ghost, false, ghost_tip, |p, c, col| ghost(p, c, col)).clicked() {
+        let ghost_tip = if ghost_by_folder { "A folder it is in is ghosted: show that folder solid to work on this object" } else if is_ghost { "Show solid again" } else { "Ghost: draw it faint and out of the brush's reach, to sculpt against" };
+        if button(&mut cell, is_ghost, false, ghost_tip, |p, c, col| ghost(p, c, col)).clicked() && !ghost_by_folder {
             objs.list[i].ghost = !is_ghost;
             changed = true;
         }
@@ -523,20 +533,26 @@ impl Panel {
     /// A folder's own row: an eye, solo and lock that work on every object in it, a chevron and its name (a click opens or closes it).
     fn folder_row(&mut self, ui: &mut egui::Ui, objs: &mut Objects, f: u64, out: &mut Vec<Action>) -> Rect {
         let (rect, _) = ui.allocate_exact_size(Vec2::new(WIDTH, ROW), Sense::hover());
-        let mut cell = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::left_to_right(egui::Align::Center)));
+        let indent = INDENT * objs.depth(f) as f32;
+        let mut cell = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(rect.min + Vec2::new(indent, 0.0), rect.max)).layout(egui::Layout::left_to_right(egui::Align::Center)));
         cell.spacing_mut().item_spacing.x = 0.0;
         let Some(fo) = objs.folder(f).cloned() else { return rect };
         let count = objs.members(f).len();
-        ui.painter().rect_filled(rect, 6.0, pal().hover.gamma_multiply(0.55));
+        // What a folder around this one says over it: its own switch is kept, but shows as the outer one's until that is let go.
+        let around = objs.ancestors(f);
+        let outer = |test: &dyn Fn(&crate::objects::Folder) -> bool| around.iter().any(|a| objs.folder(*a).is_some_and(test));
+        let (hid, soloed, locked, ghosted) = (outer(&|x| !x.visible), outer(&|x| x.solo), outer(&|x| x.locked), outer(&|x| x.ghost));
+        ui.painter().rect_filled(Rect::from_min_max(rect.min + Vec2::new(indent, 0.0), rect.max), 6.0, pal().hover.gamma_multiply(0.55));
         let mut changed = false;
-        let eye_tip = if fo.visible { "Hide every object in this folder" } else { "Show the folder's objects" };
-        if button(&mut cell, fo.visible, true, eye_tip, |p, c, col| eye(p, c, col, fo.visible)).clicked() {
+        let shown = fo.visible && !hid;
+        let eye_tip = if hid { "A folder around it is hidden: show that one to see what is in this one" } else if fo.visible { "Hide every object in this folder, and in the folders inside it" } else { "Show the folder's objects" };
+        if button(&mut cell, shown, true, eye_tip, |p, c, col| eye(p, c, col, shown)).clicked() && !hid {
             if let Some(x) = objs.folder_mut(f) {
                 x.visible = !fo.visible;
             }
             changed = true;
         }
-        let name_w = WIDTH - ICON * 4.0 - 4.0;
+        let name_w = WIDTH - indent - ICON * 4.0 - 4.0;
         if objs.renaming_folder == Some(f) {
             // A rename the window began (a folder just made) starts from the folder's name, selected so typing replaces it.
             if self.editing_for != Some(f) {
@@ -567,7 +583,7 @@ impl Panel {
             }
         } else {
             let (nrect, r) = cell.allocate_exact_size(Vec2::new(name_w, ROW), Sense::click_and_drag());
-            let tip = format!("{}: {} objects\nClick to {} it. Drag to move the whole folder. Double click or right click to rename", fo.name, count, if fo.open { "close" } else { "open" });
+            let tip = format!("{}: {} objects\nClick to {} it. Drag to move the whole folder, or into another folder. Double click or right click to rename", fo.name, count, if fo.open { "close" } else { "open" });
             let r = r.on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand);
             if r.hovered() {
                 ui.painter().rect_filled(nrect, 6.0, pal().hover);
@@ -620,17 +636,24 @@ impl Panel {
                 }
             });
         }
-        let solo_tip = if fo.solo { "Stop soloing the folder: show the others again" } else { "Solo the folder: show only its objects, the rest as ghosts" };
-        if button(&mut cell, fo.solo, false, solo_tip, |p, c, col| solo(p, c, col)).clicked() {
+        let solo_tip = if soloed { "A folder around it is soloed" } else if fo.solo { "Stop soloing the folder: show the others again" } else { "Solo the folder: show only its objects, the rest as ghosts" };
+        if button(&mut cell, fo.solo || soloed, false, solo_tip, |p, c, col| solo(p, c, col)).clicked() && !soloed {
             if let Some(x) = objs.folder_mut(f) {
                 x.solo = !fo.solo;
             }
             changed = true;
         }
-        let lock_tip = if fo.locked { "Unlock the folder's objects" } else { "Lock every object in this folder: no brush, mask, remesh or level change can touch them" };
-        if button(&mut cell, fo.locked, false, lock_tip, |p, c, col| lock(p, c, col, fo.locked)).clicked() {
+        let lock_tip = if locked { "A folder around it is locked: unlock that one to work on what is in this one" } else if fo.locked { "Unlock the folder's objects" } else { "Lock every object in this folder: no brush, mask, remesh or level change can touch them" };
+        if button(&mut cell, fo.locked || locked, false, lock_tip, |p, c, col| lock(p, c, col, fo.locked || locked)).clicked() && !locked {
             if let Some(x) = objs.folder_mut(f) {
                 x.locked = !fo.locked;
+            }
+            changed = true;
+        }
+        let ghost_tip = if ghosted { "A folder around it is ghosted: show that one solid to work on what is in this one" } else if fo.ghost { "Show the folder's objects solid again" } else { "Ghost the folder: draw everything in it faint and out of the brush's reach, to sculpt against" };
+        if button(&mut cell, fo.ghost || ghosted, false, ghost_tip, |p, c, col| ghost(p, c, col)).clicked() && !ghosted {
+            if let Some(x) = objs.folder_mut(f) {
+                x.ghost = !fo.ghost;
             }
             changed = true;
         }
@@ -650,12 +673,13 @@ impl Panel {
             return;
         };
         let over = area.expand2(Vec2::new(8.0, 14.0)).contains(p);
-        let target = if over { drop_at(objs, spots, p.y, p.x > area.min.x + INDENT + ICON, folder_drag) } else { None };
+        let depth = ((p.x - area.min.x - ICON).max(0.0) / INDENT) as usize;
+        let target = if over { drop_at(objs, spots, p.y, depth, folder_drag) } else { None };
         // The drop is shown: a line between the rows, or the folder's row lit.
         let painter = ui.painter().with_clip_rect(area.expand(6.0));
         match &target {
             Some(Drop::Gap { y, folder, .. }) => {
-                let x0 = area.min.x + if folder.is_some() { INDENT } else { 0.0 };
+                let x0 = area.min.x + folder.map_or(0.0, |f| INDENT * (objs.depth(f) + 1) as f32);
                 painter.line_segment([Pos2::new(x0 + 4.0, *y), Pos2::new(area.max.x - 4.0, *y)], Stroke::new(2.0, pal().accent));
             }
             Some(Drop::Into(f)) => {
@@ -679,9 +703,8 @@ impl Panel {
                     Drop::Gap { before, folder, .. } => (before, folder),
                     Drop::Into(f) => (None, Some(f)),
                 };
-                // A folder dragged keeps its objects together in their own folder.
-                let folder = if folder_drag.is_some() { folder_drag } else { folder };
-                out.push(Action::Relocate { ids, before, folder });
+                // A folder dragged goes with what is in it, and lands inside the folder aimed at (or at the top).
+                out.push(Action::Relocate { ids, before, folder, carry: folder_drag });
             }
         }
         ctx.request_repaint();
@@ -692,7 +715,7 @@ impl Panel {
 fn mirror_menu(ui: &mut egui::Ui, i: usize, out: &mut Vec<Action>) {
     ui.label(egui::RichText::new("Across the scene's plane").font(theme::medium(11.0)).color(pal().text_3));
     for (axis, name) in ["X", "Y", "Z"].iter().enumerate() {
-        if ui.button(*name).on_hover_text(format!("A copy standing where the object's mirror image would, across the plane square to the scene's {name} axis through the origin")).clicked() {
+        if ui.button(*name).on_hover_text(format!("A copy standing where the object's mirror image would, across the plane square to the scene's {name} axis through the origin (Ctrl+Shift+{name})")).clicked() {
             out.push(Action::Mirror(i, axis, true));
             ui.close();
         }
@@ -700,7 +723,7 @@ fn mirror_menu(ui: &mut egui::Ui, i: usize, out: &mut Vec<Action>) {
     ui.separator();
     ui.label(egui::RichText::new("Across the object's own plane").font(theme::medium(11.0)).color(pal().text_3));
     for (axis, name) in ["X", "Y", "Z"].iter().enumerate() {
-        if ui.button(format!("{name} (own)")).on_hover_text(format!("A copy flipped across the plane square to the object's own {name} axis through its middle (its pivot), so it sits where it did and its far side is now the near one")).clicked() {
+        if ui.button(format!("{name} (own)")).on_hover_text(format!("A copy flipped across the plane square to the object's own {name} axis through its middle (its pivot), so it sits where it did and its far side is now the near one (Ctrl+Shift+Alt+{name})")).clicked() {
             out.push(Action::Mirror(i, axis, false));
             ui.close();
         }
@@ -736,12 +759,12 @@ mod tests {
         let before_ear = o.rows().iter().position(|r| *r == Row::Object(3)).unwrap();
         assert_eq!(before_ear, 4);
         let top = spots[4].top + 3.0;
-        assert_eq!(drop_at(&o, &spots, top, false, None), Some(Drop::Gap { before: Some(id(&o, "Ear")), folder: None, y: spots[4].top }));
+        assert_eq!(drop_at(&o, &spots, top, 0, None), Some(Drop::Gap { before: Some(id(&o, "Ear")), folder: None, y: spots[4].top }));
         let low = spots[4].top + 20.0;
-        assert_eq!(drop_at(&o, &spots, low, false, None), Some(Drop::Gap { before: Some(id(&o, "Eye")), folder: None, y: spots[5].top }));
+        assert_eq!(drop_at(&o, &spots, low, 0, None), Some(Drop::Gap { before: Some(id(&o, "Eye")), folder: None, y: spots[5].top }));
         // Under the last row: the end of the list.
-        assert_eq!(drop_at(&o, &spots, 400.0, false, None), Some(Drop::Gap { before: None, folder: None, y: spots[5].bottom }));
-        assert_eq!(drop_at(&o, &[], 10.0, false, None), None);
+        assert_eq!(drop_at(&o, &spots, 400.0, 0, None), Some(Drop::Gap { before: None, folder: None, y: spots[5].bottom }));
+        assert_eq!(drop_at(&o, &[], 10.0, 0, None), None);
     }
 
     #[test]
@@ -749,33 +772,66 @@ mod tests {
         let (o, spots, f) = scene();
         // Top half of Hat (row 3): before Hat, in Face.
         let y = spots[3].top + 3.0;
-        assert_eq!(drop_at(&o, &spots, y, false, None), Some(Drop::Gap { before: Some(id(&o, "Hat")), folder: Some(f), y: spots[3].top }));
+        assert_eq!(drop_at(&o, &spots, y, 0, None), Some(Drop::Gap { before: Some(id(&o, "Hat")), folder: Some(f), y: spots[3].top }));
         // Below Hat, the last of the folder: the folder's end if the pointer is over the set-in part, else the list at that place.
         let y = spots[3].top + 22.0;
-        assert_eq!(drop_at(&o, &spots, y, true, None), Some(Drop::Gap { before: Some(id(&o, "Ear")), folder: Some(f), y: spots[3].bottom }));
-        assert_eq!(drop_at(&o, &spots, y, false, None), Some(Drop::Gap { before: Some(id(&o, "Ear")), folder: None, y: spots[4].top }));
+        assert_eq!(drop_at(&o, &spots, y, 1, None), Some(Drop::Gap { before: Some(id(&o, "Ear")), folder: Some(f), y: spots[3].bottom }));
+        assert_eq!(drop_at(&o, &spots, y, 0, None), Some(Drop::Gap { before: Some(id(&o, "Ear")), folder: None, y: spots[4].top }));
     }
 
     #[test]
     fn a_drop_on_a_folders_own_row_goes_into_it_except_at_its_very_top() {
         let (o, spots, f) = scene();
-        assert_eq!(drop_at(&o, &spots, spots[1].top + 15.0, false, None), Some(Drop::Into(f)));
+        assert_eq!(drop_at(&o, &spots, spots[1].top + 15.0, 0, None), Some(Drop::Into(f)));
         // The very top of the row is the gap above the folder (before its first object, out of every folder).
-        assert_eq!(drop_at(&o, &spots, spots[1].top + 2.0, false, None), Some(Drop::Gap { before: Some(id(&o, "Head")), folder: None, y: spots[1].top }));
+        assert_eq!(drop_at(&o, &spots, spots[1].top + 2.0, 0, None), Some(Drop::Gap { before: Some(id(&o, "Head")), folder: None, y: spots[1].top }));
     }
 
     #[test]
-    fn a_folder_dragged_never_goes_inside_another() {
+    fn a_folder_dragged_goes_into_another_but_never_into_itself() {
         let (mut o, _, f) = scene();
         let ids = vec![id(&o, "Ear"), id(&o, "Eye")];
         let g = o.group(&ids, "Ears").unwrap();
         let spots: Vec<Spot> = o.rows().into_iter().enumerate().map(|(k, row)| Spot { row, top: k as f32 * 29.0, bottom: k as f32 * 29.0 + 27.0 }).collect();
-        // Rows: 0 Body, 1 Face, 2 Head, 3 Hat, 4 Ears, 5 Ear, 6 Eye. Dragging Ears over the middle of Face lands before Face.
-        let y = spots[3].top + 3.0;
-        let d = drop_at(&o, &spots, y, false, Some(g));
-        assert_eq!(d, Some(Drop::Gap { before: Some(id(&o, "Head")), folder: None, y: spots[1].top }));
-        // Over a folder's own row it is a place before or after, not "into".
-        assert!(matches!(drop_at(&o, &spots, spots[1].top + 15.0, false, Some(g)), Some(Drop::Gap { .. })));
-        let _ = f;
+        // Rows: 0 Body, 1 Face, 2 Head, 3 Hat, 4 Ears, 5 Ear, 6 Eye. Dragging Ears over the middle of Face's row puts it inside Face.
+        assert_eq!(drop_at(&o, &spots, spots[1].top + 15.0, 0, Some(g)), Some(Drop::Into(f)));
+        // Over its own row, or a row inside it, it lands where it was.
+        let home = Some(Drop::Gap { before: Some(id(&o, "Ear")), folder: None, y: spots[4].top });
+        assert_eq!(drop_at(&o, &spots, spots[4].top + 15.0, 0, Some(g)), home);
+        assert_eq!(drop_at(&o, &spots, spots[5].top + 3.0, 1, Some(g)), home);
+    }
+
+    /// Body, Face (Head, Hat, Ears (Ear, Eye)), Tail loose: the rows are 0 Body, 1 Face, 2 Head, 3 Hat, 4 Ears, 5 Ear, 6 Eye, 7 Tail.
+    fn deep() -> (Objects, Vec<Spot>, u64, u64) {
+        let mut o = Objects::new("Body");
+        for n in ["Head", "Hat", "Ear", "Eye", "Tail"] {
+            let id = o.blank(n.to_string(), None);
+            o.list.push(id);
+        }
+        let ids: Vec<u64> = (1..5).map(|i| o.list[i].id).collect();
+        let face = o.group(&ids, "Face").unwrap();
+        let ears = o.group(&[o.list[3].id, o.list[4].id], "Ears").unwrap();
+        let spots = o.rows().into_iter().enumerate().map(|(k, row)| Spot { row, top: k as f32 * 29.0, bottom: k as f32 * 29.0 + 27.0 }).collect();
+        (o, spots, face, ears)
+    }
+
+    #[test]
+    fn under_the_last_object_of_nested_folders_the_pointer_says_which_folder_is_meant() {
+        let (o, spots, face, ears) = deep();
+        let low = spots[6].top + 20.0;
+        let tail = Some(id(&o, "Tail"));
+        assert_eq!(drop_at(&o, &spots, low, 0, None), Some(Drop::Gap { before: tail, folder: None, y: spots[7].top }));
+        assert_eq!(drop_at(&o, &spots, low, 1, None), Some(Drop::Gap { before: tail, folder: Some(face), y: spots[6].bottom }));
+        assert_eq!(drop_at(&o, &spots, low, 2, None), Some(Drop::Gap { before: tail, folder: Some(ears), y: spots[6].bottom }));
+        assert_eq!(drop_at(&o, &spots, low, 9, None), Some(Drop::Gap { before: tail, folder: Some(ears), y: spots[6].bottom }), "no deeper than the folders there are");
+        // Between two objects of the inner folder, the pointer's place makes no difference.
+        assert_eq!(drop_at(&o, &spots, spots[5].top + 20.0, 0, None), Some(Drop::Gap { before: Some(id(&o, "Eye")), folder: Some(ears), y: spots[6].top }));
+    }
+
+    #[test]
+    fn a_drop_before_an_inner_folders_row_is_in_the_folder_around_it() {
+        let (o, spots, face, _) = deep();
+        let y = spots[4].top + 2.0;
+        assert_eq!(drop_at(&o, &spots, y, 1, None), Some(Drop::Gap { before: Some(id(&o, "Ear")), folder: Some(face), y: spots[4].top }));
     }
 }

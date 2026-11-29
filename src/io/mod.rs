@@ -92,11 +92,15 @@ pub struct FolderProps {
     pub open: bool,
     pub visible: bool,
     pub locked: bool,
+    /// Shown faint, with everything in it (version 11).
+    pub ghost: bool,
+    /// The folder it sits in, as a place in the same list (always an earlier one, since a folder is listed ahead of what's in it) (version 11).
+    pub parent: Option<u32>,
 }
 
 impl Default for FolderProps {
     fn default() -> FolderProps {
-        FolderProps { name: String::new(), open: true, visible: true, locked: false }
+        FolderProps { name: String::new(), open: true, visible: true, locked: false, ghost: false, parent: None }
     }
 }
 

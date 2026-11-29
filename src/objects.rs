@@ -55,8 +55,8 @@ pub struct Object {
     pub parked: Option<Slot>,
 }
 
-/// A folder in the Objects panel: its objects sit together under it, and its eye, solo and lock work on all of them at once. A folder is only
-/// ever a way of holding objects, so one with none in it goes away. (Folders don't nest.)
+/// A folder in the Objects panel: its objects sit together under it, and its eye, solo, lock and ghost work on all of them at once, the ones in
+/// folders inside it too. A folder is only ever a way of holding objects, so one with none in it (none anywhere inside it) goes away.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Folder {
     pub id: u64,
@@ -67,11 +67,15 @@ pub struct Folder {
     /// Like an object's solo, and not kept in the project.
     pub solo: bool,
     pub locked: bool,
+    /// Draws everything in it faint, like an object's own ghost switch.
+    pub ghost: bool,
+    /// The folder it sits in, if it is inside another.
+    pub parent: Option<u64>,
 }
 
 impl Folder {
     fn new(id: u64, name: String) -> Folder {
-        Folder { id, name, open: true, visible: true, solo: false, locked: false }
+        Folder { id, name, open: true, visible: true, solo: false, locked: false, ghost: false, parent: None }
     }
 }
 
@@ -81,7 +85,7 @@ impl Folder {
 pub struct Layout {
     pub order: Vec<u64>,
     pub member: Vec<(u64, Option<u64>)>,
-    pub folders: Vec<(u64, String)>,
+    pub folders: Vec<(u64, String, Option<u64>)>,
 }
 
 /// A row of the panel as it is listed: a folder's own row, or an object (by its place in the list).
@@ -162,10 +166,14 @@ impl Objects {
             .iter()
             .map(|f| {
                 let id = self.take_id();
-                self.folders.push(Folder { id, name: f.name.clone(), open: f.open, visible: f.visible, solo: false, locked: f.locked });
+                self.folders.push(Folder { id, name: f.name.clone(), open: f.open, visible: f.visible, solo: false, locked: f.locked, ghost: f.ghost, parent: None });
                 id
             })
             .collect();
+        // Each one's place inside another is a place in the same list (one that isn't there, or is itself, is no parent).
+        for (k, f) in from.iter().enumerate() {
+            self.folders[k].parent = f.parent.filter(|p| *p as usize != k).and_then(|p| ids.get(p as usize).copied());
+        }
         for (id, place) in member {
             if let Some(o) = self.list.iter_mut().find(|o| o.id == *id) {
                 o.folder = place.and_then(|p| ids.get(p as usize).copied());
@@ -176,12 +184,45 @@ impl Objects {
 
     /// The folders as a project keeps them, and each object's place among them.
     pub fn folder_props(&self) -> Vec<crate::io::FolderProps> {
-        self.folders.iter().map(|f| crate::io::FolderProps { name: f.name.clone(), open: f.open, visible: f.visible, locked: f.locked }).collect()
+        self.folders.iter().map(|f| crate::io::FolderProps { name: f.name.clone(), open: f.open, visible: f.visible, locked: f.locked, ghost: f.ghost, parent: f.parent.and_then(|p| self.folders.iter().position(|x| x.id == p)).map(|p| p as u32) }).collect()
     }
 
     pub fn folder_place(&self, i: usize) -> Option<u32> {
         let f = self.list[i].folder?;
         self.folders.iter().position(|x| x.id == f).map(|p| p as u32)
+    }
+
+    /// The folders this one sits inside, the nearest first (none for one at the top).
+    pub fn ancestors(&self, folder: u64) -> Vec<u64> {
+        let mut out = Vec::new();
+        let mut at = self.folder(folder).and_then(|f| f.parent);
+        while let Some(p) = at {
+            // A loop in the parents (a damaged project) is cut where it comes round.
+            if out.contains(&p) || p == folder {
+                break;
+            }
+            out.push(p);
+            at = self.folder(p).and_then(|f| f.parent);
+        }
+        out
+    }
+
+    /// The folders object `i` is inside: its own folder first, then the one that holds that.
+    pub fn chain(&self, i: usize) -> Vec<u64> {
+        match self.list[i].folder.filter(|f| self.folder(*f).is_some()) {
+            Some(f) => std::iter::once(f).chain(self.ancestors(f)).collect(),
+            None => Vec::new(),
+        }
+    }
+
+    /// Whether `inner` is `outer` or sits somewhere inside it.
+    pub fn within(&self, inner: u64, outer: u64) -> bool {
+        inner == outer || self.ancestors(inner).contains(&outer)
+    }
+
+    /// How many folders deep a folder's own row is set (0 at the top).
+    pub fn depth(&self, folder: u64) -> usize {
+        self.ancestors(folder).len()
     }
 
     fn take_id(&mut self) -> u64 {
@@ -218,27 +259,50 @@ impl Objects {
         self.folders.iter_mut().find(|f| f.id == id)
     }
 
-    /// Object `i`'s own eye, and its folder's.
+    /// Whether any folder object `i` is inside (or any folder in a folder) satisfies `test`.
+    fn any_folder(&self, i: usize, test: impl Fn(&Folder) -> bool) -> bool {
+        self.chain(i).into_iter().any(|f| self.folder(f).is_some_and(&test))
+    }
+
+    /// Object `i`'s own eye, and its folders'.
     pub fn is_on(&self, i: usize) -> bool {
-        let o = &self.list[i];
-        o.visible && o.folder.and_then(|f| self.folder(f)).is_none_or(|f| f.visible)
+        self.list[i].visible && !self.hidden_by_folder(i)
     }
 
-    /// Whether object `i` is soloed, by its own switch or its folder's.
+    /// Whether a folder it is in, or one that holds that, has the eye shut.
+    pub fn hidden_by_folder(&self, i: usize) -> bool {
+        self.any_folder(i, |f| !f.visible)
+    }
+
+    /// Whether object `i` is soloed, by its own switch or its folders'.
     pub fn is_solo(&self, i: usize) -> bool {
-        let o = &self.list[i];
-        o.solo || o.folder.and_then(|f| self.folder(f)).is_some_and(|f| f.solo)
+        self.list[i].solo || self.solo_by_folder(i)
     }
 
-    /// Whether object `i` is locked, by its own switch or its folder's.
+    pub fn solo_by_folder(&self, i: usize) -> bool {
+        self.any_folder(i, |f| f.solo)
+    }
+
+    /// Whether object `i` is locked, by its own switch or its folders'.
     pub fn is_locked(&self, i: usize) -> bool {
-        let o = &self.list[i];
-        o.locked || o.folder.and_then(|f| self.folder(f)).is_some_and(|f| f.locked)
+        self.list[i].locked || self.locked_by_folder(i)
+    }
+
+    pub fn locked_by_folder(&self, i: usize) -> bool {
+        self.any_folder(i, |f| f.locked)
+    }
+
+    /// Whether object `i` is ghosted, by its own switch or its folders'.
+    pub fn is_ghost(&self, i: usize) -> bool {
+        self.list[i].ghost || self.ghost_by_folder(i)
+    }
+
+    pub fn ghost_by_folder(&self, i: usize) -> bool {
+        self.any_folder(i, |f| f.ghost)
     }
 
     /// How object `i` is drawn.
     pub fn show(&self, i: usize) -> Show {
-        let o = &self.list[i];
         let on = self.is_on(i);
         if self.any_solo() {
             if self.is_solo(i) {
@@ -250,7 +314,7 @@ impl Objects {
             }
         } else if !on {
             Show::Hidden
-        } else if o.ghost {
+        } else if self.is_ghost(i) {
             Show::Ghost
         } else {
             Show::Solid
@@ -277,7 +341,7 @@ impl Objects {
         if self.is_locked(i) {
             Some(if self.list[i].locked { "This object is locked. Unlock it in the Objects panel to work on it." } else { "This object's folder is locked. Unlock the folder in the Objects panel to work on it." })
         } else if self.show(i) == Show::Ghost {
-            Some("This object is ghosted. Show it solid in the Objects panel to work on it.")
+            Some(if self.ghost_by_folder(i) && !self.list[i].ghost && !self.any_solo() { "This object's folder is ghosted. Show the folder solid in the Objects panel to work on it." } else { "This object is ghosted. Show it solid in the Objects panel to work on it." })
         } else if self.show(i) == Show::Hidden {
             Some("This object is hidden. Show it in the Objects panel to work on it.")
         } else {
@@ -366,32 +430,36 @@ impl Objects {
         }
     }
 
-    /// The panel's rows top to bottom: a folder's own row ahead of its objects, and its objects only while it is open.
+    /// The panel's rows top to bottom: a folder's own row ahead of what is in it, and what is in it only while it and every folder around it is open.
     pub fn rows(&self) -> Vec<Row> {
         let mut out = Vec::with_capacity(self.list.len() + self.folders.len());
-        let mut last = None;
-        for (i, o) in self.list.iter().enumerate() {
-            let f = o.folder.filter(|f| self.folder(*f).is_some());
-            if f != last {
-                if let Some(f) = f {
-                    out.push(Row::Folder(f));
+        let open = |f: &u64| self.folder(*f).is_some_and(|f| f.open);
+        // The folders the last object was in, the outermost first: a row is made for each one the next object is in that the last wasn't.
+        let mut last: Vec<u64> = Vec::new();
+        for i in 0..self.list.len() {
+            let mut chain = self.chain(i);
+            chain.reverse();
+            let same = chain.iter().zip(&last).take_while(|(a, b)| a == b).count();
+            for k in same..chain.len() {
+                if chain[..k].iter().all(open) {
+                    out.push(Row::Folder(chain[k]));
                 }
-                last = f;
             }
-            if f.is_none_or(|f| self.folder(f).is_some_and(|f| f.open)) {
+            if chain.iter().all(open) {
                 out.push(Row::Object(i));
             }
+            last = chain;
         }
         out
     }
 
-    /// The places in the list of the objects in this folder.
+    /// The places in the list of the objects in this folder, and in the folders inside it.
     pub fn members(&self, folder: u64) -> Vec<usize> {
-        (0..self.list.len()).filter(|&i| self.list[i].folder == Some(folder)).collect()
+        (0..self.list.len()).filter(|&i| self.chain(i).contains(&folder)).collect()
     }
 
-    /// Puts the list in order again after a change: a folder's objects together, at the place of its first one, folders with nothing in them
-    /// gone, and the active object still the active one. The picked objects that are gone are let go.
+    /// Puts the list in order again after a change: a folder's objects together (the ones in folders inside it too), at the place of its first
+    /// one, folders with nothing anywhere in them gone, and the active object still the active one. The picked objects that are gone are let go.
     pub fn normalise(&mut self) {
         let active = self.list.get(self.active).map(|o| o.id);
         let known: Vec<u64> = self.folders.iter().map(|f| f.id).collect();
@@ -400,24 +468,23 @@ impl Objects {
                 o.folder = None;
             }
         }
-        let old = std::mem::take(&mut self.list);
-        let mut order: Vec<usize> = Vec::with_capacity(old.len());
-        let mut done: Vec<u64> = Vec::new();
-        for (k, o) in old.iter().enumerate() {
-            match o.folder {
-                None => order.push(k),
-                Some(f) if !done.contains(&f) => {
-                    done.push(f);
-                    order.extend((k..old.len()).filter(|&k2| old[k2].folder == Some(f)));
-                }
-                Some(_) => {}
+        // A folder inside one that isn't there, inside itself or round a loop is put at the top.
+        let bad: Vec<u64> = self.folders.iter().filter(|f| f.parent.is_some_and(|p| p == f.id || !known.contains(&p) || self.ancestors(p).contains(&f.id))).map(|f| f.id).collect();
+        for f in &mut self.folders {
+            if bad.contains(&f.id) {
+                f.parent = None;
             }
         }
-        let mut slots: Vec<Option<Object>> = old.into_iter().map(Some).collect();
+        let chains: Vec<Vec<u64>> = (0..self.list.len()).map(|i| self.chain(i)).collect();
+        let direct: Vec<Option<u64>> = self.list.iter().map(|o| o.folder).collect();
+        let mut order: Vec<usize> = Vec::with_capacity(self.list.len());
+        let mut seen: Vec<u64> = Vec::new();
+        place(None, &self.folders, &chains, &direct, &mut order, &mut seen);
+        let mut slots: Vec<Option<Object>> = std::mem::take(&mut self.list).into_iter().map(Some).collect();
         self.list = order.into_iter().filter_map(|k| slots[k].take()).collect();
-        // The folders are listed as they stand in the panel, and one with nothing in it goes.
+        // The folders are listed as they stand in the panel (each ahead of what's in it), and one with nothing in it goes.
         let mut folders = std::mem::take(&mut self.folders);
-        self.folders = done.iter().filter_map(|id| folders.iter().position(|f| f.id == *id).map(|p| folders.remove(p))).collect();
+        self.folders = seen.iter().filter_map(|id| folders.iter().position(|f| f.id == *id).map(|p| folders.remove(p))).collect();
         if let Some(id) = active {
             self.active = self.index_of(id).unwrap_or(0);
         }
@@ -451,29 +518,47 @@ impl Objects {
         }
     }
 
-    /// The objects these numbers name go into a new folder, which sits where the first of them did. Objects already in a folder leave it.
-    /// `None` when none of them are in the list.
+    /// The objects these numbers name go into a new folder, which sits where the first of them did. A folder whose objects are all among them goes
+    /// in whole, with what is inside it, and the new folder sits inside the folder they all shared if they shared one. `None` when none of them
+    /// are in the list.
     pub fn group(&mut self, ids: &[u64], name: &str) -> Option<u64> {
         if !self.list.iter().any(|o| ids.contains(&o.id)) {
             return None;
         }
         let id = self.take_id();
         let name = self.unique_folder_name(name);
-        self.folders.push(Folder::new(id, name));
-        for o in &mut self.list {
-            if ids.contains(&o.id) {
-                o.folder = Some(id);
+        let whole: Vec<u64> = self.folders.iter().map(|f| f.id).filter(|f| self.members(*f).iter().all(|&m| ids.contains(&self.list[m].id))).collect();
+        let tops: Vec<u64> = whole.iter().copied().filter(|f| !self.ancestors(*f).iter().any(|a| whole.contains(a))).collect();
+        let loose: Vec<usize> = (0..self.list.len()).filter(|&i| ids.contains(&self.list[i].id) && !self.chain(i).iter().any(|f| whole.contains(f))).collect();
+        let mut homes: Vec<Option<u64>> = tops.iter().map(|f| self.folder(*f).and_then(|f| f.parent)).collect();
+        homes.extend(loose.iter().map(|&i| self.chain(i).first().copied()));
+        let home = homes.first().copied().flatten().filter(|h| homes.iter().all(|x| x == &Some(*h)));
+        let mut made = Folder::new(id, name);
+        made.parent = home;
+        self.folders.push(made);
+        for t in tops {
+            if let Some(f) = self.folder_mut(t) {
+                f.parent = Some(id);
             }
+        }
+        for i in loose {
+            self.list[i].folder = Some(id);
         }
         self.normalise();
         Some(id)
     }
 
-    /// The folder goes and its objects stay where they are, loose.
+    /// The folder goes and what was in it stays where it is, one folder up.
     pub fn ungroup(&mut self, id: u64) {
+        let up = self.folder(id).and_then(|f| f.parent);
         for o in &mut self.list {
             if o.folder == Some(id) {
-                o.folder = None;
+                o.folder = up;
+            }
+        }
+        for f in &mut self.folders {
+            if f.parent == Some(id) {
+                f.parent = up;
             }
         }
         self.folders.retain(|f| f.id != id);
@@ -481,8 +566,13 @@ impl Objects {
     }
 
     /// Moves these objects (in the order they are in the list) to just before the object `before`, or to the end of the list, and puts them
-    /// in `folder` (or out of every folder). Returns whether anything changed.
-    pub fn relocate(&mut self, ids: &[u64], before: Option<u64>, folder: Option<u64>) -> bool {
+    /// in `folder` (or out of every folder). With `carry` they are the objects of that folder, which moves with its own folders and goes inside
+    /// `folder` as it is. Returns whether anything changed.
+    pub fn relocate(&mut self, ids: &[u64], before: Option<u64>, folder: Option<u64>, carry: Option<u64>) -> bool {
+        // A folder can't go inside itself or one of its own.
+        if folder.is_some_and(|f| carry.is_some_and(|c| self.within(f, c))) {
+            return false;
+        }
         let folder = folder.filter(|f| self.folder(*f).is_some());
         let was = self.layout();
         let mut moving: Vec<Object> = Vec::new();
@@ -501,11 +591,16 @@ impl Objects {
             if ids.contains(&o.id) { moving.push(o) } else { keep.push(o) }
         }
         let place = before.and_then(|b| keep.iter().position(|o| o.id == b)).unwrap_or(keep.len());
-        for o in &mut moving {
-            o.folder = folder;
+        if carry.is_none() {
+            for o in &mut moving {
+                o.folder = folder;
+            }
         }
         keep.splice(place..place, moving);
         self.list = keep;
+        if let Some(f) = carry.and_then(|c| self.folder_mut(c)) {
+            f.parent = folder;
+        }
         self.active = active.and_then(|id| self.index_of(id)).unwrap_or(0);
         self.normalise();
         self.layout() != was
@@ -513,16 +608,20 @@ impl Objects {
 
     /// How things are arranged now.
     pub fn layout(&self) -> Layout {
-        Layout { order: self.list.iter().map(|o| o.id).collect(), member: self.list.iter().map(|o| (o.id, o.folder)).collect(), folders: self.folders.iter().map(|f| (f.id, f.name.clone())).collect() }
+        Layout { order: self.list.iter().map(|o| o.id).collect(), member: self.list.iter().map(|o| (o.id, o.folder)).collect(), folders: self.folders.iter().map(|f| (f.id, f.name.clone(), f.parent)).collect() }
     }
 
     /// Arranges things as they were (an undo or a redo of a step that moved them): objects that have come and gone since are left where they fit.
     pub fn restore(&mut self, to: &Layout) {
-        self.folders.retain(|f| to.folders.iter().any(|(id, _)| *id == f.id));
-        for (id, name) in &to.folders {
+        self.folders.retain(|f| to.folders.iter().any(|(id, _, _)| *id == f.id));
+        for (id, name, parent) in &to.folders {
             match self.folder_mut(*id) {
-                Some(f) => f.name = name.clone(),
-                None => self.folders.push(Folder::new(*id, name.clone())),
+                Some(f) => (f.name, f.parent) = (name.clone(), *parent),
+                None => {
+                    let mut f = Folder::new(*id, name.clone());
+                    f.parent = *parent;
+                    self.folders.push(f);
+                }
             }
         }
         for o in &mut self.list {
@@ -570,6 +669,33 @@ impl Objects {
         let mut out: Vec<(usize, Show)> = (0..self.list.len()).map(|i| (i, self.show(i))).filter(|(_, s)| *s != Show::Hidden).collect();
         out.sort_by_key(|(_, s)| *s == Show::Ghost);
         out
+    }
+}
+
+/// Lists the objects inside `parent` (or at the top) in the order the panel shows them: what is directly in it, objects and folders alike, by
+/// where the first object of each stood in the list, each folder followed by what is inside it. Folders with no objects anywhere in them are skipped.
+fn place(parent: Option<u64>, folders: &[Folder], chains: &[Vec<u64>], direct: &[Option<u64>], order: &mut Vec<usize>, seen: &mut Vec<u64>) {
+    // (where it first stood, the folder if it is one, the object if not)
+    let mut items: Vec<(usize, Option<u64>, usize)> = Vec::new();
+    for (k, d) in direct.iter().enumerate() {
+        if *d == parent || (parent.is_none() && chains[k].is_empty()) {
+            items.push((k, None, k));
+        }
+    }
+    for f in folders.iter().filter(|f| f.parent == parent) {
+        if let Some(k) = chains.iter().position(|c| c.contains(&f.id)) {
+            items.push((k, Some(f.id), k));
+        }
+    }
+    items.sort_by_key(|i| i.0);
+    for (_, folder, k) in items {
+        match folder {
+            None => order.push(k),
+            Some(f) => {
+                seen.push(f);
+                place(Some(f), folders, chains, direct, order, seen);
+            }
+        }
     }
 }
 
@@ -732,9 +858,9 @@ mod tests {
         assert_eq!(names(&o), ["Body", "Head", "Hat", "Ear", "Eye"]);
         let f = o.group(&ids, "Face").unwrap();
         // Moving the last one out leaves the folder with one, then with none, and it goes.
-        o.relocate(&[ids[0]], None, None);
+        o.relocate(&[ids[0]], None, None, None);
         assert!(o.folder(f).is_some());
-        o.relocate(&[ids[1]], None, None);
+        o.relocate(&[ids[1]], None, None, None);
         assert!(o.folder(f).is_none() && o.list.iter().all(|x| x.folder.is_none()));
     }
 
@@ -745,17 +871,17 @@ mod tests {
         let f = o.group(&ids, "Ears").unwrap();
         // Body out of the way, then the head dropped into the folder before the eye.
         let (head, eye) = (o.list[1].id, o.list[o.list.len() - 1].id);
-        assert!(o.relocate(&[head], Some(eye), Some(f)));
+        assert!(o.relocate(&[head], Some(eye), Some(f), None));
         assert_eq!(names(&o), ["Body", "Hat", "Ear", "Head", "Eye"]);
         assert_eq!(o.list[3].folder, Some(f));
         // Dropped at the end of the list and out of every folder.
-        assert!(o.relocate(&[head], None, None));
+        assert!(o.relocate(&[head], None, None, None));
         assert_eq!(names(&o), ["Body", "Hat", "Ear", "Eye", "Head"]);
         // Asking for the place it is in changes nothing.
-        assert!(!o.relocate(&[head], None, None));
+        assert!(!o.relocate(&[head], None, None, None));
         // Before one of the moving ones means before the next that isn't.
         let (hat, ear) = (o.list[1].id, o.list[2].id);
-        assert!(o.relocate(&[hat, ear], Some(hat), None));
+        assert!(o.relocate(&[hat, ear], Some(hat), None, None));
         assert_eq!(names(&o), ["Body", "Hat", "Ear", "Eye", "Head"]);
         assert_eq!(o.list[2].folder, None, "it left the folder it was dropped out of");
     }
@@ -767,7 +893,7 @@ mod tests {
         let f = o.group(&ids, "Face").unwrap();
         o.active = 2;
         let eye = o.list[4].id;
-        o.relocate(&ids, Some(eye), Some(f));
+        o.relocate(&ids, Some(eye), Some(f), None);
         assert_eq!(names(&o), ["Body", "Ear", "Head", "Hat", "Eye"]);
         assert_eq!(o.list[o.active].name, "Hat");
         assert_eq!(o.members(f), vec![2, 3]);
@@ -891,5 +1017,147 @@ mod tests {
         let bad: Vec<(u64, Option<u32>)> = odd.list.iter().map(|x| (x.id, Some(7))).collect();
         odd.set_folders(&props, &bad);
         assert!(odd.folders.is_empty() && odd.list.iter().all(|x| x.folder.is_none()));
+    }
+
+    /// Body, then Face (Head, Hat, and Ears with Ear in it), then Eye loose.
+    fn nested() -> (Objects, u64, u64) {
+        let mut o = five();
+        let ids: Vec<u64> = (1..4).map(|i| o.list[i].id).collect();
+        let face = o.group(&ids, "Face").unwrap();
+        let ear = o.list[3].id;
+        let ears = o.group(&[ear], "Ears").unwrap();
+        (o, face, ears)
+    }
+
+    #[test]
+    fn a_folder_made_from_objects_that_share_a_folder_sits_inside_it() {
+        let (o, face, ears) = nested();
+        assert_eq!(o.folder(ears).unwrap().parent, Some(face));
+        assert_eq!(o.folder(face).unwrap().parent, None);
+        assert_eq!(names(&o), ["Body", "Head", "Hat", "Ear", "Eye"]);
+        assert_eq!(o.folders.iter().map(|f| f.id).collect::<Vec<_>>(), vec![face, ears], "each folder is listed ahead of what is in it");
+        assert_eq!(o.rows(), vec![Row::Object(0), Row::Folder(face), Row::Object(1), Row::Object(2), Row::Folder(ears), Row::Object(3), Row::Object(4)]);
+        assert_eq!((o.depth(face), o.depth(ears), o.chain(3)), (0, 1, vec![ears, face]));
+        assert_eq!(o.members(face), vec![1, 2, 3], "a folder's objects count the ones in folders inside it");
+        assert_eq!(o.members(ears), vec![3]);
+    }
+
+    #[test]
+    fn closing_a_folder_closes_the_folders_inside_it_and_closing_an_inner_one_leaves_the_rest() {
+        let (mut o, face, ears) = nested();
+        o.folder_mut(ears).unwrap().open = false;
+        assert_eq!(o.rows(), vec![Row::Object(0), Row::Folder(face), Row::Object(1), Row::Object(2), Row::Folder(ears), Row::Object(4)]);
+        o.folder_mut(ears).unwrap().open = true;
+        o.folder_mut(face).unwrap().open = false;
+        assert_eq!(o.rows(), vec![Row::Object(0), Row::Folder(face), Row::Object(4)], "the inner folder's row goes with what's in it");
+    }
+
+    #[test]
+    fn a_folders_eye_solo_lock_and_ghost_reach_every_folder_inside_it() {
+        let (mut o, face, ears) = nested();
+        o.folder_mut(face).unwrap().visible = false;
+        assert_eq!([o.show(0), o.show(1), o.show(3), o.show(4)], [Show::Solid, Show::Hidden, Show::Hidden, Show::Solid]);
+        assert!(o.hidden_by_folder(3) && !o.is_on(3));
+        o.folder_mut(face).unwrap().visible = true;
+        o.folder_mut(face).unwrap().ghost = true;
+        assert_eq!([o.show(0), o.show(1), o.show(3), o.show(4)], [Show::Solid, Show::Ghost, Show::Ghost, Show::Solid]);
+        assert!(o.why_object_not(3).unwrap().contains("folder is ghosted"));
+        o.folder_mut(face).unwrap().ghost = false;
+        o.folder_mut(ears).unwrap().locked = true;
+        assert_eq!([o.is_locked(1), o.is_locked(3)], [false, true], "an inner folder's lock reaches only what is in it");
+        assert!(o.why_object_not(3).unwrap().contains("folder is locked"));
+        o.folder_mut(ears).unwrap().locked = false;
+        o.folder_mut(face).unwrap().solo = true;
+        assert_eq!([o.show(0), o.show(1), o.show(3), o.show(4)], [Show::Ghost, Show::Solid, Show::Solid, Show::Ghost]);
+        assert!(o.exported(3) && !o.exported(0));
+    }
+
+    #[test]
+    fn a_folder_moves_with_the_folders_inside_it_and_never_goes_inside_itself() {
+        let (mut o, face, ears) = nested();
+        let ids: Vec<u64> = o.members(face).iter().map(|&m| o.list[m].id).collect();
+        let body = o.list[0].id;
+        assert!(o.relocate(&ids, Some(body), None, Some(face)));
+        assert_eq!(names(&o), ["Head", "Hat", "Ear", "Body", "Eye"]);
+        assert_eq!(o.folder(ears).unwrap().parent, Some(face), "what was inside it stays inside it");
+        // Into the folder inside it: refused, and nothing moves.
+        assert!(!o.relocate(&ids, None, Some(ears), Some(face)));
+        assert_eq!(o.folder(face).unwrap().parent, None);
+        // Into a folder of its own: it nests.
+        let eye = o.list[4].id;
+        let other = o.group(&[eye], "Eyes").unwrap();
+        assert!(o.relocate(&ids, None, Some(other), Some(face)));
+        assert_eq!(o.folder(face).unwrap().parent, Some(other));
+        assert_eq!(o.folder(ears).unwrap().parent, Some(face));
+        assert_eq!(o.chain(o.index_of(ids[2]).unwrap()), vec![ears, face, other]);
+        assert_eq!(o.depth(ears), 2);
+    }
+
+    #[test]
+    fn taking_a_folder_apart_lifts_what_is_in_it_one_folder_up() {
+        let (mut o, face, ears) = nested();
+        o.ungroup(face);
+        assert_eq!(o.folder(ears).unwrap().parent, None);
+        assert_eq!((o.list[1].folder, o.list[3].folder), (None, Some(ears)));
+        let (mut o, face, ears) = nested();
+        o.ungroup(ears);
+        assert_eq!(o.list[3].folder, Some(face));
+        assert!(o.folder(ears).is_none());
+    }
+
+    #[test]
+    fn grouping_a_whole_folder_wraps_it_instead_of_flattening_it() {
+        let (mut o, face, ears) = nested();
+        let ids: Vec<u64> = o.members(face).iter().map(|&m| o.list[m].id).collect();
+        let outer = o.group(&ids, "Head").unwrap();
+        assert_eq!((o.folder(face).unwrap().parent, o.folder(ears).unwrap().parent), (Some(outer), Some(face)));
+        assert_eq!(o.folders.iter().map(|f| f.id).collect::<Vec<_>>(), vec![outer, face, ears]);
+        // Part of a folder and something outside it: the new folder is at the top and the objects leave where they were.
+        let (mut o, face, _) = nested();
+        let ids = vec![o.list[1].id, o.list[4].id];
+        let mixed = o.group(&ids, "Mix").unwrap();
+        assert_eq!(o.folder(mixed).unwrap().parent, None);
+        assert_eq!(o.members(face).len(), 2);
+    }
+
+    #[test]
+    fn the_arrangement_comes_back_through_an_undo_with_the_nesting() {
+        let (mut o, face, ears) = nested();
+        let before = o.layout();
+        o.ungroup(face);
+        o.relocate(&[o.list[3].id], None, None, None);
+        assert_ne!(o.layout(), before);
+        o.restore(&before);
+        assert_eq!(o.layout(), before);
+        assert_eq!(o.folder(ears).unwrap().parent, Some(face));
+    }
+
+    #[test]
+    fn a_project_keeps_the_nesting_and_the_ghost_and_a_damaged_one_is_put_right() {
+        let (mut o, face, ears) = nested();
+        o.folder_mut(ears).unwrap().ghost = true;
+        let props = o.folder_props();
+        assert_eq!(props.iter().map(|f| f.parent).collect::<Vec<_>>(), vec![None, Some(0)]);
+        let places: Vec<(u64, Option<u32>)> = (0..o.len()).map(|i| (o.list[i].id, o.folder_place(i))).collect();
+        let mut back = five();
+        let same: Vec<(u64, Option<u32>)> = back.list.iter().map(|x| x.id).zip(places.iter().map(|p| p.1)).collect();
+        back.set_folders(&props, &same);
+        assert_eq!(back.folders.len(), 2);
+        let (f, e) = (back.folders[0].id, back.folders[1].id);
+        assert_eq!((back.folders[1].parent, back.folders[1].ghost, back.folders[0].ghost), (Some(f), true, false));
+        assert_eq!(back.chain(3), vec![e, f]);
+        // Two folders each saying the other holds it, and one saying it holds itself, come back flat.
+        let mut bad = props.clone();
+        bad[0].parent = Some(1);
+        let mut odd = five();
+        odd.set_folders(&bad, &same);
+        assert!(odd.folders.iter().any(|f| f.parent.is_none()), "a loop is cut");
+        assert_eq!(odd.members(odd.folders[0].id).len() + odd.members(odd.folders[1].id).len() > 0, true);
+        bad[0].parent = Some(0);
+        bad[1].parent = Some(1);
+        let mut selfish = five();
+        selfish.set_folders(&bad, &same);
+        assert!(selfish.folders.iter().all(|f| f.parent.is_none()));
+        let _ = face;
     }
 }

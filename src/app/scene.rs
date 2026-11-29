@@ -362,7 +362,7 @@ impl BarroApp {
                     objs.ungroup(f);
                     true
                 }),
-                Action::Relocate { ids, before, folder } => self.arrange(if folder.is_some() && before.is_none() { "Put in a folder" } else { "Move objects" }, |objs| objs.relocate(&ids, before, folder)),
+                Action::Relocate { ids, before, folder, carry } => self.arrange(if folder.is_some() && before.is_none() { "Put in a folder" } else { "Move objects" }, |objs| objs.relocate(&ids, before, folder, carry)),
                 Action::Delete(i) => self.delete_object(i),
                 Action::Duplicate(i) => self.duplicate_object(ctx, i),
                 Action::Move(i, down) => self.arrange("Move an object", |objs| {

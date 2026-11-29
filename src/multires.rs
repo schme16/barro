@@ -341,6 +341,158 @@ pub fn prolong(values: &[f32], parents: &[Parent]) -> Vec<f32> {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Mirroring and merging whole stacks
+
+/// The stack of a model across the plane square to `axis`, for the mirror copy of the model whose screen level is `pos` and `tris`. The
+/// copy's triangles are turned to face out, which changes where each point's frame points (a frame is made from the surface and the order
+/// its neighbours are met in), so the detail can't be copied as it is: every level above the screen's is built as it stands, flipped, and
+/// its detail written again from the flipped surface. What the screen level shows is the mirror image to the last point. `None` when the
+/// levels carry sculpt layers, which the copy doesn't have.
+pub fn mirror_levels(multi: &Multires, pos: &[Vec3], tris: &[[u32; 3]], axis: usize) -> Option<Multires> {
+    if multi.levels.iter().any(|l| !l.layers.is_empty()) {
+        return None;
+    }
+    let flip = |p: &Vec3| {
+        let mut p = *p;
+        p[axis] = -p[axis];
+        p
+    };
+    let turn = |t: &[[u32; 3]]| -> Vec<[u32; 3]> { t.par_iter().map(|t| [t[0], t[2], t[1]]).collect() };
+    let mut out = multi.clone();
+    for l in out.levels.iter_mut() {
+        if let Some(t) = &l.tris {
+            l.tris = Some(Arc::new(turn(t)));
+        }
+    }
+    let mut below_pos = pos.to_vec();
+    let mut below_adj = Adjacency::build(tris, pos.len());
+    let mut flipped: Vec<Vec3> = pos.par_iter().map(flip).collect();
+    let mut flipped_adj = Adjacency::build(&turn(tris), pos.len());
+    for j in multi.current + 1..multi.levels.len() {
+        let up = &multi.levels[j];
+        let (Some(tris_up), Some(detail)) = (up.tris.as_ref(), up.detail.as_ref()) else { return None };
+        // The level as it stands.
+        let base = smooth(&below_pos, &below_adj, &up.parent, up.rule);
+        let adj = Adjacency::build(tris_up, up.verts);
+        let here: Vec<Vec3> = (0..base.len())
+            .into_par_iter()
+            .map(|v| {
+                let [t, b, n] = frame(&base, tris_up, &adj, v as u32);
+                let d = detail[v];
+                base[v] + t * d[0] + b * d[1] + n * d[2]
+            })
+            .collect();
+        // And its mirror image, with the detail it has from the flipped level below.
+        let turned = out.levels[j].tris.clone()?;
+        let flipped_base = smooth(&flipped, &flipped_adj, &up.parent, up.rule);
+        let turned_adj = Adjacency::build(&turned, up.verts);
+        let flipped_here: Vec<Vec3> = here.par_iter().map(flip).collect();
+        let written: Vec<[f32; 3]> = (0..flipped_base.len())
+            .into_par_iter()
+            .map(|v| {
+                let [t, b, n] = frame(&flipped_base, &turned, &turned_adj, v as u32);
+                let d = flipped_here[v] - flipped_base[v];
+                [d.dot(t), d.dot(b), d.dot(n)]
+            })
+            .collect();
+        out.levels[j].detail = Some(Arc::new(written));
+        (below_pos, below_adj, flipped, flipped_adj) = (here, adj, flipped_here, turned_adj);
+    }
+    Some(out)
+}
+
+/// One model's stack on its way into a merge: the stack, the one scale the model is brought in at (detail is a length, so it scales with
+/// the model), and how many triangles the screen level has.
+pub struct Joining<'a> {
+    pub multi: &'a Multires,
+    pub scale: f32,
+    pub tris: usize,
+}
+
+/// Appends `n` bits from `bits` (none is all clear) to `out`, which already holds `at` bits.
+fn append_bits(out: &mut Vec<u64>, at: usize, bits: Option<&[u64]>, n: usize) {
+    out.resize((at + n).div_ceil(64), 0);
+    let Some(bits) = bits else { return };
+    for t in 0..n {
+        if bits.get(t / 64).is_some_and(|w| w >> (t % 64) & 1 != 0) {
+            out[(at + t) / 64] |= 1 << ((at + t) % 64);
+        }
+    }
+}
+
+/// The stacks of models merged end to end (points and triangles of each following the last, as `combine::merge` lays them), as one stack
+/// of the merged model: each level is the models' levels end to end, so every point has the neighbours it had and keeps its detail. Takes
+/// stacks of the same height, on the same level, made the same way at each step, with no sculpt layers or face set detail (the merge
+/// numbers the sets again, and detail kept as the difference of two numbers wouldn't mean the same); `None` for anything else.
+pub fn merge_levels(parts: &[Joining]) -> Option<Multires> {
+    let first = parts.first()?.multi;
+    let same = parts.iter().all(|p| p.multi.levels.len() == first.levels.len() && p.multi.current == first.current && p.scale > 0.0);
+    let plain = parts.iter().all(|p| p.multi.levels.iter().all(|l| l.layers.is_empty() && l.sets.is_none()));
+    let rules = parts.iter().all(|p| p.multi.levels.iter().zip(&first.levels).skip(1).all(|(a, b)| a.rule == b.rule));
+    if !(same && plain && rules) {
+        return None;
+    }
+    // Triangles at each level of each part: the screen level's are told, the others' come with them.
+    let tri_count = |p: &Joining, j: usize| p.multi.levels[j].tris.as_ref().map_or(p.tris, |t| t.len());
+    let mut levels: Vec<Level> = Vec::with_capacity(first.levels.len());
+    for j in 0..first.levels.len() {
+        let (mut verts, mut tris_before) = (0usize, 0usize);
+        let (mut parent, mut tris, mut detail): (Vec<Parent>, Vec<[u32; 3]>, Vec<[f32; 3]>) = (Vec::new(), Vec::new(), Vec::new());
+        let any = |f: &dyn Fn(&Level) -> bool| parts.iter().any(|p| f(&p.multi.levels[j]));
+        let (mut mask, mut hide, mut made): (Vec<f32>, Vec<u64>, Vec<u32>) = (Vec::new(), Vec::new(), Vec::new());
+        let (any_mask, any_hide, any_made) = (any(&|l| l.mask.is_some()), any(&|l| l.hide.is_some()), any(&|l| l.made.is_some()));
+        for p in parts {
+            let l = &p.multi.levels[j];
+            let n = tri_count(p, j);
+            if j > 0 {
+                // Where a point came from counts from where the last model's points of the level below end.
+                let off: u32 = parts.iter().take_while(|q| !std::ptr::eq(*q, p)).map(|q| q.multi.levels[j - 1].verts as u32).sum();
+                let shift = |x: u32| if x == NONE { NONE } else { x + off };
+                parent.extend(l.parent.iter().map(|q| Parent { a: q.a + off, b: shift(q.b), c: shift(q.c), d: shift(q.d) }));
+            }
+            if let Some(t) = &l.tris {
+                tris.extend(t.iter().map(|t| t.map(|v| v + verts as u32)));
+            }
+            if let Some(d) = &l.detail {
+                detail.extend(d.iter().map(|d| [d[0] * p.scale, d[1] * p.scale, d[2] * p.scale]));
+            }
+            if any_mask {
+                match &l.mask {
+                    Some(m) => mask.extend_from_slice(m),
+                    None => mask.resize(mask.len() + l.verts, 0.0),
+                }
+            }
+            if any_hide {
+                append_bits(&mut hide, tris_before, l.hide.as_deref().map(|h| h.as_slice()), n);
+            }
+            if any_made {
+                match &l.made {
+                    Some(m) => made.extend(m.iter().map(|i| i + tris_before as u32)),
+                    None => made.extend((0..n as u32).map(|i| i + tris_before as u32)),
+                }
+            }
+            verts += l.verts;
+            tris_before += n;
+        }
+        let current = j == first.current;
+        let above = j > first.current;
+        levels.push(Level {
+            verts,
+            rule: first.levels[j].rule,
+            parent: Arc::new(parent),
+            tris: (!current).then(|| Arc::new(tris)),
+            detail: above.then(|| Arc::new(detail)),
+            mask: (above && any_mask).then(|| Arc::new(mask)),
+            hide: (above && any_hide).then(|| Arc::new(hide)),
+            sets: None,
+            layers: Vec::new(),
+            made: any_made.then(|| Arc::new(made)),
+        });
+    }
+    Some(Multires { current: first.current, levels })
+}
+
+// ---------------------------------------------------------------------------------------------
 // Subdividing
 
 struct Natural {

@@ -9,11 +9,13 @@ use crate::history::MeshData;
 
 /// The whole mesh across the plane through the object's own origin that stands square to `axis` (0 for X, 1 for Y, 2 for Z). A mirrored mesh
 /// turns inside out, so every triangle's corners are swapped to keep it facing out. The mask, hidden triangles and face sets stay with their
-/// points and triangles (the order of both is kept). Subdivision levels don't come along: they were built for the shape as it was.
+/// points and triangles (the order of both is kept). Subdivision levels come along, each level flipped like the screen's and its detail written
+/// again for the flipped surface (`multires::mirror_levels`); a model whose levels carry sculpt layers gets none.
 pub fn mirror(data: &MeshData, axis: usize) -> MeshData {
     let pos = data.pos.iter().map(|p| reflect(*p, axis)).collect();
     let tris = data.tris.iter().map(|t| [t[0], t[2], t[1]]).collect();
-    MeshData { pos, tris: Arc::new(tris), mask: data.mask.clone(), hidden: data.hidden.clone(), sets: data.sets.clone(), multi: None, layers: None }
+    let multi = data.multi.as_ref().and_then(|m| crate::multires::mirror_levels(m, &data.pos, &data.tris, axis)).map(Arc::new);
+    MeshData { pos, tris: Arc::new(tris), mask: data.mask.clone(), hidden: data.hidden.clone(), sets: data.sets.clone(), multi, layers: None }
 }
 
 fn reflect(mut p: Vec3, axis: usize) -> Vec3 {
@@ -47,6 +49,9 @@ pub struct Piece {
 ///
 /// A piece's sets keep their divisions: the triangles it had in a set stay together in a set of their own, and the ones in none get one
 /// too, so a merge of three plain objects has three sets. (A mesh holds up to 65535 sets; past that the rest share the last.)
+///
+/// Subdivision levels are kept when every piece has them, the same number on the same level, each made the same way, and none is mirrored by
+/// its move or has sculpt layers or face set detail (`multires::merge_levels`); otherwise the merge has none.
 pub fn merge(pieces: Vec<Piece>) -> MeshData {
     let (n, tn) = pieces.iter().fold((0usize, 0usize), |(n, tn), p| (n + p.data.pos.len(), tn + p.data.tris.len()));
     let any_mask = pieces.iter().any(|p| !p.data.mask.is_empty());
@@ -88,7 +93,24 @@ pub fn merge(pieces: Vec<Piece>) -> MeshData {
             sets.push(new);
         }
     }
-    MeshData { pos, tris: Arc::new(tris), mask, hidden: Arc::new(hidden), sets: Arc::new(sets), multi: None, layers: None }
+    let multi = merged_levels(&pieces).map(Arc::new);
+    MeshData { pos, tris: Arc::new(tris), mask, hidden: Arc::new(hidden), sets: Arc::new(sets), multi, layers: None }
+}
+
+/// The one scale a move brings a piece in at, if it is a turn, a shift and one scale and doesn't mirror.
+fn plain_scale(m: &glam::Mat3A) -> Option<f32> {
+    let s = [m.x_axis.length(), m.y_axis.length(), m.z_axis.length()];
+    let near = |a: f32, b: f32| (a - b).abs() <= 1e-3 * a.max(b);
+    (m.determinant() > 0.0 && near(s[0], s[1]) && near(s[1], s[2]) && s[0] > 0.0).then_some(s[0])
+}
+
+fn merged_levels(pieces: &[Piece]) -> Option<crate::multires::Multires> {
+    let parts: Option<Vec<crate::multires::Joining>> = pieces.iter().map(|p| Some(crate::multires::Joining { multi: p.data.multi.as_deref()?, scale: plain_scale(&p.into.matrix3)?, tris: p.data.tris.len() })).collect();
+    let multi = crate::multires::merge_levels(&parts?)?;
+    // What the stack says of the points and triangles has to be what the merge made.
+    let (n, tn) = pieces.iter().fold((0usize, 0usize), |(n, tn), p| (n + p.data.pos.len(), tn + p.data.tris.len()));
+    multi.check(n, tn).ok()?;
+    Some(multi)
 }
 
 #[cfg(test)]
@@ -189,5 +211,93 @@ mod tests {
         let flipped = Affine3A::from_scale(Vec3::new(-1.0, 1.0, 1.0));
         let m = merge(vec![Piece { data: a, into: flipped }]);
         assert!(volume(&m) > 0.0);
+    }
+
+    use crate::multires::{Source, lower, raise, subdivide};
+
+    fn source(m: &SculptMesh) -> Source<'_> {
+        Source { pos: &m.pos, tris: &m.tris, adj: &m.adj, mask: m.mask.values(), hidden: m.hide.bits(), sets: m.sets.ids(), multi: m.multi.as_ref() }
+    }
+
+    /// A lumpy model with two levels, stepped down to the lower one, so its upper level is kept as detail (with some of it masked and hidden).
+    fn levelled(seed: f32) -> SculptMesh {
+        let mut base = SculptMesh::icosphere(2, 1.0);
+        let pos: Vec<Vec3> = base.pos.iter().map(|p| *p * (1.0 + 0.07 * (p.x * 3.0 + seed).sin() * (p.y * 2.0 + p.z).cos())).collect();
+        base.set_positions(pos);
+        let mut up = subdivide(&source(&base), &|_| {}).unwrap();
+        let pos: Vec<Vec3> = up.pos.iter().map(|p| *p * (1.0 + 0.01 * (p.x * 30.0 + seed).sin() * (p.z * 25.0).cos())).collect();
+        up.set_positions(pos);
+        let mask: Vec<f32> = (0..up.pos.len()).map(|i| if i % 5 == 0 { 0.5 } else { 0.0 }).collect();
+        up.mask.install(mask);
+        let mut bits = vec![0u64; up.tris.len().div_ceil(64)];
+        bits[1] |= 1 << 7;
+        up.hide.install(bits, &up.tris, &up.adj, up.pos.len());
+        lower(&source(&up), &|_| {}).unwrap()
+    }
+
+    fn raised(d: MeshData) -> SculptMesh {
+        let m = d.into_mesh();
+        raise(&source(&m), &|_| {}).unwrap()
+    }
+
+    #[test]
+    fn a_mirror_keeps_the_levels_and_what_they_raise_to_is_the_mirror_image() {
+        let m = levelled(0.3);
+        let data = MeshData::of(&m);
+        let top = raised(data.clone_data());
+        for axis in 0..3 {
+            let mirrored = mirror(&data, axis);
+            assert!(mirrored.multi.is_some(), "axis {axis}: the levels came along");
+            mirrored.multi.as_ref().unwrap().check(mirrored.pos.len(), mirrored.tris.len()).unwrap();
+            let up = raised(mirrored);
+            assert_eq!(up.pos.len(), top.pos.len());
+            let gap = top.pos.iter().zip(&up.pos).map(|(a, b)| a.distance(reflect(*b, axis))).fold(0.0, f32::max);
+            assert!(gap < 1e-4, "axis {axis}: the upper level is {gap} from the mirror image");
+            assert!(volume(&MeshData::of(&up)) > 0.0, "axis {axis}: the upper level faces out");
+            // The mask and the hidden triangles at the upper level come along too.
+            assert_eq!(up.mask.values().len(), top.mask.values().len());
+            assert!(up.mask.values().iter().zip(top.mask.values()).all(|(a, b)| (a - b).abs() < 1e-6));
+            assert_eq!(up.hide.bits(), top.hide.bits());
+        }
+    }
+
+    #[test]
+    fn a_merge_keeps_the_levels_when_the_pieces_have_matching_ones_and_each_raises_as_it_did() {
+        let (a, b) = (MeshData::of(&levelled(0.1)), MeshData::of(&levelled(1.7)));
+        let (top_a, top_b) = (raised(a.clone_data()), raised(b.clone_data()));
+        let into = Affine3A::from_scale_rotation_translation(Vec3::splat(2.0), glam::Quat::from_rotation_y(0.7), Vec3::new(5.0, 1.0, -2.0));
+        let merged = merge(vec![Piece { data: a, into: Affine3A::IDENTITY }, Piece { data: b, into }]);
+        let multi = merged.multi.as_ref().expect("both had two levels on the lower one");
+        multi.check(merged.pos.len(), merged.tris.len()).unwrap();
+        let up = raised(merged);
+        let na = top_a.pos.len();
+        assert_eq!(up.pos.len(), na + top_b.pos.len());
+        let gap_a = top_a.pos.iter().zip(&up.pos[..na]).map(|(x, y)| x.distance(*y)).fold(0.0, f32::max);
+        let gap_b = top_b.pos.iter().zip(&up.pos[na..]).map(|(x, y)| into.transform_point3(*x).distance(*y)).fold(0.0, f32::max);
+        assert!(gap_a < 1e-4 && gap_b < 1e-3, "{gap_a} {gap_b}");
+        // The hidden triangle of each is still hidden, and the masks are where they were.
+        let hidden = |m: &SculptMesh| (0..m.tris.len()).filter(|&t| m.hide.bits()[t / 64] >> (t % 64) & 1 != 0).count();
+        assert_eq!(hidden(&up), hidden(&top_a) + hidden(&top_b));
+        let masked = |m: &SculptMesh| m.mask.values().iter().filter(|v| **v > 0.0).count();
+        assert_eq!(masked(&up), masked(&top_a) + masked(&top_b));
+    }
+
+    #[test]
+    fn a_merge_drops_the_levels_when_they_do_not_match() {
+        let with = MeshData::of(&levelled(0.1));
+        let without = sphere(2);
+        let m = merge(vec![Piece { data: with.clone_data(), into: Affine3A::IDENTITY }, Piece { data: without, into: Affine3A::IDENTITY }]);
+        assert!(m.multi.is_none(), "one piece with levels and one without");
+        // Another level on one of them, or a mirroring move, or a stretch.
+        let top = raise(&source(&levelled(0.2)), &|_| {}).unwrap();
+        let taller = MeshData::of(&subdivide(&source(&top), &|_| {}).unwrap());
+        let m = merge(vec![Piece { data: with.clone_data(), into: Affine3A::IDENTITY }, Piece { data: taller, into: Affine3A::IDENTITY }]);
+        assert!(m.multi.is_none(), "a different number of levels, on a different one");
+        let flipped = Affine3A::from_scale(Vec3::new(-1.0, 1.0, 1.0));
+        let m = merge(vec![Piece { data: with.clone_data(), into: Affine3A::IDENTITY }, Piece { data: with.clone_data(), into: flipped }]);
+        assert!(m.multi.is_none() && volume(&m) > 0.0);
+        let stretch = Affine3A::from_scale(Vec3::new(1.0, 2.0, 1.0));
+        let m = merge(vec![Piece { data: with.clone_data(), into: Affine3A::IDENTITY }, Piece { data: with, into: stretch }]);
+        assert!(m.multi.is_none());
     }
 }
