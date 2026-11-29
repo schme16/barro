@@ -78,6 +78,8 @@ mod tube;
 mod units;
 mod bvh;
 mod printcheck;
+mod connectors;
+mod printfit;
 mod printkey;
 mod hollow;
 mod printfix;

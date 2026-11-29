@@ -65,7 +65,7 @@ pub struct Input<'a> {
 }
 
 /// Part of a model, as the window takes it.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Part {
     pub pos: Vec<Vec3>,
     pub tris: Vec<[u32; 3]>,

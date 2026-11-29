@@ -44,6 +44,12 @@ that, and what's worth having in Barro. Each idea is a task on the board, tagged
 10. **Drain hole suggestions** (task 91, already on the board). Find the enclosed cavities and their
     lowest points after hollowing, and suggest at least two holes for each.
 
+## What is built
+
+Tasks 95, 96 and 97 are in the **Cut and key** panel (the **Print** menu): the connector library, fit from the printer with a test coupon, and
+magnet pockets (also for a base's underside). Dovetails and puzzle keys are slides along the face; snap-fits are a ridge on a round peg without
+a slit, so thin tall ones flex best and a first print is worth the coupon. See `docs/ROADMAP.md` for how each is made.
+
 ## Order
 
 The connector library, fit and coupon, and magnet pockets are small and build straight on task 44,

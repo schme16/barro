@@ -25,6 +25,8 @@ use crate::theme::{self, pal};
 pub(super) struct FixOut {
     pub main: Part,
     pub piece: Option<Part>,
+    /// More objects that are new (dowels): each with what it is called after the object it came with.
+    pub extras: Vec<(&'static str, Part)>,
     pub say: String,
 }
 
@@ -42,6 +44,7 @@ struct Done {
     before: MeshData,
     after: MeshData,
     piece: Option<(SculptMesh, PageCache<Vec3>)>,
+    extras: Vec<(&'static str, SculptMesh, PageCache<Vec3>)>,
     say: String,
     worker_ms: f32,
 }
@@ -76,7 +79,7 @@ impl Fixes {
     }
 }
 
-fn into_mesh(p: Part) -> SculptMesh {
+pub(super) fn into_mesh(p: Part) -> SculptMesh {
     MeshData { pos: p.pos, tris: Arc::new(p.tris), mask: p.mask, hidden: Arc::new(p.hidden), sets: Arc::new(p.sets), multi: None, layers: None, skin: None }.into_mesh()
 }
 
@@ -127,8 +130,13 @@ impl BarroApp {
                         let cache = PageCache::build(&m.pos);
                         (m, cache)
                     });
+                    let extras = out.extras.into_iter().map(|(name, p)| {
+                        let m = into_mesh(p);
+                        let cache = PageCache::build(&m.pos);
+                        (name, m, cache)
+                    }).collect();
                     p.set(1.0);
-                    Ok(Done { mesh, pos_cache, before, after, piece, say: out.say, worker_ms: t.elapsed().as_secs_f32() * 1000.0 })
+                    Ok(Done { mesh, pos_cache, before, after, piece, extras, say: out.say, worker_ms: t.elapsed().as_secs_f32() * 1000.0 })
                 })
             }));
             let done = done.unwrap_or_else(|_| Err(Stop::Failed("something went wrong inside Barro while doing this".to_string())));
@@ -177,15 +185,24 @@ impl BarroApp {
     }
 
     fn fix_land(&mut self, done: Done, job: &Job) {
-        let Done { mesh, pos_cache, before, after, piece, say, worker_ms } = done;
+        let Done { mesh, pos_cache, before, after, piece, extras, say, worker_ms } = done;
         let name = format!("{} {}", self.objs.current().name, self.fixes.piece_name);
         let parent = self.objs.current().id;
+        let base = self.objs.current().name.clone();
         self.adopt_mesh(mesh, pos_cache, before, after);
         self.history.label(job.label.clone());
         if let Some((piece, piece_cache)) = piece {
             // The new object is part of that step: undo takes it away and redo brings it back (`splitlink.rs`).
             let step = self.history.newest();
             let id = self.add_piece(&name, piece, piece_cache);
+            if let Some(step) = step {
+                self.splits.add(parent, step, id);
+            }
+        }
+        for (suffix, mesh, cache) in extras {
+            // Taken away and brought back with the step, like the piece.
+            let step = self.history.newest();
+            let id = self.add_piece(&format!("{base} {suffix}"), mesh, cache);
             if let Some(step) = step {
                 self.splits.add(parent, step, id);
             }

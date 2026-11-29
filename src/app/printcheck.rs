@@ -617,7 +617,7 @@ impl BarroApp {
                         sets.resize(tris.len(), top + 1);
                     }
                     let left = if fixed.skipped > 0 { format!(", {} left (too big, or open ended)", fixed.skipped) } else { String::new() };
-                    Ok(FixOut { main: Part { pos, tris, mask, hidden, sets }, piece: None, say: format!("Closed {}{left}", many(fixed.closed, "hole", "holes")) })
+                    Ok(FixOut { main: Part { pos, tris, mask, hidden, sets }, piece: None, extras: Vec::new(), say: format!("Closed {}{left}", many(fixed.closed, "hole", "holes")) })
                 }));
             }
             Fix::Thicken | Fix::MaskThin => {
@@ -650,7 +650,7 @@ impl BarroApp {
                         }
                         (s.pos.clone(), mask, "The thin parts are masked".to_string())
                     };
-                    Ok(FixOut { main: Part { pos, tris: s.tris.to_vec(), mask, hidden: s.hidden.to_vec(), sets: s.sets.to_vec() }, piece: None, say })
+                    Ok(FixOut { main: Part { pos, tris: s.tris.to_vec(), mask, hidden: s.hidden.to_vec(), sets: s.sets.to_vec() }, piece: None, extras: Vec::new(), say })
                 }));
             }
             Fix::Remesh => {

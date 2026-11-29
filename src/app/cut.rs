@@ -198,12 +198,22 @@ impl BarroApp {
                     let mut note = String::new();
                     let out = match (&req.keys, out.piece.is_some() && req.cap_set != 0) {
                         (Some(k), true) => match crate::printkey::key_split(&out, k, req.cap_set, &Ctl { say: &say, cancel: &c }) {
-                            Ok((keyed, r)) => {
-                                note = format!(", with {}", if r.pegs == 1 { "1 peg".to_string() } else { format!("{} pegs", r.pegs) });
-                                keyed
+                            Ok(keyed) => {
+                                let r = keyed.report;
+                                let (pegs, magnets) = (r.pegs, r.magnets);
+                                let many = |n: usize, one: &str, more: &str| if n == 1 { format!("1 {one}") } else { format!("{n} {more}") };
+                                let mut parts = Vec::new();
+                                if pegs > 0 {
+                                    parts.push(many(pegs, "connector", "connectors"));
+                                }
+                                if magnets > 0 {
+                                    parts.push(many(magnets, "pair of magnet pockets", "pairs of magnet pockets"));
+                                }
+                                note = format!(", with {}", parts.join(", "));
+                                keyed.out
                             }
                             Err(Stop::Failed(why)) => {
-                                note = format!(", no pegs: {why}");
+                                note = format!(", no connectors: {why}");
                                 out
                             }
                             Err(e) => return Err(e),
