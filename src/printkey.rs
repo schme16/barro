@@ -82,6 +82,9 @@ pub struct KeyReport {
     pub dropped: usize,
     /// Pegs made shorter because the part behind was thin.
     pub shortened: usize,
+    /// How many faces the cut left (a cut across a few limbs leaves one on each), and how many of those got no connector or pocket.
+    pub faces: usize,
+    pub unkeyed: usize,
 }
 
 /// What `key_split` gives back: the two parts, how it went, and the dowels (laid side by side beside the model) if there are any.
@@ -89,6 +92,8 @@ pub struct Keyed {
     pub out: Output,
     pub report: KeyReport,
     pub dowels: Option<Part>,
+    /// The dowels as they are made (stood on their axes at the origin), for a caller that lays out the dowels of several cuts together.
+    pub dowel_solids: Vec<Solid>,
 }
 
 /// The cut as a volume for `cutparts::run`: everything on the side of the plane away from `normal` is the inside (what a split takes off),
@@ -117,7 +122,22 @@ pub struct Face {
     pub area: f32,
 }
 
+/// Every cap of `part` (its triangles in the face sets `cap_sets`, joined across edges), the biggest first.
+pub fn cap_faces_in(part: &Part, cap_sets: &[u16]) -> Vec<Face> {
+    if part.sets.len() != part.tris.len() || cap_sets.iter().all(|&s| s == 0) {
+        return Vec::new();
+    }
+    let caps: Vec<u32> = (0..part.tris.len() as u32).filter(|&t| cap_sets.contains(&part.sets[t as usize])).collect();
+    face_groups(part, caps)
+}
+
+/// The caps in face set `cap_set`, the biggest first.
+pub fn cap_faces(part: &Part, cap_set: u16) -> Vec<Face> {
+    cap_faces_in(part, &[cap_set])
+}
+
 /// The biggest cap of `part`: its triangles in face set `cap_set`, joined across edges, the one with the most area.
+#[allow(dead_code)]
 pub fn biggest_cap(part: &Part, cap_set: u16) -> Option<Face> {
     if cap_set == 0 || part.sets.len() != part.tris.len() {
         return None;
@@ -128,8 +148,13 @@ pub fn biggest_cap(part: &Part, cap_set: u16) -> Option<Face> {
 
 /// The biggest of the faces (joined across edges) that `tris` of `part` make up, by area.
 fn biggest_group(part: &Part, caps: Vec<u32>) -> Option<Face> {
+    face_groups(part, caps).into_iter().next()
+}
+
+/// The faces (joined across edges) that `tris` of `part` make up, biggest first.
+fn face_groups(part: &Part, caps: Vec<u32>) -> Vec<Face> {
     if caps.is_empty() {
-        return None;
+        return Vec::new();
     }
     let mut parent: Vec<u32> = (0..caps.len() as u32).collect();
     fn find(p: &mut [u32], mut i: u32) -> u32 {
@@ -168,21 +193,27 @@ fn biggest_group(part: &Part, caps: Vec<u32>) -> Option<Face> {
         g.1 += f;
         g.2 += f.length() * 0.5;
     }
-    let (tris, normal_sum, area) = groups.into_values().max_by(|a, b| a.2.total_cmp(&b.2))?;
-    let normal = normal_sum.try_normalize()?;
-    // The middle of the face, weighted by area, is on its plane.
-    let mut origin = Vec3::ZERO;
-    let mut w = 0.0;
-    for &t in &tris {
-        let [a, b, c] = part.tris[t as usize].map(|v| part.pos[v as usize]);
-        let s = (b - a).cross(c - a).length();
-        origin += (a + b + c) / 3.0 * s;
-        w += s;
-    }
-    let origin = origin / w.max(1e-30);
-    let u = normal.any_orthonormal_vector();
-    let v = normal.cross(u);
-    Some(Face { tris, origin, normal, u, v, area })
+    let mut groups: Vec<(Vec<u32>, Vec3, f32)> = groups.into_values().collect();
+    groups.sort_by(|a, b| b.2.total_cmp(&a.2).then(a.0[0].cmp(&b.0[0])));
+    groups
+        .into_iter()
+        .filter_map(|(tris, normal_sum, area)| {
+            let normal = normal_sum.try_normalize()?;
+            // The middle of the face, weighted by area, is on its plane.
+            let mut origin = Vec3::ZERO;
+            let mut w = 0.0;
+            for &t in &tris {
+                let [a, b, c] = part.tris[t as usize].map(|v| part.pos[v as usize]);
+                let s = (b - a).cross(c - a).length();
+                origin += (a + b + c) / 3.0 * s;
+                w += s;
+            }
+            let origin = origin / w.max(1e-30);
+            let u = normal.any_orthonormal_vector();
+            let v = normal.cross(u);
+            Some(Face { tris, origin, normal, u, v, area })
+        })
+        .collect()
 }
 
 /// The face on a grid: which cells it covers, and how far each is from its edge.
@@ -266,6 +297,48 @@ impl Raster {
     /// How far from the face's edge a place is (0 off the face).
     pub fn depth_at(&self, p: Vec2) -> f32 {
         self.index_of(p).map_or(0.0, |i| self.depth[i])
+    }
+
+    /// The tallest rectangle `aspect` wide for each unit of height, turned by `angle` (radians, about the face's own axes), that fits on the face
+    /// with `margin` to spare from its edge and from anything cut out of it: its middle and its height, if one of at least `hmin` fits (none
+    /// taller than `hmax` is looked for). The deepest places are tried first, so a label sits in the middle of the face.
+    pub fn fit_rect(&self, aspect: f32, angle: f32, margin: f32, hmin: f32, hmax: f32) -> Option<(Vec2, f32)> {
+        let (s, c) = angle.sin_cos();
+        let (right, up) = (Vec2::new(c, s), Vec2::new(-s, c));
+        let step = (self.cell * 1.5).max(margin * 0.8).max(1e-6);
+        let mut centres: Vec<(f32, Vec2)> = Vec::new();
+        for y in (0..self.h).step_by(2) {
+            for x in (0..self.w).step_by(2) {
+                let d = self.depth[y * self.w + x];
+                if d >= margin {
+                    centres.push((d, self.lo + Vec2::new(x as f32 + 0.5, y as f32 + 0.5) * self.cell));
+                }
+            }
+        }
+        centres.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let fits = |h: f32| -> Option<Vec2> {
+            let (w, hh) = (h * aspect, h);
+            let (nx, ny) = (((w / step).ceil() as usize + 1).max(2), ((hh / step).ceil() as usize + 1).max(2));
+            let offsets: Vec<Vec2> = (0..nx).flat_map(|i| (0..ny).map(move |j| Vec2::new((i as f32 / (nx - 1) as f32 - 0.5) * w, (j as f32 / (ny - 1) as f32 - 0.5) * hh))).collect();
+            centres.iter().find(|(_, p)| offsets.iter().all(|o| self.depth_at(*p + right * o.x + up * o.y) >= margin)).map(|(_, p)| *p)
+        };
+        fits(hmin)?;
+        let (mut lo, mut hi) = (hmin, hmax.max(hmin));
+        if let Some(p) = fits(hi) {
+            return Some((p, hi));
+        }
+        let mut best = fits(lo).map(|p| (p, lo))?;
+        for _ in 0..12 {
+            let mid = (lo + hi) * 0.5;
+            match fits(mid) {
+                Some(p) => {
+                    best = (p, mid);
+                    lo = mid;
+                }
+                None => hi = mid,
+            }
+        }
+        Some(best)
     }
 
     /// Up to `count` places that are at least `room` from the edge and `apart` from each other, deepest in first.
@@ -394,106 +467,177 @@ fn run_along(raster: &Raster, at: Vec2, dir: Vec2, room: f32, step: f32) -> (f32
     (safe, t)
 }
 
+/// A snap-fit peg with a slit down its middle from the tip (across the ridge, stopping short of the face), so the two halves squeeze together
+/// as the ridge goes past the socket's lip and spring back into its groove. The slit is a fifth of the width and runs the way the peg is turned.
+pub fn snap_plug(s: &Spec) -> Solid {
+    let plain = connectors::plug(s);
+    if s.shape != Shape::Snap || s.length < s.radius * 0.8 {
+        return plain;
+    }
+    let (w, reach) = (s.radius * 0.2, s.radius * 2.0);
+    let (z0, z1) = (s.length * 0.2, s.length + s.radius);
+    let cutter = connectors::cuboid(Vec3::new(-w * 0.5, -reach, z0), Vec3::new(w * 0.5, reach, z1));
+    let (sin, cos) = s.turn.sin_cos();
+    let pos: Vec<Vec3> = cutter.0.iter().map(|p| Vec3::new(p.x * cos - p.y * sin, p.x * sin + p.y * cos, p.z)).collect();
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let ctl = Ctl { say: &|_| {}, cancel: &cancel };
+    match boolean::run(&Input { pos: &plain.0, tris: &plain.1, mask: &[], hidden: &[], sets: &[] }, &Input { pos: &pos, tris: &cutter.1, mask: &[], hidden: &[], sets: &[] }, &boolean::Options { op: Op::Subtract, seam_set: 0 }, &ctl) {
+        Ok(r) if !r.part.tris.is_empty() => (r.part.pos, r.part.tris),
+        _ => plain,
+    }
+}
+
+/// The dowels laid on their sides in a grid beside the model, ready for a plate: their axes along x, each resting on the model's lowest y, in rows
+/// along z a little off the model's `hi.x` side. `lo` and `hi` are the corners of everything they sit beside.
+pub fn lay_dowels(dowels: &[Solid], lo: Vec3, hi: Vec3) -> Option<Part> {
+    if dowels.is_empty() {
+        return None;
+    }
+    // Each on its side: its length along x, its first axis along z.
+    let flat: Vec<Solid> = dowels.iter().map(|d| connectors::place(d, Vec3::ZERO, Vec3::Z, Vec3::Y, Vec3::X)).collect();
+    let size = |s: &Solid| {
+        let (mut a, mut b) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+        for p in &s.0 {
+            a = a.min(*p);
+            b = b.max(*p);
+        }
+        (a, b)
+    };
+    let pitch = flat.iter().map(|s| size(s)).map(|(a, b)| b.z - a.z).fold(0.0, f32::max);
+    let long = flat.iter().map(|s| size(s)).map(|(a, b)| b.x - a.x).fold(0.0, f32::max);
+    let gap = pitch * 0.6 + 1e-3;
+    let per_row = 6usize;
+    let mut placed = Vec::new();
+    for (i, s) in flat.iter().enumerate() {
+        let (a, _) = size(s);
+        let (row, col) = (i % per_row, i / per_row);
+        let to = Vec3::new(hi.x + gap * 2.0 + col as f32 * (long + gap) - a.x, lo.y - a.y, lo.z + row as f32 * (pitch + gap) - a.z);
+        placed.push((s.0.iter().map(|p| *p + to).collect::<Vec<Vec3>>(), s.1.clone()));
+    }
+    let (pos, tris) = connectors::gather(placed);
+    Some(Part { pos, tris, mask: Vec::new(), hidden: Vec::new(), sets: Vec::new() })
+}
+
 /// Puts connectors, dowels and magnet pockets on a split. `out.main` is the part that stays and `out.piece` the one that came off; their caps
 /// are in face set `cap_set`. The pegs are joined to one and the sockets taken out of the other; a dowel is a hole in each and a part of its own;
-/// a magnet pocket is a hole in each at the same place. With no piece, no cap or no room, it says why.
+/// a magnet pocket is a hole in each at the same place. A cut across several limbs leaves a face on each, and each is keyed (the places picked by
+/// hand are for the biggest). With no piece, no cap or no room, it says why.
 pub fn key_split(out: &Output, o: &KeyOptions, cap_set: u16, ctl: &Ctl) -> Result<Keyed, Stop> {
     let fail = |s: &str| Err(Stop::Failed(s.to_string()));
     let Some(piece) = out.piece.as_ref() else { return fail("only a split has a piece to key") };
     let main = &out.main;
-    // The face the two meet on: the biggest cap, on whichever part carries it (the same place on both).
-    let Some(face) = biggest_cap(main, cap_set) else { return fail("the cut left no flat face to put pegs on") };
+    // The faces the two meet on: the caps, biggest first, on whichever part carries them (the same places on both).
+    let mut faces = cap_faces(main, cap_set);
+    if faces.is_empty() {
+        return fail("the cut left no flat face to put pegs on");
+    }
+    let biggest = faces[0].area;
+    faces.retain(|f| f.area >= biggest * 0.03);
+    faces.truncate(8);
     (ctl.say)(0.66);
-    let raster = Raster::of(main, &face);
     let mut report = KeyReport::default();
-    let mut taken: Vec<Vec2> = Vec::new();
-    let (sites, dropped) = if o.pegs { sites_on(&raster, &face, room_for(o), o.radius * 4.0, o.count, &o.by_hand, &[]) } else { (Vec::new(), 0) };
-    report.dropped = dropped;
-    taken.extend(sites.iter().copied());
     // Behind the face, in each part, how far is it to the part's other side? A connector is no longer than 70 per cent of that.
     let piece_tree = Bvh::build(&piece.pos, &piece.tris);
     let main_tree = Bvh::build(&main.pos, &main.tris);
-    let n = face.normal;
     // The dowel holes and the pockets are the same in both parts; the plugs are joined to one and the sockets taken from the other.
     let (peg_part, key_part): (&Part, &Part) = if o.pegs_on_piece { (piece, main) } else { (main, piece) };
-    // Pegs grow from the peg part's cap towards the other part: along the main cap's normal when they stand on the main part, the other way when on the piece.
-    let toward = if o.pegs_on_piece { -n } else { n };
     let room_tree = if o.pegs_on_piece { &main_tree } else { &piece_tree };
-    let (u, v) = (face.u, face.v);
     let radius = o.radius;
     let (mut plugs, mut sockets): (Vec<Solid>, Vec<Solid>) = (Vec::new(), Vec::new());
     let (mut holes_main, mut holes_piece, mut dowels): (Vec<Solid>, Vec<Solid>, Vec<Solid>) = (Vec::new(), Vec::new(), Vec::new());
     let dowel = o.dowel && o.shape.can_dowel();
-    for s2 in &sites {
-        let at3 = lift(&face, *s2);
-        let s = &at3;
-        let (mut spec, mut length) = (Spec { shape: o.shape, radius, length: o.length, clearance: o.clearance, turn: o.turn }, o.length);
-        // The two parts' own room along the way the connector goes (a dowel goes into both).
-        let space = if dowel { space_along(&main_tree, *s, -n, radius * 0.05).min(space_along(&piece_tree, *s, n, radius * 0.05)) } else { space_along(room_tree, *s, toward, radius * 0.05) };
-        if space < (o.length + o.clearance) / 0.7 {
-            length = (space * 0.7 - o.clearance).max(0.0);
-            report.shortened += 1;
+    let mut dropped_total = 0;
+    for (fi, face) in faces.iter().enumerate() {
+        // Places picked by hand are for the first face only; with some, the others are left alone.
+        if fi > 0 && (!o.by_hand.is_empty() || o.magnet.as_ref().is_some_and(|m| !m.by_hand.is_empty())) {
+            break;
         }
-        if length < radius * 0.5 {
-            report.dropped += 1;
-            continue;
-        }
-        spec.length = length;
-        if o.shape.slide() {
-            // A rail along the face, as far as it can go either way from here; its groove goes on out through the rim, so the part slides on.
-            let d = u * o.turn.cos() + v * o.turn.sin();
-            let d2 = Vec2::new(o.turn.cos(), o.turn.sin());
-            let need = radius * 1.2 + o.clearance + radius * 0.3;
-            let step = (radius * 0.2).max(1e-6);
-            let (back_safe, _) = run_along(&raster, *s2, -d2, need, step);
-            let (front_safe, front_rim) = run_along(&raster, *s2, d2, need, step);
-            if back_safe + front_safe < radius * 2.5 {
+        let raster = Raster::of(main, face);
+        let mut taken: Vec<Vec2> = Vec::new();
+        let (sites, dropped) = if o.pegs { sites_on(&raster, face, room_for(o), o.radius * 4.0, o.count, &o.by_hand, &[]) } else { (Vec::new(), 0) };
+        dropped_total += dropped;
+        report.dropped += if fi == 0 { dropped } else { 0 };
+        taken.extend(sites.iter().copied());
+        let n = face.normal;
+        // Pegs grow from the peg part's cap towards the other part: along the main cap's normal when they stand on the main part, the other way when on the piece.
+        let toward = if o.pegs_on_piece { -n } else { n };
+        let (u, v) = (face.u, face.v);
+        let (pegs_before, magnets_before) = (report.pegs, report.magnets);
+        for s2 in &sites {
+            let at3 = lift(face, *s2);
+            let s = &at3;
+            let (mut spec, mut length) = (Spec { shape: o.shape, radius, length: o.length, clearance: o.clearance, turn: o.turn }, o.length);
+            // The two parts' own room along the way the connector goes (a dowel goes into both).
+            let space = if dowel { space_along(&main_tree, *s, -n, radius * 0.05).min(space_along(&piece_tree, *s, n, radius * 0.05)) } else { space_along(room_tree, *s, toward, radius * 0.05) };
+            if space < (o.length + o.clearance) / 0.7 {
+                length = (space * 0.7 - o.clearance).max(0.0);
+                report.shortened += 1;
+            }
+            if length < radius * 0.5 {
                 report.dropped += 1;
                 continue;
             }
-            let across = toward.cross(d);
-            plugs.push(connectors::place(&connectors::rail(&spec, back_safe, front_safe), *s, across, toward, d));
-            sockets.push(connectors::place(&connectors::groove(&spec, back_safe, front_rim + radius * 2.0), *s, across, toward, d));
-        } else if dowel {
-            // A hole in each part, and the dowel between: along the face's normal, centred on the cut.
-            holes_main.push(connectors::place(&connectors::socket(&spec), *s, u, v, -n));
-            holes_piece.push(connectors::place(&connectors::socket(&spec), *s, u, v, n));
-            dowels.push(connectors::dowel(&spec));
-            report.dowels += 1;
-        } else {
-            plugs.push(connectors::place(&connectors::plug(&spec), *s, u, v, toward));
-            sockets.push(connectors::place(&connectors::socket(&spec), *s, u, v, toward));
+            spec.length = length;
+            if o.shape.slide() {
+                // A rail along the face, as far as it can go either way from here; its groove goes on out through the rim, so the part slides on.
+                let d = u * o.turn.cos() + v * o.turn.sin();
+                let d2 = Vec2::new(o.turn.cos(), o.turn.sin());
+                let need = radius * 1.2 + o.clearance + radius * 0.3;
+                let step = (radius * 0.2).max(1e-6);
+                let (back_safe, _) = run_along(&raster, *s2, -d2, need, step);
+                let (front_safe, front_rim) = run_along(&raster, *s2, d2, need, step);
+                if back_safe + front_safe < radius * 2.5 {
+                    report.dropped += 1;
+                    continue;
+                }
+                let across = toward.cross(d);
+                plugs.push(connectors::place(&connectors::rail(&spec, back_safe, front_safe), *s, across, toward, d));
+                sockets.push(connectors::place(&connectors::groove(&spec, back_safe, front_rim + radius * 2.0), *s, across, toward, d));
+            } else if dowel {
+                // A hole in each part, and the dowel between: along the face's normal, centred on the cut.
+                holes_main.push(connectors::place(&connectors::socket(&spec), *s, u, v, -n));
+                holes_piece.push(connectors::place(&connectors::socket(&spec), *s, u, v, n));
+                dowels.push(connectors::dowel(&spec));
+                report.dowels += 1;
+            } else {
+                plugs.push(connectors::place(&snap_plug(&spec), *s, u, v, toward));
+                sockets.push(connectors::place(&connectors::socket(&spec), *s, u, v, toward));
+            }
+            report.pegs += 1;
         }
-        report.pegs += 1;
+        if let Some(m) = o.magnet.as_ref().filter(|m| m.radius > 0.0 && m.thickness > 0.0) {
+            let (pr, depth) = m.pocket();
+            let room = pr * 1.6;
+            let (sites, dropped) = sites_on(&raster, face, room, pr * 4.0, m.count, if fi == 0 { &m.by_hand } else { &[] }, &taken);
+            report.dropped += if fi == 0 { dropped } else { 0 };
+            for s in sites {
+                let at = lift(face, s);
+                let space = space_along(&main_tree, at, -n, pr * 0.05).min(space_along(&piece_tree, at, n, pr * 0.05));
+                if space < depth / 0.7 {
+                    report.dropped += 1;
+                    continue;
+                }
+                let pocket = connectors::hole(Shape::Round, pr, depth, 0.0);
+                holes_main.push(connectors::place(&pocket, at, u, v, -n));
+                holes_piece.push(connectors::place(&pocket, at, u, v, n));
+                report.magnets += 1;
+            }
+        }
+        report.faces += 1;
+        if report.pegs == pegs_before && report.magnets == magnets_before {
+            report.unkeyed += 1;
+        }
     }
     if o.pegs && report.pegs == 0 {
         return fail("the part behind the cut face is too thin for pegs");
     }
-    if let Some(m) = o.magnet.as_ref().filter(|m| m.radius > 0.0 && m.thickness > 0.0) {
-        let (pr, depth) = m.pocket();
-        let room = pr * 1.6;
-        let (sites, dropped) = sites_on(&raster, &face, room, pr * 4.0, m.count, &m.by_hand, &taken);
-        report.dropped += dropped;
-        for s in sites {
-            let at = lift(&face, s);
-            let space = space_along(&main_tree, at, -n, pr * 0.05).min(space_along(&piece_tree, at, n, pr * 0.05));
-            if space < depth / 0.7 {
-                report.dropped += 1;
-                continue;
-            }
-            let pocket = connectors::hole(Shape::Round, pr, depth, 0.0);
-            holes_main.push(connectors::place(&pocket, at, u, v, -n));
-            holes_piece.push(connectors::place(&pocket, at, u, v, n));
-            report.magnets += 1;
-        }
-    }
     if report.pegs == 0 && report.magnets == 0 {
-        return fail(if dropped > 0 { "none of the places you chose is on the cut face, away from its edge" } else { "the cut face is too small, or too narrow, for these" });
+        return fail(if dropped_total > 0 { "none of the places you chose is on the cut face, away from its edge" } else { "the cut face is too small, or too narrow, for these" });
     }
     // Peg part: plugs joined, then its own holes taken out; key part: sockets and holes taken out.
     let (peg_holes, mut key_holes) = if o.pegs_on_piece { (holes_piece, holes_main) } else { (holes_main, holes_piece) };
     key_holes.extend(sockets);
-    let mut part_of = |base: &Part, join: Vec<Solid>, cut: Vec<Solid>, from: f32| -> Result<Part, Stop> {
+    let part_of = |base: &Part, join: Vec<Solid>, cut: Vec<Solid>, from: f32| -> Result<Part, Stop> {
         let mut now: Option<Part> = None;
         if !join.is_empty() {
             let (jp, jt) = connectors::gather(join);
@@ -513,15 +657,14 @@ pub fn key_split(out: &Output, o: &KeyOptions, cap_set: u16, ctl: &Ctl) -> Resul
     let peg_done = part_of(peg_part, plugs, peg_holes, 0.7)?;
     let key_done = part_of(key_part, Vec::new(), key_holes, 0.82)?;
     let (main_out, piece_out) = if o.pegs_on_piece { (key_done, peg_done) } else { (peg_done, key_done) };
-    // The dowels stand in a row beside the model, off the face's edge on the side the first axis runs, each in its own place.
-    let dowel_part = (!dowels.is_empty()).then(|| {
-        let reach = main.pos.iter().chain(piece.pos.iter()).map(|p| (*p - face.origin).dot(u)).fold(f32::MIN, f32::max);
-        let pitch = radius * o.shape.reach() * 2.0 + radius * 1.5;
-        let placed: Vec<Solid> = dowels.iter().enumerate().map(|(i, d)| connectors::place(d, face.origin + u * (reach + radius * 3.0 + pitch * i as f32), u, v, n)).collect();
-        let (pos, tris) = connectors::gather(placed);
-        Part { pos, tris, mask: Vec::new(), hidden: Vec::new(), sets: Vec::new() }
-    });
-    Ok(Keyed { out: Output { main: main_out, piece: Some(piece_out), report: out.report }, report, dowels: dowel_part })
+    // The dowels lie on their sides in a row beside the model, ready for a plate.
+    let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+    for p in main.pos.iter().chain(piece.pos.iter()) {
+        lo = lo.min(*p);
+        hi = hi.max(*p);
+    }
+    let dowel_part = lay_dowels(&dowels, lo, hi);
+    Ok(Keyed { out: Output { main: main_out, piece: Some(piece_out), report: out.report }, report, dowels: dowel_part, dowel_solids: dowels })
 }
 
 /// The part's underside: its flattest face looking down (within eight degrees, near the lowest point), as a face to put things on.
@@ -804,5 +947,52 @@ mod tests {
         assert!((taken - pocket * 2.0).abs() < pocket * 2.0 * 0.12, "took {taken} for two pockets of {pocket}");
         // The pockets are in the bottom: nothing of them reaches the top.
         assert!(done.pos.iter().filter(|p| p.y > 0.0 && (p.x * p.x + p.z * p.z) < 35.0 * 35.0).count() >= 4);
+    }
+
+    #[test]
+    fn a_snap_fit_has_a_slit_to_flex_that_a_plain_peg_has_not() {
+        let spec = Spec { shape: Shape::Snap, radius: 2.0, length: 6.0, clearance: 0.15, turn: 0.0 };
+        let (plain, slit) = (connectors::plug(&spec), snap_plug(&spec));
+        closed(&slit.1).unwrap();
+        // A fifth of the width, 4 across, from a fifth of the way up to past the tip: about 0.4 x 4.4 x 4.8 less than the plain peg (the ridge is wider).
+        let less = connectors::volume(&plain) - connectors::volume(&slit);
+        assert!(less > 3.0 && less < 12.0, "the slit takes {less}");
+        // Seen from the tip the two halves are apart: nothing of the peg lies on the slit's middle plane near the tip.
+        let near_tip = slit.0.iter().filter(|p| p.z > 5.0 && p.x.abs() < 0.05).count();
+        assert_eq!(near_tip, 0);
+        // And a plug of another shape is as it was.
+        let round = Spec { shape: Shape::Round, ..spec };
+        assert_eq!(snap_plug(&round).1.len(), connectors::plug(&round).1.len());
+    }
+
+    #[test]
+    fn a_cut_across_two_limbs_keys_the_face_on_each() {
+        let (a, b) = (connectors::cuboid(Vec3::new(-20.0, -10.0, -5.0), Vec3::new(-8.0, 10.0, 5.0)), connectors::cuboid(Vec3::new(8.0, -10.0, -5.0), Vec3::new(20.0, 10.0, 5.0)));
+        let (pos, tris) = connectors::gather(vec![a, b]);
+        let out = split(&pos, &tris, Vec3::ZERO, Vec3::Y);
+        let cancel = AtomicBool::new(false);
+        let o = KeyOptions { radius: 1.5, length: 4.0, count: 1, ..KeyOptions::default() };
+        let k = key_split(&out, &o, 5, &Ctl { say: &|_| {}, cancel: &cancel }).unwrap();
+        assert_eq!((k.report.faces, k.report.pegs, k.report.unkeyed), (2, 2, 0));
+        closed(&k.out.main.tris).unwrap();
+        closed(&k.out.piece.as_ref().unwrap().tris).unwrap();
+    }
+
+    #[test]
+    fn dowels_lie_on_their_sides_on_the_floor_beside_the_model() {
+        let (_, k) = keyed(Shape::Round, |o| o.dowel = true);
+        let d = k.dowels.as_ref().unwrap();
+        let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+        for p in &d.pos {
+            lo = lo.min(*p);
+            hi = hi.max(*p);
+        }
+        // The slab the tests cut is 40 wide, y from -20: the dowels rest on that floor, beside it on the +x side, and are 2 x 5 long on x.
+        assert!((lo.y + 20.0).abs() < 0.01, "floor {}", lo.y);
+        assert!(lo.x > 20.0, "beside the model at {}", lo.x);
+        assert!(hi.x - lo.x > 9.0 && hi.x - lo.x < 12.5, "{} long", hi.x - lo.x);
+        assert!(hi.y - lo.y < 4.3 && hi.y - lo.y > 3.5, "{} thick", hi.y - lo.y);
+        closed(&d.tris).unwrap();
+        assert_eq!(k.dowel_solids.len(), 2);
     }
 }

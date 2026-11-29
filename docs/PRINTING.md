@@ -46,9 +46,13 @@ that, and what's worth having in Barro. Each idea is a task on the board, tagged
 
 ## What is built
 
-Tasks 95, 96 and 97 are in the **Cut and key** panel (the **Print** menu): the connector library, fit from the printer with a test coupon, and
-magnet pockets (also for a base's underside). Dovetails and puzzle keys are slides along the face; snap-fits are a ridge on a round peg without
-a slit, so thin tall ones flex best and a first print is worth the coupon. See `docs/ROADMAP.md` for how each is made.
+Tasks 95 to 100 are in the **Print** menu. **Cut and key** has the connector library, fit from the printer with a test coupon, magnet pockets
+(also for a base's underside) and **Labels** (a number in each cut face, or text in a flat underside). Dovetails and puzzle keys are slides along
+the face; a snap-fit is a ridge on a round peg with a slit down its middle, so it flexes on any size, and a first print is worth the coupon.
+Dowels lie on their sides beside the model, ready for a plate. **Split to fit** takes a printer or a build volume and plans the cuts before making
+them, shown on the model as tinted, numbered parts; the cuts keep off thin parts and the borders of face sets, each is keyed, and each part is
+numbered. **Base** gives a figure a round, oval, square or hex base with a bevel and a label, the figure sunk into it or on a peg. See
+`docs/ROADMAP.md` for how each is made.
 
 ## Order
 

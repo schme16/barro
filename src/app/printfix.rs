@@ -25,8 +25,8 @@ use crate::theme::{self, pal};
 pub(super) struct FixOut {
     pub main: Part,
     pub piece: Option<Part>,
-    /// More objects that are new (dowels): each with what it is called after the object it came with.
-    pub extras: Vec<(&'static str, Part)>,
+    /// More objects that are new (dowels, the parts of a split to fit, a base): each with what it is called after the object it came with.
+    pub extras: Vec<(String, Part)>,
     pub say: String,
 }
 
@@ -44,7 +44,7 @@ struct Done {
     before: MeshData,
     after: MeshData,
     piece: Option<(SculptMesh, PageCache<Vec3>)>,
-    extras: Vec<(&'static str, SculptMesh, PageCache<Vec3>)>,
+    extras: Vec<(String, SculptMesh, PageCache<Vec3>)>,
     say: String,
     worker_ms: f32,
 }
@@ -199,13 +199,23 @@ impl BarroApp {
                 self.splits.add(parent, step, id);
             }
         }
+        // Where each part's middle is, if the parts are to be spread (`printsplit.rs`).
+        let spread = std::mem::take(&mut self.splitfit.spread_next);
+        let mut middles: Vec<(Option<u64>, Vec3)> = vec![(None, self.mesh.bounds().centre())];
         for (suffix, mesh, cache) in extras {
             // Taken away and brought back with the step, like the piece.
             let step = self.history.newest();
+            let centre = mesh.bounds().centre();
             let id = self.add_piece(&format!("{base} {suffix}"), mesh, cache);
+            if suffix.starts_with("part") {
+                middles.push((Some(id), centre));
+            }
             if let Some(step) = step {
                 self.splits.add(parent, step, id);
             }
+        }
+        if spread {
+            self.splitfit_spread(&middles);
         }
         if self.printcut.apart {
             self.pull_apart();

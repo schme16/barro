@@ -247,14 +247,14 @@ impl BarroApp {
         self.check_untint();
     }
 
-    fn check_untint(&mut self) {
+    pub(super) fn check_untint(&mut self) {
         if self.mesh.heat.take().is_some() {
             self.restream();
         }
     }
 
     /// The card is sent the whole mesh again, a slice a frame, with the old on screen until the new is whole.
-    fn restream(&mut self) {
+    pub(super) fn restream(&mut self) {
         self.mesh_new = true;
         self.stream_new = true;
         self.stream_blank = false;
@@ -355,7 +355,7 @@ impl BarroApp {
             if !Arc::ptr_eq(&d.tris, &self.mesh.tris) {
                 self.check_clear();
             }
-        } else if self.mesh.heat.is_some() && self.check.job.is_none() {
+        } else if self.mesh.heat.is_some() && self.check.job.is_none() && !self.splitfit.tinting() {
             self.check_untint();
         }
         if let Some((f, left)) = self.check.want_fix {

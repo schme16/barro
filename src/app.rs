@@ -44,6 +44,8 @@ mod primitives;
 mod printing;
 mod printcheck;
 mod printcut;
+mod printsplit;
+mod printbases;
 mod printfix;
 mod printdemo;
 mod history_bench;
@@ -300,6 +302,8 @@ pub struct BarroApp {
     print: printing::Printing,
     check: printcheck::Check,
     printcut: printcut::PrintCut,
+    splitfit: printsplit::SplitFit,
+    bases: printbases::Bases,
     fixes: printfix::Fixes,
     updater: updater::Updater,
     /// The scene: every object, which one is in hand (its mesh, history and level are this struct's own fields) and which show (`objects.rs`).
@@ -365,7 +369,17 @@ impl BarroApp {
             let plain = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase();
             crate::starters::Figure::ALL.into_iter().find(|f| plain(f.name()) == plain(&n))
         }) {
-            Some(f) => crate::starters::build_scaled(f, 1000.0),
+            Some(f) => {
+                // BARRO_FIGURE_MM=300 makes it that tall in millimetres instead (a printable size, for the print captures).
+                let per_m = match std::env::var("BARRO_FIGURE_MM").ok().and_then(|v| v.parse::<f32>().ok()) {
+                    Some(mm) => {
+                        let b = crate::starters::build_scaled(f, 1.0).bounds();
+                        mm / (b.max.y - b.min.y).max(1e-6)
+                    }
+                    None => 1000.0,
+                };
+                crate::starters::build_scaled(f, per_m)
+            }
             None => SculptMesh::icosphere(level, 1.0),
         };
         // BARRO_SKIN=<a painted glTF> lays its maps on the starting sphere, for the bench and the captures.
@@ -507,6 +521,8 @@ impl BarroApp {
             print: printing::Printing::from_env(),
             check: printcheck::Check::from_env(),
             printcut: printcut::PrintCut::from_env(),
+            splitfit: printsplit::SplitFit::from_env(),
+            bases: printbases::Bases::from_env(),
             fixes: Default::default(),
             updater: updater::Updater::new(on),
             objs: Objects::new("Sphere"),
@@ -1661,7 +1677,7 @@ impl BarroApp {
         let size = [(rect.width() * ppp).round() as u32, (rect.height() * ppp).round() as u32];
         self.picture.window = size;
         // With no triangle in a set the shader is told there's nothing to tint, so it skips the work.
-        let tint = self.tint_sets() && self.any_sets();
+        let tint = (self.tint_sets() && self.any_sets()) || self.splitfit.tinting();
         let checks = self.check_bits();
         if let Some(rs) = frame.wgpu_render_state() {
             self.scene_upkeep(rs, &ctx);
@@ -1925,6 +1941,8 @@ impl BarroApp {
         self.boolean_paint(ui.painter(), rect);
         self.check_paint(&ui.painter().with_clip_rect(rect), rect);
         self.printcut_paint(&ui.painter().with_clip_rect(rect), rect);
+        self.splitfit_paint(&ui.painter().with_clip_rect(rect), rect);
+        self.bases_paint(&ui.painter().with_clip_rect(rect), rect);
         self.camera_gizmo(ui, rect);
 
         // The pills, over everything else in the view. A click on one lands on it and not on the model beneath, which egui settles from the last frame's layout.
@@ -2156,6 +2174,8 @@ impl eframe::App for BarroApp {
         self.fix_frame(&ctx);
         self.check_frame(&ctx);
         self.printcut_frame(&ctx);
+        self.splitfit_frame(&ctx);
+        self.bases_frame(&ctx);
         self.sets_frame(&ctx);
         self.border_frame(&ctx);
         self.picture_frame(&ctx);

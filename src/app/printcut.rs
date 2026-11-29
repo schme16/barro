@@ -16,6 +16,7 @@ use crate::hollow::{self, Drain};
 use crate::connectors::Shape;
 use crate::printfit::{self, CouponSpec, Fit, Printer};
 use crate::printkey::{self, KeyOptions, KeyReport, MagnetOptions};
+use crate::printlabel::{self, LabelOptions};
 use crate::remesh::Stop;
 use crate::theme::{self, pal};
 
@@ -56,7 +57,7 @@ impl Axis {
 }
 
 /// The magnets to pick from: width and thickness in millimetres.
-const MAGNETS: [(f32, f32); 4] = [(3.0, 2.0), (5.0, 2.0), (6.0, 3.0), (8.0, 3.0)];
+pub(super) const MAGNETS: [(f32, f32); 4] = [(3.0, 2.0), (5.0, 2.0), (6.0, 3.0), (8.0, 3.0)];
 
 /// What a split's keys came to, in a few words.
 fn say_keys(r: &KeyReport) -> String {
@@ -108,6 +109,11 @@ pub struct PrintCut {
     magnet_count: usize,
     hand_magnets: Vec<Vec3>,
     placing_magnet: bool,
+    /// Number the two parts of a split (the text, then 1 and 2), sunk or raised.
+    label: bool,
+    label_text: String,
+    label_raised: bool,
+    label_depth_mm: f32,
     /// A test coupon being made on a worker.
     coupon_job: Option<Receiver<Result<(crate::mesh::SculptMesh, crate::io::snapshot::PageCache<Vec3>, Vec<f32>), String>>>,
     /// For the captures: make a coupon by itself after this many frames, and sink magnets into the underside.
@@ -156,6 +162,10 @@ impl Default for PrintCut {
             magnet_count: 1,
             hand_magnets: Vec::new(),
             placing_magnet: false,
+            label: false,
+            label_text: String::new(),
+            label_raised: false,
+            label_depth_mm: 0.5,
             coupon_job: None,
             auto_coupon: None,
             auto_under: None,
@@ -199,6 +209,8 @@ impl PrintCut {
                         c.fit.printer = Printer::Fdm;
                         c.clearance_mm = c.fit.clearance();
                     }
+                    "label" => c.label = true,
+                    "raised" => c.label_raised = true,
                     "coupon" => c.auto_coupon = Some(40),
                     "under" => c.auto_under = Some(90),
                     w if w.starts_with("turn") => c.turn_deg = w[4..].parse().unwrap_or(0.0),
@@ -277,6 +289,31 @@ impl PrintCut {
     /// The keys a split by the Cut tool is given, if it is to have any (a dowel is a part of its own, so a split of the Cut tool's has none).
     pub fn keys_for_cut(&self, mm: f32) -> Option<KeyOptions> {
         (self.key_cuts && (self.keys || self.magnets)).then(|| KeyOptions { dowel: false, ..self.key_options(mm) })
+    }
+
+    /// The connectors a split to fit gives each cut (none if the connectors and magnets are both off), and how far a peg stands out of its face in millimetres.
+    pub(super) fn fit_keys(&self, mm: f32) -> (Option<KeyOptions>, f32) {
+        let keyed = self.keys || self.magnets;
+        let peg = if self.keys && !(self.dowel && self.shape.can_dowel()) { self.length_mm } else { 0.0 };
+        (keyed.then(|| self.key_options(mm)), peg)
+    }
+
+    /// The connectors in a few words, for the panels that use them.
+    pub(super) fn fit_summary(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if self.keys {
+            let dowel = if self.dowel && self.shape.can_dowel() { " dowels" } else { "" };
+            parts.push(format!("{}{dowel}, {} mm across, {} mm deep", self.shape.name().to_lowercase(), self.diameter_mm, self.length_mm));
+        }
+        if self.magnets {
+            let [d, t] = self.magnet_size();
+            parts.push(format!("{d} x {t} mm magnets"));
+        }
+        if parts.is_empty() {
+            "none".to_string()
+        } else {
+            parts.join(", ")
+        }
     }
 
     /// The plane as a point on it and the way it faces (the side it faces is the part that stays), in the object's own space.
@@ -421,6 +458,14 @@ impl BarroApp {
                 self.printcut.open = false;
                 ui.close();
             }
+            if ui.button("Split to fit\u{2026}").on_hover_text("Give your printer's build volume and the model is cut into keyed parts that each fit it, away from thin parts and the borders of face sets").clicked() {
+                self.splitfit.open = true;
+                ui.close();
+            }
+            if ui.button("Base\u{2026}").on_hover_text("A round, oval, square or hex base for a miniature, with a bevel and a label, the figure sunk into it or standing on a peg").clicked() {
+                self.bases.open = true;
+                ui.close();
+            }
             ui.separator();
             self.units_menu(ui);
         });
@@ -458,7 +503,7 @@ impl BarroApp {
         let mut split = auto;
         // For the captures: by themselves after a few frames, once the model is in.
         let ready = self.can_fix().is_ok() && !self.mesh_new;
-        let (mut coupon, mut under) = (false, false);
+        let (mut coupon, mut under, mut label_under) = (false, false, false);
         for (slot, fire) in [(&mut self.printcut.auto_coupon, &mut coupon), (&mut self.printcut.auto_under, &mut under)] {
             match *slot {
                 Some(n) if n > 0 => {
@@ -608,6 +653,22 @@ impl BarroApp {
                     under = true;
                 }
             });
+            egui::CollapsingHeader::new("Labels").default_open(c.label || c.auto_under.is_some()).show(ui, |ui| {
+                ui.label(RichText::new("A number or a name in a cut face, as big as the face has room for, so a kit goes together the right way.").color(p.text_2));
+                ui.checkbox(&mut c.label, "Number the two parts of a split").on_hover_text("The part that stays gets 1 and the piece 2, each on its cut face, clear of the connectors. Split to fit numbers all of its parts");
+                ui.horizontal(|ui| {
+                    ui.label("Text");
+                    ui.add(egui::TextEdit::singleline(&mut c.label_text).desired_width(120.0).hint_text("before the number"));
+                });
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut c.label_raised, false, "Sunk in");
+                    ui.selectable_value(&mut c.label_raised, true, "Raised");
+                    ui.add(egui::DragValue::new(&mut c.label_depth_mm).range(0.2..=2.0).speed(0.02).suffix(" mm"));
+                });
+                if ui.add_enabled(can && !c.label_text.trim().is_empty(), egui::Button::new("Label the underside")).on_hover_text("No cut: the text above, in the model's flat underside (a base's), clear of any magnet pockets. One undo step").clicked() {
+                    label_under = true;
+                }
+            });
             ui.checkbox(&mut c.key_cuts, "Key the Cut tool's splits too").on_hover_text(if tool { "A lasso, line or box split with the Cut tool gets these connectors and magnet pockets (not dowels)" } else { "A lasso, line or box split with the Cut tool (set to Split) gets these connectors and magnet pockets (not dowels)" });
             ui.add_space(6.0);
             if ui.add_enabled(can, egui::Button::new("Split here")).on_hover_text("One undo step. The part that comes off is a new object").clicked() {
@@ -622,6 +683,7 @@ impl BarroApp {
         if split {
             let c = &self.printcut;
             let keys = (c.keys || c.magnets).then(|| c.key_options(mm));
+            let label = c.label.then(|| (LabelOptions::in_mm(mm, c.label_raised, c.label_depth_mm), c.label_text.trim().to_string()));
             let reach = b.radius() * 1.5;
             self.printcut.last_plane = Some((point, normal));
             self.fix_start(
@@ -641,7 +703,7 @@ impl BarroApp {
                                 let r = keyed.report;
                                 let extra = if r.dropped > 0 { format!(", {} dropped", r.dropped) } else { String::new() };
                                 let short = if r.shortened > 0 { format!(", {} shortened", r.shortened) } else { String::new() };
-                                let extras: Vec<(&'static str, cutparts::Part)> = keyed.dowels.into_iter().map(|d| ("dowels", d)).collect();
+                                let extras: Vec<(String, cutparts::Part)> = keyed.dowels.into_iter().map(|d| ("dowels".to_string(), d)).collect();
                                 (keyed.out, extras, format!(" with {}{extra}{short}", say_keys(&r)))
                             }
                             Err(Stop::Failed(why)) => (out, Vec::new(), format!(", no connectors: {why}")),
@@ -649,7 +711,18 @@ impl BarroApp {
                         },
                         None => (out, Vec::new(), String::new()),
                     };
-                    Ok(FixOut { main: out.main, piece: out.piece, extras, say: format!("Split in two{note}") })
+                    let (mut main, mut piece, mut left_off) = (out.main, out.piece, 0);
+                    if let (Some((lo, prefix)), true) = (&label, cap_set != 0) {
+                        for (part, n) in [(Some(&mut main), 1), (piece.as_mut(), 2)] {
+                            let Some(part) = part else { continue };
+                            match printlabel::label_caps(part, &[cap_set], &format!("{prefix}{n}"), lo, ctl)? {
+                                Some(l) => *part = l.part,
+                                None => left_off += 1,
+                            }
+                        }
+                    }
+                    let note = if left_off > 0 { format!("{note}, {left_off} with no room for a label") } else { note };
+                    Ok(FixOut { main, piece, extras, say: format!("Split in two{note}") })
                 }),
             );
             self.printcut.hand.clear();
@@ -670,6 +743,23 @@ impl BarroApp {
                     let (part, count, dropped) = printkey::magnets_underneath(&part, &m, ctl)?;
                     let left = if dropped > 0 { format!(", {dropped} left out where it was too thin or near the edge") } else { String::new() };
                     Ok(FixOut { main: part, piece: None, extras: Vec::new(), say: format!("Magnet pockets: {count} sunk into the underside{left}") })
+                }),
+            );
+        }
+        if label_under {
+            let lo = LabelOptions::in_mm(mm, self.printcut.label_raised, self.printcut.label_depth_mm);
+            let text = self.printcut.label_text.trim().to_string();
+            self.fix_start(
+                ctx,
+                "Label the underside",
+                "part",
+                Box::new(move |g: &Given<'_>, ctl: &crate::remesh::Ctl<'_>| {
+                    let s = g.scene;
+                    let part = cutparts::Part { pos: s.pos.to_vec(), tris: s.tris.to_vec(), mask: g.mask.to_vec(), hidden: s.hidden.to_vec(), sets: s.sets.to_vec() };
+                    match printlabel::label_underside(&part, &text, &lo, ctl)? {
+                        Some(l) => Ok(FixOut { main: l.part, piece: None, extras: Vec::new(), say: format!("Labelled the underside: {text}, {:.1} mm tall", l.height * mm) }),
+                        None => Err(Stop::Failed("the model has no flat underside with room for that text".to_string())),
+                    }
                 }),
             );
         }

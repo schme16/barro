@@ -497,6 +497,12 @@ fn interval(p: [f32; 3], d: [f32; 3]) -> Option<(f32, f32)> {
 // Walls
 
 /// How thick the wall is at each point: how far inward, along the opposite of the normal, to the first triangle that faces away.
+/// The wall thickness at each point alone (by an inward ray as far as `reach`; infinity where there is no far side), for what only wants that.
+pub fn wall_thickness(pos: &[Vec3], tris: &[[u32; 3]], reach: f32, cancel: &(dyn Fn() -> bool + Sync)) -> Option<Vec<f32>> {
+    let bvh = Bvh::build(pos, tris);
+    walls(pos, tris, &bvh, reach, cancel)
+}
+
 fn walls(pos: &[Vec3], tris: &[[u32; 3]], bvh: &Bvh, reach: f32, cancel: &(dyn Fn() -> bool + Sync)) -> Option<Vec<f32>> {
     let normals = vertex_normals(pos, tris);
     let mut used = vec![false; pos.len()];
