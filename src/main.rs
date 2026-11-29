@@ -11,6 +11,7 @@ mod automask;
 mod geodesic;
 mod gizmo;
 mod bench;
+mod bridge;
 mod boolcdt;
 mod blend;
 mod boolean;
@@ -140,6 +141,10 @@ fn wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
 
 fn main() -> eframe::Result {
     bench::prepare_env();
+    // Blender's add-on starts Barro with a model; if one is already running it gets the model instead, so there's only the one window.
+    if std::env::var_os("BARRO_BENCH").is_none() && bridge::forward(&bridge::Args::from_env()).unwrap_or(false) {
+        return Ok(());
+    }
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("barro=info,wgpu=warn")).init();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_title("Barro").with_app_id("barro").with_icon(icon::window_icon()).with_inner_size([1600.0, 1000.0]).with_min_inner_size([640.0, 420.0]),

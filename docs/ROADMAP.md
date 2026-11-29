@@ -197,7 +197,13 @@ stack, its look and its lessons (`docs/LESSONS.md`).
   when the next is due, `snapshot.rs` is how a save takes the mesh without copying it (the
   triangles are one shared `Arc`; the points are kept in pages and only the pages a brush
   touched are copied again, so a save costs the window well under a millisecond at 5.2 million
-  triangles, not 45)
+  triangles, not 45); `reply.rs` writes what **File > Send back to Blender** sends (a glb with the mesh, Blender's number for each point
+  while they still are the points it sent, the mask, and the face sets in an accessor of their own) and `prepare` says whether the order held
+- `src/bridge.rs`, `src/app/blender.rs`, `tools/blender/barro_bridge/`: Blender (task 50). `--from-blender <file> --reply <path>` or a note in
+  `<config folder>/bridge/inbox` opens a model from the add-on; `glb.rs` reads the add-on's `_BARRO_VID` (its own point numbers) and `weld::clean_numbered`
+  then joins nothing by place, so Barro's point `k` is known to be Blender's point `n`; `Round` keeps those numbers and the triangles as opened, and the reply
+  says the order held only while the triangles are still those. The add-on sends from a temporary copy (so your scene is never touched), reads the reply with
+  its own `reply.py`, and lays it over the mesh as a shape key (or moves the points, or replaces the mesh when the triangles changed)
 - `src/app/levels.rs`: the **Levels** menu, D, Shift+D, Ctrl+D and Ctrl+Shift+D, the worker, the swap into the window;
   `levels_bench.rs` is its bench (`BARRO_BENCH_LEVELS`); `open_bench.rs` benches opening a file and a new sphere
   (`BARRO_BENCH_OPEN`, `BARRO_BENCH_NEW`)

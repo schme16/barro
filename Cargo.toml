@@ -16,7 +16,7 @@ winit = { version = "0.30", default-features = false }
 crc32fast = "1"
 env_logger = "0.11"
 # glTF in: the reader only (accessors, strides, node transforms); no images, so none of `image`.
-gltf = { version = "1.4", default-features = false, features = ["utils"] }
+gltf = { version = "1.4", default-features = false, features = ["utils", "extras"] }
 half = "2"
 glam = { version = "0.30", features = ["bytemuck"] }
 log = "0.4"
@@ -35,6 +35,8 @@ rayon = "1"
 resvg = { version = "0.48", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Blender's add-on leaves its sends in a folder Barro watches (`bridge.rs`).
+notify = "8"
 # The updater: asks GitHub for a newer release over TLS on a worker thread, checks the download's
 # sha256, and unpacks the build for this platform (a zip on Windows and macOS, a tarball on Linux).
 ureq = { version = "3", default-features = false, features = ["rustls", "json"] }

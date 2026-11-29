@@ -25,7 +25,13 @@ pub struct Parsed {
     pub tris: Vec<[u32; 3]>,
     /// In the order of `tris`.
     pub painting: Option<Painting>,
+    /// The points carry the numbers Blender's add-on gave them (`_BARRO_VID`), and `pos` is in that numbering: point `k` here is Blender's point `k`
+    /// (a number nothing used is a point at the origin, which the tidying drops).
+    pub numbered: bool,
 }
+
+/// The name of the point attribute Blender's add-on puts its own point numbers in.
+pub const NUMBER_ATTRIBUTE: &str = "BARRO_VID";
 
 pub fn read(path: &Path, progress: &Progress) -> Result<Parsed> {
     let bytes = std::fs::read(path).with_context(|| format!("couldn't read {}", path.display()))?;
@@ -132,6 +138,9 @@ pub fn parse_painted(bytes: &[u8], folder: Option<&Path>) -> Result<Parsed> {
     let mut point_uv: Vec<[f32; 2]> = Vec::new();
     let mut corner_uv: Vec<[f32; 2]> = Vec::new();
     let mut tri_mat: Vec<u8> = Vec::new();
+    // Blender's own number for each point, when every mesh in the file has them.
+    let mut numbers: Vec<f32> = Vec::new();
+    let mut all_numbered = true;
     let mut gather = Gather { buffers: &buffers, folder, slots: Vec::new(), materials: Vec::new(), images: Vec::new(), from: Vec::new() };
     let mut stack: Vec<(gltf::Node, Mat4)> = scene.nodes().map(|n| (n, Mat4::IDENTITY)).collect();
     while let Some((node, parent)) = stack.pop() {
@@ -146,6 +155,10 @@ pub fn parse_painted(bytes: &[u8], folder: Option<&Path>) -> Result<Parsed> {
             pos.extend(points.map(|p| world.transform_point3(Vec3::from_array(p))));
             let count = (pos.len() - before) as u32;
             let slot = gather.slot(prim.material())?;
+            match prim.get(&gltf::Semantic::Extras(NUMBER_ATTRIBUTE.into())).and_then(|a| gltf::accessor::util::Iter::<f32>::new(a, |b| buffers.get(b.index()).map(|v| v.as_slice()))) {
+                Some(it) => numbers.extend(it.chain(std::iter::repeat(f32::NAN)).take(count as usize)),
+                None => all_numbered = false,
+            }
             match reader.read_tex_coords(0) {
                 Some(uv) => point_uv.extend(uv.into_f32().chain(std::iter::repeat([0.0; 2])).take(count as usize)),
                 None => point_uv.resize(pos.len(), [0.0; 2]),
@@ -181,13 +194,30 @@ pub fn parse_painted(bytes: &[u8], folder: Option<&Path>) -> Result<Parsed> {
     if tris.is_empty() {
         bail!("there are no triangles in this glTF to sculpt");
     }
+    // The points in Blender's numbering: one point for each number, in order, and the triangles follow.
+    let numbered = all_numbered && numbers.len() == pos.len() && numbers.iter().all(|n| n.is_finite() && *n >= 0.0 && n.fract() == 0.0 && *n < 1.6e7);
+    if numbered {
+        let at: Vec<u32> = numbers.iter().map(|&n| n as u32).collect();
+        let size = at.iter().max().map_or(0, |m| *m as usize + 1);
+        let mut by_number = vec![Vec3::ZERO; size];
+        let mut seen = vec![false; size];
+        for (&n, &p) in at.iter().zip(&pos) {
+            if !std::mem::replace(&mut seen[n as usize], true) {
+                by_number[n as usize] = p;
+            }
+        }
+        for t in &mut tris {
+            *t = t.map(|i| at[i as usize]);
+        }
+        pos = by_number;
+    }
     // A model with no pictures on its materials has nothing to show but the clay.
     let painted = gather.materials.iter().any(|m| m.base.is_some() || m.rough_metal.is_some() || m.occlusion.is_some() || m.normal.is_some());
     let painting = (painted && gather.materials.len() <= MAX_MATERIALS).then(|| {
         let one = gather.materials.len() == 1;
         Painting { uv: Arc::new(corner_uv), mat: Arc::new(if one { Vec::new() } else { tri_mat }), source: Arc::new(Source { materials: gather.materials, images: gather.images }) }
     });
-    Ok(Parsed { pos, tris, painting })
+    Ok(Parsed { pos, tris, painting, numbered })
 }
 
 fn load_uri(uri: &str, folder: Option<&Path>) -> Result<Vec<u8>> {

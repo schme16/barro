@@ -48,10 +48,7 @@ pub fn clean(pos: Vec<Vec3>, tris: Vec<[u32; 3]>) -> Result<(Vec<Vec3>, Vec<[u32
 /// The same, and which triangle of the old list each triangle of the new one is (the ones that survive keep their order), for a painting's UVs to follow.
 pub fn clean_tracked(pos: Vec<Vec3>, tris: Vec<[u32; 3]>) -> Result<(Vec<Vec3>, Vec<[u32; 3]>, Report, Vec<u32>)> {
     let n = pos.len();
-    if let Some(t) = tris.iter().find(|t| t.iter().any(|&i| i as usize >= n)) {
-        bail!("a triangle points at point {} but the file only has {n}", t.iter().max().unwrap());
-    }
-    let finite: Vec<bool> = pos.par_iter().map(|p| p.is_finite()).collect();
+    check_range(&tris, n)?;
     // The first vertex at each place stands for the rest. Sorting by place then number makes it the lowest number.
     let mut order: Vec<u32> = (0..n as u32).collect();
     order.par_sort_unstable_by_key(|&i| (key(pos[i as usize]), i));
@@ -69,6 +66,31 @@ pub fn clean_tracked(pos: Vec<Vec3>, tris: Vec<[u32; 3]>) -> Result<(Vec<Vec3>, 
         }
         start = end;
     }
+    let (pos, tris, report, from, _) = tidy(pos, tris, &rep)?;
+    Ok((pos, tris, report, from))
+}
+
+/// For a file whose points already carry a number each that says which point they are (a model from Blender's add-on, which numbers its own points): nothing is
+/// joined by place, so two points that sit together stay two, and the only tidying is dropping collapsed triangles and the points nothing uses. The last list
+/// is the old number of each point that is left, in order, so a reply can say which of Blender's points each one is.
+pub fn clean_numbered(pos: Vec<Vec3>, tris: Vec<[u32; 3]>) -> Result<(Vec<Vec3>, Vec<[u32; 3]>, Report, Vec<u32>, Vec<u32>)> {
+    check_range(&tris, pos.len())?;
+    let rep: Vec<u32> = (0..pos.len() as u32).collect();
+    tidy(pos, tris, &rep)
+}
+
+fn check_range(tris: &[[u32; 3]], n: usize) -> Result<()> {
+    if let Some(t) = tris.iter().find(|t| t.iter().any(|&i| i as usize >= n)) {
+        bail!("a triangle points at point {} but the file only has {n}", t.iter().max().unwrap());
+    }
+    Ok(())
+}
+
+/// Joins each point to its stand-in in `rep`, drops what collapses and what nothing uses. Returns the points, triangles, what was done, which old triangle each
+/// new one is, and which old point each new one is.
+fn tidy(pos: Vec<Vec3>, tris: Vec<[u32; 3]>, rep: &[u32]) -> Result<(Vec<Vec3>, Vec<[u32; 3]>, Report, Vec<u32>, Vec<u32>)> {
+    let n = pos.len();
+    let finite: Vec<bool> = pos.par_iter().map(|p| p.is_finite()).collect();
     let welded = rep.iter().enumerate().filter(|(i, r)| *i as u32 != **r).count();
 
     let mut report = Report { welded, ..Report::default() };
@@ -89,6 +111,7 @@ pub fn clean_tracked(pos: Vec<Vec3>, tris: Vec<[u32; 3]>) -> Result<(Vec<Vec3>, 
     // Renumber the vertices that are still used, in their old order.
     let mut new_index = vec![u32::MAX; n];
     let mut out = Vec::new();
+    let mut was = Vec::new();
     for t in &mut kept {
         for i in t.iter_mut() {
             if new_index[*i as usize] == u32::MAX {
@@ -100,13 +123,14 @@ pub fn clean_tracked(pos: Vec<Vec3>, tris: Vec<[u32; 3]>) -> Result<(Vec<Vec3>, 
         if new_index[i] != u32::MAX {
             new_index[i] = out.len() as u32;
             out.push(pos[i]);
+            was.push(i as u32);
         }
     }
     for t in &mut kept {
         *t = t.map(|i| new_index[i as usize]);
     }
     report.unused = n - welded - out.len();
-    Ok((out, kept, report, from))
+    Ok((out, kept, report, from, was))
 }
 
 #[cfg(test)]

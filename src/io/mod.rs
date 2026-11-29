@@ -14,6 +14,7 @@ pub mod glb;
 pub mod obj;
 pub mod png;
 pub mod print;
+pub mod reply;
 pub mod session;
 pub mod snapshot;
 pub mod stl;
@@ -202,6 +203,8 @@ pub struct Opened {
     pub scene: Scene,
     pub format: Format,
     pub notes: Vec<String>,
+    /// Blender's own number for each point of `scene`, when the file came from its add-on (`glb::NUMBER_ATTRIBUTE`): what lets a reply say which point is which.
+    pub numbers: Option<Vec<u32>>,
 }
 
 /// Opens any file Barro reads. A `.barro` comes back as it was saved; the others are welded and
@@ -215,17 +218,24 @@ pub fn open(path: &Path, progress: &Progress) -> Result<Opened> {
     }
     let name = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "Untitled".into());
     let mut notes = Vec::new();
+    let mut numbers = None;
     let scene = match format {
         Format::Barro => barro::read(path, progress).with_context(|| format!("couldn't open {}", path.display()))?,
         Format::Obj | Format::Stl | Format::Gltf | Format::Threemf => {
-            let (pos, tris, painting) = match format {
-                Format::Obj => obj::read(path, progress).map(|(p, t)| (p, t, None))?,
-                Format::Stl => stl::read(path, progress).map(|(p, t)| (p, t, None))?,
+            let (pos, tris, painting, numbered) = match format {
+                Format::Obj => obj::read(path, progress).map(|(p, t)| (p, t, None, false))?,
+                Format::Stl => stl::read(path, progress).map(|(p, t)| (p, t, None, false))?,
                 Format::Threemf => unreachable!(),
-                _ => glb::read(path, progress).map(|g| (g.pos, g.tris, g.painting))?,
+                _ => glb::read(path, progress).map(|g| (g.pos, g.tris, g.painting, g.numbered))?,
             };
             progress.set(0.7);
-            let (pos, tris, report, from) = weld::clean_tracked(pos, tris)?;
+            let (pos, tris, report, from) = if numbered {
+                let (pos, tris, report, from, was) = weld::clean_numbered(pos, tris)?;
+                numbers = Some(was);
+                (pos, tris, report, from)
+            } else {
+                weld::clean_tracked(pos, tris)?
+            };
             notes.extend(report.notes());
             // A painting's UVs are by corner, so they follow the triangles the weld kept.
             let painting = painting.map(|p| if from.len() * 3 == p.uv.len() { p } else { p.reordered(&from) });
@@ -236,7 +246,7 @@ pub fn open(path: &Path, progress: &Progress) -> Result<Opened> {
         }
     };
     progress.set(1.0);
-    Ok(Opened { scene, format, notes })
+    Ok(Opened { scene, format, notes, numbers })
 }
 
 /// Saves the project to a `.barro`, keeping the file it replaces as `name.barro~` when `backup`.

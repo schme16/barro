@@ -29,6 +29,14 @@ cargo test --release gpu_ -- --test-threads=1
 VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json WGPU_BACKEND=vulkan BARRO_GPU_TESTS=required cargo test --release gpu_ -- --test-threads=1
 ```
 
+**Blender** (needs Blender 4.2 or newer, found at `$BLENDER`, in `/mnt/109313D2109313D2/lutris-applications/blender` or on the PATH; only ever run in its background mode):
+`blender -b --factory-startup -P tools/blender/tests/replies.py` checks what the add-on does with a reply written by hand (the shape key, moving the points, replacing the
+mesh, the mask, the face sets, and refusing what it should), with no GPU and in about a second. `scripts/blender-roundtrip.sh [level]` is the whole trip with the real Barro on a
+hidden display: Blender sends a sphere (moved, turned, stretched, with a modifier, UVs and a material), Barro opens it from `--from-blender` and sculpts it with the bench's
+scripted strokes, writes its reply when they end, and Blender brings it back and checks that the change landed (points moved, the rest exactly where they were), that the
+vertex count and order held, and that the object kept its name, place, modifiers, UVs and material. It takes about 90 seconds and the GPU, so run it under the shared lock with
+a timeout; it has a timeout of its own (`TIMEOUT`, 420 s). Neither runs on CI, which has no Blender.
+
 GitHub runs two jobs on every push and pull request (`.github/workflows/test.yml`), on runners with
 no GPU. **test** runs `cargo test --release -- --skip gpu_`. **gpu** installs Mesa's lavapipe (a
 software Vulkan), runs the `gpu_` tests with `--test-threads=1`, then a small `BARRO_BENCH=5` run

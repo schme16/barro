@@ -31,6 +31,7 @@ use crate::theme::{self, pal};
 use crate::view::{Look, SILHOUETTE_GROUND, View};
 
 mod bench_step;
+mod blender;
 mod brushshape;
 mod cameraview;
 mod dyntopo;
@@ -289,6 +290,8 @@ pub struct BarroApp {
     /// When the bench started waiting for autosave to go quiet.
     bench_wait: Option<Instant>,
     files: files::Files,
+    /// The bridge to Blender's add-on (`bridge.rs`).
+    blender: blender::Blender,
     /// The scene's unit, the size readout, the scale figures and the dialogs for Set size and printer exports.
     print: printing::Printing,
     check: printcheck::Check,
@@ -388,7 +391,7 @@ impl BarroApp {
         let mut dirty = Dirty::default();
         dirty.begin(mesh.pos.len());
         let on = bench.is_none();
-        let files = files::Files::new(on || bench.as_ref().is_some_and(|b| b.save || std::env::var_os("BARRO_BENCH_OPEN").is_some()));
+        let files = files::Files::new(on || bench.as_ref().is_some_and(|b| b.save || std::env::var_os("BARRO_BENCH_OPEN").is_some() || crate::bridge::Args::from_env().from.is_some()));
         let undo_settings = history::Settings::load();
         let mut app = BarroApp {
             mesh,
@@ -421,6 +424,7 @@ impl BarroApp {
             compose: Default::default(),
             boolean_bench: None,
             open_bench: None,
+            blender: Default::default(),
             cam,
             camui: Default::default(),
             corner: Default::default(),
@@ -568,6 +572,7 @@ impl BarroApp {
             app.cam.frame(app.object.transform_point3(b.centre()), b.radius() * app.object.matrix3.x_axis.length());
         }
         app.files_start(&cc.egui_ctx);
+        app.blender_start(&cc.egui_ctx);
         app.update_start(&cc.egui_ctx);
         app
     }
@@ -2105,6 +2110,7 @@ impl eframe::App for BarroApp {
         self.dyntopo_frame(&ctx);
         let saving = Instant::now();
         self.files_frame(&ctx);
+        self.blender_frame(&ctx);
         self.stats.save_ms = saving.elapsed().as_secs_f32() * 1000.0;
         self.update_frame(&ctx);
         self.refs_frame(&ctx);

@@ -62,6 +62,34 @@ The list below is written from the table the shortcuts themselves read (`src/key
 - **Curves:** Take the picked curve point away **Delete** or **Backspace**; Make the curve into clay **Enter**
 <!-- keys:end -->
 
+## Blender
+
+**Send to Barro** is a Blender add-on (`tools/blender/barro_bridge`, MIT like Barro) that sends the active mesh to Barro, and brings the sculpt back over the same object. It needs Blender 4.2 or newer (3.6 to 4.1 work too, installed by hand: see below) and nothing else to install.
+
+**Install it:**
+
+1. Make the zip: `cd tools/blender/barro_bridge && zip ../barro_bridge.zip __init__.py reply.py blender_manifest.toml LICENSE`
+2. In Blender, open **Edit > Preferences > Get Extensions**, open the drop-down at the top right, choose **Install from Disk...** and pick `barro_bridge.zip`. Switch it on if it isn't already. (From a terminal, `blender --command extension install-file -r user_default --enable barro_bridge.zip` does the same.)
+3. In the add-on's preferences, put Barro's program in **Barro**, or put `barro` on your PATH, so Blender can start it. If Barro is already running, neither is needed: Blender finds it by its bridge folder.
+
+On Blender 3.6 to 4.1, copy the `barro_bridge` folder into Blender's `scripts/addons` folder and switch on **Send to Barro** in **Edit > Preferences > Add-ons**.
+
+**Send and bring back:**
+
+1. Click the mesh in Blender, then **Barro > Send to Barro** in the 3D View sidebar (press **N**), or **Object > Send to Barro**, or **File > Export > Send to Barro**. Barro opens it (it asks first if you have unsaved work). With **Apply modifiers** on, the mesh goes as it looks in the viewport; with it off, as the mesh underneath.
+2. Sculpt it in Barro. When you want it back in Blender, use **File > Send back to Blender**.
+3. In Blender, click **Bring back from Barro**. The panel says when Barro has sent a new version. The same two steps go round again for as long as you like.
+
+**What comes back:**
+
+- While the model still has the points Blender sent, in the order it sent them (strokes only move points; a remesh, decimate, cut, level step or dynamic topology changes them), the sculpt is laid over your mesh as a **shape key** named **Barro**, so its faces, UVs, materials and modifiers are untouched and you can dial the sculpt up and down. **Bring back** can also move the mesh's own points instead, or replace the mesh.
+- When Barro has changed the triangles, the mesh is **replaced**: the object keeps its name, place, turn, scale and material slots; its mesh gets Barro's points and triangles (its UVs aren't sent back, so they're lost). A mesh that was sent with its modifiers applied is replaced too, and those modifiers are taken off, since they're in the mesh now.
+- The **mask** comes back as a point attribute called `barro_mask`, and the **face sets** as a face attribute called `barro_face_set`, so a Geometry Nodes tree can read them.
+
+Barro can also be started from a terminal: `barro --from-blender model.glb --reply back.glb` opens `model.glb` (or hands it to the Barro that's already running) and makes **File > Send back to Blender** write `back.glb`.
+
+**Test it** (needs Blender; the add-on is checked in Blender's background mode, and never from a download folder): `blender -b --factory-startup -P tools/blender/tests/replies.py` checks what Blender does with a reply (no GPU), and `scripts/blender-roundtrip.sh` sends a sphere to the real Barro on a hidden display, lets its scripted strokes sculpt it, and brings it back, checking that the change landed and the point count and order held.
+
 ## More
 
 - `docs/LESSONS.md`: what Umber taught us about rendering and performance, and what it means here

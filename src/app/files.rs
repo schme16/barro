@@ -50,6 +50,8 @@ enum Kind {
     Export { path: PathBuf },
     Import { path: PathBuf },
     Autosave { count: u64 },
+    /// The sculpt written for Blender's add-on to bring back.
+    SendBack { path: PathBuf },
 }
 
 /// A scene waiting for its points to be stitched together, which the worker does.
@@ -144,6 +146,8 @@ pub(super) struct Loaded {
     pub(super) skeleton: Option<crate::skeleton::Props>,
     /// The reference pictures of the project, read (see `refpics::open`): whether they are kept inside it, and each picture.
     pub(super) refs: (bool, Vec<crate::refpics::Opened>),
+    /// Blender's number for each point of the mesh, when the file came from its add-on (`bridge.rs`).
+    pub(super) numbers: Option<Vec<u32>>,
 }
 
 enum Output {
@@ -241,6 +245,16 @@ impl Files {
 
     fn busy(&self) -> bool {
         self.job.is_some() || self.picking.is_some()
+    }
+
+    /// Files work in this window (the bench turns them off), so a send from Blender can be opened.
+    pub(super) fn on_for_blender(&self) -> bool {
+        self.on
+    }
+
+    /// Nothing is being read, written or asked about, so a send from Blender can be opened now.
+    pub(super) fn ready_for_blender(&self) -> bool {
+        !self.busy() && self.ask.is_none()
     }
 
     /// The project's name and the folder its last dialog was in, for a picture's save dialog.
@@ -341,7 +355,7 @@ fn paint_mesh(mesh: &mut SculptMesh, painting: Option<crate::skin::Painting>, na
 
 /// Reads a file on a worker: every object in it, built into sculpt meshes, the one in hand set apart from the rest.
 fn load(path: &Path, progress: &Progress) -> anyhow::Result<Loaded> {
-    let io::Opened { mut scene, format, mut notes } = io::open(path, progress)?;
+    let io::Opened { mut scene, format, mut notes, numbers } = io::open(path, progress)?;
     // A file saved before it was put in order (a recovery copy, an older save) of a model worked with dynamic topology: closed up and sorted now.
     if format == Format::Barro {
         crate::tidy::tidy_scene(&mut scene);
@@ -349,6 +363,8 @@ fn load(path: &Path, progress: &Progress) -> anyhow::Result<Loaded> {
     let refs = crate::refpics::open(&scene.settings, &scene.pictures, path.parent());
     let Scene { name, pos, tris, layers, view, settings, origin, multires, hidden, sets, props, more, active, folders, skeleton, thumb: _, pictures: _, painting } = scene;
     let first_name = if props.name.is_empty() { name.clone() } else { props.name.clone() };
+    // The mesh sorts its points into pages; Blender's numbers are carried through the same sort.
+    let numbers = numbers.filter(|n| n.len() == pos.len() && more.is_empty()).map(|n| super::blender::numbers_in_mesh_order(&pos, &n));
     // Every object's mask is applied here, on the worker, in its mesh's vertex order: the window only swaps meshes in.
     let (mut mesh, painting) = mesh_of(format, pos, tris, multires, &hidden, &sets, layers, painting);
     paint_mesh(&mut mesh, painting, &first_name, &mut notes);
@@ -371,7 +387,7 @@ fn load(path: &Path, progress: &Progress) -> anyhow::Result<Loaded> {
     }
     let (object, props, mesh) = mine.expect("one of the objects is the one in hand");
     let pos_cache = PageCache::build(&mesh.pos);
-    Ok(Loaded { mesh, pos_cache, name, view, settings, origin, format, notes, object, props, at, others, folders, skeleton, refs })
+    Ok(Loaded { mesh, pos_cache, name, view, settings, origin, format, notes, object, props, at, others, folders, skeleton, refs, numbers })
 }
 
 impl BarroApp {
@@ -609,6 +625,21 @@ impl BarroApp {
         });
     }
 
+    /// Writes the sculpt for Blender's add-on: `numbers` and `sent` are what the model was when Blender sent it (see `blender.rs`).
+    pub(super) fn start_send_back(&mut self, ctx: &Context, path: PathBuf, numbers: Option<Vec<u32>>, sent: Arc<Vec<[u32; 3]>>) {
+        if self.history.busy() {
+            self.files.say("Wait a moment: the undo is still going in");
+            return;
+        }
+        let snap = self.snapshot_of(|o, i| o.exported(i));
+        let p = path.clone();
+        self.start_job(ctx, Kind::SendBack { path }, move |progress| {
+            let (scene, numbers) = io::reply::prepare(snap.into_scene(), numbers.as_deref(), &sent);
+            io::atomic::write(&p, false, |w| io::reply::write(w, &scene, numbers.as_deref(), progress)).map_err(|e| e.context(format!("couldn't write {}", p.display())))?;
+            Ok(Output::Wrote)
+        });
+    }
+
     fn start_autosave(&mut self, ctx: &Context) {
         if self.history.busy() {
             return;
@@ -757,7 +788,9 @@ impl BarroApp {
                 };
                 // A model that came painted opens in the look that shows its painting.
                 let painted = l.mesh.skin.is_some() || l.others.iter().any(|p| p.mesh.skin.is_some());
+                let numbers = l.numbers.take();
                 self.apply_loaded(*l, project, recovered);
+                self.blender_opened(&path, numbers);
                 if painted {
                     self.view.look = crate::view::Look::Painted;
                 }
@@ -807,6 +840,8 @@ impl BarroApp {
             (Kind::Export { path }, Ok(_)) => {
                 self.files.say(format!("Exported {} in {took:.1} s", short(&path)));
             }
+            (Kind::SendBack { .. }, Ok(_)) => self.files.say(format!("Sent back to Blender in {took:.1} s: press Bring back from Barro there")),
+            (Kind::SendBack { .. }, Err(e)) => self.files.problem = Some(format!("Couldn't send back to Blender: {e}")),
             (Kind::Autosave { count }, Ok(_)) => {
                 self.files.edits.mark_recovered(count, Instant::now());
                 if self.files.quit_when_idle {
@@ -987,6 +1022,7 @@ impl BarroApp {
                 Kind::Export { path } => format!("Exporting {}", short(path)),
                 Kind::Import { path } => format!("Adding {}", short(path)),
                 Kind::Autosave { .. } => String::new(),
+                Kind::SendBack { .. } => "Sending back to Blender".to_string(),
             };
             (!what.is_empty()).then(|| format!("{what}: {:.0}%", j.progress.get() * 100.0))
         } else {
@@ -1021,6 +1057,12 @@ impl BarroApp {
                 ui.close();
             }
             self.recent_menu(ui, idle);
+            if self.blender.reply().is_some() {
+                if ui.add_enabled(idle, egui::Button::new("Send back to Blender")).on_hover_text("Writes this sculpt for Blender's Send to Barro add-on: press Bring back from Barro there. While the points are the ones Blender sent, it can become a shape key; the mask and face sets go with it").clicked() {
+                    self.send_back(&ctx);
+                    ui.close();
+                }
+            }
             if ui.add_enabled(idle, egui::Button::new("Save").shortcut_text(crate::keymap::hint(Action::Save).unwrap_or_default())).clicked() {
                 self.save(&ctx, None);
                 ui.close();
