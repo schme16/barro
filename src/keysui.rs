@@ -438,6 +438,11 @@ mod tests {
             ("ctrl z", Action::Undo),
             ("brush clay", Action::Tool(crate::brush::Tool::Clay)),
             ("pen button", Action::NavOrbit),
+            ("skeleton", Action::Tool(crate::brush::Tool::Rig)),
+            ("armature", Action::Tool(crate::brush::Tool::Rig)),
+            ("bones", Action::Tool(crate::brush::Tool::Rig)),
+            ("pose", Action::Tool(crate::brush::Tool::Rig)),
+            ("rig it", Action::Tool(crate::brush::Tool::Rig)),
         ] {
             assert!(matches(def_of(action), said, &keys), "{said:?} doesn't find {}", action.name());
         }

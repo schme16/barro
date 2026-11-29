@@ -283,6 +283,9 @@ impl BarroApp {
                 let at = self.objs.add(kind.name(), slot);
                 self.objs.list[at].transform = Affine3A::from_translation(place);
                 let id = self.objs.list[at].id;
+                // Everything in the scene in view, so the new one is never off the screen (a starter comes in at its real size, which can be well bigger than the model it is added beside).
+                let b = self.scene_bounds();
+                self.cam.frame(b.centre(), b.radius());
                 // It is made the one in hand once the card has it; until then it is the one being edited, with nothing to commit.
                 self.pending = Some(id);
                 // A starter figure has no sliders to keep it live for.
@@ -502,6 +505,19 @@ fn settings_ui(ui: &mut egui::Ui, s: &mut Settings) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_starter_added_to_a_scene_comes_in_at_its_real_height_in_the_scenes_unit() {
+        use crate::units::Unit;
+        let p = Prims::default();
+        for (unit, per_m) in [(Unit::Mm, 1000.0), (Unit::Cm, 100.0), (Unit::M, 1.0)] {
+            let s = p.settings_in(Kind::Child, unit);
+            assert!((s.per_m - per_m).abs() < 1e-3);
+            let b = s.build().bounds();
+            let height = (b.max.y - b.min.y) / per_m;
+            assert!((height - 1.15).abs() < 0.01, "{unit:?}: a child is {height} m tall");
+        }
+    }
 
     #[test]
     fn each_shape_remembers_its_own_numbers() {

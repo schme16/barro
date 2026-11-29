@@ -288,7 +288,7 @@ fn build() -> Vec<Def> {
     let mut out = Vec::new();
     for t in crate::brush::Tool::ALL {
         let squash: String = t.name().chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase();
-        out.push(Def { action: Tool(t), id: format!("tool.{squash}"), name: t.name().to_string(), group: "Brushes", keys: t.key().map(Chord::key).into_iter().collect(), kind: Press, about: "Picks the brush", words: if t == crate::brush::Tool::Stamp { "brush tool pick choose stamp stamps vdm vector displacement dragrect horn ear scales rivets library impression" } else { "brush tool pick choose" } });
+        out.push(Def { action: Tool(t), id: format!("tool.{squash}"), name: t.name().to_string(), group: "Brushes", keys: t.key().map(Chord::key).into_iter().collect(), kind: Press, about: "Picks the brush", words: if t == crate::brush::Tool::Stamp { "brush tool pick choose stamp stamps vdm vector displacement dragrect horn ear scales rivets library impression" } else if t == crate::brush::Tool::Rig { "rig it rigging skeleton bones armature puppet skin joints pose posing ik grab arm leg hand foot mirror" } else { "brush tool pick choose" } });
     }
     let mut add = |action: Action, id: &str, name: &str, group: &'static str, keys: Vec<Chord>, kind: Kind, about: &'static str, words: &'static str| {
         out.push(Def { action, id: id.to_string(), name: name.to_string(), group, keys, kind, about, words });

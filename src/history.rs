@@ -193,6 +193,8 @@ pub struct Delta {
     pub skel: Option<Arc<crate::skeleton::Moved>>,
     /// A stroke of the skin's weight brush: the points it touched and their two words, old xor new (`skeleton.rs`).
     pub weights: Option<Arc<crate::skeleton::WeightXor>>,
+    /// A rig was made, or taken away (Rig it): the skeleton and skin on the other side, swapped with the window's (`rig.rs`).
+    pub rig: Option<Arc<crate::rig::Edit>>,
 }
 
 /// A placement as the twelve numbers of its columns, for the xor a step keeps.
@@ -243,7 +245,7 @@ impl Delta {
             let now = mesh.tris[*s as usize];
             *t = [t[0] ^ now[0], t[1] ^ now[1], t[2] ^ now[2]];
         }
-        Delta { verts, pos, mask, hide: Change::default(), sets: crate::faceset::Change { tris: sets_tris, xor }, tris, tri, layers, place: None, edit: None, skel: None, weights: None }
+        Delta { verts, pos, mask, hide: Change::default(), sets: crate::faceset::Change { tris: sets_tris, xor }, tris, tri, layers, place: None, edit: None, skel: None, weights: None, rig: None }
     }
 
     /// Takes the mesh to the other side of the step, whole. The changes join this frame's `dirty`.
@@ -314,6 +316,9 @@ impl Delta {
         if let Some(w) = &self.weights {
             dirty.weights.push(w.clone());
         }
+        if let Some(r) = &self.rig {
+            dirty.rig.push(r.clone());
+        }
         if !self.sets.is_empty() {
             for v in mesh.apply_face_sets(&self.sets) {
                 dirty.note_set(v);
@@ -365,7 +370,7 @@ impl Delta {
     }
 
     pub fn bytes(&self) -> usize {
-        self.verts.len() * 4 + self.pos.len() * 12 + self.mask.len() * 4 + self.layers.len() * 4 + self.edit.as_ref().map_or(0, |e| e.bytes()) + self.hide.bytes() + self.sets.bytes() + self.tris.len() * 16 + self.weights.as_ref().map_or(0, |w| w.words.len() * 12)
+        self.verts.len() * 4 + self.pos.len() * 12 + self.mask.len() * 4 + self.layers.len() * 4 + self.edit.as_ref().map_or(0, |e| e.bytes()) + self.hide.bytes() + self.sets.bytes() + self.tris.len() * 16 + self.weights.as_ref().map_or(0, |w| w.words.len() * 12) + self.rig.as_ref().map_or(0, |r| r.bytes())
     }
 }
 
@@ -391,12 +396,14 @@ pub struct PackedStep {
     skel: Option<Arc<crate::skeleton::Moved>>,
     /// A weight brush stroke (kept as it is: a few numbers a point it touched).
     weights: Option<Arc<crate::skeleton::WeightXor>>,
+    /// A rig made or taken away (kept as it is: the skeleton and the shared skin).
+    rig: Option<Arc<crate::rig::Edit>>,
 }
 
 impl PackedStep {
     pub fn pack(step: Delta) -> PackedStep {
         let n = step.verts.len();
-        let Delta { mut verts, mut pos, mut mask, hide, sets, mut tris, mut tri, mut layers, place, edit, skel, weights } = step;
+        let Delta { mut verts, mut pos, mut mask, hide, sets, mut tris, mut tri, mut layers, place, edit, skel, weights, rig } = step;
         if !tris.windows(2).all(|w| w[0] < w[1]) {
             let mut order: Vec<u32> = (0..tris.len() as u32).collect();
             order.sort_unstable_by_key(|&i| tris[i as usize]);
@@ -449,6 +456,7 @@ impl PackedStep {
             edit,
             skel,
             weights,
+            rig,
         }
     }
 
@@ -523,7 +531,7 @@ impl PackedStep {
             }
             None => Vec::new(),
         };
-        (verts.len() == self.n).then_some(Delta { verts, pos, mask, hide, sets, tris, tri, layers, place: self.place, edit: self.edit.clone(), skel: self.skel.clone(), weights: self.weights.clone() })
+        (verts.len() == self.n).then_some(Delta { verts, pos, mask, hide, sets, tris, tri, layers, place: self.place, edit: self.edit.clone(), skel: self.skel.clone(), weights: self.weights.clone(), rig: self.rig.clone() })
     }
 
     pub fn bytes(&self) -> usize {
@@ -1149,6 +1157,17 @@ impl History {
         self.new_work();
         let step = Delta { weights: Some(Arc::new(change)), ..Delta::default() };
         let bytes = step.bytes() + 48;
+        let id = self.id();
+        self.undo.push_back(Entry { id, name: name.to_string(), flips: false, topo_prev: 0, body: Body::Hot(step), bytes });
+        self.tidy();
+        self.enforce();
+    }
+
+    /// A rig was made or taken away (already in the window): one step, undone by the skeleton and skin on `other`'s side coming back.
+    pub fn push_rig(&mut self, other: crate::rig::Snap, name: &str) {
+        self.new_work();
+        let step = Delta { rig: Some(Arc::new(crate::rig::Edit::new(other))), ..Delta::default() };
+        let bytes = step.bytes() + 64;
         let id = self.id();
         self.undo.push_back(Entry { id, name: name.to_string(), flips: false, topo_prev: 0, body: Body::Hot(step), bytes });
         self.tidy();
@@ -3049,6 +3068,57 @@ mod tests {
         let n = h.stats().undo;
         h.push_place(object, object, "Move");
         assert_eq!(h.stats().undo, n);
+    }
+
+    #[test]
+    fn rigging_is_a_step_undone_and_redone_by_swapping_the_skeleton_with_the_windows() {
+        use crate::rig::Snap;
+        let mut mesh = SculptMesh::icosphere(3, 1.0);
+        let mut dirty = Dirty::default();
+        dirty.begin(mesh.pos.len());
+        let mut h = History::new(64 << 20, || {});
+        let rigged = crate::skeleton::Skeleton::from_props(&crate::skeleton::Props { joints: vec![Default::default(); 3], ..Default::default() });
+        // The window's rig after Rig it (three joints); the step holds what it was before (none).
+        let mut window = Snap { skel: rigged, owner: Some(1), skin: None };
+        h.push_rig(Snap { skel: Default::default(), owner: None, skin: None }, "Rig it");
+        assert_eq!(h.stats().undo, 1);
+        let mut swap = |h: &mut History, window: &mut Snap| {
+            h.request(false);
+            let end = Instant::now() + Duration::from_secs(30);
+            loop {
+                let u = h.update(&mut mesh, &mut dirty);
+                for e in std::mem::take(&mut dirty.rig) {
+                    let other = e.0.lock().unwrap().take().unwrap();
+                    let was = std::mem::replace(window, other);
+                    *e.0.lock().unwrap() = Some(was);
+                }
+                dirty.finish(&mut mesh);
+                dirty.begin(mesh.pos.len());
+                if h.idle() && !u.more {
+                    break;
+                }
+                assert!(Instant::now() < end);
+            }
+        };
+        swap(&mut h, &mut window);
+        assert!(window.skel.is_empty() && window.owner.is_none(), "undo takes the rig away");
+        h.request(true);
+        let end = Instant::now() + Duration::from_secs(30);
+        loop {
+            let u = h.update(&mut mesh, &mut dirty);
+            for e in std::mem::take(&mut dirty.rig) {
+                let other = e.0.lock().unwrap().take().unwrap();
+                let was = std::mem::replace(&mut window, other);
+                *e.0.lock().unwrap() = Some(was);
+            }
+            dirty.finish(&mut mesh);
+            dirty.begin(mesh.pos.len());
+            if h.idle() && !u.more {
+                break;
+            }
+            assert!(Instant::now() < end);
+        }
+        assert_eq!(window.skel.joints.len(), 3, "redo puts it back");
     }
 
     /// `settle`, carrying the object's placement out of each update as the window does.

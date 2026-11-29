@@ -51,7 +51,7 @@ Pen pressure works on X11 (XInput2) and Wayland.
 The list below is written from the table the shortcuts themselves read (`src/keymap.rs`), so it can't name a key that doesn't work. These are the keys as Barro comes; the key editor shows yours.
 
 <!-- keys:start (written from src/keymap.rs: BARRO_WRITE_KEYS=1 cargo test --release readme_keys, then commit) -->
-- **Brushes:** Draw **1**; Clay **2**; Clay buildup **3**; Inflate **4**; Smooth **5**; Flatten **6**; Scrape **R**; Polish **P**; Pinch **7**; Dam standard **9**; Crease **C**; Stamp **I**; Grab **8**; Elastic grab **E**; Snake hook **K**; Mask **0**; Face set **G**; History **T**; Cut **L**; Tube **U**; Lathe **J**; Tips and stamps panel **Y**; Cut a stamp from the model **Shift+Y**; Star the stamp or tip in hand **Alt+Y**
+- **Brushes:** Draw **1**; Clay **2**; Clay buildup **3**; Inflate **4**; Smooth **5**; Flatten **6**; Scrape **R**; Polish **P**; Pinch **7**; Dam standard **9**; Crease **C**; Stamp **I**; Grab **8**; Elastic grab **E**; Snake hook **K**; Mask **0**; Face set **G**; History **T**; Cut **L**; Tube **U**; Lathe **J**; Rig **Z**; Tips and stamps panel **Y**; Cut a stamp from the model **Shift+Y**; Star the stamp or tip in hand **Alt+Y**
 - **Sculpt:** Size and strength **Q**; Quick menu (hold, then flick) **`**; Smaller brush **[**; Bigger brush **]**; Gizmo on or away **B**; Gizmo: move the object or pose the clay **Shift+B**; Mirror across X on or off **X**
 - **Edit:** Undo **Ctrl+Z**; Redo **Ctrl+Shift+Z** or **Ctrl+Y**
 - **File:** Open **Ctrl+O**; Save **Ctrl+S**; Save as **Ctrl+Shift+S**

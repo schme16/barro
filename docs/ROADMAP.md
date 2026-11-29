@@ -113,6 +113,16 @@ stack, its look and its lessons (`docs/LESSONS.md`).
   worker that makes the skin, the click that puts a joint in, the Rest pose button, the joints drawn over the view and the controls in the
   gizmo's panel, the drag of a joint to somewhere else and the joint's name and roll. `src/app/skinpaint.rs` is the weight view (the clay tinted by one bone's
   shares) and the weight brush. `src/app/pose_demo.rs` and `src/app/skeleton_bench.rs` are for captures and the bench.
+- Rigging that explains itself (task 115): `src/rig.rs` reads a model (a `Probe` of 60 thousand sampled triangles, so a 2.7 million point model costs what a small one does: the feet, hands, neck and
+  crotch are found from the shape), says what it is (`classify`: two feet and tall is a person, two feet and not a bird, four a four-legged animal, anything else gets the guided way), places every joint
+  with no clicks (`place`, and `place_from_clicks` for the guided way, `place_bendy` for a shape with no parts) and gives each joint a **role** (part and step along it: Arm, Leg, Spine, Head, Tail, Wing),
+  which the skeleton keeps in the project (`Joint.role`, `Props.kind`) and `Structure::of` reads back. `src/rigik.rs` is what a drag does: two-bone IK with the middle joint going the way the
+  limb's **pole** says (elbows back, knees forward, turned with the body), a foot kept facing as it was, FABRIK for a tail, a nod and a turn for the head, a lean from the spine and the body carried
+  with the feet planted; every grab works on a copy of the pose at the press, so a drag is one whole pose. `src/rigpose.rs` is the pose library (bends from rest in the frame of the bone above, so they
+  fit any proportions; the body put on the ground after; the same type is what Save pose keeps and Mirror flips). `src/io/glbskin.rs` writes a `.glb` with the skin (a node per bone, inverse bind
+  matrices, JOINTS_0 and WEIGHTS_0), checked in Blender by `scripts/blender_check_rig.py`. `src/app/rigit.rs` is the Rig tool: its panel and menu (one list of controls, `rig_controls`), the press that
+  takes hold of the part of the body under the pointer (the bone that holds the point most), the drag through the same session as the rings, and the guided clicks. Rig it, Remove rig and their undo
+  go through `History::push_rig` (a step holding the skeleton and skin on the other side, swapped by `carry_out_rig`).
 - `src/sculptlayers.rs`: sculpt layers (task 39): the base and each layer's offsets (in the point's own frame, `multires::frame`, taken from the
   base) are channels of `layers.rs`, so a stroke's undo step carries their rows; `mesh.pos` stays what is shown, base + the sum of strength *
   offset. After a frame's dabs `sync` turns what moved into the active layer's offsets (so a stroke at 150% lands under the brush) or, on the

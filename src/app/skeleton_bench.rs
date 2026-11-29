@@ -28,6 +28,15 @@ pub struct SkelBench {
     real: Vec<f32>,
     uploads: f32,
     joint: usize,
+    /// `BARRO_BENCH_SKEL_RIGIT=1`: the person is rigged by Rig it (not by `human_rig`) and the drag is a hand taken by grabbing it (two-bone IK), not a ring turned.
+    rigit: Option<Ik>,
+}
+
+/// The grab being timed: the pose when it began, the rig's parts and what is taken.
+struct Ik {
+    start: crate::skeleton::Skeleton,
+    st: crate::rig::Structure,
+    grab: crate::rigik::Grab,
 }
 
 enum Phase {
@@ -46,6 +55,11 @@ enum Phase {
     Joints(Instant, u32),
 }
 
+/// Where the hand has been dragged to, `t` of the way (0 to 1): up and out in front of the shoulder.
+fn ik_delta(t: f32) -> glam::Vec3 {
+    glam::Vec3::new(-0.1, 0.45, 0.35) * t
+}
+
 fn pct(v: &mut [f32], p: f32) -> f32 {
     if v.is_empty() {
         return 0.0;
@@ -58,7 +72,7 @@ impl SkelBench {
     pub fn from_env() -> Option<SkelBench> {
         let frames: usize = std::env::var("BARRO_BENCH_SKEL").ok()?.parse().ok()?;
         let levels = std::env::var("BARRO_BENCH_SKEL_LEVELS").ok().and_then(|n| n.parse().ok()).unwrap_or(3);
-        (frames > 0).then(|| SkelBench { frames, levels, phase: Phase::Install(5), started: Instant::now(), working: Vec::new(), times: Vec::new(), card: Vec::new(), settle: Vec::new(), real: Vec::new(), uploads: 0.0, joint: 0 })
+        (frames > 0).then(|| SkelBench { frames, levels, phase: Phase::Install(5), started: Instant::now(), working: Vec::new(), times: Vec::new(), card: Vec::new(), settle: Vec::new(), real: Vec::new(), uploads: 0.0, joint: 0, rigit: None })
     }
 }
 
@@ -107,6 +121,19 @@ impl BarroApp {
                     self.gizmo.skel.params.smooth = n;
                 }
                 println!("skeleton: {:?} blending, skin {} with {} rounds of smoothing", self.gizmo.skel.blend, if self.gizmo.skel.params.geodesic { "along the surface" } else { "through the air" }, self.gizmo.skel.params.smooth);
+                if std::env::var_os("BARRO_BENCH_SKEL_RIGIT").is_some() {
+                    // Rig it: reads the shape, places the joints, starts the skin on its worker.
+                    b.started = Instant::now();
+                    self.rig_it(ctx);
+                    println!("skeleton: Rig it read the shape and placed {} joints in {:.1} ms on the window", self.gizmo.skel.skel.joints.len(), b.started.elapsed().as_secs_f32() * 1000.0);
+                    let st = crate::rig::Structure::of(&self.gizmo.skel.skel);
+                    let arm = st.limbs.iter().position(|l| l.part == crate::rig::Part::Arm && l.side == 1).expect("a person has a left arm");
+                    b.rigit = Some(Ik { start: self.gizmo.skel.skel.clone(), st, grab: crate::rigik::Grab::Limb(arm) });
+                    b.phase = Phase::Bind;
+                    self.skel_bench = Some(b);
+                    ctx.request_repaint();
+                    return true;
+                }
                 self.gizmo.skel.skel = human_rig(&self.mesh);
                 self.gizmo.skel.owner = Some(self.objs.current().id);
                 // Both shoulders: the left one is placed, mirror made the right.
@@ -166,9 +193,16 @@ impl BarroApp {
                         pct(&mut c, 1.0),
                         b.uploads
                     );
-                    let q = Quat::from_rotation_z(1.0);
-                    let moved = self.gizmo.skel.skel.apply_turn(b.joint, q);
-                    self.gizmo.skel.hold_moved(moved, "Pose bones");
+                    if let Some(ik) = &b.rigit {
+                        let now = ik.grab.apply(&ik.start, &ik.st, crate::rigik::Input { delta: ik_delta(1.0) });
+                        let moved = now.moved_since(&ik.start);
+                        self.gizmo.skel.skel = now;
+                        self.gizmo.skel.hold_moved(moved, "Pose arm");
+                    } else {
+                        let q = Quat::from_rotation_z(1.0);
+                        let moved = self.gizmo.skel.skel.apply_turn(b.joint, q);
+                        self.gizmo.skel.hold_moved(moved, "Pose bones");
+                    }
                     if let Some(s) = self.gizmo.session_mut() {
                         s.release(&self.mesh);
                     }
@@ -181,7 +215,11 @@ impl BarroApp {
                 }
                 let q = Quat::from_rotation_z(1.0 * (k + 1) as f32 / b.frames as f32);
                 self.stats.upload_bytes = 0;
-                let mats = self.gizmo.skel.skel.turn_matrices(b.joint, q);
+                // By ring: the turn's matrices. By grabbing: the IK pose for how far the hand has been dragged, as the real drag works it out each frame.
+                let mats = match &b.rigit {
+                    Some(ik) => ik.grab.apply(&ik.start, &ik.st, crate::rigik::Input { delta: ik_delta((k + 1) as f32 / b.frames as f32) }).matrices_from(&ik.start),
+                    None => self.gizmo.skel.skel.turn_matrices(b.joint, q),
+                };
                 let blend = self.gizmo.skel.blend;
                 if let Some(s) = self.gizmo.session_mut() {
                     s.set(Deform::Skin(mats, blend));

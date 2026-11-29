@@ -50,7 +50,7 @@ pub(super) struct JointDrag {
     pub start: Pos2,
 }
 
-struct Job {
+pub(super) struct Job {
     rx: Receiver<(Skin, Vec<Vec3>, f32)>,
     key: Key,
 }
@@ -73,15 +73,15 @@ pub struct SkelState {
     /// A joint being dragged to somewhere else.
     pub(super) drag: Option<JointDrag>,
     /// The skin and rest shape a project was opened with, taken up once the object they belong to is the one in hand.
-    loaded: Option<Arc<SkinStore>>,
+    pub(super) loaded: Option<Arc<SkinStore>>,
     /// The weight view and the weight brush (`skinpaint.rs`).
     pub paint: super::skinpaint::Paint,
     pub(super) bound: Option<Bound>,
-    job: Option<Job>,
+    pub(super) job: Option<Job>,
     /// How long the last skin took on the worker, and what it was made of, for the panel and the bench.
     pub bind_ms: Option<f32>,
     /// The joints a pose in hand will have moved when it lands (the history gets them with the clay's step), and what the step is called.
-    pending: Option<(Moved, &'static str)>,
+    pending: Option<(Moved, String)>,
     /// What the pose in hand turns (the joint and the turn), so the joints can be drawn where it puts them.
     pub preview: Option<(usize, Quat)>,
 }
@@ -94,15 +94,15 @@ impl SkelState {
         *self = SkelState { blend, params, names, paint: paint.keep_choices(), ..SkelState::default() };
     }
 
-    pub fn hold_moved(&mut self, moved: Moved, label: &'static str) {
-        self.pending = Some((moved, label));
+    pub fn hold_moved(&mut self, moved: Moved, label: impl Into<String>) {
+        self.pending = Some((moved, label.into()));
     }
 
-    pub fn pending_pose(&self) -> Option<&'static str> {
-        self.pending.as_ref().map(|p| p.1)
+    pub fn pending_pose(&self) -> Option<&str> {
+        self.pending.as_ref().map(|p| p.1.as_str())
     }
 
-    pub fn take_pending(&mut self) -> Option<(Moved, &'static str)> {
+    pub fn take_pending(&mut self) -> Option<(Moved, String)> {
         self.pending.take()
     }
 
@@ -118,6 +118,11 @@ impl SkelState {
             }
         }
         self.paint.stale();
+    }
+
+    /// Whether no skin from a file is waiting to be taken up (`skel_adopt`), so a missing skin means it has to be made.
+    pub fn loaded_pending(&self) -> bool {
+        self.loaded.is_none()
     }
 
     pub fn working(&self) -> bool {
@@ -230,6 +235,32 @@ impl BarroApp {
         let b = self.gizmo.skel.bound.as_ref().filter(|b| b.key == self.skel_key())?;
         let rest = if self.gizmo.skel.skel.posed() { b.rest.clone() } else { Arc::new(Vec::new()) };
         Some(Arc::new(SkinStore { skin: b.skin.clone(), rest }))
+    }
+
+    /// The rig as it stands (the skeleton, its object and its skin), for the history step that Rig it, Remove rig and undo of them keep.
+    pub(super) fn rig_snap(&self) -> crate::rig::Snap {
+        let s = &self.gizmo.skel;
+        crate::rig::Snap { skel: s.skel.clone(), owner: s.owner, skin: s.bound.as_ref().map(|b| (b.skin.clone(), b.rest.clone())) }
+    }
+
+    /// Puts a rig in the window's place and hands back the one it replaced (undo and redo of Rig it swap the two). A skin that was being worked out is let go.
+    pub(super) fn rig_swap(&mut self, snap: crate::rig::Snap) -> crate::rig::Snap {
+        let was = self.rig_snap();
+        let s = &mut self.gizmo.skel;
+        s.job = None;
+        s.drag = None;
+        s.skel = snap.skel;
+        s.owner = snap.owner;
+        s.bound = None;
+        s.loaded = None;
+        s.preview = None;
+        s.pending = None;
+        s.paint.stale();
+        let key = self.skel_key();
+        if let Some((skin, rest)) = snap.skin {
+            self.gizmo.skel.bound = Some(Bound::new(skin, key, rest, false));
+        }
+        was
     }
 
     /// A press in the view while posing by bones, with no ring under it: puts a joint in the clay (when Add joints is on), or takes the one
@@ -375,6 +406,22 @@ impl BarroApp {
         for w in std::mem::take(&mut self.dirty.weights) {
             self.gizmo.skel.carry_out_weights(&w);
             self.files.changed();
+        }
+    }
+
+    /// Undo and redo of Rig it and Remove rig: the skeleton and skin on the step's side swap with the window's. `bringing` picks the ones that bring a skeleton in
+    /// (the others take it away); the two calls either side of `carry_out_skeleton` keep a rig and the poses after it in their order.
+    pub(super) fn carry_out_rig(&mut self, bringing: bool) {
+        let (now, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.dirty.rig).into_iter().partition(|e| e.0.lock().ok().and_then(|g| g.as_ref().map(|s| !s.skel.is_empty())).unwrap_or(false) == bringing);
+        self.dirty.rig = later;
+        for e in now {
+            let other = e.0.lock().ok().and_then(|mut g| g.take());
+            if let Some(other) = other {
+                let was = self.rig_swap(other);
+                if let Ok(mut g) = e.0.lock() {
+                    *g = Some(was);
+                }
+            }
         }
     }
 

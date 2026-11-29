@@ -181,7 +181,7 @@ pub struct Files {
     toast: Option<(String, Instant)>,
     pub(super) problem: Option<String>,
     /// The folder the last file dialog was in.
-    dir: Option<PathBuf>,
+    pub(super) dir: Option<PathBuf>,
     title: String,
     quit: bool,
     quit_when_idle: bool,

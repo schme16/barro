@@ -127,7 +127,7 @@ pub struct State {
     /// The skeleton and what goes with it (`skeleton.rs`).
     pub skel: super::skeleton::SkelState,
     /// What the pose in hand will be called in the history.
-    pose_label: &'static str,
+    pub(super) pose_label: &'static str,
     /// The middle of the mask's edge, for the mask and the view it was found in.
     edge: Option<(u32, u64, Option<Vec3>)>,
     /// Axes follow the object's own turn, rather than the scene's.
@@ -141,7 +141,7 @@ pub struct State {
     live: Option<Live>,
     /// The pose in hand, from the press until the mesh holds it: the card draws it while the pointer is down, then the window puts it into
     /// the mesh a few pages a frame (see `pose.rs`).
-    session: Option<Session>,
+    pub(super) session: Option<Session>,
     /// The handle under the pointer, for it to light up.
     hover: Option<Handle>,
     /// Whether the pointer was over the panel, so a stroke and the ring stay off it.

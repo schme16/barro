@@ -55,6 +55,7 @@ mod printfix;
 mod printdemo;
 mod history_bench;
 mod pose_bench;
+mod rigit;
 mod skeleton;
 mod skinwork;
 mod smoothwork;
@@ -172,6 +173,8 @@ pub struct BarroApp {
     history_bench: Option<history_bench::HistoryBench>,
     pose_bench: Option<pose_bench::PoseBench>,
     skel_bench: Option<skeleton_bench::SkelBench>,
+    /// Rig it and posing by grabbing the body (`rigit.rs`).
+    rig: rigit::RigUi,
     pose_demo: Option<pose_demo::PoseDemo>,
     layers_bench: Option<layers_bench::LayersBench>,
     /// The voxel remesh: the size, and one under way on a worker (`app/remesh.rs`).
@@ -434,6 +437,7 @@ impl BarroApp {
             history_bench: None,
             pose_bench: None,
             skel_bench: None,
+            rig: Default::default(),
             pose_demo: pose_demo::PoseDemo::from_env(),
             layers_bench: None,
             remesh: Default::default(),
@@ -1271,6 +1275,7 @@ impl BarroApp {
         self.remesh_menu(ui);
         self.cut_menu(ui);
         self.curve_menu(ui);
+        self.rig_menu(ui);
         self.boolean_menu(ui);
         self.print_menu(ui);
         self.view_menu(ui);
@@ -1513,6 +1518,7 @@ impl BarroApp {
         let pressed = pressed && !gizmo_took;
         self.pose_tick(&ctx);
         self.gizmo_frame(&ctx, rect);
+        self.rig_frame(&ctx, rect);
         // Painting the mask with a box or lasso: Ctrl and the Mask menu's pick, or Ctrl+Shift for a box from anywhere.
         let masking = mods.ctrl || self.tool == Tool::Mask;
         let selecting = masking && (self.mask_tools.pick != Pick::Brush || (mods.ctrl && mods.shift));
@@ -1560,6 +1566,12 @@ impl BarroApp {
                 if self.editable() {
                     self.cut.tool.press(p);
                 }
+            } else if self.tool == Tool::Rig && !space && !self.gizmo.on && self.rig_press(&ctx, rect, p) {
+                // The Rig tool: the press took hold of a part of the body (or was a click of the guided way), and nothing sculpts.
+            } else if self.tool == Tool::Rig && !space && !self.gizmo.on {
+                // Off the body: the view turns, as it does anywhere the tool has no use for a press.
+                self.nav = preset.off_model(device, kmods);
+                self.nav_alt = mods.alt;
             } else if self.curve_kind().is_some() && !space && !self.gizmo.on {
                 // The Tube and the Lathe: the drag draws or moves points of a curve, and nothing sculpts.
                 if self.editable() {
@@ -1900,7 +1912,7 @@ impl BarroApp {
         // The brush ring, lying on the clay where it would land, and a fainter one at each symmetry copy.
         let proj = surfring::Projector::new(&self.ocam(), rect);
         let toward = self.ocam().view().row(0).truncate();
-        let shown = hover.is_some() && !self.quick.active() && (!self.gizmo.on || mods.ctrl || self.tool == Tool::Mask) && !self.gizmo.posing() && !(self.brushes.over || (self.objpanel.over || self.layers.panel.over)) && !self.camui.gizmo.over && !self.corner.over && self.nav.is_none() && !self.mask_tools.dragging() && !self.adjust.live() && self.tool != Tool::Cut && self.curve_kind().is_none() && !self.tips.cutting;
+        let shown = hover.is_some() && !self.quick.active() && (!self.gizmo.on || mods.ctrl || self.tool == Tool::Mask) && !self.gizmo.posing() && !(self.brushes.over || (self.objpanel.over || self.layers.panel.over)) && !self.camui.gizmo.over && !self.corner.over && self.nav.is_none() && !self.mask_tools.dragging() && !self.adjust.live() && self.tool != Tool::Cut && self.tool != Tool::Rig && self.curve_kind().is_none() && !self.tips.cutting;
         if self.tool == Tool::Cut && hover.is_some() && !(self.brushes.over || (self.objpanel.over || self.layers.panel.over)) && self.nav.is_none() {
             ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
         }
@@ -1957,6 +1969,7 @@ impl BarroApp {
         self.gizmo_paint(ui, rect, hover);
         self.cut.tool.paint(ui.painter(), rect, mods.alt);
         self.curve_paint(ui, rect, hover);
+        self.rig_paint(ui, rect, hover);
         self.tips_cut_paint(ui, rect, hover);
         self.boolean_paint(ui.painter(), rect);
         self.check_paint(&ui.painter().with_clip_rect(rect), rect);
@@ -2204,6 +2217,7 @@ impl eframe::App for BarroApp {
         self.border_frame(&ctx);
         self.picture_frame(&ctx);
         self.prim_frame(&ctx);
+        self.rig_ui(&ctx);
         self.dyntopo_frame(&ctx);
         let saving = Instant::now();
         self.files_frame(&ctx);

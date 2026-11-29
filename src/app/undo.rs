@@ -47,7 +47,10 @@ impl BarroApp {
             self.skel_sculpted(&moved);
             self.dirty.moved = moved;
         }
+        // A rig coming back goes in before the joints' own steps (a redo of Rig it, then of the poses after it), one going away after them.
+        self.carry_out_rig(true);
         self.carry_out_skeleton();
+        self.carry_out_rig(false);
         if update.moved {
             if self.history.busy() {
                 self.walked = Some((self.dirty.moved.len(), started.elapsed().as_secs_f32() * 1000.0));

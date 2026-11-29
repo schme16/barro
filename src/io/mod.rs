@@ -11,6 +11,7 @@ pub mod atomic;
 pub mod barro;
 pub mod deskthumb;
 pub mod glb;
+pub mod glbskin;
 pub mod obj;
 pub mod painted;
 pub mod png;

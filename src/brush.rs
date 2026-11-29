@@ -60,10 +60,12 @@ pub enum Tool {
     Tube,
     /// Not a brush: draw a side outline and spin it into a vase, column or helmet, to make as an object of its own (see `lathe.rs`).
     Lathe,
+    /// Not a brush: grab a hand, a foot or the head of a rigged model and drag to pose it; Rig it in its panel puts the skeleton in (see `app/rigit.rs`).
+    Rig,
 }
 
 impl Tool {
-    pub const ALL: [Tool; 21] = [Tool::Draw, Tool::Clay, Tool::ClayBuildup, Tool::Inflate, Tool::Smooth, Tool::Flatten, Tool::Scrape, Tool::Polish, Tool::Pinch, Tool::DamStandard, Tool::Crease, Tool::Stamp, Tool::Grab, Tool::ElasticGrab, Tool::SnakeHook, Tool::Mask, Tool::FaceSet, Tool::History, Tool::Cut, Tool::Tube, Tool::Lathe];
+    pub const ALL: [Tool; 22] = [Tool::Draw, Tool::Clay, Tool::ClayBuildup, Tool::Inflate, Tool::Smooth, Tool::Flatten, Tool::Scrape, Tool::Polish, Tool::Pinch, Tool::DamStandard, Tool::Crease, Tool::Stamp, Tool::Grab, Tool::ElasticGrab, Tool::SnakeHook, Tool::Mask, Tool::FaceSet, Tool::History, Tool::Cut, Tool::Tube, Tool::Lathe, Tool::Rig];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -88,6 +90,7 @@ impl Tool {
             Tool::Cut => "Cut",
             Tool::Tube => "Tube",
             Tool::Lathe => "Lathe",
+            Tool::Rig => "Rig",
         }
     }
 
@@ -124,6 +127,7 @@ impl Tool {
             Tool::Lathe => J,
             // I, for impression (N and O are New and Open's, and Y is the Tips and stamps panel's).
             Tool::Stamp => I,
+            Tool::Rig => Z,
         })
     }
 
@@ -199,6 +203,8 @@ pub struct Dirty {
     pub skel: Vec<std::sync::Arc<crate::skeleton::Moved>>,
     /// Undo or redo took a stroke of the weight brush back or forward: the points' words xor what they were, for the window to carry out.
     pub weights: Vec<std::sync::Arc<crate::skeleton::WeightXor>>,
+    /// Rigs made or taken away that undo or redo carries out (`rig.rs`).
+    pub rig: Vec<std::sync::Arc<crate::rig::Edit>>,
 }
 
 impl Dirty {
@@ -221,6 +227,7 @@ impl Dirty {
         self.tri_slots.clear();
         self.place = [0; 12];
         self.skel.clear();
+        self.rig.clear();
         self.weights.clear();
     }
 
@@ -1364,7 +1371,7 @@ impl Stroke {
                     Tool::Smooth => smooth_target(mesh, v as u32, pos, w * dab.strength.max(0.05)),
                     // The hook carries what's under it along the step this dab makes, the middle all of it and the rim none.
                     Tool::SnakeHook => pos + heading * (w * dab.strength),
-                    Tool::Grab | Tool::ElasticGrab | Tool::Mask | Tool::FaceSet | Tool::History | Tool::Stamp | Tool::Cut | Tool::Tube | Tool::Lathe => continue,
+                    Tool::Grab | Tool::ElasticGrab | Tool::Mask | Tool::FaceSet | Tool::History | Tool::Stamp | Tool::Cut | Tool::Tube | Tool::Lathe | Tool::Rig => continue,
                 };
                 out.push(Move { v: v as u32, d: new - pos, w_sum: w, w_max: w, fresh });
             }

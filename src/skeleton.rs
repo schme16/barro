@@ -22,6 +22,8 @@ use crate::pose::{MAX_BONES, Skin};
 pub struct Props {
     pub joints: Vec<JointProps>,
     pub mirror: bool,
+    /// What Rig it took the model for (`rig::Kind::code`); 0 when the joints were put in by hand.
+    pub kind: u8,
     /// Which object it belongs to, in the file's order (the first is 0).
     pub object: usize,
     /// The skin and the rest shape the joints go with, kept in their own chunks (`skns` and `skrs`) rather than in `HEAD`'s JSON.
@@ -51,11 +53,13 @@ pub struct JointProps {
     /// after the project is reopened. Absent in a file from before: the joint's place is its rest.
     pub rest: Option<[f32; 3]>,
     pub rot: Option<[f32; 4]>,
+    /// What part of the body Rig it made the joint (`rig::Role::code`); 0 for a joint put in by hand.
+    pub role: u16,
 }
 
 impl Default for JointProps {
     fn default() -> JointProps {
-        JointProps { pos: [0.0; 3], parent: None, twin: None, name: String::new(), roll: 0.0, rest: None, rot: None }
+        JointProps { pos: [0.0; 3], parent: None, twin: None, name: String::new(), roll: 0.0, rest: None, rot: None, role: 0 }
     }
 }
 
@@ -74,6 +78,8 @@ pub struct Joint {
     pub name: String,
     /// How far the joint's frame is turned about its bone, in radians (the rings stand in it with Local on).
     pub roll: f32,
+    /// What part of the body the joint is (an arm's elbow, the head) when Rig it placed it: what grabbing a hand and the pose library go by (`rig.rs`).
+    pub role: crate::rig::Role,
 }
 
 #[derive(Clone, Debug)]
@@ -84,11 +90,13 @@ pub struct Skeleton {
     next_uid: u32,
     /// Bumped whenever a joint is added, taken out or put somewhere else by the user: the skin no longer fits.
     pub shape_rev: u64,
+    /// What Rig it took the model for (a person, a four-legged animal, a bird, something else), or `None` for joints put in by hand.
+    pub kind: crate::rig::Kind,
 }
 
 impl Default for Skeleton {
     fn default() -> Skeleton {
-        Skeleton { joints: Vec::new(), selected: None, mirror: true, next_uid: 1, shape_rev: 0 }
+        Skeleton { joints: Vec::new(), selected: None, mirror: true, next_uid: 1, shape_rev: 0, kind: crate::rig::Kind::None }
     }
 }
 
@@ -180,7 +188,7 @@ impl Skeleton {
     }
 
     fn push(&mut self, pos: Vec3, parent: Option<usize>) -> usize {
-        self.joints.push(Joint { pos, parent, twin: None, uid: self.next_uid, rest: pos, rot: Quat::IDENTITY, name: String::new(), roll: 0.0 });
+        self.joints.push(Joint { pos, parent, twin: None, uid: self.next_uid, rest: pos, rot: Quat::IDENTITY, name: String::new(), roll: 0.0, role: crate::rig::Role::NONE });
         self.next_uid += 1;
         self.joints.len() - 1
     }
@@ -264,6 +272,42 @@ impl Skeleton {
             }
         }
         moved
+    }
+
+    /// Turns the joints below joint `j` by `q` (in the object's own space) about it, and nothing else: no twin follows (the rig's own posing keeps both sides apart).
+    pub fn turn_alone(&mut self, j: usize, q: Quat) {
+        let at = self.joints[j].pos;
+        for k in 0..self.joints.len() {
+            if self.below(k, j) {
+                self.joints[k].pos = at + q * (self.joints[k].pos - at);
+                self.joints[k].rot = (q * self.joints[k].rot).normalize();
+            }
+        }
+    }
+
+    /// Carries every joint along by `d` without turning any (the bones' matrices come out as plain moves).
+    pub fn shift_all(&mut self, d: Vec3) {
+        for j in &mut self.joints {
+            j.pos += d;
+        }
+    }
+
+    /// What differs between this pose and `before`'s (the same joints): each joint that moved or turned, old xor new, for the history.
+    pub fn moved_since(&self, before: &Skeleton) -> Moved {
+        self.joints
+            .iter()
+            .zip(&before.joints)
+            .filter_map(|(now, was)| {
+                let (a, b) = (bits(was.pos, was.rot), bits(now.pos, now.rot));
+                (a != b).then(|| (now.uid, std::array::from_fn(|i| a[i] ^ b[i])))
+            })
+            .collect()
+    }
+
+    /// The matrix each bone needs to go from where `from` holds it to where this pose does (what the card is given while a pose is dragged:
+    /// the clay is still shaped as `from`'s pose).
+    pub fn matrices_from(&self, from: &Skeleton) -> Vec<Affine3A> {
+        self.rest_matrices().into_iter().zip(from.rest_matrices()).map(|(now, was)| now * was.inverse()).collect()
     }
 
     /// Undo or redo of a pose: each joint named takes its other side (joints taken out since are left alone).
@@ -476,9 +520,11 @@ impl Skeleton {
                     roll: j.roll,
                     rest: (j.rest != j.pos).then(|| j.rest.to_array()),
                     rot: (j.rot != Quat::IDENTITY).then(|| j.rot.to_array()),
+                    role: j.role.code(),
                 })
                 .collect(),
             mirror: self.mirror,
+            kind: self.kind.code(),
             object,
             skin: None,
         }
@@ -500,9 +546,10 @@ impl Skeleton {
                 rot: j.rot.map_or(Quat::IDENTITY, |q| Quat::from_array(q).normalize()),
                 name: j.name.clone(),
                 roll: j.roll,
+                role: crate::rig::Role::from_code(j.role),
             })
             .collect();
-        Skeleton { joints, selected: None, mirror: p.mirror, next_uid: n as u32 + 1, shape_rev: 1 }
+        Skeleton { joints, selected: None, mirror: p.mirror, next_uid: n as u32 + 1, shape_rev: 1, kind: crate::rig::Kind::from_code(p.kind) }
     }
 }
 
