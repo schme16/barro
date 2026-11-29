@@ -166,13 +166,13 @@ mod tests {
     fn slot() -> Slot {
         let mesh = SculptMesh::icosphere(1, 1.0);
         let pos_cache = PageCache::build(&mesh.pos);
-        Slot { mesh, level: 0, history: History::new(1 << 30, || {}), pos_cache, mask_cache: PageCache::default(), mask_epoch: 0, layer_cache: Default::default() }
+        Slot { mesh, level: 0, history: crate::testwait::history(1 << 30), pos_cache, mask_cache: PageCache::default(), mask_epoch: 0, layer_cache: Default::default() }
     }
 
     /// A scene of a model with a piece cut off it, as the window makes one, and the history the split step is on.
     fn split_scene() -> (Objects, History, u64, u64, u64) {
         let mut objs = Objects::new("Model");
-        let mut hist = History::new(1 << 30, || {});
+        let mut hist = crate::testwait::history(1 << 30);
         let mesh = SculptMesh::icosphere(1, 1.0);
         hist.push_topology(crate::history::MeshData::of(&mesh), crate::history::MeshData::of(&mesh));
         let step = hist.newest().expect("the split step");
@@ -187,15 +187,10 @@ mod tests {
         let mut dirty = crate::brush::Dirty::default();
         dirty.begin(mesh.pos.len());
         h.request(redo);
-        let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        loop {
+        crate::testwait::until("the history never settled", || {
             let u = h.update(&mut mesh, &mut dirty);
-            if h.idle() && !u.more {
-                return;
-            }
-            assert!(std::time::Instant::now() < end, "the history never settled");
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
+            h.idle() && !u.more
+        });
     }
 
     #[test]
@@ -225,7 +220,7 @@ mod tests {
     fn a_marker_step_carries_an_extracted_shell_away_and_back() {
         // An extract changes nothing in the model: its step is a marker, and the shell comes and goes with it all the same.
         let mut objs = Objects::new("Model");
-        let mut hist = History::new(1 << 30, || {});
+        let mut hist = crate::testwait::history(1 << 30);
         hist.push_marker("Extract as a shell");
         let step = hist.newest().expect("the marker step");
         let at = objs.add("Model shell", slot());
@@ -245,7 +240,7 @@ mod tests {
     #[test]
     fn marker_steps_pack_and_walk_like_any_other() {
         // The first marker is packed once a second step lands on it; it must come back from that as it went in.
-        let mut hist = History::new(1 << 30, || {});
+        let mut hist = crate::testwait::history(1 << 30);
         hist.push_marker("one");
         let first = hist.newest().unwrap();
         hist.push_marker("two");
@@ -308,7 +303,7 @@ mod tests {
         parked.history = hist;
         objs.list[0].parked = Some(parked);
         objs.list[1].parked = None;
-        let idle = History::new(1 << 30, || {});
+        let idle = crate::testwait::history(1 << 30);
         assert!(!splits.sync(&mut objs, &idle).any());
         assert_eq!(objs.len(), 2);
     }

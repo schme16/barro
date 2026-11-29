@@ -44,6 +44,8 @@ mod decimate;
 mod history;
 #[cfg(test)]
 mod skinundo_tests;
+#[cfg(test)]
+mod testwait;
 mod icon;
 mod mask;
 mod mask_ui;

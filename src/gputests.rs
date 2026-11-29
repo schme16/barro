@@ -249,15 +249,13 @@ fn gpu_a_thumbnail_is_drawn_apart_from_the_view_and_comes_back_without_anyone_wa
     let globals = Globals::new(cam.projection(size[0] as f32 / size[1] as f32) * view, view, [0.50, 0.40, 0.33], 0.8, &View::default());
     assert!(r.thumb_take(&rs.device).is_none(), "nothing was asked for");
     r.render_thumb(&rs, size, &globals, GROUND, &[Draw { id: None, ghost: false, model: glam::Mat4::IDENTITY }]);
-    // Asking again and again never waits; the picture is there within a few polls (at most a couple of seconds).
-    let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
-    let (w, h, px) = loop {
-        if let Some(p) = r.thumb_take(&rs.device) {
-            break p;
-        }
-        assert!(std::time::Instant::now() < end, "the thumbnail never came back");
-        std::thread::sleep(std::time::Duration::from_millis(2));
-    };
+    // Asking never waits (a poll that finds nothing ready gives back nothing); then the test waits on the card itself, for as long as it takes, so no
+    // clock decides whether the picture came back.
+    let asked = r.thumb_take(&rs.device).or_else(|| {
+        let _ = rs.device.poll(eframe::wgpu::PollType::Wait { submission_index: None, timeout: None });
+        r.thumb_take(&rs.device)
+    });
+    let (w, h, px) = asked.expect("the thumbnail is there once the card is idle");
     assert_eq!((w, h, px.len()), (size[0], size[1], (size[0] * size[1] * 4) as usize));
     let at = |x: u32, y: u32| [px[((y * w + x) * 4) as usize], px[((y * w + x) * 4 + 1) as usize], px[((y * w + x) * 4 + 2) as usize]];
     let ground = at(0, 0);

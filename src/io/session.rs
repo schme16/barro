@@ -75,8 +75,12 @@ pub struct Recoverable {
 /// Recovery files from Barros that are no longer running, newest first. Reads only each file's
 /// description, and skips any that are damaged (a file cut short by the crash itself).
 pub fn recoverable() -> Vec<Recoverable> {
-    let Some(dir) = recovery_dir() else { return Vec::new() };
-    let Ok(entries) = std::fs::read_dir(&dir) else { return Vec::new() };
+    recovery_dir().map_or_else(Vec::new, |dir| recoverable_in(&dir))
+}
+
+/// [`recoverable`] in a given folder (the tests pass their own, so none of them sets a variable the whole process would see).
+fn recoverable_in(dir: &Path) -> Vec<Recoverable> {
+    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
     let mut found: Vec<Recoverable> = entries
         .filter_map(|e| e.ok())
         .map(|e| e.path())
@@ -224,8 +228,6 @@ mod tests {
     #[test]
     fn leftover_work_is_found_and_a_running_barros_is_not() {
         let dir = temp_dir("recovery");
-        // SAFETY: tests that set this one variable run in this test only.
-        unsafe { std::env::set_var("BARRO_RECOVERY_DIR", &dir) };
         let mut scene = sample();
         scene.name = "dragon".into();
         scene.origin = Some("/home/x/dragon.barro".into());
@@ -237,7 +239,7 @@ mod tests {
         }
         // A damaged one is skipped, not listed.
         std::fs::write(dir.join(format!("bad-{}-300.barro", u32::MAX - 2)), b"junk").unwrap();
-        let found = recoverable();
+        let found = recoverable_in(&dir);
         assert_eq!(found.len(), 2);
         assert!(found.iter().all(|r| r.name == "dragon" && r.origin.as_deref() == Some("/home/x/dragon.barro")));
         assert_eq!(writer_of(&dead), Some(u32::MAX - 1));

@@ -1766,25 +1766,21 @@ mod tests {
     use std::time::{Duration, Instant};
 
     fn history(budget: usize) -> History {
-        History::new(budget, || {})
+        crate::testwait::history(budget)
     }
 
     /// Updates until the worker has nothing left and every request is done.
     fn settle(h: &mut History, mesh: &mut SculptMesh, dirty: &mut Dirty) -> Vec<Update> {
-        let end = Instant::now() + Duration::from_secs(30);
         let mut seen = Vec::new();
-        loop {
+        crate::testwait::until("the history never settled", || {
             let u = h.update(mesh, dirty);
             dirty.finish(mesh);
             dirty.begin(mesh.pos.len());
             let done = h.idle() && !u.more;
             seen.push(u);
-            if done {
-                return seen;
-            }
-            assert!(Instant::now() < end, "the history never settled");
-            std::thread::sleep(Duration::from_millis(1));
-        }
+            done
+        });
+        seen
     }
 
     /// A step that moves some vertices, the way the brushes make them (and puts the mesh after it).
@@ -2378,15 +2374,19 @@ mod tests {
         let mut dirty = Dirty::default();
         dirty.begin(mesh.pos.len());
         h.request(false);
-        while !h.busy() {
+        crate::testwait::until("the build never began", || {
             h.update(&mut mesh, &mut dirty);
-            std::thread::sleep(Duration::from_millis(1));
-        }
+            h.busy()
+        });
         h.clear();
         assert!(!h.busy() && !h.can_undo());
-        std::thread::sleep(Duration::from_millis(300));
-        let u = h.update(&mut mesh, &mut dirty);
-        assert!(u.rebuilt.is_none() && !u.moved);
+        // The worker is still on the build (clearing forgets it, it doesn't stop it). The count of jobs with the worker is the barrier: when it
+        // is back to nothing the build has been and gone, however slow the worker was, and nothing has been waited for by the clock.
+        crate::testwait::until("the worker never finished", || {
+            let u = h.update(&mut mesh, &mut dirty);
+            assert!(u.rebuilt.is_none() && !u.moved, "a cleared build landed");
+            h.jobs == 0
+        });
     }
 
     #[test]
@@ -2411,24 +2411,26 @@ mod tests {
 
     /// The chosen pin's points once the worker has them (the window asks every frame the History brush is in hand).
     fn ready_pin(h: &mut History, mesh: &mut SculptMesh, dirty: &mut Dirty) -> Arc<Vec<Vec3>> {
-        let end = Instant::now() + Duration::from_secs(30);
-        loop {
+        let mut got = None;
+        crate::testwait::until("the pin never came", || {
             match h.pin_points(true, mesh) {
-                Ok(p) => return p,
+                Ok(p) => {
+                    got = Some(p);
+                    return true;
+                }
                 Err(PinWhy::Loading) => {}
                 Err(other) => panic!("{other:?}"),
             }
             h.update(mesh, dirty);
-            assert!(Instant::now() < end);
-            std::thread::sleep(Duration::from_millis(1));
-        }
+            false
+        });
+        got.unwrap()
     }
 
     /// Walks to `place`, installing a mesh the worker rebuilds on the way, as the window does.
     fn walk(h: &mut History, mesh: &mut SculptMesh, dirty: &mut Dirty, place: usize) {
         h.goto(place);
-        let end = Instant::now() + Duration::from_secs(30);
-        while !h.idle() {
+        crate::testwait::until("the walk never ended", || {
             let u = h.update(mesh, dirty);
             dirty.finish(mesh);
             dirty.begin(mesh.pos.len());
@@ -2436,9 +2438,8 @@ mod tests {
                 *mesh = b.mesh;
                 dirty.begin(mesh.pos.len());
             }
-            assert!(Instant::now() < end, "the walk never ended");
-            std::thread::sleep(Duration::from_millis(1));
-        }
+            h.idle()
+        });
     }
 
     fn some_strokes(mesh: &mut SculptMesh, dirty: &mut Dirty, h: &mut History, n: usize) -> Vec<Vec<Vec3>> {
@@ -2489,8 +2490,10 @@ mod tests {
         h.goto(0);
         let (mut most, mut frames) = (0, 0);
         let mut turned = false;
-        let end = Instant::now() + Duration::from_secs(30);
-        while !h.idle() {
+        crate::testwait::until("the walk never ended", || {
+            if h.idle() {
+                return true;
+            }
             let before = h.position();
             let u = h.update(&mut mesh, &mut dirty);
             dirty.finish(&mut mesh);
@@ -2501,9 +2504,9 @@ mod tests {
                 turned = true;
                 h.goto(14);
             }
-            assert!(u.rebuilt.is_none() && Instant::now() < end);
-            std::thread::sleep(Duration::from_millis(1));
-        }
+            assert!(u.rebuilt.is_none());
+            h.idle()
+        });
         assert!(turned && h.position() == 14);
         assert_eq!(mesh.pos, states[14]);
         assert!(most >= 1 && frames > 0);
@@ -2561,17 +2564,20 @@ mod tests {
         // Not wanted: the floats go. Wanted again: they come back from the pack, exactly.
         assert_eq!(h.pin_points(false, &mesh).err(), Some(PinWhy::Unwanted));
         assert!(h.pin_hot.is_none());
-        let end = Instant::now() + Duration::from_secs(30);
-        let back = loop {
+        let mut back = None;
+        crate::testwait::until("the pin never came back", || {
             match h.pin_points(true, &mesh) {
-                Ok(p) => break p,
+                Ok(p) => {
+                    back = Some(p);
+                    return true;
+                }
                 Err(PinWhy::Loading) => {}
                 Err(other) => panic!("{other:?}"),
             }
             h.update(&mut mesh, &mut dirty);
-            assert!(Instant::now() < end);
-            std::thread::sleep(Duration::from_millis(1));
-        };
+            false
+        });
+        let back = back.unwrap();
         assert_eq!(*back, pinned);
         // A pin the undo memory can't spare is refused, and says so.
         let mut tight = history(pinned.len() * 12 / 2 - 1);
@@ -2747,18 +2753,18 @@ mod tests {
         settle(&mut h, &mut mesh, &mut dirty);
         h.goto(0);
         let (mut frames, mut most, mut half) = (0, 0, false);
-        let end = Instant::now() + Duration::from_secs(30);
-        while !h.idle() {
-            let u = h.update(&mut mesh, &mut dirty);
+        crate::testwait::until("the walk never ended", || {
+            if h.idle() {
+                return true;
+            }
+            h.update(&mut mesh, &mut dirty);
             most = most.max(dirty.moved.len());
             half |= h.partial.is_some() && h.busy();
             dirty.finish(&mut mesh);
             dirty.begin(mesh.pos.len());
             frames += 1;
-            let _ = u;
-            assert!(Instant::now() < end);
-            std::thread::sleep(Duration::from_millis(1));
-        }
+            h.idle()
+        });
         assert_eq!(mesh.pos, states[0]);
         assert!(half && frames > 4, "a step went in slices over {frames} frames");
         assert!(most <= h.walk_verts + 1, "a frame moved {most} points");
@@ -2895,18 +2901,15 @@ mod tests {
         assert_eq!((h.len(), h.name_at(0)), (1, "Weight stroke"), "an empty stroke is no step");
         let mut walk = |h: &mut History, redo: bool| {
             h.request(redo);
-            let end = Instant::now() + Duration::from_secs(20);
             let mut got = Vec::new();
-            loop {
+            crate::testwait::until("the weights never came back", || {
                 let u = h.update(&mut mesh, &mut dirty);
                 got.append(&mut dirty.weights);
                 dirty.finish(&mut mesh);
                 dirty.begin(mesh.pos.len());
-                if h.idle() && !u.more {
-                    return got;
-                }
-                assert!(Instant::now() < end);
-            }
+                h.idle() && !u.more
+            });
+            got
         };
         for redo in [false, true, false] {
             let got = walk(&mut h, redo);
@@ -3079,7 +3082,7 @@ mod tests {
         let mut mesh = SculptMesh::icosphere(3, 1.0);
         let mut dirty = Dirty::default();
         dirty.begin(mesh.pos.len());
-        let mut h = History::new(64 << 20, || {});
+        let mut h = crate::testwait::history(64 << 20);
         let mut object = glam::Affine3A::IDENTITY;
         let step = nudge(&mut mesh, &mut dirty, Tool::Draw, Vec3::new(0.0, 0.0, 1.0), 0.4);
         h.push(step, &mesh);
@@ -3110,7 +3113,7 @@ mod tests {
         let mut mesh = SculptMesh::icosphere(3, 1.0);
         let mut dirty = Dirty::default();
         dirty.begin(mesh.pos.len());
-        let mut h = History::new(64 << 20, || {});
+        let mut h = crate::testwait::history(64 << 20);
         let rigged = crate::skeleton::Skeleton::from_props(&crate::skeleton::Props { joints: vec![Default::default(); 3], ..Default::default() });
         // The window's rig after Rig it (three joints); the step holds what it was before (none).
         let mut window = Snap { skel: rigged, owner: Some(1), skin: None };
@@ -3118,8 +3121,7 @@ mod tests {
         assert_eq!(h.stats().undo, 1);
         let mut swap = |h: &mut History, window: &mut Snap| {
             h.request(false);
-            let end = Instant::now() + Duration::from_secs(30);
-            loop {
+            crate::testwait::until("the rig never swapped", || {
                 let u = h.update(&mut mesh, &mut dirty);
                 for e in std::mem::take(&mut dirty.rig) {
                     let other = e.0.lock().unwrap().take().unwrap();
@@ -3128,17 +3130,13 @@ mod tests {
                 }
                 dirty.finish(&mut mesh);
                 dirty.begin(mesh.pos.len());
-                if h.idle() && !u.more {
-                    break;
-                }
-                assert!(Instant::now() < end);
-            }
+                h.idle() && !u.more
+            });
         };
         swap(&mut h, &mut window);
         assert!(window.skel.is_empty() && window.owner.is_none(), "undo takes the rig away");
         h.request(true);
-        let end = Instant::now() + Duration::from_secs(30);
-        loop {
+        crate::testwait::until("the redo never came", || {
             let u = h.update(&mut mesh, &mut dirty);
             for e in std::mem::take(&mut dirty.rig) {
                 let other = e.0.lock().unwrap().take().unwrap();
@@ -3147,27 +3145,20 @@ mod tests {
             }
             dirty.finish(&mut mesh);
             dirty.begin(mesh.pos.len());
-            if h.idle() && !u.more {
-                break;
-            }
-            assert!(Instant::now() < end);
-        }
+            h.idle() && !u.more
+        });
         assert_eq!(window.skel.joints.len(), 3, "redo puts it back");
     }
 
     /// `settle`, carrying the object's placement out of each update as the window does.
     fn settle_with(h: &mut History, mesh: &mut SculptMesh, dirty: &mut Dirty, object: &mut glam::Affine3A) {
-        let end = Instant::now() + Duration::from_secs(30);
-        loop {
+        crate::testwait::until("the history never settled", || {
             let u = h.update(mesh, dirty);
             let bits = place_bits(*object);
             *object = place_from_bits(std::array::from_fn(|i| bits[i] ^ dirty.place[i]));
             dirty.finish(mesh);
             dirty.begin(mesh.pos.len());
-            if h.idle() && !u.more {
-                return;
-            }
-            assert!(Instant::now() < end);
-        }
+            h.idle() && !u.more
+        });
     }
 }

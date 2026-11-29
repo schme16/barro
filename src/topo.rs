@@ -1262,7 +1262,6 @@ mod tests {
 
     #[test]
     fn a_big_stroke_goes_back_over_several_frames_and_the_free_slots_follow() {
-        use crate::history::History;
         let mut m = SculptMesh::icosphere(5, 1.0);
         m.mask.ensure(m.pos.len());
         for v in 0..m.pos.len() {
@@ -1278,7 +1277,7 @@ mod tests {
         let end = snapshot(&m);
         let step = step_of(&mut before, &topo, &m);
         assert!(step.tris.len() > 3 * 2048, "{} slots is enough to need several slices", step.tris.len());
-        let mut h = History::new(1 << 30, || {});
+        let mut h = crate::testwait::history(1 << 30);
         h.set_slice(std::time::Duration::ZERO);
         h.push(step, &m);
         let mut d = Dirty::default();
@@ -1288,9 +1287,8 @@ mod tests {
             h.request(redo);
             let mut frames = 0;
             let mut slots = 0;
-            // The worker is another thread, so how many frames it takes is the machine's business: only a long wall-clock wait (it never settled) is a failure.
-            let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
-            loop {
+            // The worker is another thread, so how many frames it takes is the machine's business: the wait is on its bell, and only a hang is a failure.
+            crate::testwait::until("the history never settled", || {
                 let u = h.update(&mut m, &mut d);
                 if u.moved {
                     topo.patch(&m, &d.tri_slots, &d.moved);
@@ -1299,12 +1297,8 @@ mod tests {
                 d.finish(&mut m);
                 d.begin(m.pos.len());
                 frames += 1;
-                if h.idle() && !u.more {
-                    break;
-                }
-                assert!(std::time::Instant::now() < until, "the history never settled");
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
+                h.idle() && !u.more
+            });
             assert!(frames > 3, "{frames} frames for {slots} slots");
             check(&m);
             // Nothing can be asked for in the middle: the step was whole when it finished.
@@ -1538,7 +1532,7 @@ mod tests {
         let grown = alive_tris(&m);
         let step = step_of(&mut before, &topo, &m);
         println!("level {level}: a stroke from {tris0} to {grown} triangles, {} slots written, {} points kept", step.tris.len(), step.verts.len());
-        let mut h = crate::history::History::new(1 << 33, || {});
+        let mut h = crate::testwait::history(1 << 33);
         h.push(step, &m);
         let mut d = Dirty::default();
         d.begin(m.pos.len());

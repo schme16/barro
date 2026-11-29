@@ -34,8 +34,10 @@ pub fn angle() -> f32 {
     f32::from_bits(ANGLE.load(Ordering::Relaxed))
 }
 
-/// Sets the smooth angle (degrees, 0 to 180). Returns whether it changed.
+/// Sets the smooth angle (degrees, 0 to 180). Returns whether it changed. Only the window sets it: it is one value for the whole process, so a test that did
+/// would change what every other test running beside it shades with. A test gives its angle to [`Limits::at`] instead.
 pub fn set_angle(degrees: f32) -> bool {
+    assert!(!cfg!(test), "a test must not set the process's smooth angle: pass Limits::at(degrees) in");
     let degrees = degrees.clamp(0.0, OFF);
     ANGLE.swap(degrees.to_bits(), Ordering::Relaxed) != degrees.to_bits()
 }

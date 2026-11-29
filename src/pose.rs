@@ -761,23 +761,19 @@ mod tests {
     fn a_pose_kept_in_the_history_stays_posed_and_undoes_and_redoes_exactly() {
         let (mut m, mut d) = setup();
         let was = m.pos.clone();
-        let mut h = crate::history::History::new(64 << 20, || {});
+        let mut h = crate::testwait::history(64 << 20);
         let mut s = Session::begin(&m).unwrap();
         s.set(Op { angle: 0.9, axis: Vec3::Z, ..Op::none(Vec3::new(0.0, 0.2, 0.0)) });
         let step = s.finish(&mut m, &mut d);
         let posed = m.pos.clone();
         h.push(step, &m);
         let settle = |h: &mut crate::history::History, m: &mut SculptMesh, d: &mut Dirty| {
-            let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
-            loop {
+            crate::testwait::until("the history never settled", || {
                 let u = h.update(m, d);
                 d.finish(m);
                 d.begin(m.pos.len());
-                if h.idle() && !u.more {
-                    return;
-                }
-                assert!(std::time::Instant::now() < end);
-            }
+                h.idle() && !u.more
+            });
         };
         settle(&mut h, &mut m, &mut d);
         assert_eq!(m.pos, posed, "keeping the step must not move the clay");

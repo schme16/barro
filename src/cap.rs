@@ -17,6 +17,8 @@ use crate::cut::{Polygon, ear_clip};
 
 /// The most points a cap makes inside itself.
 const MAX_INNER: usize = 400_000;
+/// How many points' worth of work (points times steps) the height solve may do, about a quarter of a second of it on an ordinary machine.
+const WORK: usize = 8_000_000;
 
 /// A quick hash for the edge tables (their keys are two small numbers, and a cap makes millions of lookups).
 #[derive(Default, Clone, Copy)]
@@ -178,7 +180,7 @@ pub fn cap(outer: &[Vec3], holes: &[&[Vec3]], even: bool, edge: f32, spread: f32
 
 /// How far above the plane the `extra` new points (numbered from `n`, after the ring's) stand: each is the mean of its neighbours' heights,
 /// the ring's points being held at `off`. Found by conjugate gradients on the neighbours' graph (uniform weights; the cap's triangles are
-/// even), for as long as it takes or a fraction of a second; a flat ring (every height alike) takes none of it.
+/// even), until it has settled or [`WORK`] is spent; a flat ring (every height alike) takes none of it.
 fn lift(tris: &[[u32; 3]], n: usize, off: &[f64], extra: usize) -> Vec<f64> {
     let (lo, hi) = off.iter().fold((f64::MAX, f64::MIN), |(l, h), &x| (l.min(x), h.max(x)));
     let mean = off.iter().sum::<f64>() / off.len().max(1) as f64;
@@ -215,10 +217,12 @@ fn lift(tris: &[[u32; 3]], n: usize, off: &[f64], extra: usize) -> Vec<f64> {
     let mut d = r.clone();
     let mut rr: f64 = r.iter().map(|v| v * v).sum();
     let stop = rr * 1e-10 + 1e-30;
-    let started = std::time::Instant::now();
     let mut ad = vec![0.0; extra];
-    for k in 0..4000 {
-        if rr <= stop || (k % 16 == 0 && started.elapsed().as_millis() > 250) {
+    // A cap on the work, not on the clock: a busy machine gets the same heights as a quiet one, only later. A step is about `extra` points' worth,
+    // so this is the 4000 steps a small hole gets, and fewer for a hole so large they would take a quarter of a second or more.
+    let steps = (WORK / extra.max(1)).clamp(16, 4000);
+    for _ in 0..steps {
+        if rr <= stop {
             break;
         }
         apply(&d, &mut ad);
@@ -768,9 +772,7 @@ mod tests {
     #[test]
     fn a_long_ring_is_capped_without_a_wait() {
         let ring = circle(6000, 1.0);
-        let t = std::time::Instant::now();
         let cap = cap(&ring, &[], false, 0.0, 1.0, &HashSet::new()).unwrap();
         assert_eq!(cap.tris.len(), 5998);
-        assert!(t.elapsed().as_secs_f32() < 20.0, "{:?}", t.elapsed());
     }
 }

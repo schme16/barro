@@ -3,7 +3,6 @@
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::time::{Duration, Instant};
 
 use glam::Vec3;
 
@@ -49,20 +48,16 @@ pub fn painted_with(level: u32, normal: Option<[u8; 3]>) -> SculptMesh {
 }
 
 fn settle(h: &mut History, mesh: &mut SculptMesh, dirty: &mut Dirty) -> Option<SculptMesh> {
-    let end = Instant::now() + Duration::from_secs(30);
     let mut built = None;
-    loop {
+    crate::testwait::until("the history never settled", || {
         let u = h.update(mesh, dirty);
         dirty.finish(mesh);
         dirty.begin(mesh.pos.len());
         let done = h.idle() && !u.more;
-        built = u.rebuilt.map(|b| b.mesh).or(built);
-        if done {
-            return built;
-        }
-        assert!(Instant::now() < end, "the history never settled");
-        std::thread::sleep(Duration::from_millis(1));
-    }
+        built = u.rebuilt.map(|b| b.mesh).or(built.take());
+        done
+    });
+    built
 }
 
 /// The painting on `mesh` is the very one that was (same maps, same UVs) and is laid on the mesh's own triangles.
@@ -82,7 +77,7 @@ pub fn undo_brings_the_painting_back(old: SculptMesh, new: SculptMesh) {
     let was = old.skin().expect("painted to begin with").clone();
     let (pos, tris) = (old.pos.clone(), old.tris.clone());
     let new_tris = new.tris.len();
-    let mut h = History::new(1 << 30, || {});
+    let mut h = crate::testwait::history(1 << 30);
     let before = MeshData::of(&old);
     assert!(before.skin.is_some());
     let mut mesh = new;
@@ -149,7 +144,7 @@ fn undoing_dynamic_topology_and_its_stroke_brings_the_painting_back() {
     let mut mesh = painted(4);
     let was = mesh.skin().unwrap().clone();
     let first = mesh.pos.clone();
-    let mut h = History::new(1 << 30, || {});
+    let mut h = crate::testwait::history(1 << 30);
     let mut dirty = Dirty::default();
     dirty.begin(mesh.pos.len());
     let before = MeshData::of(&mesh);
@@ -183,7 +178,7 @@ fn a_level_step_that_carries_the_painting_undoes_and_redoes_with_it() {
     new.skin = crate::skincarry::up(old.skin().unwrap(), made.as_deref().map(|v| v.as_slice()), &new.tris).map(Arc::new);
     let carried = new.skin().expect("the painting came up a level").clone();
     let was = old.skin().unwrap().clone();
-    let mut h = History::new(1 << 30, || {});
+    let mut h = crate::testwait::history(1 << 30);
     let mut mesh = new;
     let mut dirty = Dirty::default();
     dirty.begin(mesh.pos.len());
