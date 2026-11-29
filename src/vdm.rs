@@ -218,9 +218,8 @@ impl Vdm {
 
     /// Cuts a stamp from the surface in one go (the app gathers on its own thread and cuts on a worker: see `Gathered`; the tests use this).
     #[cfg(test)]
-    pub fn from_surface(mesh: &SculptMesh, patch: &Patch, side: usize, _max_ms: f32) -> Option<Vdm> {
-        // No time limit, whatever the test asks: the smoothing stopping early on a busy machine would give each run a different stamp (the timing test cuts with its own limit).
-        Gathered::of(mesh, patch)?.cut(side, f32::INFINITY)
+    pub fn from_surface(mesh: &SculptMesh, patch: &Patch, side: usize) -> Option<Vdm> {
+        Gathered::of(mesh, patch)?.cut(side)
     }
 }
 
@@ -301,9 +300,9 @@ impl Gathered {
 
     /// Cuts the stamp: for every texel what the clay there stands proud of a smoothed copy of itself (the same clay relaxed to a thin plate with its rim held, so
     /// a bump goes and the ground it stood on, curve and all, stays). Sideways counts as well as up, because the smoothing draws the points back to where they would lie
-    /// on the ground. `None` when it is flat. `max_ms` bounds the smoothing (a very dense patch is smoothed less).
-    pub fn cut(&self, side: usize, max_ms: f32) -> Option<Vdm> {
-        let started = std::time::Instant::now();
+    /// on the ground. `None` when it is flat. The smoothing stops when it has settled or after a fixed amount of work (a very dense patch is smoothed less), never on a clock,
+    /// so a busy machine cuts the same stamp as a quiet one.
+    pub fn cut(&self, side: usize) -> Option<Vdm> {
         let patch = &self.patch;
         let (n, along, h) = (patch.normal, patch.along, patch.half);
         let across = n.cross(along);
@@ -319,7 +318,7 @@ impl Gathered {
             let (u, w) = local(p);
             u.abs().max(w.abs()) < RIM
         }).collect();
-        let smooth = relax(self, &slot, &free, h, started, max_ms);
+        let smooth = relax(self, &slot, &free, h);
         // Each triangle that touches the square, laid flat on the stamp's grid by where its smoothed points stand, with what each point
         // stands proud of its smoothed self (in the frame, in half sides) carried across it.
         let offset = |k: usize| {
@@ -428,9 +427,8 @@ impl Gathered {
 /// point goes to the average of its neighbours (a harmonic solve, which spreads the points evenly and never folds them over), and its height above the ground is that of
 /// a thin plate (the plate equation, `L h = y` with `L y = 0`, with the held points' own `L h` as `y`'s edge), which keeps the ground's own curve (a ball's face is not
 /// flattened to a sheet) and takes out a bump. Each is a sparse system solved by conjugate gradients on all cores, in about as many rounds as the square is edges
-/// across; it stops early, partly done, if `max_ms` runs out.
-#[allow(clippy::too_many_arguments)]
-fn relax(g: &Gathered, slot: &HashMap<u32, usize>, free: &[bool], half: f32, started: std::time::Instant, max_ms: f32) -> Vec<Vec3> {
+/// across; it stops early, partly done, only after `WORK` point-rounds (so a very dense square gets fewer rounds), however long that takes on the machine.
+fn relax(g: &Gathered, slot: &HashMap<u32, usize>, free: &[bool], half: f32) -> Vec<Vec3> {
     use rayon::prelude::*;
     let (ids, actual) = (&g.ids, &g.actual);
     let unknown: Vec<usize> = (0..ids.len()).filter(|&k| free[k]).collect();
@@ -501,6 +499,8 @@ fn relax(g: &Gathered, slot: &HashMap<u32, usize>, free: &[bool], half: f32, sta
         }).collect();
         parts.iter().fold([0.0; 3], |a, b| [a[0] + b[0], a[1] + b[1], a[2] + b[2]])
     };
+    // The most rounds a solve gets: 2500, fewer as the square has more points, a fixed count and not a clock.
+    let rounds = (WORK / n.max(1)).clamp(100, 2500);
     // Done when what is left over at a point, on average, is a ten thousandth of the half side (of the plate's own `y` scale for the first solve).
     let solve = |rhs: &[Vec3], from: Vec<Vec3>, enough: f64| -> Vec<Vec3> {
         let mut x = from;
@@ -510,8 +510,8 @@ fn relax(g: &Gathered, slot: &HashMap<u32, usize>, free: &[bool], half: f32, sta
         let mut p = r.clone();
         let mut rr = dot(&r, &r);
         let mut ap = vec![Vec3::ZERO; n];
-        for _ in 0..2500 {
-            if rr.iter().all(|&v| v <= enough) || started.elapsed().as_secs_f32() * 1000.0 > max_ms {
+        for _ in 0..rounds {
+            if rr.iter().all(|&v| v <= enough) {
                 break;
             }
             apply(&p, &mut ap);
@@ -551,6 +551,8 @@ fn step(a: f64, b: f64) -> f32 {
     if b.abs() < 1e-30 { 0.0 } else { (a / b) as f32 }
 }
 
+/// How many point-rounds the smoothing of a square may spend (a round is one pass of the conjugate gradients over every free point): a fixed amount of work, so a cut comes out the same on a busy machine as on a quiet one.
+const WORK: usize = 300_000_000;
 /// How near the smoothed copy is solved to, as a share of the half side (what is left over at a point, on average): a tight answer flattens a tall horn's tube so far that the stamp
 /// it makes is all stretch and folds when laid, and a loose one leaves the horn the little of its own shape that lets it come back.
 const TOLERANCE: f32 = 1.0e-4;
@@ -750,7 +752,7 @@ mod tests {
     #[test]
     fn a_stamp_cut_from_a_bump_keeps_the_bump_and_not_the_ground() {
         let (mesh, patch) = knob();
-        let v = Vdm::from_surface(&mesh, &patch, 64, 2000.0).expect("a bump is something");
+        let v = Vdm::from_surface(&mesh, &patch, 64).expect("a bump is something");
         // The bump is 0.25 high and the square 0.8 half side: about 0.3 half sides at the middle, and the ground round it flat.
         let top = v.sample(0.0, 0.0).z;
         assert!(top > 0.15 && top < 0.45, "the middle stands {top} proud");
@@ -769,7 +771,7 @@ mod tests {
             }
         }
         let patch = Patch::new(Vec3::new(0.0, 0.0, 1.0), Vec3::Z, Vec3::X, 0.45);
-        let v = Vdm::from_surface(&ball, &patch, 64, 3000.0).expect("a bump on a ball is something");
+        let v = Vdm::from_surface(&ball, &patch, 64).expect("a bump on a ball is something");
         assert!(v.sample(0.0, 0.0).z > 0.15, "the bump stands {} proud", v.sample(0.0, 0.0).z);
         let mut ground = 0.0f32;
         for k in 0..40 {
@@ -787,7 +789,7 @@ mod tests {
         let mut patch = Patch::new(Vec3::new(0.12, -0.08, 0.0), Vec3::Z, Vec3::X, 0.2);
         let mut heights = Vec::new();
         for _ in 0..4 {
-            let v = Gathered::of(&mesh, &patch).and_then(|g| g.cut(64, f32::INFINITY)).expect("there is a bump in it");
+            let v = Gathered::of(&mesh, &patch).and_then(|g| g.cut(64)).expect("there is a bump in it");
             heights.push(v.reach() * patch.half);
             // Where its height is gathered is towards the bump's middle, which is where the next square goes.
             let (u, w) = v.heart();
@@ -817,14 +819,14 @@ mod tests {
         for p in mesh.pos.iter_mut() {
             p.z = 0.0;
         }
-        assert!(Vdm::from_surface(&mesh, &patch, 32, 500.0).is_none());
+        assert!(Vdm::from_surface(&mesh, &patch, 32).is_none());
     }
 
     #[test]
     fn a_patch_over_no_clay_is_none() {
         let (mesh, patch) = knob();
         let far = Patch { centre: Vec3::new(40.0, 0.0, 0.0), ..patch };
-        assert!(Vdm::from_surface(&mesh, &far, 32, 500.0).is_none());
+        assert!(Vdm::from_surface(&mesh, &far, 32).is_none());
     }
 
     #[test]
@@ -878,7 +880,7 @@ mod tests {
             let mesh = SculptMesh::new(pos, tris);
             let patch = Patch::new(Vec3::ZERO, Vec3::Z, Vec3::X, 0.6);
             let t = std::time::Instant::now();
-            let v = Gathered::of(&mesh, &patch).and_then(|g| g.cut(MODEL_SIDE, 600.0));
+            let v = Gathered::of(&mesh, &patch).and_then(|g| g.cut(MODEL_SIDE));
             println!("{} triangles ({} in the square): {:.0} ms, {}", mesh.tris.len(), (n as f32 * 0.6) as usize * (n as f32 * 0.6) as usize * 4, t.elapsed().as_secs_f32() * 1000.0, v.map_or("nothing".to_string(), |v| format!("{:.2} high", v.reach())));
         }
     }

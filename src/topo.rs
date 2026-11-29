@@ -1288,6 +1288,8 @@ mod tests {
             h.request(redo);
             let mut frames = 0;
             let mut slots = 0;
+            // The worker is another thread, so how many frames it takes is the machine's business: only a long wall-clock wait (it never settled) is a failure.
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
             loop {
                 let u = h.update(&mut m, &mut d);
                 if u.moved {
@@ -1300,7 +1302,7 @@ mod tests {
                 if h.idle() && !u.more {
                     break;
                 }
-                assert!(frames < 1000);
+                assert!(std::time::Instant::now() < until, "the history never settled");
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
             assert!(frames > 3, "{frames} frames for {slots} slots");

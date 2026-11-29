@@ -3006,7 +3006,7 @@ mod tests {
         }
         let patch = Patch::new(Vec3::new(0.3, -0.2, 0.0), Vec3::Z, Vec3::X, 0.4);
         // No time limit on the smoothing: with one (the app's, three seconds) a machine busy with other tests stopped it half done and the stamp came out flat.
-        let cut = Gathered::of(&sculpted, &patch).and_then(|g| g.cut(96, f32::INFINITY)).expect("a horn is something");
+        let cut = Gathered::of(&sculpted, &patch).and_then(|g| g.cut(96)).expect("a horn is something");
         let mut fresh = sheet(160, |_, _| 0.0);
         let mut s = Stroke::begin(Tool::Stamp, &fresh, Before::default());
         s.stamp_with(Arc::new(cut));

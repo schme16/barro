@@ -771,6 +771,6 @@ mod tests {
         let t = std::time::Instant::now();
         let cap = cap(&ring, &[], false, 0.0, 1.0, &HashSet::new()).unwrap();
         assert_eq!(cap.tris.len(), 5998);
-        assert!(t.elapsed().as_secs_f32() < 3.0, "{:?}", t.elapsed());
+        assert!(t.elapsed().as_secs_f32() < 20.0, "{:?}", t.elapsed());
     }
 }

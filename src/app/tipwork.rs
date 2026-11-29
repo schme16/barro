@@ -384,7 +384,7 @@ impl BarroApp {
         let (tx, rx) = std::sync::mpsc::channel();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(gathered.cut(MODEL_SIDE, 3000.0));
+            let _ = tx.send(gathered.cut(MODEL_SIDE));
             ctx.request_repaint();
         });
         self.tips.job = Some((rx, run));

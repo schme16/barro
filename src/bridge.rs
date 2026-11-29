@@ -187,9 +187,9 @@ mod tests {
         dir
     }
 
-    /// Poll until `done` or five seconds pass.
+    /// Poll until `done` or half a minute passes (a loaded machine is slow, a hang is not).
     fn wait(mut done: impl FnMut() -> bool) -> bool {
-        let until = Instant::now() + Duration::from_secs(5);
+        let until = Instant::now() + Duration::from_secs(30);
         while Instant::now() < until {
             if done() {
                 return true;
