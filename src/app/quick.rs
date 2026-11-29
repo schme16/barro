@@ -106,6 +106,10 @@ impl BarroApp {
                 self.mask_ask(Ask::Invert);
                 "Mask inverted".to_owned()
             }
+            Action::Library => {
+                self.tips_toggle();
+                if self.tips.panel.folded { "Tips and stamps away".to_owned() } else { "Tips and stamps".to_owned() }
+            }
             Action::Symmetry => {
                 if self.sym.is_on() {
                     self.sym.off();

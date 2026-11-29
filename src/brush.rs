@@ -122,8 +122,8 @@ impl Tool {
             Tool::Cut => L,
             Tool::Tube => U,
             Tool::Lathe => J,
-            // No letter yet (the ones left are few); the library's stamps pick it, and the key editor can give it a key.
-            Tool::Stamp => return None,
+            // I, for impression (N and O are New and Open's, and Y is the Tips and stamps panel's).
+            Tool::Stamp => I,
         })
     }
 
@@ -394,6 +394,14 @@ impl Before {
         }
     }
 
+    /// A vertex the stroke made (dynamic topology split an edge into it) has no place from before the stroke: what is kept for it is where it stands now.
+    pub(crate) fn born(&mut self, v: u32, p: Vec3) {
+        // (Only a stroke that looks vertices up by number keeps it; the others never take their points back.)
+        if self.indexed && self.seen[v as usize] == self.stamp {
+            self.pos[self.slot[v as usize] as usize] = p;
+        }
+    }
+
     /// Where vertex `v` stood when the stroke began: its kept position, or `now` if the stroke
     /// hasn't moved it yet. Needs an indexed stroke.
     fn start(&self, v: usize, now: Vec3) -> Vec3 {
@@ -450,7 +458,19 @@ pub struct Stroke {
     /// Stamp: the stamp being laid, and which way it is turned (the stamp's "along", in the model's space; none until it is told).
     vdm: Option<Arc<Vdm>>,
     turn: Option<Vec3>,
+    /// Stamp, laid over several frames (`stampsweep.rs`): the lay in hand, the pages it has changed (so a lay of another size takes them back), and
+    /// whether the stroke has gone over to laying that way (once it has, it stays so: the way back to the one-go lay would take back every page at once).
+    sweep: Option<Box<stampsweep::Sweep>>,
+    laid: Vec<usize>,
+    sliced: bool,
+    /// Stamp with dynamic topology: where the points were last split to the stamp's detail (the middle and the radius), so a lay inside it doesn't split again.
+    refined: Vec<(Vec3, f32)>,
+    /// Stamp, laid over several frames: the normal each copy stood on at the stroke's first lay, kept so a lay of another size stands as the first did (measured from
+    /// the clay the stamp has already lifted it would lean further each time).
+    stamp_normals: Vec<Option<Vec3>>,
 }
+
+mod stampsweep;
 
 /// Snake hook's hold on the clay: the point it drags, where it began, how big it is and how far it may go.
 struct Hook {
@@ -755,8 +775,8 @@ fn falloff(d: f32, r: f32) -> f32 {
 impl Stroke {
     pub fn begin(tool: Tool, mesh: &SculptMesh, before: Before) -> Stroke {
         let mut before = before;
-        before.begin(mesh.pos.len(), matches!(tool, Tool::Clay | Tool::ClayBuildup | Tool::Scrape));
-        Stroke { tool, before, grabbed: Vec::new(), grab_origin: Vec3::ZERO, heading: Vec3::ZERO, last_centre: None, lean: None, lock_plane: false, set_id: 0, locked: None, auto: Auto::default(), held: Vec::new(), size: 1.0, copies: vec![Affine3A::IDENTITY], pin: None, topo: None, shape: Shape::default(), view_way: None, hook: None, vdm: None, turn: None }
+        before.begin(mesh.pos.len(), matches!(tool, Tool::Clay | Tool::ClayBuildup | Tool::Scrape | Tool::Stamp));
+        Stroke { tool, before, grabbed: Vec::new(), grab_origin: Vec3::ZERO, heading: Vec3::ZERO, last_centre: None, lean: None, lock_plane: false, set_id: 0, locked: None, auto: Auto::default(), held: Vec::new(), size: 1.0, copies: vec![Affine3A::IDENTITY], pin: None, topo: None, shape: Shape::default(), view_way: None, hook: None, vdm: None, turn: None, sweep: None, laid: Vec::new(), sliced: false, refined: Vec::new(), stamp_normals: Vec::new() }
     }
 
     /// Turns on dynamic topology for the stroke: under each dab (and each symmetry copy of it) edges are split or collapsed to the settings' detail. Set once, as the stroke begins.
@@ -1378,8 +1398,17 @@ impl Stroke {
     /// (along the heading, across it, out of the surface), in half sides, so it is as big as the brush is. Strength is how much of it; inverted
     /// turns the outward part inwards. A mirrored copy is the stamp's mirror image.
     fn stamp_moves(&self, mesh: &SculptMesh, pages: &[usize], dab: Dab, walk: Option<&Reach>, heading: Vec3, mirrored: bool, held: Option<u16>) -> Vec<Move> {
-        let Some(vdm) = &self.vdm else { return Vec::new() };
+        if self.vdm.is_none() {
+            return Vec::new();
+        }
         let Some((normal, _)) = self.surface(mesh, pages, dab, walk) else { return Vec::new() };
+        self.stamp_moves_with(mesh, pages, DAB_PAR, dab, walk, normal, heading, mirrored, held)
+    }
+
+    /// `stamp_moves` for a surface whose normal is already known (a stamp laid over several frames finds it once, and then goes a few pages at a time), going
+    /// side by side on the pool from `par_min` pages.
+    fn stamp_moves_with(&self, mesh: &SculptMesh, pages: &[usize], par_min: usize, dab: Dab, walk: Option<&Reach>, normal: Vec3, heading: Vec3, mirrored: bool, held: Option<u16>) -> Vec<Move> {
+        let Some(vdm) = &self.vdm else { return Vec::new() };
         let r = dab.radius;
         let tip = Tip::new(normal, heading, r);
         let (along, across) = (tip.along, if mirrored { -tip.across } else { tip.across });
@@ -1387,7 +1416,7 @@ impl Stroke {
         let scale = r * dab.strength;
         let (auto, size, cache) = (self.auto, self.size, &self.before.curve);
         let search = r * TIP_REACH;
-        let moves = par_collect(pages, DAB_PAR, |&p| {
+        let moves = par_collect(pages, par_min, |&p| {
             let mut out: Vec<Move> = Vec::new();
             for v in mesh.page_range(p) {
                 let pos = mesh.pos[v];
@@ -1447,15 +1476,22 @@ impl Stroke {
     /// clay that faces the way the nearest vertex does counts, so the two faces of a thin plate
     /// don't cancel each other out.
     fn surface(&self, mesh: &SculptMesh, pages: &[usize], dab: Dab, reach: Option<&Reach>) -> Option<(Vec3, Vec3)> {
-        let r = dab.radius;
         let reference = self.auto.backface.then(|| {
             let nearest = par_collect(pages, DAB_PAR, |&p| mesh.page_range(p).filter(|&v| mesh.alive(v)).map(|v| (mesh.pos[v].distance_squared(dab.centre), v)).fold((f32::MAX, 0), |a, b| if b.0 < a.0 { b } else { a }));
             mesh.nrm[nearest.into_iter().fold((f32::MAX, 0), |a, b| if b.0 < a.0 { b } else { a }).1]
         });
+        let (nsum, psum, wsum) = self.surface_sums(mesh, pages, DAB_PAR, dab, reach, reference);
+        (wsum > 1e-6).then(|| (nsum.normalize_or(Vec3::Y), psum / wsum))
+    }
+
+    /// What `surface` adds up over these pages: the normals, the points (as they stood as the stroke began, for a stroke that keeps them) and the weights, so
+    /// a few pages at a time can be added to the same sums.
+    fn surface_sums(&self, mesh: &SculptMesh, pages: &[usize], par_min: usize, dab: Dab, reach: Option<&Reach>, reference: Option<Vec3>) -> (Vec3, Vec3, f32) {
+        let r = dab.radius;
         let fall = &self.shape.falloff;
         let before = &self.before;
         let from_start = before.indexed;
-        let (nsum, psum, wsum) = par_collect(pages, DAB_PAR, |&p| {
+        par_collect(pages, par_min, |&p| {
             let mut acc = (Vec3::ZERO, Vec3::ZERO, 0.0f32);
             for v in mesh.page_range(p) {
                 let d = mesh.pos[v].distance(dab.centre);
@@ -1470,8 +1506,7 @@ impl Stroke {
             acc
         })
         .into_iter()
-        .fold((Vec3::ZERO, Vec3::ZERO, 0.0), |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2));
-        (wsum > 1e-6).then(|| (nsum.normalize_or(Vec3::Y), psum / wsum))
+        .fold((Vec3::ZERO, Vec3::ZERO, 0.0), |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2))
     }
 
     /// Puts the triangles under the brush (and under each symmetry copy of it) in the stroke's face set, or, inverted, in none.

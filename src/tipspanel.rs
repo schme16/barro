@@ -56,7 +56,7 @@ pub struct TipsPanel {
     pub over: bool,
     pub height: f32,
     pub lib: Library,
-    kind: Kind,
+    pub kind: Kind,
     filter: Filter,
     search: String,
     /// A rename in progress: the id and what is typed so far.

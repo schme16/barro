@@ -39,13 +39,15 @@ pub enum Action {
     Redo,
     MaskInvert,
     Symmetry,
+    /// The Tips and stamps panel, open or folded away.
+    Library,
 }
 
 impl Action {
     /// Every one a place can be given: the brushes, then the rest.
     pub fn all() -> Vec<Action> {
         let mut v: Vec<Action> = Tool::ALL.into_iter().map(Action::Brush).collect();
-        v.extend([Action::Bigger, Action::Smaller, Action::Stronger, Action::Softer, Action::Undo, Action::Redo, Action::MaskInvert, Action::Symmetry]);
+        v.extend([Action::Bigger, Action::Smaller, Action::Stronger, Action::Softer, Action::Undo, Action::Redo, Action::MaskInvert, Action::Symmetry, Action::Library]);
         v
     }
 
@@ -60,6 +62,7 @@ impl Action {
             Action::Redo => "Redo",
             Action::MaskInvert => "Invert mask",
             Action::Symmetry => "Symmetry",
+            Action::Library => "Tips and stamps",
         }
     }
 
@@ -75,6 +78,7 @@ impl Action {
             Action::Redo => "Redo the step undone",
             Action::MaskInvert => "Swap what is masked and what is free",
             Action::Symmetry => "Put mirroring on or off",
+            Action::Library => "Open the library of tips and stamps, or fold it away",
         }
     }
 
@@ -107,8 +111,8 @@ impl Default for Prefs {
             Brush(Tool::Clay),
             Stronger,
             Bigger,
-            MaskInvert,
-            Redo,
+            Library,
+            Brush(Tool::Stamp),
             Symmetry,
             Undo,
             Softer,
@@ -420,6 +424,16 @@ mod tests {
         assert_eq!(slot_of(Vec2::new(8.0, -30.0)), Some(0));
         // Almost not moved: nothing is chosen.
         assert_eq!(slot_of(Vec2::new(4.0, 3.0)), None);
+    }
+
+    #[test]
+    fn the_usual_ring_has_the_stamp_brush_and_the_library() {
+        let p = Prefs::default();
+        let names: Vec<Action> = (0..SLOTS).filter_map(|s| p.action(s)).collect();
+        assert_eq!(names.len(), SLOTS);
+        assert!(names.contains(&Action::Brush(Tool::Stamp)) && names.contains(&Action::Library));
+        assert_eq!(Action::parse("Tips and stamps"), Some(Action::Library));
+        assert!(Action::all().contains(&Action::Library));
     }
 
     #[test]

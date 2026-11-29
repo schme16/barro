@@ -879,9 +879,7 @@ impl BarroApp {
             }
             stroke.set_id = self.sets.current;
         }
-        if tool != Tool::Stamp {
-            self.dyntopo_begin(&mut stroke, tool);
-        }
+        self.dyntopo_begin(&mut stroke, tool);
         let mut grab_depth = 0.0;
         if tool.drags()
             && let Some(centre) = self.hit(rect, p)
@@ -1203,6 +1201,7 @@ impl BarroApp {
         if self.keys.fired(ctx, Action::Stats) {
             self.show_stats = !self.show_stats;
         }
+        self.tips_keys(ctx);
         if self.keys.fired(ctx, Action::Frame) {
             let b = scene::placed_bounds(&self.mesh, self.object);
             self.cam.frame(b.centre(), b.radius());
@@ -1605,9 +1604,12 @@ impl BarroApp {
             let at = ctx.input(|i| i.pointer.latest_pos()).unwrap_or(rect.center());
             self.curve_drag(rect, at, down);
         }
+        self.stamp_tick(&ctx);
         if !down {
             self.catch_up(&ctx, rect);
-            self.end_stroke();
+            if self.stamp_release(&ctx) {
+                self.end_stroke();
+            }
             if self.nav.is_some() && !ctx.input(|i| i.pointer.any_down()) {
                 self.nav = None;
             }

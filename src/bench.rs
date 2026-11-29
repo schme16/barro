@@ -74,6 +74,8 @@ struct Samples {
     undo_swap: Vec<f32>,
     undo_finish: Vec<f32>,
     undo_work: Vec<f32>,
+    /// The window thread's whole work in each stroke frame.
+    work: Vec<f32>,
     /// The brush's share of those same frames, kept out of the overall `brush ms`.
     undo_brush: Vec<f32>,
     /// The fast zigzags' own: brush and normals ms, and the frame.
@@ -216,6 +218,7 @@ impl Bench {
                 self.now.undo_brush.push(s.brush_ms);
             } else {
                 self.now.brush.push(s.brush_ms);
+                self.now.work.push((s.work_ms - s.draw_ms).max(0.0));
             }
             self.now.finish.push(s.finish_ms);
             self.now.upload.push(s.upload_bytes);
@@ -371,6 +374,7 @@ impl Bench {
         println!("  frame ms          {}", line(&a.frames));
         println!("  brush ms          {}", line(&a.brush));
         println!("  normals ms        {}", line(&a.finish));
+        println!("  window ms         {} (the whole frame's work on the window's thread less the wait for the card, strokes only)", line(&a.work));
         println!("  draw ms (waited)  {}", line(&a.draw));
         if a.gpu.is_empty() {
             println!("  draw ms (card)    none: this card or driver has no timestamp queries");
@@ -438,6 +442,7 @@ impl Samples {
         self.undo_swap.extend(o.undo_swap);
         self.undo_finish.extend(o.undo_finish);
         self.undo_work.extend(o.undo_work);
+        self.work.extend(o.work);
         self.undo_brush.extend(o.undo_brush);
         self.fast_brush.extend(o.fast_brush);
         self.fast_finish.extend(o.fast_finish);

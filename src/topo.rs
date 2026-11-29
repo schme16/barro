@@ -211,6 +211,9 @@ pub struct Topo {
     pub spent: bool,
     /// No time limit (the tests ask for it, so a busy machine can't change what they find).
     pub unlimited: bool,
+    /// A dab's time, where it is not the usual short one (a stamp splits its whole footprint a few milliseconds a frame, and a call that only had 0.3 ms spent most of it
+    /// finding what to split).
+    pub budget: Option<std::time::Duration>,
     /// The last dab's radius and target edge, for the log line a stroke ends with.
     pub last: (f32, f32),
     /// Whether the free lists describe the mesh.
@@ -326,7 +329,7 @@ impl Topo {
         self.cur_t = None;
         self.spent = false;
         self.last = (radius, target);
-        let budget = if self.unlimited { std::time::Duration::from_secs(3600) } else { DAB_BUDGET };
+        let budget = if self.unlimited { std::time::Duration::from_secs(3600) } else { self.budget.unwrap_or(DAB_BUDGET) };
         let mut w = Work { topo: self, mesh, before, dirty, centre, radius, touched: Vec::new(), region: Vec::new(), born: Vec::new(), deadline: std::time::Instant::now() + budget, ops: 0 };
         let mut changed = false;
         for _ in 0..PASSES {
@@ -341,7 +344,13 @@ impl Topo {
         }
         if changed {
             w.flip_pass();
+            let born = w.born.clone();
             w.relax_born();
+            // A point born here has no place of its own from before the stroke (what its slot held is nothing): where it ends up is where it is "kept", so a stroke that
+            // takes its points back and lays them again (the Stamp brush) doesn't take these to a slot's leftovers.
+            for &v in &born {
+                w.before.born(v, w.mesh.pos[v as usize]);
+            }
         }
         changed
     }

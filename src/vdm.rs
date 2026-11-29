@@ -66,6 +66,20 @@ impl Vdm {
         self.data.iter().map(|o| Vec3::from_array(*o).length()).fold(0.0, f32::max)
     }
 
+    /// Where the stamp's height is gathered, as `(u, v)` in the same half sides `sample` takes (0, 0 is the middle): a horn cut with the ring off to one side has it here.
+    pub fn heart(&self) -> (f32, f32) {
+        let n = self.side as f32;
+        let (mut sum, mut su, mut sv) = (0.0f32, 0.0f32, 0.0f32);
+        for (k, o) in self.data.iter().enumerate() {
+            let w = o[2].abs();
+            let (x, y) = ((k % self.side) as f32, (k / self.side) as f32);
+            sum += w;
+            su += w * ((x + 0.5) / n * 2.0 - 1.0);
+            sv += w * ((y + 0.5) / n * 2.0 - 1.0);
+        }
+        if sum > 1e-9 { (su / sum, sv / sum) } else { (0.0, 0.0) }
+    }
+
     /// The footprint for the ring to show: 40 points each way, 255 where the stamp moves the clay and fading to 0 where it doesn't.
     pub fn preview(&self) -> [u8; PREVIEW * PREVIEW] {
         let mut out = [0u8; PREVIEW * PREVIEW];
@@ -204,8 +218,9 @@ impl Vdm {
 
     /// Cuts a stamp from the surface in one go (the app gathers on its own thread and cuts on a worker: see `Gathered`; the tests use this).
     #[cfg(test)]
-    pub fn from_surface(mesh: &SculptMesh, patch: &Patch, side: usize, max_ms: f32) -> Option<Vdm> {
-        Gathered::of(mesh, patch)?.cut(side, max_ms)
+    pub fn from_surface(mesh: &SculptMesh, patch: &Patch, side: usize, _max_ms: f32) -> Option<Vdm> {
+        // No time limit, whatever the test asks: the smoothing stopping early on a busy machine would give each run a different stamp (the timing test cuts with its own limit).
+        Gathered::of(mesh, patch)?.cut(side, f32::INFINITY)
     }
 }
 
@@ -473,7 +488,9 @@ fn relax(g: &Gathered, slot: &HashMap<u32, usize>, free: &[bool], half: f32, sta
     };
     // The three coordinates are three systems with the same matrix, so each has its own step lengths.
     let dot = |a: &[Vec3], b: &[Vec3]| -> [f64; 3] {
-        a.par_chunks(4096).zip(b.par_chunks(4096)).map(|(a, b)| {
+        // Each chunk's sum is found on the pool, and the chunks' are added in order, so the answer is the same on any number of cores and under any load
+        // (a reduce adds them in whatever order the pool splits them, and float sums change with the order).
+        let parts: Vec<[f64; 3]> = a.par_chunks(4096).zip(b.par_chunks(4096)).map(|(a, b)| {
             let mut s = [0.0f64; 3];
             for (a, b) in a.iter().zip(b) {
                 s[0] += (a.x * b.x) as f64;
@@ -481,7 +498,8 @@ fn relax(g: &Gathered, slot: &HashMap<u32, usize>, free: &[bool], half: f32, sta
                 s[2] += (a.z * b.z) as f64;
             }
             s
-        }).reduce(|| [0.0; 3], |a, b| [a[0] + b[0], a[1] + b[1], a[2] + b[2]])
+        }).collect();
+        parts.iter().fold([0.0; 3], |a, b| [a[0] + b[0], a[1] + b[1], a[2] + b[2]])
     };
     // Done when what is left over at a point, on average, is a ten thousandth of the half side (of the plate's own `y` scale for the first solve).
     let solve = |rhs: &[Vec3], from: Vec<Vec3>, enough: f64| -> Vec<Vec3> {
@@ -554,6 +572,15 @@ pub struct Patch {
 }
 
 impl Patch {
+    /// The patch for the next, larger try at a feature that stood past this one's edge: `scale` times as big, its middle moved to where the stamp cut from this one
+    /// had its height (`heart`, in this patch's half sides).
+    pub fn grown(&self, scale: f32, heart: (f32, f32)) -> Patch {
+        let across = self.normal.cross(self.along);
+        // The stamp's v runs against the surface's across (see the Stamp brush's lay).
+        let centre = self.centre + self.along * (heart.0 * self.half) - across * (heart.1 * self.half);
+        Patch { centre, half: self.half * scale, ..*self }
+    }
+
     /// The patch under the surface point `centre` with `half` its half side: `normal` is how the clay there faces, `right` the way the view's right goes (it is flattened onto the surface).
     pub fn new(centre: Vec3, normal: Vec3, right: Vec3, half: f32) -> Patch {
         let normal = normal.normalize_or(Vec3::Y);
@@ -754,6 +781,37 @@ mod tests {
     }
 
     #[test]
+    fn a_square_that_took_in_part_of_a_bump_grows_until_the_height_stops_changing() {
+        // The bump is 0.25 high and 0.8 across; the first square is 0.4 across with its middle off to one side of the bump.
+        let (mesh, _) = knob();
+        let mut patch = Patch::new(Vec3::new(0.12, -0.08, 0.0), Vec3::Z, Vec3::X, 0.2);
+        let mut heights = Vec::new();
+        for _ in 0..4 {
+            let v = Gathered::of(&mesh, &patch).and_then(|g| g.cut(64, f32::INFINITY)).expect("there is a bump in it");
+            heights.push(v.reach() * patch.half);
+            // Where its height is gathered is towards the bump's middle, which is where the next square goes.
+            let (u, w) = v.heart();
+            let next = patch.grown(1.6, (u, w));
+            assert!(next.centre.truncate().length() <= patch.centre.truncate().length() + 0.02, "{} then {}", patch.centre, next.centre);
+            patch = next;
+        }
+        assert!(heights[1] > heights[0] * 1.15, "the bigger square sees {} against {}", heights[1], heights[0]);
+        assert!(heights[3] < heights[2] * 1.1 + 0.01, "it is still growing: {heights:?}");
+        assert!((heights[3] - 0.25).abs() < 0.08, "the whole bump is {} high: {heights:?}", heights[3]);
+    }
+
+    #[test]
+    fn the_heart_of_a_stamp_is_where_its_height_is() {
+        let middle = Vdm::made(MadeStamp::Dome).heart();
+        assert!(middle.0.abs() < 0.02 && middle.1.abs() < 0.02, "{middle:?}");
+        let mut data = vec![[0.0f32; 3]; 16];
+        // One texel standing up, in the right-hand column of the second row: to the right (u up) and above the middle (v down is the picture's down).
+        data[1 * 4 + 3] = [0.0, 0.0, 1.0];
+        let (u, v) = Vdm::new(4, data).heart();
+        assert!(u > 0.7 && v < -0.2 && v > -0.3, "{u} {v}");
+    }
+
+    #[test]
     fn a_flat_patch_is_nothing_to_keep() {
         let (mut mesh, patch) = knob();
         for p in mesh.pos.iter_mut() {
@@ -820,7 +878,7 @@ mod tests {
             let mesh = SculptMesh::new(pos, tris);
             let patch = Patch::new(Vec3::ZERO, Vec3::Z, Vec3::X, 0.6);
             let t = std::time::Instant::now();
-            let v = Vdm::from_surface(&mesh, &patch, MODEL_SIDE, 600.0);
+            let v = Gathered::of(&mesh, &patch).and_then(|g| g.cut(MODEL_SIDE, 600.0));
             println!("{} triangles ({} in the square): {:.0} ms, {}", mesh.tris.len(), (n as f32 * 0.6) as usize * (n as f32 * 0.6) as usize * 4, t.elapsed().as_secs_f32() * 1000.0, v.map_or("nothing".to_string(), |v| format!("{:.2} high", v.reach())));
         }
     }

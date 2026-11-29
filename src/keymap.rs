@@ -240,6 +240,12 @@ pub enum Action {
     TurnDown,
     CurveDelete,
     CurveMake,
+    /// The Tips and stamps panel, open or folded away.
+    TipsLibrary,
+    /// Pick a square of the model to keep as a stamp.
+    StampCut,
+    /// Star the stamp or tip in hand (or take its star off).
+    StampFavourite,
     NavOrbit,
     NavPan,
     NavZoom,
@@ -282,11 +288,14 @@ fn build() -> Vec<Def> {
     let mut out = Vec::new();
     for t in crate::brush::Tool::ALL {
         let squash: String = t.name().chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase();
-        out.push(Def { action: Tool(t), id: format!("tool.{squash}"), name: t.name().to_string(), group: "Brushes", keys: t.key().map(Chord::key).into_iter().collect(), kind: Press, about: "Picks the brush", words: "brush tool pick choose" });
+        out.push(Def { action: Tool(t), id: format!("tool.{squash}"), name: t.name().to_string(), group: "Brushes", keys: t.key().map(Chord::key).into_iter().collect(), kind: Press, about: "Picks the brush", words: if t == crate::brush::Tool::Stamp { "brush tool pick choose stamp stamps vdm vector displacement dragrect horn ear scales rivets library impression" } else { "brush tool pick choose" } });
     }
     let mut add = |action: Action, id: &str, name: &str, group: &'static str, keys: Vec<Chord>, kind: Kind, about: &'static str, words: &'static str| {
         out.push(Def { action, id: id.to_string(), name: name.to_string(), group, keys, kind, about, words });
     };
+    add(TipsLibrary, "tips.library", "Tips and stamps panel", "Brushes", vec![k(Key::Y)], Press, "Opens the library of tips and stamps, or folds it away", "tips stamps library vdm textures pores scales rivets browse");
+    add(StampCut, "stamp.cut", "Cut a stamp from the model", "Brushes", vec![w(Key::Y, Mods::SHIFT)], Press, "Click the model where a horn, ear or boss is and it keeps what stands out of the surface there as a stamp", "keep copy take vdm");
+    add(StampFavourite, "stamp.favourite", "Star the stamp or tip in hand", "Brushes", vec![w(Key::Y, Mods::ALT)], Press, "Puts the stamp (or the tip) you are using among your favourites, or takes it out", "favourite star pin heart");
     add(Adjust, "adjust", "Size and strength", "Sculpt", vec![k(Key::Q)], Hold, "Hold it and drag on the model: across for the brush size, up and down for its strength", "resize radius pressure opacity flow brush");
     add(QuickMenu, "quick", "Quick menu (hold, then flick)", "Sculpt", vec![k(Key::Backtick)], Hold, "Hold it and a ring of twelve places opens round the pen: flick the way of one and let go. A pen button opens it too", "radial ring pie menu wheel brushes pen button");
     add(SizeDown, "size.down", "Smaller brush", "Sculpt", vec![k(Key::OpenBracket)], Repeat, "Makes the brush a little smaller", "radius shrink");
@@ -988,6 +997,21 @@ mod tests {
             assert!(c.mods == Mods::NONE, "{} has a chord", t.name());
             assert!(numbers.contains(&k) || k.name().len() == 1 && k.name().chars().all(|c| c.is_ascii_uppercase()), "{} has an odd key {k:?}", t.name());
             assert!(!used.contains(&k), "{} takes {k:?}, which another action uses", t.name());
+        }
+    }
+
+    #[test]
+    fn the_stamp_brush_has_a_letter_and_the_library_has_its_keys() {
+        assert_eq!(Tool::Stamp.key(), Some(Key::I));
+        assert_eq!(def(Action::Tool(Tool::Stamp)).keys, vec![Chord::key(Key::I)]);
+        for a in [Action::TipsLibrary, Action::StampCut, Action::StampFavourite] {
+            assert!(!def(a).keys.is_empty(), "{} has no key", def(a).name);
+        }
+        // The editor's search finds them by what a person would ask for.
+        for (said, action) in [("stamp", Action::Tool(Tool::Stamp)), ("vdm", Action::Tool(Tool::Stamp)), ("horn", Action::StampCut), ("textures", Action::TipsLibrary), ("star", Action::StampFavourite)] {
+            let d = action.def();
+            let hay = format!("{} {} {}", d.name, d.about, d.words).to_lowercase();
+            assert!(hay.contains(said), "{said} doesn't find {}", d.name);
         }
     }
 

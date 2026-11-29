@@ -84,6 +84,12 @@ slice a frame is still one slice: the stages that do the most per page (settling
 eight times moving the points) go two pages at a time, so a frame overruns its budget by one small
 unit and not by thirty-two pages.
 
+A stamp dragged out to the size of the whole ball at level 9 (26 ms of brush and 170 ms of normals in one frame) went the same way: it is laid over frames
+in slices of pages (`brush/stampsweep.rs`), each page taken back to where the stroke found it and laid again, the slice sized by the same frame-cost multiple, and
+the stroke held open on release until the last page is in. Two things found on the way: a re-lay that measures its surface from the clay it laid last time leans
+further every time (the normal is taken once, at the first lay), and `rayon` joins on a loaded machine make a slice's time swing by several times, so a slice's
+own clock cuts it short but one unit can still overrun; keep units small.
+
 ## 6. Video memory only for what's used
 
 - A 4K project with 8 layers went from 9.2 GB to 3.6 GB, so an 8 GB card can paint at 4K: extras
