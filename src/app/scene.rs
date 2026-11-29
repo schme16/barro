@@ -146,7 +146,10 @@ impl BarroApp {
     /// The objects to draw, solid ones first and then the ghosts.
     pub(super) fn draws(&self) -> Vec<Draw> {
         let active = self.objs.active;
-        self.objs.draw_order().into_iter().map(|(i, show)| Draw { id: (i != active).then(|| self.objs.list[i].id), ghost: show == Show::Ghost, model: glam::Mat4::from(self.transform_of(i)) }).collect()
+        let mut draws: Vec<Draw> = self.objs.draw_order().into_iter().map(|(i, show)| Draw { id: (i != active).then(|| self.objs.list[i].id), ghost: show == Show::Ghost, model: glam::Mat4::from(self.transform_of(i)) }).collect();
+        // The scale figures, if any are on, are ghosts after the rest.
+        draws.extend(self.figure_draws());
+        draws
     }
 
     /// Where object `i` is in the scene (the active one's is the window's own, which is the live one).
@@ -163,7 +166,7 @@ impl BarroApp {
         self.mesh_of_object(i).raycast(inv.transform_point3(origin), inv.transform_vector3(dir).normalize()).map(|(t, _)| t * scale)
     }
 
-    fn mesh_of_object(&self, i: usize) -> &SculptMesh {
+    pub(super) fn mesh_of_object(&self, i: usize) -> &SculptMesh {
         if i == self.objs.active { &self.mesh } else { &self.objs.list[i].parked.as_ref().expect("an object that isn't active is parked").mesh }
     }
 

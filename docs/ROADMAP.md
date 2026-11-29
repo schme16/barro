@@ -116,6 +116,9 @@ stack, its look and its lessons (`docs/LESSONS.md`).
   pressure, hardest press, lean, readings a second, the last four seconds as a line)
 - `src/stabiliser.rs`: the lazy string the brush trails the pen on
 - `src/sizemode.rs`: the brush size on the screen or in the world (the ranges, converting between them, how it's written)
+- `src/units.rs`: what one unit in the scene is (mm, cm, m, in), how lengths are written, the maths behind **Set size** (the scale that gives a typed side, scaling about a pivot) and parsing "2.8 cm"
+- `src/figures.rs`: the scale figures (28 mm and 32 mm miniatures, a coin, a hand): flat silhouettes with thickness, built in millimetres by ear clipping and an extrusion, and where each stands beside the model
+- `src/app/printing.rs`: the unit, the size readout at the top of the view, the figures as ghosts (meshes the card holds under ids no object has), **View > Size and units**, the **Set size** dialog and the export dialog. Saved with the project under `print` in its settings
 - `src/surfring.rs`: the brush ring lying on the clay (falloff, mode, Clay buildup's square, the lean), drawn as egui shapes, also at each symmetry copy
 - `src/pills.rs`: the pills on the view for what's left on that changes how a stroke lands
 - `src/mask_ui.rs`: the **Masking** menu, the box and lasso you drag, and the job that's running
@@ -129,7 +132,7 @@ stack, its look and its lessons (`docs/LESSONS.md`).
 - `src/bench.rs`: `BARRO_BENCH=<level>`, scripted strokes through the real input path
 - `src/io/`: opening and saving, none of it on the UI thread. `barro.rs` is the project file
   (format written out at the top of it), `atomic.rs` writes through a temporary file and a
-  rename, `obj.rs`, `stl.rs` and `glb.rs` are the exchange formats, `weld.rs` joins the
+  rename, `obj.rs`, `stl.rs` and `glb.rs` are the exchange formats, `print.rs` writes STL, OBJ and 3MF for printers at true size (a unit, y up to z up, leaving out what's hidden, thinning a copy with `decimate`, face sets as OBJ groups and 3MF materials, a 3MF object for each object or one merged), `weld.rs` joins the
   repeated points an STL or glTF brings, `session.rs` knows where recovery copies live and
   when the next is due, `snapshot.rs` is how a save takes the mesh without copying it (the
   triangles are one shared `Arc`; the points are kept in pages and only the pages a brush
@@ -924,3 +927,13 @@ in the config folder as they change, not in the project. `BARRO_FALLOFF=<shape>`
 Brush ms at level 9 (5.2 million triangles; median over the five wavy strokes, then the fast zigzags; the machine was shared, so read the
 spread): Draw 1.9 and 9.6 before, 1.9 and 6.0 after (no cost for the falloff or the tip's existence); Draw with the Star tip 1.1 and 6.2; Elastic grab 1.3 and 2.7
 (a press of 21 ms for the first, 3 to 5 after, normals 7.5 median); Snake hook 0.55 and 5.6; Snake hook with dynamic topology (detail 28) 2.1 and 8.3.
+
+### Printing sizes and export (`units.rs`, `figures.rs`, `io/print.rs`, `app/printing.rs`)
+
+- **The unit** is what a 1 in the model means: millimetres by default, or cm, m, inches. It's a label: changing it moves no point. It's saved in the project's settings (`print.unit`), so a model made at 60 reads 60 mm next time.
+- **The readout** is the box round everything that shows, width x depth x height, from the page bounds the mesh already keeps (`scene::bounds`), so it follows a stroke at no cost. A click on it opens **Set size**.
+- **Set size** scales the active object by the number that brings one side (height, width, depth, longest) to what you typed ("28", "2.8 cm" and "1.8 m" all work), about the bottom or middle of its box, its own origin or the scene's, as one undo step (`push_place`), and the view follows the model.
+- **The figures** are ghosts drawn through the objects' own pass: each is a mesh in millimetres parked on the card under a reserved id (`Figure::id`), placed by a matrix beside the model's box, so changing the unit or the model uploads nothing. Turning one on frames the view on the model and the figures.
+- **World brush size** reads in the unit ("5.0 mm wide": the ring's diameter times the object's scale).
+- **Export** (File > Export > STL, 3MF, OBJ) asks first: the unit of the file (an STL's numbers are read as mm by slicers; a 3MF says its unit), stand it up (y up to z up, a quarter turn, no mirroring), leave out what's hidden, thin it (a copy through `decimate::decimate`, the model isn't touched), join the objects (3MF), keep face sets (OBJ groups, 3MF base materials). It runs on a worker through `atomic::write`; a 3MF is a zip whose entries each carry a CRC32. Checked with lib3mf in strict mode (units, manifold and oriented, materials, build items) and by round-trip tests. A 1.3 million triangle model writes in 0.07 s as STL, 0.9 s as 3MF and 0.65 s thinned to 10% as a 3MF.
+- `BARRO_PRINT=cm+mini28+mini32+coin+hand+noreadout` opens with that unit and those figures, for captures.

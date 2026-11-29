@@ -13,6 +13,7 @@ pub mod deskthumb;
 pub mod glb;
 pub mod obj;
 pub mod png;
+pub mod print;
 pub mod session;
 pub mod snapshot;
 pub mod stl;
@@ -148,6 +149,8 @@ pub enum Format {
     Obj,
     Stl,
     Gltf,
+    /// Written for printers (`print.rs`); Barro doesn't open one.
+    Threemf,
 }
 
 impl Format {
@@ -157,6 +160,7 @@ impl Format {
             "obj" => Some(Format::Obj),
             "stl" => Some(Format::Stl),
             "glb" | "gltf" => Some(Format::Gltf),
+            "3mf" => Some(Format::Threemf),
             _ => None,
         }
     }
@@ -175,14 +179,18 @@ pub fn open(path: &Path, progress: &Progress) -> Result<Opened> {
     let Some(format) = Format::from_path(path) else {
         bail!("Barro opens .barro, .obj, .stl, .glb and .gltf files, and this isn't one of them");
     };
+    if format == Format::Threemf {
+        bail!("Barro writes 3MF files for printers but doesn't open them: open the .barro, or an OBJ, STL or glTF of the model");
+    }
     let name = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "Untitled".into());
     let mut notes = Vec::new();
     let scene = match format {
         Format::Barro => barro::read(path, progress).with_context(|| format!("couldn't open {}", path.display()))?,
-        Format::Obj | Format::Stl | Format::Gltf => {
+        Format::Obj | Format::Stl | Format::Gltf | Format::Threemf => {
             let (pos, tris) = match format {
                 Format::Obj => obj::read(path, progress)?,
                 Format::Stl => stl::read(path, progress)?,
+                Format::Threemf => unreachable!(),
                 _ => glb::read(path, progress)?,
             };
             progress.set(0.7);
@@ -203,8 +211,11 @@ pub fn save(path: &Path, scene: &Scene, backup: bool, progress: &Progress) -> Re
 /// Writes the mesh to an OBJ, STL or glTF (a `.glb`) file for another program.
 pub fn export(path: &Path, scene: &Scene, progress: &Progress) -> Result<()> {
     let Some(format) = Format::from_path(path) else {
-        bail!("Barro writes .obj, .stl and .glb files, and this isn't one of them");
+        bail!("Barro writes .obj, .stl, .3mf and .glb files, and this isn't one of them");
     };
+    if format == Format::Threemf {
+        return print::export(path, print::Kind::Threemf, scene, &print::Options::default(), progress);
+    }
     // A file for another program has no placements to follow: each object goes out where it stands.
     let placed = (format != Format::Barro && scene.any_placed()).then(|| scene.placed());
     let scene = placed.as_ref().unwrap_or(scene);
@@ -223,7 +234,7 @@ pub fn export(path: &Path, scene: &Scene, progress: &Progress) -> Result<()> {
         Format::Obj => obj::write(w, scene, progress),
         Format::Stl => stl::write(w, &scene.joined(), progress),
         Format::Gltf => glb::write(w, &scene.joined(), progress),
-        Format::Barro => barro::write(w, scene, progress),
+        Format::Barro | Format::Threemf => barro::write(w, scene, progress),
     })
     .with_context(|| format!("couldn't write {}", path.display()))
 }

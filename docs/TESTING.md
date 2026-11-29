@@ -207,3 +207,5 @@ progress bar stays up, `--bad-sum` for a wrong checksum). `scripts/captures/upda
 check at it and `BARRO_UPDATE_TARGET` names a file to replace instead of the running program,
 so a capture never swaps in the real one. `BARRO_CONFIG_DIR` (capture.sh sets it) keeps the
 once-a-day stamp and your answer away from the real settings.
+
+`BARRO_PRINT=<unit>+<figures>` (`mm`, `cm`, `m`, `in`; `mini28`, `mini32`, `coin`, `hand`; `noreadout`) opens in that unit with those scale figures beside the model. `PRINT_SAMPLES=<dir> cargo test --release print_samples -- --ignored` writes sample 3MF, STL and OBJ files (two objects, face sets, inches, z up, thinned) for a validator to open: `pip install lib3mf` in a venv and read them with `QueryReader("3mf")` in strict mode. `cargo test --release print_timing -- --ignored --nocapture` times a 1.3 million triangle export.

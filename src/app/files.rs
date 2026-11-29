@@ -377,6 +377,7 @@ impl BarroApp {
             "symmetry": self.sym.to_json(),
             "auto": serde_json::json!({ "backface": self.auto.backface, "curve": self.auto.curve_name() }),
             "views": self.camui.views.to_json(),
+            "print": self.print.to_json(),
         });
         first.scene.origin = self.files.path.as_ref().map(|p| p.to_string_lossy().into_owned());
         first.scene.active = order.iter().position(|&i| i == self.objs.active).unwrap_or(0);
@@ -414,6 +415,7 @@ impl BarroApp {
             self.tool = t;
         }
         // The size is in points or in units by how it was saved; a file from before the switch is on the screen.
+        self.print.load(s);
         self.world_size = s["world_size"].as_bool().unwrap_or(false);
         if let Some(r) = s["radius"].as_f64() {
             let (lo, hi) = crate::sizemode::range(self.world_size, b.radius());
@@ -524,8 +526,16 @@ impl BarroApp {
             snap.scene.name = snap.scene.props.name.clone();
         }
         let p = path.clone();
+        // STL, 3MF and OBJ are for printers and take what the export dialog asked (size, up, hidden, thinning); a glTF goes as it always did.
+        let print = match Format::from_path(&path) {
+            Some(Format::Stl | Format::Obj | Format::Threemf) => self.export_choices(),
+            _ => None,
+        };
         self.start_job(ctx, Kind::Export { path }, move |progress| {
-            io::export(&p, &snap.into_scene(), progress)?;
+            match print {
+                Some((kind, opts)) => io::print::export(&p, kind, &snap.into_scene(), &opts, progress)?,
+                None => io::export(&p, &snap.into_scene(), progress)?,
+            }
             Ok(Output::Wrote)
         });
     }
@@ -574,6 +584,7 @@ impl BarroApp {
                 let (title, label, ext) = match export {
                     Some(Format::Obj) => ("Export as OBJ", "OBJ", "obj"),
                     Some(Format::Stl) => ("Export as STL", "STL", "stl"),
+                    Some(Format::Threemf) => ("Export as 3MF", "3MF", "3mf"),
                     _ => ("Export as glTF", "glTF", "glb"),
                 };
                 d.set_title(title).add_filter(label, &[ext]).set_file_name(format!("{name}.{ext}")).save_file().map(|p| with_extension(p, ext))
@@ -582,6 +593,16 @@ impl BarroApp {
             ctx2.request_repaint();
         });
         self.files.picking = Some((purpose, rx));
+    }
+
+    /// Opens the file dialog for an export whose options are already chosen (the export dialog's button).
+    pub(super) fn pick_export(&mut self, ctx: &Context, f: Format) {
+        self.pick(ctx, Purpose::Export(f));
+    }
+
+    /// Whether a file dialog is open.
+    pub(super) fn picking_a_file(&self) -> bool {
+        self.files.picking.is_some()
     }
 
     /// Does what was asked, now that nothing unsaved is in the way.
@@ -956,9 +977,18 @@ impl BarroApp {
                     }
                 });
                 ui.menu_button("Export", |ui| {
-                    for (f, label) in [(Format::Gltf, "glTF (.glb)"), (Format::Obj, "OBJ"), (Format::Stl, "STL")] {
-                        if ui.button(label).clicked() {
-                            self.pick(&ctx, Purpose::Export(f));
+                    for (f, label, tip) in [
+                        (Format::Gltf, "glTF (.glb)", "For game engines and viewers"),
+                        (Format::Obj, "OBJ\u{2026}", "For other 3D programs; asks about size, up, hidden parts and face sets first"),
+                        (Format::Stl, "STL\u{2026}", "For a slicer, at true size; asks about the unit, which way is up, hidden parts and thinning first"),
+                        (Format::Threemf, "3MF\u{2026}", "For a slicer, at true size with its unit in the file, one part for each object, and face sets as materials"),
+                    ] {
+                        if ui.button(label).on_hover_text(tip).clicked() {
+                            if f == Format::Gltf {
+                                self.pick(&ctx, Purpose::Export(f));
+                            } else {
+                                self.export_options_open(f);
+                            }
                             ui.close();
                         }
                     }

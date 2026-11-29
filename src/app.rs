@@ -35,6 +35,7 @@ mod files;
 mod transform;
 mod levels;
 mod primitives;
+mod printing;
 mod history_bench;
 mod pose_bench;
 mod levels_bench;
@@ -246,6 +247,8 @@ pub struct BarroApp {
     /// When the bench started waiting for autosave to go quiet.
     bench_wait: Option<Instant>,
     files: files::Files,
+    /// The scene's unit, the size readout, the scale figures and the dialogs for Set size and printer exports.
+    print: printing::Printing,
     updater: updater::Updater,
     /// The scene: every object, which one is in hand (its mesh, history and level are this struct's own fields) and which show (`objects.rs`).
     objs: Objects,
@@ -410,6 +413,7 @@ impl BarroApp {
             bench,
             bench_wait: None,
             files,
+            print: printing::Printing::from_env(),
             updater: updater::Updater::new(on),
             objs: Objects::new("Sphere"),
             splits: Default::default(),
@@ -565,7 +569,7 @@ impl BarroApp {
     fn size_switch(&mut self, ui: &mut egui::Ui, label: egui::Response) {
         let (lo, hi) = self.size_range();
         let tip = if self.world_size {
-            format!("Brush size in the world, {} (the same size on the clay at any zoom; [ and ] , or hold Q and drag across on the model). Click to keep it on the screen instead", sizemode::label(true, self.radius))
+            format!("Brush size in the world, {} (the same size on the clay at any zoom; [ and ] , or hold Q and drag across on the model). Click to keep it on the screen instead", self.size_label(true, self.radius))
         } else {
             "Brush size on the screen (the same number of points across at any zoom, so zooming in gives finer detail; [ and ] , or hold Q and drag across on the model). Right click Size or the World button to keep it in the world instead".to_string()
         };
@@ -1134,6 +1138,7 @@ impl BarroApp {
                 self.sets.off = !tinted;
             }
             ui.add(egui::Checkbox::new(&mut self.view.corner, "Whole model in the corner")).on_hover_text("A small black silhouette of the whole model, turned the way you look, with a box for what the view covers. Click it to frame the model (F)");
+            self.units_menu(ui);
             self.camera_menu(ui);
         });
         menu.response.on_hover_text("How the model looks: its lighting, silhouette, wireframe and the corner view");
@@ -1395,6 +1400,7 @@ impl BarroApp {
         let tint = self.tint_sets() && self.any_sets();
         if let Some(rs) = frame.wgpu_render_state() {
             self.scene_upkeep(rs, &ctx);
+            self.figure_upkeep(rs);
             self.extract_upkeep(rs, &ctx);
             self.curve_upkeep(rs, &ctx);
         }
@@ -1582,7 +1588,7 @@ impl BarroApp {
             let spot = under.map(|h| self.landing(rect, h, tool));
             // On the clay when there's clay under it, else flat on the screen.
             let lying = |px: f32| spot.and_then(|s| surfring::Spot { radius: px * per_point, ..s }.circle(&proj, 1.0, toward));
-            self.adjust.paint(&ui.painter().with_clip_rect(rect), rect, self.radius, self.strengths[self.tool as usize], col, &|v| sizemode::ring_points(world, v, per_point), &lying, &|v| sizemode::label(world, v));
+            self.adjust.paint(&ui.painter().with_clip_rect(rect), rect, self.radius, self.strengths[self.tool as usize], col, &|v| sizemode::ring_points(world, v, per_point), &lying, &|v| self.size_label(world, v));
             landed = spot.map(|s| (s, surfring::Look { pressed: None, ..look }));
         }
 
@@ -1598,6 +1604,7 @@ impl BarroApp {
         self.camera_gizmo(ui, rect);
 
         // The pills, over everything else in the view. A click on one lands on it and not on the model beneath, which egui settles from the last frame's layout.
+        self.size_readout(ui, rect);
         let (pills, which) = self.pill_list();
         let shown = crate::pills::show(ui, rect.left_top() + Vec2::new(self.brushes.right + 12.0, 12.0), &pills);
         match shown.clicked.map(|i| which[i]) {
@@ -1726,6 +1733,7 @@ impl eframe::App for BarroApp {
         self.curve_frame(&ctx);
         self.extract_frame(&ctx);
         self.boolean_frame(&ctx);
+        self.print_frame(&ctx);
         self.sets_frame(&ctx);
         self.border_frame(&ctx);
         self.prim_frame(&ctx);

@@ -61,6 +61,8 @@ mod splitlink;
 mod symmetry;
 mod tidy;
 mod tube;
+mod units;
+mod figures;
 mod lathe;
 mod topo;
 mod renderer;
