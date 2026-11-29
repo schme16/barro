@@ -89,6 +89,11 @@ frame, as opening used to. `BARRO_WRITE_PROJECT=<file> BARRO_BENCH=9 cargo test 
 
 `BARRO_BENCH_OBJECTS=<n>` (with `BARRO_BENCH`) puts n objects in the scene, each a sphere at the bench's level, side by side, so `draw ms (card)` can be read with several (the strokes still sculpt the first). `BARRO_WRITE_SCENE=<file> BARRO_BENCH=<level> cargo test --release write_a_scene_project -- --ignored` writes a project of three objects to open in a capture; `scripts/captures/objects.sh` opens it and shows the Objects panel, ghosting, solo, lock and picking.
 
+`BARRO_BENCH_LAYERS=<frames>` (with `BARRO_BENCH`) makes three sculpt layers first (one reaching every point, one the upper half, one a cap), lets the points follow,
+drags the first layer's strength from 0 to 200 per cent over that many frames and lets go, and says how long the card took to have the offsets, what the
+window's frames cost once it had them, what they cost while the points went into the mesh, and what a layer weighs; the bench strokes then land on the top
+layer, so the brush ms are the brush with three layers in the model. `scripts/captures/layers.sh` shows the panel, a layer at 0, 50, 100 and 200 per cent and a drag.
+
 `BARRO_BENCH_PLACE=1` (with `BARRO_BENCH`) moves, turns and scales the sphere (1.3 times, a quarter turn about Y and a bit about X, off to one side) and frames it, so its brush times can be set back to back beside an identity's: the brushes work in the object's own space, so they should match. `BARRO_BENCH_POSE=<frames>` (with `BARRO_BENCH`; `BARRO_BENCH_POSE_ALL=1` leaves nothing masked, so every point moves) masks the lower part of the sphere, takes hold of the free clay as a gizmo drag does (what it cost), turns it a little more each frame through the real frame (the card poses the clay itself: the window's median, p95 and worst, and the card's own clock), lets go, and prints the frames the mesh took the pose over. `cargo test --release gpu_a_pose` draws a pose from the card against the same pose in the mesh. `cargo test --release pose` and `gizmo` cover the maths without a window.
 
 `BARRO_BENCH_REMESH=<size>,<size>,...` (with `BARRO_BENCH`) first remeshes the sphere at each voxel size, undoing each so every

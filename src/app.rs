@@ -34,6 +34,8 @@ mod dyntopo;
 mod files;
 mod transform;
 mod levels;
+mod layerwork;
+mod layers_bench;
 mod primitives;
 mod printing;
 mod history_bench;
@@ -146,6 +148,7 @@ pub struct BarroApp {
     levels_bench: Option<levels_bench::LevelsBench>,
     history_bench: Option<history_bench::HistoryBench>,
     pose_bench: Option<pose_bench::PoseBench>,
+    layers_bench: Option<layers_bench::LayersBench>,
     /// The voxel remesh: the size, and one under way on a worker (`app/remesh.rs`).
     remesh: remesh::Remesh,
     /// Decimate: how many triangles to keep, and one under way on a worker (`app/decimate.rs`).
@@ -255,6 +258,8 @@ pub struct BarroApp {
     /// Pieces split off an object, which go and come with the undo step that cut them (`splitlink.rs`).
     splits: crate::splitlink::Splits,
     objpanel: crate::objpanel::Panel,
+    /// The sculpt layers' panel, and the points following a strength (`app/layerwork.rs`).
+    layers: layerwork::LayerWork,
     /// The move, turn and scale gizmo, and the pose it makes through the mask (`app/transform.rs`).
     gizmo: transform::State,
     /// An object just added or restored, made the one in hand as soon as it is on the card (`app/scene.rs`).
@@ -339,6 +344,7 @@ impl BarroApp {
             levels_bench: None,
             history_bench: None,
             pose_bench: None,
+            layers_bench: None,
             remesh: Default::default(),
             decimate: Default::default(),
             cut: Default::default(),
@@ -418,6 +424,7 @@ impl BarroApp {
             objs: Objects::new("Sphere"),
             splits: Default::default(),
             objpanel: Default::default(),
+            layers: Default::default(),
             gizmo: transform::State::from_env(),
             pending: None,
             prims: Default::default(),
@@ -432,6 +439,7 @@ impl BarroApp {
         }
         app.history_bench = app.bench.as_ref().and_then(|_| history_bench::HistoryBench::from_env());
         app.pose_bench = app.bench.as_ref().and_then(|_| pose_bench::PoseBench::from_env());
+        app.layers_bench = app.bench.as_ref().and_then(|_| layers_bench::LayersBench::from_env());
         if app.bench.is_some() {
             app.object = bench_placement().unwrap_or(Affine3A::IDENTITY);
             app.bench_frame();
@@ -682,6 +690,9 @@ impl BarroApp {
     fn begin_stroke(&mut self, ctx: &egui::Context, rect: Rect, p: Pos2) {
         self.prim_commit();
         let tool = self.stroke_tool(ctx);
+        if !self.layers_allow_stroke(tool) {
+            return;
+        }
         // The History brush paints from the pin; with none it can use, it says why and the stroke doesn't begin.
         let pin = if tool == Tool::History {
             let Some(pin) = self.history_pin() else { return };
@@ -842,6 +853,8 @@ impl BarroApp {
     }
 
     fn end_stroke(&mut self) {
+        // The last dabs are made the layer's own before the stroke's before picture is closed.
+        self.layers_sync_stroke();
         let Some(a) = self.active.take() else { return };
         let tool = a.stroke.tool;
         let mut stroke = a.stroke;
@@ -906,7 +919,7 @@ impl BarroApp {
     fn undo(&mut self, redo: bool) {
         // A shape still being edited is made clay first, so undo takes it back rather than what was before it.
         self.prim_commit();
-        if self.active.is_none() && self.gizmo.live_is_none() && !self.swapping() && !self.mask_tools.busy() && self.editable() {
+        if self.active.is_none() && self.gizmo.live_is_none() && !self.swapping() && !self.layers.busy() && !self.mask_tools.busy() && self.editable() {
             self.history.request(redo);
         }
     }
@@ -1224,7 +1237,7 @@ impl BarroApp {
         let ctx = ui.ctx().clone();
         let hover = ctx.input(|i| i.pointer.hover_pos()).filter(|p| rect.contains(*p));
         // A right click on the model picks the set it's on and opens what can be done with it; a right drag still turns the view.
-        if resp.secondary_clicked() && !(self.brushes.over || self.objpanel.over) {
+        if resp.secondary_clicked() && !(self.brushes.over || (self.objpanel.over || self.layers.panel.over)) {
             self.sets.target = hover.and_then(|p| self.set_under(rect, p));
             if let Some(t) = self.sets.target {
                 self.sets.current = t;
@@ -1240,7 +1253,7 @@ impl BarroApp {
         let held = adjust::Frame {
             key_down: ctx.input(|i| i.key_down(adjust::KEY)) && !ctx.egui_wants_keyboard_input(),
             pointer: ctx.input(|i| i.pointer.latest_pos()),
-            may_begin: hover.filter(|_| mods.is_none() && !(self.brushes.over || self.objpanel.over) && self.active.is_none() && self.nav.is_none() && !self.mask_tools.dragging() && !self.history.busy() && !self.swapping()),
+            may_begin: hover.filter(|_| mods.is_none() && !(self.brushes.over || (self.objpanel.over || self.layers.panel.over)) && self.active.is_none() && self.nav.is_none() && !self.mask_tools.dragging() && !self.history.busy() && !self.swapping()),
             cancel: ctx.input(|i| i.key_pressed(egui::Key::Escape) || i.pointer.button_pressed(egui::PointerButton::Secondary)),
             range: self.size_range(),
         };
@@ -1388,6 +1401,8 @@ impl BarroApp {
         if !self.dirty.pages.is_empty() || !self.dirty.tri_slots.is_empty() || self.mesh_new || self.dirty.hide_changed {
             self.rev += 1;
         }
+        self.layers_sync_stroke();
+        self.layers_tick(&ctx);
         self.dirty.finish(&mut self.mesh);
         // The pages that moved are the ones the next save has to copy again.
         self.files.pos_cache.note(&self.dirty.pages);
@@ -1472,6 +1487,11 @@ impl BarroApp {
             if let Some((op, done)) = self.gizmo.on_card() {
                 globals = globals.with_pose(&op, done);
             }
+            // A layer's strength being dragged is added by the card to the points; its offsets go over a few pages a frame.
+            if let Some((delta, longest, done)) = self.layers.card(&self.mesh) {
+                globals = globals.with_layer(delta, longest, done);
+            }
+            self.stats.upload_bytes += self.layers.gpu_step(&self.mesh, r, &rs.device, &rs.queue);
             // A pose in hand: its weights go over once when it begins, and the card lets them go when it is done.
             self.stats.upload_bytes += r.pose_weights(&rs.device, &rs.queue, self.gizmo.pose_weights());
             if let Some(size) = self.remesh.grid() {
@@ -1550,8 +1570,8 @@ impl BarroApp {
         // The brush ring, lying on the clay where it would land, and a fainter one at each symmetry copy.
         let proj = surfring::Projector::new(&self.ocam(), rect);
         let toward = self.ocam().view().row(0).truncate();
-        let shown = hover.is_some() && (!self.gizmo.on || mods.ctrl || self.tool == Tool::Mask) && !self.gizmo.posing() && !(self.brushes.over || self.objpanel.over) && !self.camui.gizmo.over && !self.corner.over && self.nav.is_none() && !self.mask_tools.dragging() && !self.adjust.live() && self.tool != Tool::Cut && self.curve_kind().is_none();
-        if self.tool == Tool::Cut && hover.is_some() && !(self.brushes.over || self.objpanel.over) && self.nav.is_none() {
+        let shown = hover.is_some() && (!self.gizmo.on || mods.ctrl || self.tool == Tool::Mask) && !self.gizmo.posing() && !(self.brushes.over || (self.objpanel.over || self.layers.panel.over)) && !self.camui.gizmo.over && !self.corner.over && self.nav.is_none() && !self.mask_tools.dragging() && !self.adjust.live() && self.tool != Tool::Cut && self.curve_kind().is_none();
+        if self.tool == Tool::Cut && hover.is_some() && !(self.brushes.over || (self.objpanel.over || self.layers.panel.over)) && self.nav.is_none() {
             ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
         }
         let hover_hit = hover.filter(|_| shown).and_then(|p| self.hit(rect, p));
@@ -1642,6 +1662,7 @@ impl BarroApp {
         let counts: Vec<usize> = (0..self.objs.len()).map(|i| self.tris_of_object(i)).collect();
         let actions = self.objpanel.show(&ctx, rect, 30.0, &mut self.objs, busy, &|i| counts[i]);
         self.objects_actions(&ctx, actions);
+        self.layers_panel(&ctx, rect);
 
         self.gizmo_panel(&ctx, rect);
 

@@ -25,6 +25,11 @@ impl BarroApp {
                 self.history.note_frame(interval, self.stats.work_ms - self.stats.draw_ms - ms - self.stats.finish_ms);
             }
         }
+        // The points are still working themselves out from a change to the layers: the next step (an xor of what the points were) waits for them.
+        if self.layers.busy() {
+            ctx.request_repaint();
+            return;
+        }
         let update = self.history.update(&mut self.mesh, &mut self.dirty);
         self.carry_out_place();
         if update.moved {

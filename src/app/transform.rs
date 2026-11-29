@@ -292,6 +292,9 @@ impl BarroApp {
         }
         let drag = Drag::begin(&space, g, handle, p);
         if self.gizmo.pose {
+            if !self.layers_gate(super::layerwork::Ask::Other("Posing moves every point the mask leaves free")) {
+                return true;
+            }
             let started = Instant::now();
             match Session::begin(&self.mesh) {
                 Some(session) => {
@@ -436,6 +439,9 @@ impl BarroApp {
 
     /// The pose the panel's numbers describe, applied to the free clay as one undo step.
     fn pose_by_numbers(&mut self) {
+        if !self.layers_gate(super::layerwork::Ask::Other("Posing moves every point the mask leaves free")) {
+            return;
+        }
         if self.gizmo_blocked() {
             return;
         }

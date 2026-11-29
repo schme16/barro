@@ -16,6 +16,9 @@ pub struct Channel {
 #[derive(Clone, Debug, Default)]
 pub struct Layers {
     list: Vec<Channel>,
+    /// The sculpt layers these channels hold (`sculptlayers.rs`): which channel is the base and which is each layer, with the strengths.
+    /// `None` until the first layer is made.
+    pub stack: Option<crate::sculptlayers::Stack>,
 }
 
 impl Layers {
@@ -41,6 +44,16 @@ impl Layers {
 
     pub fn channel(&self, i: usize) -> &Channel {
         &self.list[i]
+    }
+
+    /// Puts a channel in at `at`, the ones from there on moving along.
+    pub fn insert(&mut self, at: usize, channel: Channel) {
+        self.list.insert(at, channel);
+    }
+
+    /// Takes channel `at` out, the ones after it closing up.
+    pub fn remove(&mut self, at: usize) -> Channel {
+        self.list.remove(at)
     }
 
     #[allow(dead_code)] // a colour brush writes through it

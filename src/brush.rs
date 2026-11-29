@@ -177,6 +177,9 @@ pub struct Dirty {
     mask_pages: Vec<usize>,
     /// Which triangles are hidden changed: the card's list of what to draw is made again.
     pub hide_changed: bool,
+    /// An undo or redo changed the sculpt layers themselves (their strengths, their number): the points are worked out again from them
+    /// (`sculptlayers::Settle`).
+    pub layer_edit: bool,
     /// Triangle slots dynamic topology wrote this frame (repeats and all): the card is sent just those.
     pub tri_slots: Vec<u32>,
     /// Undo or redo moved the object itself: the bits of its placement (12 numbers) xor what they were, for the window to carry out
@@ -199,6 +202,7 @@ impl Dirty {
         self.pages.clear();
         self.mask_pages.clear();
         self.hide_changed = false;
+        self.layer_edit = false;
         self.tri_slots.clear();
         self.place = [0; 12];
     }
@@ -286,6 +290,8 @@ pub struct Before {
     stamp: u32,
     pub verts: Vec<u32>,
     pub pos: Vec<Vec3>,
+    /// With sculpt layers (`sculptlayers.rs`): each kept point's row of every channel as it stood, a row a point of `verts`.
+    pub rows: Vec<f32>,
     /// A mask stroke keeps the old mask values here instead of positions (a stroke is one or the
     /// other, so the two share `seen`).
     pub mask: Vec<f32>,
@@ -316,6 +322,7 @@ impl Before {
         self.stamp = self.stamp.wrapping_add(1).max(1);
         self.verts.clear();
         self.pos.clear();
+        self.rows.clear();
         self.mask.clear();
         self.sets_tris.clear();
         self.sets_old.clear();
@@ -334,7 +341,7 @@ impl Before {
         }
     }
 
-    pub fn keep(&mut self, v: u32, p: Vec3) {
+    pub fn keep(&mut self, v: u32, p: Vec3, layers: &crate::layers::Layers) {
         if self.seen[v as usize] != self.stamp {
             self.seen[v as usize] = self.stamp;
             if self.indexed {
@@ -342,6 +349,9 @@ impl Before {
             }
             self.verts.push(v);
             self.pos.push(p);
+            if !layers.is_empty() {
+                layers.read_row(v as usize, &mut self.rows);
+            }
         }
     }
 
@@ -946,7 +956,7 @@ impl Stroke {
     /// Grab: move what it holds by `offset` from where the stroke began (each copy's own way).
     pub fn drag(&mut self, mesh: &mut SculptMesh, offset: Vec3, dirty: &mut Dirty) {
         for h in self.grabbed.iter().flatten() {
-            self.before.keep(h.v, mesh.pos[h.v as usize]);
+            self.before.keep(h.v, mesh.pos[h.v as usize], &mesh.layers);
             mesh.pos[h.v as usize] = h.start + h.turn.mul_vec3(offset) * h.w_max;
             dirty.note(h.v);
         }
@@ -1124,7 +1134,7 @@ impl Stroke {
                 mesh.mask.set(v, (old + d.x).clamp(0.0, 1.0));
                 dirty.note_mask(m.v);
             } else {
-                self.before.keep(m.v, mesh.pos[v]);
+                self.before.keep(m.v, mesh.pos[v], &mesh.layers);
                 mesh.pos[v] += d;
                 dirty.note(m.v);
             }
@@ -1466,7 +1476,7 @@ pub struct Step {
 impl Step {
     /// A stroke's before picture: its points, and (with dynamic topology) the triangles and masks it changed.
     pub fn of(before: &mut Before, topo: Option<&crate::topo::Topo>, mesh: &SculptMesh) -> Step {
-        let mut step = Step { verts: std::mem::take(&mut before.verts), pos: std::mem::take(&mut before.pos), mask: std::mem::take(&mut before.mask), ..Step::default() };
+        let mut step = Step { verts: std::mem::take(&mut before.verts), pos: std::mem::take(&mut before.pos), mask: std::mem::take(&mut before.mask), layers: std::mem::take(&mut before.rows), ..Step::default() };
         if let Some(t) = topo.filter(|t| !t.journal.is_empty()) {
             (step.tris, step.tri) = t.journal.tris();
             let (slots, old) = t.journal.sets();
@@ -1475,7 +1485,7 @@ impl Step {
             if !mesh.mask.is_empty() && step.mask.is_empty() {
                 step.mask = step.verts.iter().map(|&v| t.journal.mask_before(v).unwrap_or(mesh.mask.get(v as usize))).collect();
             }
-            if !mesh.layers.is_empty() {
+            if !mesh.layers.is_empty() && step.layers.is_empty() {
                 for &v in &step.verts {
                     match t.journal.layers_before(v) {
                         Some(row) => step.layers.extend_from_slice(row),

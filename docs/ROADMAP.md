@@ -91,6 +91,16 @@ stack, its look and its lessons (`docs/LESSONS.md`).
 - `src/pose.rs`: posing through the mask: each point's share of the change (the mask's weight, eased) worked out once when the pointer goes
   down and sent to the card, which moves the clay itself while the pointer is down; when it's let go the points go into the mesh a few
   pages a frame, with normals, bounds and the pages for the card, and the undo step is the points as they began
+- `src/sculptlayers.rs`: sculpt layers (task 39): the base and each layer's offsets (in the point's own frame, `multires::frame`, taken from the
+  base) are channels of `layers.rs`, so a stroke's undo step carries their rows; `mesh.pos` stays what is shown, base + the sum of strength *
+  offset. After a frame's dabs `sync` turns what moved into the active layer's offsets (so a stroke at 150% lands under the brush) or, on the
+  base, moves the base and shows the layers again on its turned frames. `Settle` works the points out again a few pages a frame after a
+  strength, an eye or an undo; `Edit` is a layer edit (add, delete, merge down, move, rename, strength, bake) as one undo step. Saved as `sl.*`
+  per-point layers in the `.barro` (version 7). A change of topology (remesh, decimate, levels, dynamic topology, pose, cut, split, replace with a
+  shape) asks to bake them first (`app/layerwork.rs`); carrying them through levels is still to do
+- `src/layerpanel.rs`, `src/app/layerwork.rs`: the Layers panel (above the Objects panel) and the window's side of it; while a slider is dragged the
+  card adds `strength - s_buf` of the layer's offsets (a packed word a point, sent a few pages a frame) to the points as it draws
+  (`layer_a` in `clay.wgsl`, shaded from the screen slope meanwhile), and on release the points go into the mesh in order, 40 pages a frame
 - `src/app/transform.rs`: the gizmo in the window (drawing, the press, the drag, the panel with the pivot and the numbers, the pivots)
 - `src/objpanel.rs`: the Objects panel, floating at the bottom right, folding like the brush panel
 - `src/app/scene.rs`: making another object active (a swap), adding, copying, deleting and bringing back, importing, picking across

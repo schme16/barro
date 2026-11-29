@@ -203,7 +203,7 @@ impl BarroApp {
 
     /// Starts a step on the worker, if one can start. Returns whether it did.
     pub(super) fn levels_start(&mut self, ctx: &Context, op: Op) -> bool {
-        if self.can_step(op).is_err() {
+        if self.can_step(op).is_err() || !self.layers_gate(super::layerwork::Ask::Levels(op)) {
             return false;
         }
         let (now, _) = self.level_now();

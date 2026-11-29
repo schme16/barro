@@ -292,7 +292,7 @@ fn smooth(pos: &[Vec3], adj: &Adjacency, parents: &[Parent], rule: Rule) -> Vec<
 /// A point's own frame on a surface: two directions along it and the normal. Made from the surface
 /// only (its triangles round the point and the direction to one neighbour), so the same surface
 /// always gives the same frame.
-fn frame(base: &[Vec3], tris: &[[u32; 3]], adj: &Adjacency, v: u32) -> [Vec3; 3] {
+pub fn frame(base: &[Vec3], tris: &[[u32; 3]], adj: &Adjacency, v: u32) -> [Vec3; 3] {
     let mut sum = Vec3::ZERO;
     for &ti in adj.tris_of(v) {
         let [a, b, c] = tris[ti as usize].map(|i| base[i as usize]);

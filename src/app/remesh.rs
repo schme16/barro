@@ -145,7 +145,7 @@ impl BarroApp {
     /// Starts the remesh on a worker, at `self.remesh.size`. Returns whether it did.
     pub(super) fn remesh_start(&mut self, ctx: &Context) -> bool {
         self.remesh.confirm = false;
-        if self.can_remesh().is_err() {
+        if self.can_remesh().is_err() || !self.layers_gate(super::layerwork::Ask::Remesh) {
             return false;
         }
         self.remesh_area();

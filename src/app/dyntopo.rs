@@ -58,6 +58,9 @@ impl BarroApp {
 
     /// Turns it on (after the question about levels, if there are any) or off.
     pub(super) fn dyntopo_set(&mut self, on: bool) {
+        if on && !self.layers_gate(super::layerwork::Ask::Other("Dynamic topology adds and takes away points as you sculpt")) {
+            return;
+        }
         if !on {
             self.dyntopo.settings.on = false;
             self.dyntopo.confirm = false;

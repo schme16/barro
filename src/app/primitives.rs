@@ -348,6 +348,9 @@ impl BarroApp {
     /// What the Objects panel's Add or the pointer menu chose.
     pub(super) fn prim_chosen(&mut self, ctx: &Context, kind: Kind, replace: bool, hit: Option<(Vec3, Vec3)>) {
         if replace {
+            if !self.layers_gate(super::layerwork::Ask::Other("Replacing the model with a shape builds it again")) {
+                return;
+            }
             self.prim_start(ctx, kind, Intent::Replace);
         } else {
             // On the surface the pointer was over, standing on it; or at the middle of the scene.

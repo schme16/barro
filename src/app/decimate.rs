@@ -132,7 +132,7 @@ impl BarroApp {
     /// Starts it on a worker. Returns whether it did.
     pub(super) fn decimate_start(&mut self, ctx: &Context) -> bool {
         self.decimate.confirm = false;
-        if self.can_decimate().is_err() {
+        if self.can_decimate().is_err() || !self.layers_gate(super::layerwork::Ask::Decimate) {
             return false;
         }
         let asked = self.decimate_target();

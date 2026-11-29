@@ -87,7 +87,8 @@ fn object_snapshot(mesh: &SculptMesh, pos_cache: &mut PageCache<Vec3>, mask_cach
         Some(mask_cache.snapshot(mesh.mask.values()))
     };
     let scene = Scene {
-        // Per-vertex layers (later paint too) are stitched in by the worker, in the mesh's vertex order.
+        // Per-vertex layers (later paint too) are stitched in by the worker, in the mesh's vertex order. The sculpt layers are copied now.
+        layers: crate::sculptlayers::export(mesh),
         tris: mesh.tris.clone(),
         multires: mesh.multi.clone(),
         hidden: mesh.hide.bits().clone(),
@@ -284,6 +285,7 @@ fn mesh_of(format: Format, pos: Vec<Vec3>, tris: Arc<Vec<[u32; 3]>>, multires: O
     if !sets.is_empty() {
         mesh.sets.install((**sets).clone(), &mesh.tris, &mesh.adj, mesh.pos.len());
     }
+    crate::sculptlayers::import(&mut mesh, &layers);
     mesh.mask = crate::mask::Mask::from_layers(layers, mesh.pos.len());
     mesh
 }

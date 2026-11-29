@@ -29,6 +29,10 @@ struct Globals {
     pose_e: vec4<f32>,
     // x: how many points, from the first, are in the mesh as they now stand and sent (the rest are posed)
     pose_n: vec4<u32>,
+    // A sculpt layer's strength being dragged (see `sculptlayers.rs`): x is how much of each point's offset (from `pose_w`, three numbers a
+    // point) to add to where the mesh has it, w is on (1); `layer_n.x` points from the first are already in the mesh as they now stand.
+    layer_a: vec4<f32>,
+    layer_n: vec4<u32>,
 };
 
 @group(0) @binding(0) var<uniform> g: Globals;
@@ -72,6 +76,18 @@ fn pose_turn(q: vec3<f32>, axis: vec3<f32>, c: f32, s: f32) -> vec3<f32> {
     return q * c + cross(axis, q) * s + axis * (dot(axis, q) * (1.0 - c));
 }
 
+// A point's offset from the sculpt layer being dragged, in one word: its direction as an octahedral pair of 10 bits and its length in 12 bits,
+// out of the longest length in the layer (`layer_a.y`). One read a point is what keeps the vertex stage cheap at five million triangles.
+fn layer_offset(vid: u32) -> vec3<f32> {
+    let w = bitcast<u32>(pose_w[vid]);
+    let e = vec2<f32>(f32(w & 1023u), f32((w >> 10u) & 1023u)) / 511.5 - 1.0;
+    var d = vec3<f32>(e.x, e.y, 1.0 - abs(e.x) - abs(e.y));
+    if d.z < 0.0 {
+        d = vec3<f32>((1.0 - abs(d.y)) * select(-1.0, 1.0, d.x >= 0.0), (1.0 - abs(d.x)) * select(-1.0, 1.0, d.y >= 0.0), d.z);
+    }
+    return normalize(d) * (f32(w >> 20u) / 4095.0 * g.layer_a.y);
+}
+
 // A point of the clay while a pose is in hand: where the pose puts it, and the normal turned with it. The same maths as `pose::Op::at`,
 // with the point's share of the change from the weights the window sent (the ones it puts the points in the mesh by), so what is drawn
 // while the pointer is down is where the points land when it is let go. The normal follows the stretch and the turn but not the bend between held
@@ -80,6 +96,13 @@ fn posed(pos: vec3<f32>, nrm: vec3<f32>, vid: u32) -> Posed {
     var o: Posed;
     o.p = pos;
     o.n = nrm;
+    if g.layer_a.w > 0.5 {
+        // The normal is left as it was while the number moves, and worked out again for good when the points are put into the mesh.
+        if vid >= g.layer_n.x {
+            o.p = pos + layer_offset(vid) * g.layer_a.x;
+        }
+        return o;
+    }
     if g.pose_a.w < 0.5 || vid < g.pose_n.x {
         return o;
     }
@@ -211,7 +234,15 @@ fn voxel_grid(col: vec3<f32>, p_world: vec3<f32>) -> vec3<f32> {
 
 @fragment
 fn fs_main(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
-    let rgb = voxel_grid(shade(in.n_view, in.p_view, in.mask, in.tinted, front), in.p_world);
+    var n_view = in.n_view;
+    if g.layer_a.w > 0.5 && g.layer_a.x != 0.0 && front {
+        // A layer's strength is being dragged: the points moved on the card but their normals didn't, so the surface is shaded from where it now is
+        // (the slope of the view positions across the pixel), which is smooth enough where the triangles are a pixel or two. Worked out for good on release.
+        var nf = normalize(cross(dpdx(in.p_view), dpdy(in.p_view)));
+        if dot(nf, -in.p_view) < 0.0 { nf = -nf; }
+        n_view = nf;
+    }
+    let rgb = voxel_grid(shade(n_view, in.p_view, in.mask, in.tinted, front), in.p_world);
     if g.ghost.x > 1.5 {
         // The extract's preview: the shading with a cool tint over it, see-through (the inside of it a little more so).
         let ink = vec3<f32>(0.20, 0.85, 0.80);

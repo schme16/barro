@@ -187,6 +187,8 @@ pub struct Delta {
     pub layers: Vec<f32>,
     /// The object was moved, turned or scaled: the bits of its old placement xor its new (12 numbers), or `None`.
     pub place: Option<[u32; 12]>,
+    /// The sculpt layers were changed (a strength, a layer added, taken out, merged, moved): see `sculptlayers.rs`.
+    pub edit: Option<Arc<crate::sculptlayers::Edit>>,
 }
 
 /// A placement as the twelve numbers of its columns, for the xor a step keeps.
@@ -230,7 +232,7 @@ impl Delta {
             let now = mesh.tris[*s as usize];
             *t = [t[0] ^ now[0], t[1] ^ now[1], t[2] ^ now[2]];
         }
-        Delta { verts, pos, mask, hide: Change::default(), sets: crate::faceset::Change { tris: sets_tris, xor }, tris, tri, layers, place: None }
+        Delta { verts, pos, mask, hide: Change::default(), sets: crate::faceset::Change { tris: sets_tris, xor }, tris, tri, layers, place: None, edit: None }
     }
 
     /// Takes the mesh to the other side of the step, whole. The changes join this frame's `dirty`.
@@ -290,6 +292,10 @@ impl Delta {
         if let Some(xor) = &self.place {
             dirty.note_place(xor);
         }
+        if let Some(e) = &self.edit {
+            e.apply(mesh);
+            dirty.layer_edit = true;
+        }
         if !self.sets.is_empty() {
             for v in mesh.apply_face_sets(&self.sets) {
                 dirty.note_set(v);
@@ -340,7 +346,7 @@ impl Delta {
     }
 
     pub fn bytes(&self) -> usize {
-        self.verts.len() * 4 + self.pos.len() * 12 + self.mask.len() * 4 + self.layers.len() * 4 + self.hide.bytes() + self.sets.bytes() + self.tris.len() * 16
+        self.verts.len() * 4 + self.pos.len() * 12 + self.mask.len() * 4 + self.layers.len() * 4 + self.edit.as_ref().map_or(0, |e| e.bytes()) + self.hide.bytes() + self.sets.bytes() + self.tris.len() * 16
     }
 }
 
@@ -360,12 +366,14 @@ pub struct PackedStep {
     layers: Option<(usize, Blob)>,
     /// The object's placement, old xor new.
     place: Option<[u32; 12]>,
+    /// A change to the sculpt layers (kept as it is: it is small, or holds a layer's own numbers).
+    edit: Option<Arc<crate::sculptlayers::Edit>>,
 }
 
 impl PackedStep {
     pub fn pack(step: Delta) -> PackedStep {
         let n = step.verts.len();
-        let Delta { mut verts, mut pos, mut mask, hide, sets, mut tris, mut tri, mut layers, place } = step;
+        let Delta { mut verts, mut pos, mut mask, hide, sets, mut tris, mut tri, mut layers, place, edit } = step;
         if !tris.windows(2).all(|w| w[0] < w[1]) {
             let mut order: Vec<u32> = (0..tris.len() as u32).collect();
             order.sort_unstable_by_key(|&i| tris[i as usize]);
@@ -415,6 +423,7 @@ impl PackedStep {
             }),
             layers: (!layers.is_empty()).then(|| (layers.len() / n, Blob::pack(&floats(&layers)))),
             place,
+            edit,
         }
     }
 
@@ -489,7 +498,7 @@ impl PackedStep {
             }
             None => Vec::new(),
         };
-        (verts.len() == self.n).then_some(Delta { verts, pos, mask, hide, sets, tris, tri, layers, place: self.place })
+        (verts.len() == self.n).then_some(Delta { verts, pos, mask, hide, sets, tris, tri, layers, place: self.place, edit: self.edit.clone() })
     }
 
     pub fn bytes(&self) -> usize {
@@ -1084,6 +1093,17 @@ impl History {
         self.enforce();
     }
 
+    /// The sculpt layers were changed (already on the model): one step, undone by the layers going back.
+    pub fn push_layers(&mut self, edit: crate::sculptlayers::Edit, name: &str) {
+        self.new_work();
+        let step = Delta { edit: Some(Arc::new(edit)), ..Delta::default() };
+        let bytes = step.bytes() + 64;
+        let id = self.id();
+        self.undo.push_back(Entry { id, name: name.to_string(), flips: false, topo_prev: 0, body: Body::Hot(step), bytes });
+        self.tidy();
+        self.enforce();
+    }
+
     pub fn push_hide(&mut self, change: Change) {
         if change.is_empty() {
             return;
@@ -1272,6 +1292,8 @@ impl History {
                     self.target = None;
                 }
                 Some(Body::Hot(step)) => {
+                    // A change to the sculpt layers is followed by the points working themselves out again, which the next step has to wait for.
+                    let is_edit = step.edit.is_some();
                     let id = stack.back().unwrap().id;
                     let mut at = self.partial.filter(|p| p.id == id && p.redo == redo).map_or(Cursor::default(), |p| p.at);
                     // A plain stroke's frame takes as many points as the walk has found fit; a held key does one whole step a frame.
@@ -1298,7 +1320,7 @@ impl History {
                     self.queue.pop_front();
                     self.tidy();
                     // A held key does one a frame, as it always did; walking to a place takes what it can.
-                    if !walking || dirty.moved.len() >= self.walk_verts || started.elapsed().as_secs_f32() * 1000.0 > self.walk_ms {
+                    if is_edit || !walking || dirty.moved.len() >= self.walk_verts || started.elapsed().as_secs_f32() * 1000.0 > self.walk_ms {
                         break;
                     }
                     continue;

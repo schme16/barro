@@ -161,7 +161,7 @@ impl BarroApp {
 
     fn cut_start(&mut self, ctx: &Context, req: Request) {
         self.cut.confirm = None;
-        if self.can_cut().is_err() {
+        if self.can_cut().is_err() || !self.layers_gate(super::layerwork::Ask::Other("Cutting builds the model again from the pieces")) {
             return;
         }
         let snap = self.snapshot_active();

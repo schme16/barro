@@ -17,6 +17,7 @@ crc32fast = "1"
 env_logger = "0.11"
 # glTF in: the reader only (accessors, strides, node transforms); no images, so none of `image`.
 gltf = { version = "1.4", default-features = false, features = ["utils"] }
+half = "2"
 glam = { version = "0.30", features = ["bytemuck"] }
 log = "0.4"
 # Brush tips are read from greyscale PNG pictures (already built for the app icon's renderer, so no new weight).

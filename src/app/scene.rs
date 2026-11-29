@@ -74,7 +74,7 @@ impl BarroApp {
     pub(super) fn switch_blocked(&self) -> Option<&'static str> {
         if self.active.is_some() || self.nav.is_some() {
             Some("Finish the stroke first")
-        } else if self.history.busy() || self.mask_tools.busy() || self.swapping() || self.remesh_holding() {
+        } else if self.history.busy() || self.mask_tools.busy() || self.swapping() || self.layers.busy() || self.remesh_holding() {
             Some("Wait for this object to finish rebuilding")
         } else {
             None

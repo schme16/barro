@@ -531,7 +531,8 @@ impl Work<'_> {
 
     /// Keeps vertex `v` as it is before its place or mask is written the first time this stroke.
     fn keep(&mut self, v: u32) {
-        self.before.keep(v, self.mesh.pos[v as usize]);
+        // The journal below keeps the layers' rows, so the stroke's own record doesn't.
+        self.before.keep(v, self.mesh.pos[v as usize], &crate::layers::Layers::default());
         if !self.mesh.mask.is_empty() {
             self.topo.journal.mask.entry(v).or_insert(self.mesh.mask.get(v as usize));
         }

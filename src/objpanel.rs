@@ -47,17 +47,19 @@ pub struct Panel {
     editing: String,
     /// A rename just began, so its box takes the focus once.
     fresh: bool,
+    /// How tall the panel was drawn last, so the Layers panel can sit above it.
+    pub height: f32,
 }
 
 impl Default for Panel {
     fn default() -> Panel {
-        Panel { folded: true, seen: 1, over: false, editing: String::new(), fresh: false }
+        Panel { folded: true, seen: 1, over: false, editing: String::new(), fresh: false, height: 0.0 }
     }
 }
 
 /// An icon button: a soft chip and the accent colour while it's on, faint until the pointer is over it while it's off.
 /// `plain` is for the eye, which is "on" when the object shows and so isn't drawn as a chip.
-fn button(ui: &mut egui::Ui, on: bool, plain: bool, tip: &str, paint: impl FnOnce(&egui::Painter, Pos2, Color32)) -> Response {
+pub(crate) fn button(ui: &mut egui::Ui, on: bool, plain: bool, tip: &str, paint: impl FnOnce(&egui::Painter, Pos2, Color32)) -> Response {
     let (rect, r) = ui.allocate_exact_size(Vec2::splat(ICON), Sense::click());
     let r = r.on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand);
     let p = ui.painter();
@@ -74,7 +76,7 @@ fn button(ui: &mut egui::Ui, on: bool, plain: bool, tip: &str, paint: impl FnOnc
 /// The glyphs are drawn on a grid about 14 points across, scaled up to read at a glance.
 const S: f32 = 1.3;
 
-fn eye(p: &egui::Painter, c: Pos2, col: Color32, open: bool) {
+pub(crate) fn eye(p: &egui::Painter, c: Pos2, col: Color32, open: bool) {
     let s = Stroke::new(1.5, col);
     // The lid: two arcs meeting at the corners.
     let pts: Vec<Pos2> = (0..=16).map(|i| {
@@ -129,7 +131,7 @@ fn ghost(p: &egui::Painter, c: Pos2, col: Color32) {
     p.circle_filled(c + Vec2::new(2.2, -1.5) * S, 1.2, col);
 }
 
-fn chevron(p: &egui::Painter, tip: Pos2, folded: bool, col: Color32) {
+pub(crate) fn chevron(p: &egui::Painter, tip: Pos2, folded: bool, col: Color32) {
     let (dx, dy) = (4.5, if folded { 2.5 } else { -2.5 });
     let s = Stroke::new(1.5, col);
     p.line_segment([tip + Vec2::new(-dx, -dy), tip + Vec2::new(0.0, dy)], s);
@@ -230,6 +232,7 @@ impl Panel {
             });
         });
         let rect = resp.response.rect;
+        self.height = rect.height();
         self.over = ctx.input(|i| i.pointer.hover_pos()).is_some_and(|p| rect.contains(p));
         out
     }

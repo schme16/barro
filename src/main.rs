@@ -21,7 +21,9 @@ mod faceset;
 mod setborder;
 mod frameclock;
 mod hide;
+mod layerpanel;
 mod layers;
+mod sculptlayers;
 #[cfg(test)]
 mod gputests;
 mod camviews;

@@ -57,11 +57,14 @@ pub struct Globals {
     pub pose_d: [[f32; 4]; 3],
     pub pose_e: [f32; 4],
     pub pose_n: [u32; 4],
+    /// A sculpt layer's strength in hand: x how much of each point's offset to add, w on (1); and how many points from the first are in the mesh as they now stand.
+    pub layer_a: [f32; 4],
+    pub layer_n: [u32; 4],
 }
 
 impl Globals {
     pub fn new(view_proj: Mat4, view: Mat4, clay: [f32; 3], cavity: f32, shown: &View) -> Globals {
-        Globals { view_proj: view_proj.to_cols_array_2d(), view: view.to_cols_array_2d(), clay: [clay[0], clay[1], clay[2], 1.0], look: [cavity, 0.6, 0.0, 0.0], show: shown.shader_numbers(), grid: [0.0; 4], sets: [0.0; 4], ghost: [0.0; 4], pose_a: [0.0; 4], pose_b: [0.0; 4], pose_c: [0.0; 4], pose_d: [[0.0; 4]; 3], pose_e: [0.0; 4], pose_n: [0; 4] }
+        Globals { view_proj: view_proj.to_cols_array_2d(), view: view.to_cols_array_2d(), clay: [clay[0], clay[1], clay[2], 1.0], look: [cavity, 0.6, 0.0, 0.0], show: shown.shader_numbers(), grid: [0.0; 4], sets: [0.0; 4], ghost: [0.0; 4], pose_a: [0.0; 4], pose_b: [0.0; 4], pose_c: [0.0; 4], pose_d: [[0.0; 4]; 3], pose_e: [0.0; 4], pose_n: [0; 4] , layer_a: [0.0; 4], layer_n: [0; 4] }
     }
 
     /// The same, with this pose in hand on the active object: the first `done` points are in the mesh already, the rest are drawn posed.
@@ -79,6 +82,14 @@ impl Globals {
     /// The same, with no pose in hand (what every object but the active one is drawn with).
     fn without_pose(mut self) -> Globals {
         self.pose_a = [0.0; 4];
+        self.layer_a = [0.0; 4];
+        self
+    }
+
+    /// The same, with a sculpt layer's strength in hand: each point is drawn `delta` of its offset further than the mesh has it (the first `done` points aren't).
+    pub fn with_layer(mut self, delta: f32, longest: f32, done: u32) -> Globals {
+        self.layer_a = [delta, longest, 0.0, 1.0];
+        self.layer_n = [done, 0, 0, 0];
         self
     }
 
@@ -321,6 +332,8 @@ pub struct Renderer {
     no_weights: wgpu::Buffer,
     /// The pose in hand the card has the weights of: which (`pose::Session::serial`) and the buffer, with the bind group that reads it.
     pose_weights: Option<(u64, wgpu::Buffer)>,
+    /// The offsets of the sculpt layer whose strength is being dragged, three numbers a point, in the pose's place.
+    layer_offsets: Option<wgpu::Buffer>,
     /// The active object's buffers, and the parked objects' by id.
     cur: Buffers,
     parked: Vec<(u64, Buffers)>,
@@ -551,7 +564,7 @@ impl Renderer {
             multiview_mask: None,
             cache: None,
         });
-        Renderer { pipeline, ghost_pipeline, preview_pipeline, preview: None, wire_pipeline, wire_layout, globals, bind_group, layout, matcaps, sampler, no_weights, pose_weights: None, cur: Buffers::default(), parked: Vec::new(), targets: None, scratch: Vec::new(), uploads: Uploads::new(device), gathered: Vec::new(), last_upload: 0, last_index_upload: 0, time_draws: false, last_draw_ms: 0.0, last_gpu_ms: None, timer: device.features().contains(wgpu::Features::TIMESTAMP_QUERY).then(|| GpuTimer::new(device, queue)), corner: None, corner_globals, corner_bind, corner_timer: device.features().contains(wgpu::Features::TIMESTAMP_QUERY).then(|| GpuTimer::new(device, queue)), last_corner_ms: None, thumb: None }
+        Renderer { pipeline, ghost_pipeline, preview_pipeline, preview: None, wire_pipeline, wire_layout, globals, bind_group, layout, matcaps, sampler, no_weights, pose_weights: None, layer_offsets: None, cur: Buffers::default(), parked: Vec::new(), targets: None, scratch: Vec::new(), uploads: Uploads::new(device), gathered: Vec::new(), last_upload: 0, last_index_upload: 0, time_draws: false, last_draw_ms: 0.0, last_gpu_ms: None, timer: device.features().contains(wgpu::Features::TIMESTAMP_QUERY).then(|| GpuTimer::new(device, queue)), corner: None, corner_globals, corner_bind, corner_timer: device.features().contains(wgpu::Features::TIMESTAMP_QUERY).then(|| GpuTimer::new(device, queue)), last_corner_ms: None, thumb: None }
     }
 
     /// Fresh buffers for a mesh, and the bind group the wireframe reads them through. Nothing is sent yet.
@@ -917,6 +930,31 @@ impl Renderer {
             self.last_upload += bytes.len();
             i = j;
         }
+    }
+
+    /// A layer's strength is about to be dragged: a buffer of a packed word a point (the offsets, zero until written) takes the pose's place on the card.
+    pub fn layer_begin(&mut self, device: &wgpu::Device, verts: usize) {
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor { label: Some("layer offsets"), size: (verts * 4).max(16) as u64, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        self.bind_group = globals_group(device, &self.layout, &self.globals, &self.matcaps, &self.sampler, &buffer);
+        self.layer_offsets = Some(buffer);
+    }
+
+    /// Writes the offsets of the points from `first` on (a packed word each).
+    pub fn layer_write(&mut self, queue: &wgpu::Queue, first: usize, offsets: &[u32]) -> usize {
+        let Some(b) = &self.layer_offsets else { return 0 };
+        queue.write_buffer(b, (first * 4) as u64, bytemuck::cast_slice(offsets));
+        offsets.len() * 4
+    }
+
+    /// The layer is let go of: the card's copy goes.
+    pub fn layer_end(&mut self, device: &wgpu::Device) {
+        if self.layer_offsets.take().is_some() {
+            self.bind_group = globals_group(device, &self.layout, &self.globals, &self.matcaps, &self.sampler, &self.no_weights);
+        }
+    }
+
+    pub fn layer_held(&self) -> bool {
+        self.layer_offsets.is_some()
     }
 
     /// Sends how much of the pose in hand each point gets (one number a point, in the mesh's order), once for each pose (`serial`); `None`

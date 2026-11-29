@@ -365,7 +365,7 @@ impl BarroApp {
     /// Starts cutting a set off on a worker.
     fn split_start(&mut self, ctx: &Context, set: u16) {
         self.sets.confirm = None;
-        if !self.sets_free() {
+        if !self.sets_free() || !self.layers_gate(super::layerwork::Ask::Other("Splitting a face set off builds the model again from the pieces")) {
             return;
         }
         let snap = self.snapshot_active();

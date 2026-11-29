@@ -31,6 +31,9 @@
 //!   triangle of the level below splits into `4t` to `4t + 3`, and the new triangles are then sorted into pages, so this is how
 //!   the hidden triangles and the face sets of one level are carried to the next. A level without it has its triangles as they were made
 //!   (a small-letter tag, so a Barro from before it skips it).
+//! - Sculpt layers (see `sculptlayers.rs`) are `VLYR` layers too, named `sl.b.0` to `sl.b.2` (the base's x, y and z) and `sl.<k>.0` to `sl.<k>.2` (layer
+//!   `k`'s offsets in each point's frame, bottom layer 0); `sl.b.0` has the layers' names, strengths and order as JSON after a `|` in its name. A file
+//!   with them is version 7 (an older Barro would show them as extra layers and lose them on the next save).
 //! - `OBJT` (more than one object, see `objects.rs`): starts the next object. JSON with its `name`, `verts`, `tris` and `props` (whether it shows, is
 //!   locked or ghosted, and its `transform`). Every chunk after it up to the next `OBJT` or `FEND` is that object's own `VERT`, `TRIS`, `VLYR`,
 //!   `HIDE`, `FSET` and `MRES` family. The chunks before the first `OBJT` are the first object's, whose `props` (with its own `name`, since `HEAD`'s
@@ -46,7 +49,7 @@
 //! mesh in it would open in version 1, but the levels would be lost on the next save, so the version
 //! says so); a file with hidden triangles is version 3 (an older Barro would show them all and lose
 //! what was hidden on the next save); one with a level made the simple way is version 4 (an older Barro would step
-//! through it with Loop and bend the model); a file with face sets is version 5 (an older Barro would drop them); a file with more than one object is version 6 (an older Barro would show the first and lose the rest on the next save); a file with none of these is still written as version 1. New kinds of data arrive as new chunks. A tag that starts with a capital letter is one the work
+//! through it with Loop and bend the model); a file with face sets is version 5 (an older Barro would drop them); a file with sculpt layers is version 7; a file with more than one object is version 6 (an older Barro would show the first and lose the rest on the next save); a file with none of these is still written as version 1. New kinds of data arrive as new chunks. A tag that starts with a capital letter is one the work
 //! depends on, so a Barro that doesn't know it refuses the file rather than quietly lose it; a
 //! tag that starts with a small letter (a thumbnail, say) is skipped. New fields in `HEAD` are
 //! ignored by older Barros.
@@ -69,7 +72,7 @@ const _: () = assert!(cfg!(target_endian = "little"), "the .barro format is litt
 pub const EXTENSION: &str = "barro";
 pub const MAGIC: [u8; 8] = *b"\x89BARRO\r\n";
 /// The newest version this Barro writes and the newest it reads.
-pub const VERSION: u32 = 6;
+pub const VERSION: u32 = 7;
 
 const RAW: u8 = 0;
 const LZ4: u8 = 1;
@@ -152,7 +155,8 @@ fn needed_version(scene: &Scene) -> u32 {
     let hidden = scene.hidden.iter().any(|&w| w != 0);
     let simple = scene.multires.as_ref().is_some_and(|m| m.levels.iter().any(|l| l.rule == Rule::Simple));
     let sets = scene.sets.iter().any(|&i| i != 0);
-    if sets { 5 } else if simple { 4 } else if hidden { 3 } else if scene.multires.is_some() { 2 } else { 1 }
+    let sculpt = scene.layers.iter().any(|l| crate::sculptlayers::is_saved(&l.name));
+    if sculpt { 7 } else if sets { 5 } else if simple { 4 } else if hidden { 3 } else if scene.multires.is_some() { 2 } else { 1 }
 }
 
 /// What starts each object after the first: its name, its size and how it sits in the scene.
