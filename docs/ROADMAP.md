@@ -744,7 +744,13 @@ It is for after heavy pulling has stretched the triangles, or to make the mesh e
   feature's normal (the triangle's when the nearest point is in its face, else the angle-weighted normal of the vertex
   or edge), which stays local: a flaw in the old mesh spoils the voxels beside it only. An inside-out mesh is turned the
   right way round (by its signed volume). Then surface nets: a point in each cell the surface goes through, a quad for
-  each lattice edge it crosses, cut along the shorter diagonal.
+  each lattice edge it crosses, cut along the shorter diagonal. One point to a cell is a manifold only where no cell has two
+  sheets through it, and the scans touch themselves (toes, lips, lids), so before the points are made `repair_field` puts the
+  field right: at a checkerboard face or two lone opposite corners (`critical`) the outside corner nearest the surface turns
+  inside, so the sheets join (the surface moves less than a voxel there); where the nearest-normal sign flips between neighbours
+  far from any surface (a scan that crosses itself) the corners the field never reached are filled in by their neighbours' sign,
+  so every quad has its four cells, taken back if it would only move the break. `blend.rs` does the same. Without it a remesh of
+  a starter left 20 to 126 doubled edges and, on the stylised ones, open ones.
 - **What goes across.** Every new point keeps the old triangle nearest it and the weights of its corners (`Carry`).
   Three calls cover any per-point layer: `remesh::carry` (the mask: blended and kept between 0 and 1), `carry_blend`
   (any layer of numbers that blends, `stride` numbers a point, so colour is stride 3 or 4, unclamped) and `carry_nearest`

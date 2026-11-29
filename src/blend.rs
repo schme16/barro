@@ -25,7 +25,7 @@ use rayon::prelude::*;
 
 use crate::boolean::Op;
 use crate::mesh::{Adjacency, paged_order, renumbered};
-use crate::remesh::{B, B3, BAND, Carry, Ctl, EDGES, Grid, MAX_TABLE, Remeshed, SNAP, Stop, angle_normals, closest, side, signed_volume};
+use crate::remesh::{B, B3, BAND, Carry, Ctl, EDGES, Grid, MAX_TABLE, Remeshed, SNAP, Stop, angle_normals, closest, critical, repair_field, side, signed_volume};
 use crate::bvh::Bvh;
 use crate::winding::Winding;
 
@@ -422,7 +422,7 @@ pub fn blend(a: &Model, b: &Model, op: Op, radius: f32, size: f32, ctl: &Ctl) ->
     (ctl.say)(0.6);
 
     // The 9 by 9 by 9 corners a block's cells reach.
-    let gather = |bi: usize| -> (Vec<f32>, Vec<u32>) {
+    let gather = |bi: usize, val: &[f32], tid: &[u32]| -> (Vec<f32>, Vec<u32>) {
         let b = grid.block_coords(groups[bi] as usize);
         let mut v = vec![f32::INFINITY; 729];
         let mut t = vec![NO_TRI; 729];
@@ -466,84 +466,106 @@ pub fn blend(a: &Model, b: &Model, op: Op, radius: f32, size: f32, ctl: &Ctl) ->
     let lat_of = |side: bool, v: u32| grid.to_lattice(if side { b.pos[v as usize] } else { a.pos[v as usize] });
     let tri_of = |t: u32| -> (bool, u32) { (t & SECOND != 0, t & !(SECOND | ZONE)) };
     let done = AtomicUsize::new(0);
-    let cells: Vec<Cells> = (0..nb)
-        .into_par_iter()
-        .map(|bi| {
-            let mut out = Cells { at: vec![NONE; B3], pos: Vec::new(), carry: Vec::new(), fillet: Vec::new() };
-            if ctl.cancel.load(Ordering::Relaxed) {
-                return out;
-            }
-            let (v, tids) = gather(bi);
-            let o = grid.block_coords(groups[bi] as usize) * B as i32;
-            for cz in 0..B {
-                for cy in 0..B {
-                    for cx in 0..B {
-                        let corner = |k: usize| ((cz + (k >> 2)) * 9 + (cy + ((k >> 1) & 1))) * 9 + cx + (k & 1);
-                        let mut vals = [0f32; 8];
-                        let mut inside_n = 0u32;
-                        let mut finite = true;
-                        for k in 0..8 {
-                            vals[k] = v[corner(k)];
-                            finite &= vals[k].is_finite();
-                            inside_n += (vals[k] < 0.0) as u32;
-                        }
-                        if !finite || inside_n == 0 || inside_n == 8 {
-                            continue;
-                        }
-                        let mut sum = Vec3::ZERO;
-                        let mut n = 0.0;
-                        for (p, q) in EDGES {
-                            if (vals[p] < 0.0) != (vals[q] < 0.0) {
-                                let t = vals[p] / (vals[p] - vals[q]);
-                                let pa = Vec3::new((p & 1) as f32, ((p >> 1) & 1) as f32, (p >> 2) as f32);
-                                let pb = Vec3::new((q & 1) as f32, ((q >> 1) & 1) as f32, (q >> 2) as f32);
-                                sum += pa + (pb - pa) * t;
-                                n += 1.0;
-                            }
-                        }
-                        let lat_p = (o + IVec3::new(cx as i32, cy as i32, cz as i32)).as_vec3() + sum / n;
-                        // The old triangle nearest the point among the ones nearest its corners (of either model).
-                        let mut best = (f32::MAX, NO_TRI, Vec3::ZERO, [1.0, 0.0, 0.0], false);
-                        let mut zone = false;
-                        for k in 0..8 {
-                            let tt = tids[corner(k)];
-                            if tt == NO_TRI {
-                                continue;
-                            }
-                            zone |= tt & ZONE != 0;
-                            let (second, ti) = tri_of(tt);
-                            let key = ti | if second { SECOND } else { 0 };
-                            if key == best.1 {
-                                continue;
-                            }
-                            let tri = if second { b.tris[ti as usize] } else { a.tris[ti as usize] };
-                            let [p0, p1, p2] = tri.map(|v| lat_of(second, v));
-                            let (q, w, d2, _) = closest(lat_p, p0, p1, p2);
-                            if d2 < best.0 {
-                                best = (d2, key, q, w, second);
-                            }
-                        }
-                        if best.1 == NO_TRI {
-                            continue;
-                        }
-                        let (d2, key, q, w, second) = best;
-                        // Inside the blend's width there is no old surface to draw the point back to, and out of it a point further than a voxel and a half is a hole's cap.
-                        let step = if zone || d2 > 2.25 { Vec3::ZERO } else { (q - lat_p).clamp_length_max(SNAP) };
-                        out.at[(cz * B + cy) * B + cx] = out.pos.len() as u16;
-                        out.pos.push((lat_p + step + grid.lo.as_vec3()) * size);
-                        out.carry.push(Carry { tri: (key & !SECOND) + if second { off } else { 0 }, bary: w });
-                        out.fillet.push(zone);
+    // A block's points, and the cells in it that two sheets of surface go through, or that have a corner the field never reached (see `repair_field`).
+    let make_cells = |bi: usize, val: &[f32], tid: &[u32]| -> (Cells, Vec<IVec3>) {
+        let mut out = Cells { at: vec![NONE; B3], pos: Vec::new(), carry: Vec::new(), fillet: Vec::new() };
+        let mut pinched: Vec<IVec3> = Vec::new();
+        if ctl.cancel.load(Ordering::Relaxed) {
+            return (out, pinched);
+        }
+        let (v, tids) = gather(bi, val, tid);
+        let o = grid.block_coords(groups[bi] as usize) * B as i32;
+        for cz in 0..B {
+            for cy in 0..B {
+                for cx in 0..B {
+                    let corner = |k: usize| ((cz + (k >> 2)) * 9 + (cy + ((k >> 1) & 1))) * 9 + cx + (k & 1);
+                    let mut vals = [0f32; 8];
+                    let mut inside_n = 0u32;
+                    let mut finite = true;
+                    for k in 0..8 {
+                        vals[k] = v[corner(k)];
+                        finite &= vals[k].is_finite();
+                        inside_n += (vals[k] < 0.0) as u32;
                     }
+                    if !finite {
+                        let reached = vals.iter().filter(|v| v.is_finite()).count() as u32;
+                        let inside_reached = vals.iter().filter(|v| v.is_finite() && **v < 0.0).count() as u32;
+                        if inside_reached > 0 && inside_reached < reached {
+                            pinched.push(o + IVec3::new(cx as i32, cy as i32, cz as i32));
+                        }
+                        continue;
+                    }
+                    if inside_n == 0 || inside_n == 8 {
+                        continue;
+                    }
+                    if critical((0..8).fold(0usize, |m, k| m | ((vals[k] < 0.0) as usize) << k)) {
+                        pinched.push(o + IVec3::new(cx as i32, cy as i32, cz as i32));
+                    }
+                    let mut sum = Vec3::ZERO;
+                    let mut n = 0.0;
+                    for (p, q) in EDGES {
+                        if (vals[p] < 0.0) != (vals[q] < 0.0) {
+                            let t = vals[p] / (vals[p] - vals[q]);
+                            let pa = Vec3::new((p & 1) as f32, ((p >> 1) & 1) as f32, (p >> 2) as f32);
+                            let pb = Vec3::new((q & 1) as f32, ((q >> 1) & 1) as f32, (q >> 2) as f32);
+                            sum += pa + (pb - pa) * t;
+                            n += 1.0;
+                        }
+                    }
+                    let lat_p = (o + IVec3::new(cx as i32, cy as i32, cz as i32)).as_vec3() + sum / n;
+                    // The old triangle nearest the point among the ones nearest its corners (of either model).
+                    let mut best = (f32::MAX, NO_TRI, Vec3::ZERO, [1.0, 0.0, 0.0], false);
+                    let mut zone = false;
+                    for k in 0..8 {
+                        let tt = tids[corner(k)];
+                        if tt == NO_TRI {
+                            continue;
+                        }
+                        zone |= tt & ZONE != 0;
+                        let (second, ti) = tri_of(tt);
+                        let key = ti | if second { SECOND } else { 0 };
+                        if key == best.1 {
+                            continue;
+                        }
+                        let tri = if second { b.tris[ti as usize] } else { a.tris[ti as usize] };
+                        let [p0, p1, p2] = tri.map(|v| lat_of(second, v));
+                        let (q, w, d2, _) = closest(lat_p, p0, p1, p2);
+                        if d2 < best.0 {
+                            best = (d2, key, q, w, second);
+                        }
+                    }
+                    if best.1 == NO_TRI {
+                        continue;
+                    }
+                    let (d2, key, q, w, second) = best;
+                    // Inside the blend's width there is no old surface to draw the point back to, and out of it a point further than a voxel and a half is a hole's cap.
+                    let step = if zone || d2 > 2.25 { Vec3::ZERO } else { (q - lat_p).clamp_length_max(SNAP) };
+                    out.at[(cz * B + cy) * B + cx] = out.pos.len() as u16;
+                    out.pos.push((lat_p + step + grid.lo.as_vec3()) * size);
+                    out.carry.push(Carry { tri: (key & !SECOND) + if second { off } else { 0 }, bary: w });
+                    out.fillet.push(zone);
                 }
             }
-            let n = done.fetch_add(1, Ordering::Relaxed) + 1;
-            if n % 256 == 0 {
-                (ctl.say)(0.6 + 0.2 * n as f32 / nb as f32);
-            }
-            out
-        })
-        .collect();
+        }
+        let n = done.fetch_add(1, Ordering::Relaxed) + 1;
+        if n % 256 == 0 {
+            (ctl.say)(0.6 + 0.2 * n as f32 / nb as f32);
+        }
+        (out, pinched)
+    };
+    let (mut cells, pinched): (Vec<Cells>, Vec<Vec<IVec3>>) = (0..nb).into_par_iter().map(|bi| make_cells(bi, &val, &tid)).unzip();
     ctl.check()?;
+    // Where two sheets touch the field is turned so they join (as in the remesh), and the blocks that changed are made again.
+    let pinched: Vec<IVec3> = pinched.into_iter().flatten().collect();
+    if !pinched.is_empty() {
+        let closed = [a, b].iter().all(|m| crate::remesh::rim_triangles(m.adj, m.tris, m.pos.len()).is_empty());
+        let again = repair_field(&mut val, &table, &grid, dims, nb, pinched, closed);
+        let fresh: Vec<(usize, Cells)> = again.par_iter().map(|&bi| (bi, make_cells(bi, &val, &tid).0)).collect();
+        for (bi, c) in fresh {
+            cells[bi] = c;
+        }
+        ctl.check()?;
+    }
     lap("cells");
     let mut base = Vec::with_capacity(nb);
     let mut count = 0usize;
@@ -584,7 +606,7 @@ pub fn blend(a: &Model, b: &Model, op: Op, radius: f32, size: f32, ctl: &Ctl) ->
             if ctl.cancel.load(Ordering::Relaxed) {
                 return out;
             }
-            let (v, _) = gather(bi);
+            let (v, _) = gather(bi, &val, &tid);
             let o = grid.block_coords(groups[bi] as usize) * B as i32;
             for z in 0..B {
                 for y in 0..B {
@@ -759,6 +781,28 @@ mod tests {
             let out = blend(&Model { pos: &a.pos, tris: &a.tris, adj: &a.adj }, &Model { pos: &b.pos, tris: &b.tris, adj: &b.adj }, op, 0.15, 0.025, &Ctl { say: &say, cancel: &cancel }).expect("blends").mesh;
             assert!(closed(&out.tris), "{op:?}");
             assert!(out.tris.len() > 20_000);
+        }
+    }
+
+    /// The scans touch themselves, so a blend of one against a copy of itself moved a little has sheets through one cell: still one closed,
+    /// manifold surface (every edge once each way) at each voxel size, whichever way the two are put together.
+    #[test]
+    fn scans_blended_against_themselves_stay_closed_and_manifold() {
+        use crate::starters::{Figure, build};
+        let cancel = AtomicBool::new(false);
+        let say = |_: f32| {};
+        for f in [Figure::Head, Figure::Hand, Figure::Male] {
+            let a = build(f);
+            let (lo, hi) = a.pos.iter().fold((Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)), |(l, h), &p| (l.min(p), h.max(p)));
+            let longest = (hi - lo).max_element();
+            let mut b = build(f);
+            b.set_positions(b.pos.iter().map(|p| *p + Vec3::new(0.13, 0.04, 0.07) * longest * 0.3).collect());
+            for cells in [48.0, 83.0, 140.0] {
+                for op in Op::ALL {
+                    let out = blend(&Model { pos: &a.pos, tris: &a.tris, adj: &a.adj }, &Model { pos: &b.pos, tris: &b.tris, adj: &b.adj }, op, longest * 0.02, longest / cells, &Ctl { say: &say, cancel: &cancel }).expect("blends").mesh;
+                    assert!(closed(&out.tris), "{} {op:?} at {cells} voxels along", f.name());
+                }
+            }
         }
     }
 

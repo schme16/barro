@@ -16,7 +16,10 @@
 //!    sign from the winding number instead (`winding.rs`), which fades through a hole and so gives no
 //!    seam there, and the field reaches further from the surface on such a mesh so a hole up to about seven voxels across closes; a wider one stays open.
 //! 4. Surface nets: one point in each cell the surface passes through (the mean of where it crosses the
-//!    cell's edges), one quad for each lattice edge it crosses.
+//!    cell's edges), one quad for each lattice edge it crosses. One point per cell only draws a manifold where no cell has two
+//!    sheets through it, and a scan that touches itself (toes, lips, lids) has some, so the field is first made right where it is not
+//!    (`repair_field`): at a cell with two sheets one corner is turned inside so they join, and where the nearest-normal sign flips between
+//!    two neighbours far from any surface (a scan that crosses itself) the corners the field never reached are filled in so the quads there have their cells.
 //!
 //! Each new point also remembers the old triangle it sits nearest and where on it (`Carry`), which is how
 //! the mask goes across, and how colour and face sets will.
@@ -267,6 +270,136 @@ pub(crate) fn side(p: Vec3, tri: [Vec3; 3], vn: [Vec3; 3], flip: bool) -> f32 {
 /// The 12 edges of a cell as pairs of its corners (a corner is `x + 2y + 4z` of 0 or 1 each).
 pub(crate) const EDGES: [(usize, usize); 12] = [(0, 1), (2, 3), (4, 5), (6, 7), (0, 2), (1, 3), (4, 6), (5, 7), (0, 4), (1, 5), (2, 6), (3, 7)];
 
+/// Which of a cell's 256 ways of corners inside and outside (bit `k` set: corner `k` is inside) the surface can't be drawn through as one
+/// sheet: a face with its corners alternating in and out, or two opposite corners of the cell alone on their side. Two sheets of surface
+/// touch there, and one point for the cell pinches them into a doubled edge or a pinched point.
+pub(crate) fn critical(cfg: usize) -> bool {
+    static TABLE: std::sync::OnceLock<[bool; 256]> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut t = [false; 256];
+        for cfg in 0..256usize {
+            let inside = |k: usize| cfg >> k & 1 == 1;
+            for k in 0..4 {
+                let m = (1usize << k) | (1 << (7 - k));
+                t[cfg] |= cfg == m || cfg == (!m & 0xff);
+            }
+            for axis in 0..3 {
+                for side in 0..2 {
+                    let f: Vec<usize> = (0..8).filter(|&k| (k >> axis & 1) == side).collect();
+                    t[cfg] |= inside(f[0]) == inside(f[3]) && inside(f[1]) == inside(f[2]) && inside(f[0]) != inside(f[1]);
+                }
+            }
+        }
+        t
+    })[cfg]
+}
+
+/// Makes the field one the surface can be drawn through whole, from `start`, the cells (by lower corner) the cell pass found to look at.
+/// Returns the blocks (as numbered in `table`) whose cells have to be made again.
+/// - A `critical` cell: its outside corner nearest the surface is made inside (its distance turned about zero, so the surface bulges across
+///   it by less than a voxel), which joins the two sheets that touched there. Only outside corners turn in, so this ends.
+/// - A cell with a corner the field never reached, and an edge between two it did that crosses the surface (where the scan crosses itself the
+///   nearest-normal sign can flip between neighbours far from any surface, and that edge's quad needs all four cells round it): each corner
+///   not reached takes the sign most of its neighbours have, and a distance a little past the band. That ends too, as each point is filled once.
+/// The fills are only for a mesh with no holes (`fill`): in one with holes a corner the field never reached next to a surface edge is a hole's
+/// cap or its want of one, which the winding sign (or its want) decides. A scan that crosses itself a lot can leave such a flip that runs out to where the field was never made; then the fills are taken back
+/// (they would only move the break) and the critical cells alone are put right.
+pub(crate) fn repair_field(dist: &mut [f32], table: &[u32], grid: &Grid, dims: IVec3, nb: usize, start: Vec<IVec3>, fill: bool) -> Vec<usize> {
+    let mut log: Vec<(usize, f32)> = Vec::new();
+    let (mut again, unsolved) = repair_pass(dist, table, grid, dims, nb, start.clone(), fill, &mut log);
+    if unsolved > 0 && fill {
+        for &(i, v) in log.iter().rev() {
+            dist[i] = v;
+        }
+        log.clear();
+        let (more, _) = repair_pass(dist, table, grid, dims, nb, start, false, &mut log);
+        again.extend(more);
+        again.sort_unstable();
+        again.dedup();
+    }
+    again
+}
+
+/// One go at `repair_field`, with or without the fills, noting each old value in `log`. Also returns how many cells it could not put right
+/// (a cell the surface goes through that has a corner in a block that was never made).
+fn repair_pass(dist: &mut [f32], table: &[u32], grid: &Grid, dims: IVec3, nb: usize, start: Vec<IVec3>, fill: bool, log: &mut Vec<(usize, f32)>) -> (Vec<usize>, usize) {
+    let at = |p: IVec3| -> Option<usize> {
+        if p.cmplt(IVec3::ZERO).any() || p.cmpge(dims).any() {
+            return None;
+        }
+        let bi = table[grid.block_index(p / B as i32)];
+        let l = p % B as i32;
+        (bi != u32::MAX).then(|| bi as usize * B3 + (l.z as usize * B + l.y as usize) * B + l.x as usize)
+    };
+    let mut dirty = vec![false; nb];
+    let mut stack = start;
+    let mut unsolved = 0;
+    let corner_of = |c: IVec3, k: usize| c + IVec3::new((k & 1) as i32, ((k >> 1) & 1) as i32, (k >> 2) as i32);
+    // The cells with this point as a corner are to be made again, and looked at again.
+    let touched = |p: IVec3, dirty: &mut Vec<bool>, stack: &mut Vec<IVec3>| {
+        for j in 0..8 {
+            let n = p - IVec3::new((j & 1) as i32, ((j >> 1) & 1) as i32, (j >> 2) as i32);
+            if n.cmplt(IVec3::ZERO).any() || n.cmpge(dims).any() {
+                continue;
+            }
+            let bi = table[grid.block_index(n / B as i32)];
+            if bi != u32::MAX {
+                dirty[bi as usize] = true;
+                stack.push(n);
+            }
+        }
+    };
+    while let Some(c) = stack.pop() {
+        let idx: Vec<Option<usize>> = (0..8).map(|k| at(corner_of(c, k))).collect();
+        let vals: Vec<f32> = idx.iter().map(|i| i.map_or(f32::INFINITY, |i| dist[i])).collect();
+        if idx.iter().any(|i| i.is_none()) {
+            // Only a cell the surface goes through is a loss.
+            if vals.iter().any(|v| *v < 0.0) && vals.iter().any(|v| v.is_finite() && *v >= 0.0) {
+                unsolved += 1;
+            }
+            continue;
+        }
+        if vals.iter().all(|v| v.is_finite()) {
+            let cfg = (0..8).fold(0usize, |m, k| m | ((vals[k] < 0.0) as usize) << k);
+            if !critical(cfg) {
+                continue;
+            }
+            let k = (0..8).filter(|&k| vals[k] >= 0.0).min_by(|&a, &b| vals[a].total_cmp(&vals[b])).unwrap();
+            let i = idx[k].unwrap();
+            log.push((i, dist[i]));
+            dist[i] = -vals[k].max(0.01);
+            touched(corner_of(c, k), &mut dirty, &mut stack);
+            continue;
+        }
+        let crosses = EDGES.iter().any(|&(a, b)| vals[a].is_finite() && vals[b].is_finite() && (vals[a] < 0.0) != (vals[b] < 0.0));
+        if !crosses || !fill {
+            continue;
+        }
+        for k in (0..8).filter(|&k| !vals[k].is_finite()) {
+            // The sign most of the points round it have: it was no nearer the surface than a band, so it is on the side its neighbours are.
+            let p = corner_of(c, k);
+            let mut inside = 0i32;
+            for j in 0..27 {
+                let q = p + IVec3::new(j % 3 - 1, j / 3 % 3 - 1, j / 9 - 1);
+                if let Some(i) = at(q).filter(|&i| dist[i].is_finite()) {
+                    inside += if dist[i] < 0.0 { 1 } else { -1 };
+                }
+            }
+            let near = (0..8).filter(|&j| vals[j].is_finite()).min_by(|&a, &b| {
+                let (da, db) = ((a ^ k).count_ones(), (b ^ k).count_ones());
+                da.cmp(&db).then(vals[a].abs().total_cmp(&vals[b].abs()))
+            });
+            let Some(j) = near else { continue };
+            let inside = if inside != 0 { inside > 0 } else { vals[j] < 0.0 };
+            let i = idx[k].unwrap();
+            log.push((i, dist[i]));
+            dist[i] = if inside { -(BAND + 0.1) } else { BAND + 0.1 };
+            touched(p, &mut dirty, &mut stack);
+        }
+    }
+    ((0..nb).filter(|&b| dirty[b]).collect(), unsolved)
+}
+
 /// What a block's cells made.
 struct Cells {
     /// For each cell whose lower corner is in the block: the point it made (an index within `pos`), or `NONE`.
@@ -491,7 +624,7 @@ pub fn remesh_with(pos: &[Vec3], tris: &[[u32; 3]], adj: &Adjacency, size: f32, 
     ctl.check()?;
 
     // The 9 by 9 by 9 corners a block's cells reach, gathered from it and the blocks beyond.
-    let gather = |bi: usize| -> (Vec<f32>, Vec<u32>) {
+    let gather = |bi: usize, dist: &[f32], which: &[u32]| -> (Vec<f32>, Vec<u32>) {
         let b = grid.block_coords(groups[bi].0 as usize);
         let mut v = vec![f32::INFINITY; 729];
         let mut t = vec![u32::MAX; 729];
@@ -526,75 +659,98 @@ pub fn remesh_with(pos: &[Vec3], tris: &[[u32; 3]], adj: &Adjacency, size: f32, 
 
     // 4. Surface nets: a point in each cell the surface goes through.
     let done = AtomicUsize::new(0);
-    let cells: Vec<Cells> = (0..nb)
-        .into_par_iter()
-        .map(|bi| {
-            let mut out = Cells { at: vec![NONE; B3], pos: Vec::new(), carry: Vec::new() };
-            if ctl.stopped() {
-                return out;
-            }
-            let (v, tid) = gather(bi);
-            let o = grid.block_coords(groups[bi].0 as usize) * B as i32;
-            for cz in 0..B {
-                for cy in 0..B {
-                    for cx in 0..B {
-                        let corner = |k: usize| ((cz + (k >> 2)) * 9 + (cy + ((k >> 1) & 1))) * 9 + cx + (k & 1);
-                        let mut vals = [0f32; 8];
-                        let mut inside = 0u32;
-                        let mut finite = true;
-                        for k in 0..8 {
-                            vals[k] = v[corner(k)];
-                            finite &= vals[k].is_finite();
-                            inside += (vals[k] < 0.0) as u32;
+    // A block's points, and the cells in it that two sheets of surface go through (`critical`).
+    let make_cells = |bi: usize, dist: &[f32], which: &[u32]| -> (Cells, Vec<IVec3>) {
+        let mut out = Cells { at: vec![NONE; B3], pos: Vec::new(), carry: Vec::new() };
+        let mut pinched: Vec<IVec3> = Vec::new();
+        if ctl.stopped() {
+            return (out, pinched);
+        }
+        let (v, tid) = gather(bi, dist, which);
+        let o = grid.block_coords(groups[bi].0 as usize) * B as i32;
+        for cz in 0..B {
+            for cy in 0..B {
+                for cx in 0..B {
+                    let corner = |k: usize| ((cz + (k >> 2)) * 9 + (cy + ((k >> 1) & 1))) * 9 + cx + (k & 1);
+                    let mut vals = [0f32; 8];
+                    let mut inside = 0u32;
+                    let mut finite = true;
+                    for k in 0..8 {
+                        vals[k] = v[corner(k)];
+                        finite &= vals[k].is_finite();
+                        inside += (vals[k] < 0.0) as u32;
+                    }
+                    if !finite {
+                        // A corner the field never reached next to a surface edge: `make_well_composed` fills it in.
+                        let reached = vals.iter().filter(|v| v.is_finite()).count() as u32;
+                        let inside_reached = vals.iter().filter(|v| v.is_finite() && **v < 0.0).count() as u32;
+                        if inside_reached > 0 && inside_reached < reached {
+                            pinched.push(o + IVec3::new(cx as i32, cy as i32, cz as i32));
                         }
-                        if !finite || inside == 0 || inside == 8 {
+                        continue;
+                    }
+                    if inside == 0 || inside == 8 {
+                        continue;
+                    }
+                    if critical((0..8).fold(0usize, |m, k| m | ((vals[k] < 0.0) as usize) << k)) {
+                        pinched.push(o + IVec3::new(cx as i32, cy as i32, cz as i32));
+                    }
+                    let mut sum = Vec3::ZERO;
+                    let mut n = 0.0;
+                    for (a, b) in EDGES {
+                        if (vals[a] < 0.0) != (vals[b] < 0.0) {
+                            let t = vals[a] / (vals[a] - vals[b]);
+                            let pa = Vec3::new((a & 1) as f32, ((a >> 1) & 1) as f32, (a >> 2) as f32);
+                            let pb = Vec3::new((b & 1) as f32, ((b >> 1) & 1) as f32, (b >> 2) as f32);
+                            sum += pa + (pb - pa) * t;
+                            n += 1.0;
+                        }
+                    }
+                    let local = sum / n;
+                    let lat_p = (o + IVec3::new(cx as i32, cy as i32, cz as i32)).as_vec3() + local;
+                    // The old triangle nearest the point, among the ones nearest its eight corners; the point then
+                    // moves towards its place on that triangle (by at most half a voxel, so cells keep their order),
+                    // which puts it back on the old surface and keeps the stair steps of the grid out of the shading.
+                    let mut best = (f32::MAX, u32::MAX, Vec3::ZERO, [1.0, 0.0, 0.0]);
+                    for k in 0..8 {
+                        let ti = tid[corner(k)];
+                        // A corner the field was filled in at (see `make_well_composed`) has no triangle.
+                        if ti == best.1 || ti == u32::MAX {
                             continue;
                         }
-                        let mut sum = Vec3::ZERO;
-                        let mut n = 0.0;
-                        for (a, b) in EDGES {
-                            if (vals[a] < 0.0) != (vals[b] < 0.0) {
-                                let t = vals[a] / (vals[a] - vals[b]);
-                                let pa = Vec3::new((a & 1) as f32, ((a >> 1) & 1) as f32, (a >> 2) as f32);
-                                let pb = Vec3::new((b & 1) as f32, ((b >> 1) & 1) as f32, (b >> 2) as f32);
-                                sum += pa + (pb - pa) * t;
-                                n += 1.0;
-                            }
+                        let [a, b, c] = tris[ti as usize].map(lat);
+                        let (q, w, d2, _) = closest(lat_p, a, b, c);
+                        if d2 < best.0 {
+                            best = (d2, ti, q, w);
                         }
-                        let local = sum / n;
-                        let lat_p = (o + IVec3::new(cx as i32, cy as i32, cz as i32)).as_vec3() + local;
-                        // The old triangle nearest the point, among the ones nearest its eight corners; the point then
-                        // moves towards its place on that triangle (by at most half a voxel, so cells keep their order),
-                        // which puts it back on the old surface and keeps the stair steps of the grid out of the shading.
-                        let mut best = (f32::MAX, u32::MAX, Vec3::ZERO, [1.0, 0.0, 0.0]);
-                        for k in 0..8 {
-                            let ti = tid[corner(k)];
-                            if ti == best.1 {
-                                continue;
-                            }
-                            let [a, b, c] = tris[ti as usize].map(lat);
-                            let (q, w, d2, _) = closest(lat_p, a, b, c);
-                            if d2 < best.0 {
-                                best = (d2, ti, q, w);
-                            }
-                        }
-                        let (d2, ti, q, w) = best;
-                        // A point more than a voxel and a half from any old triangle is the cap of a hole: it stays where the field put it.
-                        let step = if d2 > 2.25 { Vec3::ZERO } else { (q - lat_p).clamp_length_max(SNAP) };
-                        out.at[(cz * B + cy) * B + cx] = out.pos.len() as u16;
-                        out.pos.push((lat_p + step + grid.lo.as_vec3()) * size);
-                        out.carry.push(Carry { tri: ti, bary: w });
                     }
+                    let (d2, ti, q, w) = best;
+                    // A point more than a voxel and a half from any old triangle is the cap of a hole: it stays where the field put it.
+                    let step = if d2 > 2.25 { Vec3::ZERO } else { (q - lat_p).clamp_length_max(SNAP) };
+                    out.at[(cz * B + cy) * B + cx] = out.pos.len() as u16;
+                    out.pos.push((lat_p + step + grid.lo.as_vec3()) * size);
+                    out.carry.push(Carry { tri: ti, bary: w });
                 }
             }
-            let n = done.fetch_add(1, Ordering::Relaxed) + 1;
-            if n % 256 == 0 {
-                (ctl.say)(0.66 + 0.14 * n as f32 / nb as f32);
-            }
-            out
-        })
-        .collect();
+        }
+        let n = done.fetch_add(1, Ordering::Relaxed) + 1;
+        if n % 256 == 0 {
+            (ctl.say)(0.66 + 0.14 * n as f32 / nb as f32);
+        }
+        (out, pinched)
+    };
+    let (mut cells, pinched): (Vec<Cells>, Vec<Vec<IVec3>>) = (0..nb).into_par_iter().map(|bi| make_cells(bi, &dist, &which)).unzip();
     ctl.check()?;
+    // Where two sheets of the scan touch (lids, lips, toes) the field is turned so they join, and the blocks that changed are made again.
+    let pinched: Vec<IVec3> = pinched.into_iter().flatten().collect();
+    if !pinched.is_empty() {
+        let again = repair_field(&mut dist, &table, &grid, dims, nb, pinched, rim_triangles(adj, tris, pos.len()).is_empty());
+        let fresh: Vec<(usize, Cells)> = again.par_iter().map(|&bi| (bi, make_cells(bi, &dist, &which).0)).collect();
+        for (bi, c) in fresh {
+            cells[bi] = c;
+        }
+        ctl.check()?;
+    }
     let mut base = Vec::with_capacity(nb);
     let mut count = 0usize;
     for c in &cells {
@@ -633,7 +789,7 @@ pub fn remesh_with(pos: &[Vec3], tris: &[[u32; 3]], adj: &Adjacency, size: f32, 
             if ctl.stopped() {
                 return out;
             }
-            let (v, _) = gather(bi);
+            let (v, _) = gather(bi, &dist, &which);
             let o = grid.block_coords(groups[bi].0 as usize) * B as i32;
             for z in 0..B {
                 for y in 0..B {
@@ -740,6 +896,25 @@ mod tests {
             }
         }
         r.pos.len() as i64 - edges.len() as i64 + r.tris.len() as i64
+    }
+
+    /// The scans touch themselves (toes, lips, lids), so a cell can have two sheets through it: whatever the voxel size, a remesh of
+    /// each shipped figure has to come out closed with no doubled edge, and the same by the print check's own counters.
+    #[test]
+    fn the_starters_remesh_closed_and_manifold_at_three_voxel_sizes() {
+        use crate::starters::{Figure, build};
+        for f in [Figure::Male, Figure::Female, Figure::MaleStylised, Figure::FemaleStylised, Figure::Child, Figure::Head, Figure::Hand] {
+            let m = build(f);
+            let (lo, hi) = m.pos.iter().fold((Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)), |(a, b), &p| (a.min(p), b.max(p)));
+            let longest = (hi - lo).max_element();
+            for cells in [48.0, 83.0, 140.0] {
+                let r = run(&m, longest / cells);
+                let (open, doubled) = edge_problems(&r.tris);
+                assert_eq!((open, doubled), (0, 0), "{} at {cells} voxels along: {open} open, {doubled} doubled", f.name());
+                let report = crate::printcheck::check(&r.pos, &r.tris, &crate::printcheck::Settings { thin: 0.001, reach: 0.01, crossings: false, walls: false }, &|_| {}, &|| false).unwrap();
+                assert!(report.open.is_empty() && report.nonmanifold.is_empty() && report.conflicts.is_empty() && report.pinched.is_empty(), "{} at {cells}: {} open, {} non-manifold, {} conflicts, {} pinched", f.name(), report.open.len(), report.nonmanifold.len(), report.conflicts.len(), report.pinched.len());
+            }
+        }
     }
 
     #[test]

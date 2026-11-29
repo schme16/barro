@@ -6,7 +6,8 @@
 cargo test --release
 ```
 
-The mesh (closed, paged, tight pages, picking, normals), the brushes (Draw builds out and undo
+The remesh and the blend of every shipped starter at three voxel sizes (closed, no doubled edge, no pinched point by the print check's own counters),
+the mesh (closed, paged, tight pages, picking, normals), the brushes (Draw builds out and undo
 puts it back, inverted Draw digs, Smooth takes out a spike), the camera and the pen curve, the file formats (a `.barro` round trip, a cut-short or flipped
 file refused, a newer version named, OBJ, STL and glTF in and out, welding, atomic writes,
 the autosave timing and the recovery list). `cargo test --release timing -- --ignored
