@@ -337,6 +337,11 @@ impl Bench {
                 self.problems.push(format!("run {}: {p}", self.run + 1));
             }
         }
+        // A read from the card that named a page the model doesn't have is refused by the app (it used to crash it); a bench that saw one has failed.
+        let rejected = crate::mesh::rejected_pages();
+        if rejected > 0 {
+            self.problems.push(format!("run {}: {rejected} page numbers from the card were refused (a bad read), so the card's strokes can't be trusted", self.run + 1));
+        }
         let n = std::mem::take(&mut self.now);
         self.summaries.push(Summary::of(&n, self.save));
         self.all.add(n);
@@ -403,6 +408,9 @@ impl Bench {
         println!("    window ms       {} (the whole frame's work on the window's thread; the frame ms above floors at about 32 under a hidden display)", line(&a.undo_work));
         println!("    brush ms        {} (not in the overall brush ms)", line(&a.undo_brush));
         println!("  sent              {:.1} MB over {} frames", sent as f64 / 1e6, a.upload.len());
+        if crate::mesh::rejected_pages() > 0 {
+            println!("  BAD READS         {} page numbers from the card were refused", crate::mesh::rejected_pages());
+        }
         if self.save {
             if self.problems.is_empty() {
                 println!("  autosave          {} saves over {} run(s); the last file matched the mesh in every run", self.saves, self.runs);

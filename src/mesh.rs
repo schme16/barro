@@ -92,6 +92,19 @@ struct Patch {
 
 const NONE: u32 = u32::MAX;
 
+static REJECTED_PAGES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// How many page numbers the model has refused since the app began (a read from the card that named a page the model doesn't have). The bench fails when it isn't nought.
+pub fn rejected_pages() -> usize {
+    REJECTED_PAGES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Counts `n` refused page numbers and says where from, once per call (`what` names the caller, `detail` is what it was handed).
+pub fn reject_pages(what: &str, n: usize, detail: &str) {
+    REJECTED_PAGES.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+    log::error!("REJECTED PAGES in {what}: {n} refused ({detail})");
+}
+
 /// Which triangles use each vertex, and which vertices each is joined to, as compressed rows.
 /// Dynamic topology patches single rows (see `Patch`) instead of rebuilding them, and a vertex
 /// with no triangle is an empty slot, free to be used again.
@@ -588,6 +601,9 @@ impl SculptMesh {
     /// Refits the bounds of the pages whose vertices moved, and the picking pages of their
     /// triangles.
     pub fn refit(&mut self, pages: &[usize], moved: &[u32]) {
+        // A page number the model doesn't have (a bad read back from the card) is refused and counted, never indexed: a crash loses the sculpt.
+        let pages = self.keep_real_pages(pages, "refit");
+        let pages = &pages[..];
         for &p in pages {
             self.pages[p] = self.page_bounds(p);
         }
@@ -597,7 +613,7 @@ impl SculptMesh {
             let this = &*self;
             par_collect(&moved.chunks(16384).collect::<Vec<_>>(), 1, |chunk| {
                 let mut mark = vec![false; n];
-                for &v in chunk.iter() {
+                for &v in chunk.iter().filter(|&&v| (v as usize) < this.pos.len()) {
                     for &t in this.tris_of(v) {
                         if let Some(m) = mark.get_mut(t as usize / TRI_PAGE) {
                             *m = true;
@@ -616,14 +632,27 @@ impl SculptMesh {
 
     /// Refits the bounds of these pages and these picking pages (both listed ahead of time, as a pose does), on every core.
     pub fn refit_listed(&mut self, pages: &[usize], tri_pages: &[usize]) {
+        let pages = &self.keep_real_pages(pages, "refit_listed")[..];
+        let tri_pages: Vec<usize> = tri_pages.iter().copied().filter(|&p| p < self.tri_pages.len()).collect();
         let fresh = par_collect(pages, REFIT_PAR, |&p| (p, self.page_bounds(p)));
         for (p, b) in fresh {
             self.pages[p] = b;
         }
-        let fresh = par_collect(tri_pages, REFIT_PAR, |&p| (p, self.tri_page_bounds(p)));
+        let fresh = par_collect(&tri_pages, REFIT_PAR, |&p| (p, self.tri_page_bounds(p)));
         for (p, b) in fresh {
             self.tri_pages[p] = b;
         }
+    }
+
+    /// The pages of this list that the model has. The ones it doesn't are logged and counted (see [`rejected_pages`]), and left out.
+    fn keep_real_pages(&self, pages: &[usize], what: &str) -> Vec<usize> {
+        let n = self.pages.len();
+        if pages.iter().all(|&p| p < n) {
+            return pages.to_vec();
+        }
+        let bad: Vec<usize> = pages.iter().copied().filter(|&p| p >= n).collect();
+        reject_pages(what, bad.len(), &format!("pages {bad:?} of {n}"));
+        pages.iter().copied().filter(|&p| p < n).collect()
     }
 
     /// The nearest hit along a ray: distance and triangle. Hidden triangles aren't there.

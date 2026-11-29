@@ -213,8 +213,9 @@ fn prep(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
         st(b, dab.h0.z);
         if ld(b + 2u) == 0u {
             st(b + 2u, 1u);
+            // The list wraps: a page is in it once at most, so it never holds more than the model's pages, but the count only goes back to nought when the window has read the lot.
             let idx = atomicAdd(&ctl[C_DIRTY], 1u);
-            st(C_DIRTY + 2u + idx, p);
+            st(C_DIRTY + 2u + idx % dab.h1.y, p);
         }
     }
     if (dab.h0.w & F_INDEXED) != 0u {
@@ -560,7 +561,7 @@ fn extract_args() {
 fn extract(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
     let i = wid.x;
     if i >= ld(C_EXT) { return; }
-    let p = ld(C_DIRTY + 2u + ld(C_EXT + 1u) + i);
+    let p = ld(C_DIRTY + 2u + (ld(C_EXT + 1u) + i) % dab.h1.y);
     if lid == 0u {
         outbuf[2u + i] = p;
         st(pbase() + p * 4u + 2u, 0u);

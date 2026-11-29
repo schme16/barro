@@ -673,7 +673,13 @@ impl GpuBrush {
         // What differs, a page a core (most of a page's points are where they were).
         let this = &*mesh;
         let first = range.start;
-        let diffs: Vec<(usize, Vec<(u32, Vec3)>, Vec<(u32, Vec3)>, Vec<(u32, f32)>)> = range
+        // A page number the model doesn't have is a bad read: it is refused and counted, and the pages beside it still go in.
+        let (real, bad): (Vec<usize>, Vec<usize>) = range.partition(|&i| (words[2 + i] as usize) < this.pages.len());
+        if !bad.is_empty() {
+            let names: Vec<u32> = bad.iter().map(|&i| words[2 + i]).collect();
+            crate::mesh::reject_pages("a read from the card", bad.len(), &format!("count {}, left {}, pages {names:?} of {}", words[0], words[1], this.pages.len()));
+        }
+        let diffs: Vec<(usize, Vec<(u32, Vec3)>, Vec<(u32, Vec3)>, Vec<(u32, f32)>)> = real
             .into_par_iter()
             .map(|i| {
                 let page = words[2 + i] as usize;
@@ -772,7 +778,11 @@ mod tests {
 
     /// A sphere with bumps and a patch of mask, the same every time.
     fn bumpy() -> SculptMesh {
-        let mut m = SculptMesh::icosphere(6, 1.0);
+        bumpy_at(6)
+    }
+
+    fn bumpy_at(level: u32) -> SculptMesh {
+        let mut m = SculptMesh::icosphere(level, 1.0);
         let pos = m.pos.iter().map(|p| *p * (1.0 + 0.02 * (p.x * 9.0).sin() * (p.y * 7.0).cos())).collect();
         m.set_positions(pos);
         m.mask.ensure(m.pos.len());
@@ -794,10 +804,15 @@ mod tests {
 
     /// The same dabs on the processor and on the card; None where there is no card.
     fn both(tool: Tool, copies: Vec<Affine3A>, dabs: &[Dab], tip: Option<Made>, drag: Option<Vec3>) -> Option<(SculptMesh, SculptMesh, SculptMesh)> {
+        both_at(6, false, tool, copies, dabs, tip, drag)
+    }
+
+    /// `both` on a sphere of this detail; `paced` sends each dab in a frame of its own (with a read after it) instead of all at once, as a window that falls behind does.
+    fn both_at(level: u32, paced: bool, tool: Tool, copies: Vec<Affine3A>, dabs: &[Dab], tip: Option<Made>, drag: Option<Vec3>) -> Option<(SculptMesh, SculptMesh, SculptMesh)> {
         let rs = card()?;
-        let untouched = bumpy();
+        let untouched = bumpy_at(level);
         let shape = Shape { tip: tip.map(Tip::made), ..Shape::default() };
-        let mut cpu = bumpy();
+        let mut cpu = bumpy_at(level);
         let mut dirty = Dirty::default();
         let mut s = Stroke::begin(tool, &cpu, Before::default());
         s.symmetry(copies.clone());
@@ -814,7 +829,7 @@ mod tests {
                 dirty.finish(&mut cpu);
             }
         }
-        let mut gpu = bumpy();
+        let mut gpu = bumpy_at(level);
         let mut r = Renderer::new(&rs.device, &rs.queue);
         r.set_mesh(&rs.device, &rs.queue, &gpu);
         let verts = r.vertex_buffer().expect("the points are on the card").clone();
@@ -836,6 +851,9 @@ mod tests {
         } else {
             for &d in dabs {
                 g.push(s.gpu_dab(d));
+                if paced {
+                    g.frame(&mut gpu, Some(&mut s.before));
+                }
             }
         }
         g.flush_blocking(&mut gpu, Some(&mut s.before));
@@ -905,6 +923,71 @@ mod tests {
     #[test]
     fn gpu_brush_grab_matches_the_processor() {
         check("grab", Tool::Grab, vec![], &dabs(Vec3::new(0.5, 0.5, 0.6), 1), None, Some(Vec3::new(0.1, 0.15, 0.05)));
+    }
+
+    /// Dabs that reach every page of the sphere (the whole of it is under each), one after another with a read after each, on a model with more pages than a read holds:
+    /// the read is always behind, so the pages it took are touched again before the rest are read. The card's queue of pages to read back used to run out of its own
+    /// room that way and name pages the model doesn't have (a crash in `refit`).
+    #[test]
+    fn gpu_brush_reads_that_fall_behind_never_name_a_page_the_model_lacks() {
+        let _one_at_a_time = GPU.lock().unwrap_or_else(|e| e.into_inner());
+        let before = crate::mesh::rejected_pages();
+        let everywhere: Vec<Dab> = (0..14).map(|i| Dab { centre: Vec3::new(0.2 * (i % 3) as f32, 1.0, 0.1 * i as f32).normalize(), radius: 2.5, strength: 0.15, invert: i % 5 == 4 }).collect();
+        let Some((_, cpu, gpu)) = both_at(8, true, Tool::Draw, vec![], &everywhere, None, None) else { return };
+        assert!(gpu.pages.len() > TAKEMAX * 2, "the model has {} pages: too few for a read to leave pages behind", gpu.pages.len());
+        assert_eq!(crate::mesh::rejected_pages(), before, "a read named a page the model doesn't have");
+        let worst = (0..cpu.pos.len()).map(|v| cpu.pos[v].distance(gpu.pos[v])).fold(0.0f32, f32::max);
+        assert!(worst < 2e-3, "a point is {worst} from where the processor put it");
+    }
+
+    /// Many quick strokes one on the heels of another (each press finishes the last, as the window does), some of them called off half way (as a new model does), the
+    /// reads always behind: no read names a page the model lacks, and what the card holds at the end is what the window's copy holds.
+    #[test]
+    fn gpu_brush_many_quick_strokes_and_call_offs_leave_no_bad_read() {
+        let _one_at_a_time = GPU.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(rs) = card() else { return };
+        let before = crate::mesh::rejected_pages();
+        let mut mesh = bumpy_at(8);
+        let mut r = Renderer::new(&rs.device, &rs.queue);
+        r.set_mesh(&rs.device, &rs.queue, &mesh);
+        let verts = r.vertex_buffer().expect("the points are on the card").clone();
+        let mut g = GpuBrush::new(rs.device.clone(), rs.queue.clone()).expect("the card binds enough buffers");
+        let mut spins = 0;
+        while !g.prepare(&mesh, &verts) {
+            spins += 1;
+            assert!(spins < 10_000, "the model never got onto the card");
+        }
+        let shape = Shape::default();
+        let mut last = None;
+        for k in 0..24u32 {
+            let mut s = Stroke::begin(Tool::Draw, &mesh, Before::default());
+            s.shaped(shape.clone(), Vec3::X);
+            // The press finishes the stroke before it (it was waiting for its last pages).
+            g.begin_stroke(&mut mesh, last.as_mut().map(|s: &mut Stroke| &mut s.before), Tool::Draw, &shape.falloff, shape.stamp());
+            for i in 0..(3 + k % 4) {
+                let at = Vec3::new(0.3 * (k % 5) as f32, 1.0, 0.2 * i as f32).normalize();
+                g.push(s.gpu_dab(Dab { centre: at, radius: if k % 2 == 0 || i % 2 == 0 { 2.5 } else { 0.4 }, strength: 0.1, invert: k % 3 == 2 }));
+                if k % 2 == 0 || i % 2 == 1 {
+                    g.frame(&mut mesh, Some(&mut s.before));
+                }
+            }
+            g.frame(&mut mesh, Some(&mut s.before));
+            if k == 11 {
+                // Before any is called off the card and the window's copy are the same: the card's bounds are the bounds of the window's points.
+                g.flush_blocking(&mut mesh, Some(&mut s.before));
+                let bounds = g.read_bounds();
+                for (p, b) in mesh.pages.iter().enumerate() {
+                    let (lo, hi) = (Vec3::from_slice(&bounds[p * 2][..3]), Vec3::from_slice(&bounds[p * 2 + 1][..3]));
+                    assert!(lo.distance(b.min) < 1e-4 && hi.distance(b.max) < 1e-4, "page {p}: the card has {lo} to {hi}, the points are in {} to {}", b.min, b.max);
+                }
+            }
+            if k > 11 && k % 4 == 3 {
+                g.cancel();
+            }
+            last = Some(s);
+        }
+        g.flush_blocking(&mut mesh, last.as_mut().map(|s| &mut s.before));
+        assert_eq!(crate::mesh::rejected_pages(), before, "a read named a page the model doesn't have");
     }
 
     #[test]
