@@ -335,7 +335,16 @@ impl BarroApp {
             Some(Live::Pose { gizmo, .. }) => *gizmo,
             None => {
                 let pivot = self.pivot_world();
-                Gizmo::new(space, pivot, gizmo::axes(self.object, self.gizmo.local))
+                // By bones with Local on, the rings stand in the lit joint's own frame (along its bone, turned by its roll).
+                let axes = match self.gizmo.skel.skel.selected.filter(|_| self.gizmo.local && self.gizmo.pose && self.gizmo.style == Style::Bones) {
+                    Some(j) if j < self.gizmo.skel.skel.joints.len() => {
+                        let f = self.gizmo.skel.skel.frame(j);
+                        let m = self.object.matrix3;
+                        [0, 1, 2].map(|k| (m * f[k]).normalize_or(f[k]))
+                    }
+                    _ => gizmo::axes(self.object, self.gizmo.local),
+                };
+                Gizmo::new(space, pivot, axes)
             }
         }
     }
@@ -362,7 +371,7 @@ impl BarroApp {
         let style = if self.gizmo.pose { self.gizmo.style } else { Style::Free };
         let bones = style == Style::Bones;
         // By bones, the rings stand at the joint in hand; with none, a press puts a joint in or takes one.
-        if bones && (self.gizmo.skel.skel.selected.is_none() || !self.skel_mine()) {
+        if bones && (self.gizmo.skel.skel.selected.is_none() || !self.skel_mine() || self.gizmo.skel.paint.on()) {
             return self.skel_click(rect, p);
         }
         let g = self.current_gizmo(&space);
@@ -537,6 +546,7 @@ impl BarroApp {
         if escape && self.gizmo.arming {
             self.gizmo.arming = false;
         }
+        self.skel_drag_frame(ctx, rect);
         let Some(live) = self.gizmo.live.take() else { return };
         let space = Space::new(&self.cam, rect);
         match live {
@@ -583,7 +593,7 @@ impl BarroApp {
                         Kind::Bones { joint } => {
                             turn = Quat::from_axis_angle(dir(delta.axis), delta.angle);
                             self.gizmo.skel.preview = Some((joint, turn));
-                            Deform::Skin(self.gizmo.skel.skel.turn_matrices(joint, turn))
+                            Deform::Skin(self.gizmo.skel.skel.turn_matrices(joint, turn), self.gizmo.skel.blend)
                         }
                     };
                     if deform != last {
@@ -659,7 +669,7 @@ impl BarroApp {
         self.skel_paint(&painter, &space);
         let style = if self.gizmo.pose { self.gizmo.style } else { Style::Free };
         // By bones the rings stand at the joint in hand; with none there is no gizmo to draw or take.
-        if style == Style::Bones && (self.gizmo.skel.skel.selected.is_none() || !self.skel_mine()) {
+        if style == Style::Bones && (self.gizmo.skel.skel.selected.is_none() || !self.skel_mine() || self.gizmo.skel.paint.on()) {
             self.gizmo.hover = None;
             return;
         }
@@ -721,13 +731,13 @@ impl BarroApp {
             Some(Live::Pose { last, turn, .. }) => match last {
                 Deform::Bend(b) => format!("Bend {:.1} degrees", b.angle.to_degrees()),
                 Deform::Twist(t) => format!("Twist {:.1} degrees", t.angle.to_degrees()),
-                Deform::Skin(_) => format!("Joint turn {:.1} degrees", turn.to_axis_angle().1.to_degrees()),
+                Deform::Skin(..) => format!("Joint turn {:.1} degrees", turn.to_axis_angle().1.to_degrees()),
                 Deform::Rigid(last) => match h {
                     Handle::Move(_) | Handle::Plane(_) => format!("Pose: move {:.3}, {:.3}, {:.3}", last.shift.x, last.shift.y, last.shift.z),
                     Handle::Turn(_) => format!("Pose: turn {:.1} degrees", last.angle.to_degrees()),
                     _ => format!("Pose: stretch {:.2}, {:.2}, {:.2}", last.stretch.x, last.stretch.y, last.stretch.z),
                 },
-                Deform::Rest(_) => String::new(),
+                Deform::Rest(..) => String::new(),
             },
             None => String::new(),
         }

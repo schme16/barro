@@ -94,6 +94,17 @@ impl BarroApp {
             Phase::Rest(0) => b.phase = Phase::Rig,
             Phase::Rest(n) => b.phase = Phase::Rest(n - 1),
             Phase::Rig => {
+                // BARRO_BENCH_SKEL_BLEND=linear|dual, BARRO_BENCH_SKEL_GEO=0|1 and BARRO_BENCH_SKEL_SMOOTH=<passes> pick how it is skinned and blended.
+                if let Ok(b) = std::env::var("BARRO_BENCH_SKEL_BLEND") {
+                    self.gizmo.skel.blend = if b == "linear" { crate::pose::Blend::Linear } else { crate::pose::Blend::Dual };
+                }
+                if let Ok(g) = std::env::var("BARRO_BENCH_SKEL_GEO") {
+                    self.gizmo.skel.params.geodesic = g != "0";
+                }
+                if let Some(n) = std::env::var("BARRO_BENCH_SKEL_SMOOTH").ok().and_then(|n| n.parse().ok()) {
+                    self.gizmo.skel.params.smooth = n;
+                }
+                println!("skeleton: {:?} blending, skin {} with {} rounds of smoothing", self.gizmo.skel.blend, if self.gizmo.skel.params.geodesic { "along the surface" } else { "through the air" }, self.gizmo.skel.params.smooth);
                 self.gizmo.skel.skel = human_rig(&self.mesh);
                 self.gizmo.skel.owner = Some(self.objs.current().id);
                 // Both shoulders: the left one is placed, mirror made the right.
@@ -169,8 +180,9 @@ impl BarroApp {
                 let q = Quat::from_rotation_z(1.0 * (k + 1) as f32 / b.frames as f32);
                 self.stats.upload_bytes = 0;
                 let mats = self.gizmo.skel.skel.turn_matrices(b.joint, q);
+                let blend = self.gizmo.skel.blend;
                 if let Some(s) = self.gizmo.session_mut() {
-                    s.set(Deform::Skin(mats));
+                    s.set(Deform::Skin(mats, blend));
                 }
                 b.phase = Phase::Turn(k + 1);
             }

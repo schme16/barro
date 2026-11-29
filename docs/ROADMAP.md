@@ -108,9 +108,11 @@ stack, its look and its lessons (`docs/LESSONS.md`).
 - `src/skeleton.rs`: the skeleton (task 46): joints with a parent and a twin across X, the matrices a turn of a joint gives each bone, the
   turn carried out on the joints below it (and recorded as an xor by joint number, so undo and redo find them again), `middle_under` (the middle of
   the clay under a click, by a ray through to the far side), `human_rig` (the person's joints placed in a starter figure the way clicks would), and
-  `compute_skin` (each point's four bones and shares, on every core a page at a time); GPU-free. `src/app/skeleton.rs` is the window's side: the
+  `compute_skin` (each point's four bones and shares, on every core a page at a time, along the surface or through the air, then smoothed), `paint_words` (the brush's
+  change to one point's shares), the joints' names (`auto_name`, `rename`), `frame` (a joint's own axes with its roll) and `move_joint`; GPU-free. `src/app/skeleton.rs` is the window's side: the
   worker that makes the skin, the click that puts a joint in, the Rest pose button, the joints drawn over the view and the controls in the
-  gizmo's panel. `src/app/pose_demo.rs` and `src/app/skeleton_bench.rs` are for captures and the bench.
+  gizmo's panel, the drag of a joint to somewhere else and the joint's name and roll. `src/app/skinpaint.rs` is the weight view (the clay tinted by one bone's
+  shares) and the weight brush. `src/app/pose_demo.rs` and `src/app/skeleton_bench.rs` are for captures and the bench.
 - `src/sculptlayers.rs`: sculpt layers (task 39): the base and each layer's offsets (in the point's own frame, `multires::frame`, taken from the
   base) are channels of `layers.rs`, so a stroke's undo step carries their rows; `mesh.pos` stays what is shown, base + the sum of strength *
   offset. After a frame's dabs `sync` turns what moved into the active layer's offsets (so a stroke at 150% lands under the brush) or, on the
@@ -599,16 +601,48 @@ near and a pen's tip can find it. With it on, a press off its handles turns the 
   - **Bones**: joints are put in with **Add joints** (a click puts one in the middle of the clay: the ray goes in, the next hit is the far side, the
     joint is halfway; it joins the lit joint with a bone; Mirror makes its twin across X and the twin's parent is the parent's twin). A joint is a
     turn's pivot and the bones below it follow. The skin (`compute_skin`) is two words a point (four bone numbers a byte each, four shares a byte each,
-    adding to 255): a point takes the bones it is nearest, softened by `exp(-(gap / width)^2)` with the width 0.35 of the clay's thickness round the
-    nearest bone; where the model has face sets a bone belongs to the sets most of its nearest points are in and a point takes only its own set's
-    bones and the ones touching them, so a hand against a thigh doesn't take the thigh. It is made on a worker the first time a ring is pressed
+    adding to 255): a point takes the bones it is nearest, softened by `exp(-(gap / width)^2)` with the width a share (**Blend**, 0.30) of the clay's
+    thickness round the thinner of the two bones (so an arm doesn't leak onto the chest, nor the chest into the arm). The distance is **along the
+    surface** (`SkinParams::geodesic`, on): a point is its own nearest bone's straight distance, and for the other bones a walk (a Dijkstra over the
+    mesh's edges, one per bone, in parallel, each starting from the points on the edge of that bone's clay and going on only as far as a weight could
+    still be worth anything) from there, so a hand held against a thigh doesn't take the thigh's weight whether the model has face sets or not. Where it
+    has them a bone also belongs to the sets most of its nearest points are in and a point takes only its own set's bones and the ones touching them.
+    Then the shares are averaged with the neighbours' **Smooth** times (2; a point listens only to neighbours in its own face set, so a seam cut on
+    purpose stays). It is made on a worker the first time a ring is pressed
     (and again when joints came or went or the mesh changed) and the press that asked for it is spent. The card holds those words in the pose's buffer
-    (binding 3), then the bones' matrices (48 at most, a row a vec4), written each frame (`Renderer::pose_weights`); linear blend skinning. The mask
+    (binding 3), then the bones (48 at most), written each frame (`Renderer::pose_weights`): either their matrices (a row a vec4, linear blend skinning)
+    or **dual quaternions** (`pose::Dual`, two vec4s a bone; **Keep volume** in the panel, on by default, `Deform::Skin(mats, Blend)`, `pose_b.y` for
+    the card): the turns and moves of a point's bones are blended as one, so a raised arm doesn't pinch the chest or shrink the shoulder; `Skin::at` and
+    `skinned` in `clay.wgsl` are the same maths (`gpu_a_bend_a_twist_and_bones...` draws both blends and checks them against the mesh). The mask
     is not used by bones. On release the joints land with the clay (`Skeleton::apply_turn`) and the xor of what moved rides in the same undo step
     (`Delta::skel`, carried out by `carry_out_skeleton` from `Dirty::skel`). **Rest pose** goes back to where every point stood when the skin was
     made, less what the bones did to it (so what was sculpted since stays), through the same few pages a frame. The skeleton is shown only in Pose
-    mode with Bones, and belongs to the object it was made on. Saved in `HEAD` (file version 9, only when there are joints; the skin isn't saved, and
-    a reopened project takes its posed shape as its rest).
+    mode with Bones, and belongs to the object it was made on. Saved in `HEAD` (file version 9, only when there are joints) with each joint's name,
+    roll, rest place and turn from rest, and in two chunks of their own, `skns` (the skin: two words a point) and `skrs` (where every point stood at
+    rest, only when the joints are away from it): small-letter tags, so a Barro from before skips them and makes the skin afresh. A reopened
+    project takes its skin up once the skeleton's object is in hand (`skel_adopt`, only when the point count still fits), and **Rest pose** goes back to
+    the true rest, not the posed shape.
+  - **Joints** (task 94): a press on a joint takes it, and dragging it puts it in the middle of the clay under the pointer, as a click would (its twin
+    at the mirror image; only over the clay, and only at rest, since a joint moved under a posed skin would leave the skin and the clay disagreeing;
+    Esc puts it back; `Skeleton::move_joint`). The skin is made afresh on the next turn. A joint has a **name** (empty: `auto_name`, from where it sits:
+    root, spine, neck, head up the middle, shoulder, elbow, wrist above the root and hip, knee, ankle below it, each `.L` for +X or `.R`; typing one
+    names the twin the other side's) and a **roll** (degrees, about its bone): with **Local** on, the rings stand in the joint's own frame (`Skeleton::frame`:
+    Y along the bone, turned by roll, and carried by the joint as it turns). **Names** writes them beside the joints.
+  - **Weights** (task 93): **Show weights** tints the clay (blue none, through green and yellow, to red all) by how much of one bone each point
+    follows: the bone under the pointer, or with **Brush** on the lit joint's bone. The card is sent one number a point in the pose's buffer (the kind
+    5 of `pose_a.w`, `heat` in `clay.wgsl`), and only the pages the brush changed after that (`Renderer::patch_pose_weights`; the view is told to draw
+    again, since its globals are the same). The brush (`src/app/skinpaint.rs`, `skeleton::paint_words`) gives the lit bone a share (**Strength**) of each
+    point under it, by a smooth fall to the edge of **Size**, walked along the surface (`geodesic::Reach`) so it stays on the limb, and the other
+    shares give way in proportion; **Take away** does the reverse; **Undo stroke** in the panel takes back up to 24 strokes (they are not in the
+    history). The skin is saved with the project, so painting is kept; **Remake skin** (or changing Smooth, Blend or Along the surface) makes it
+    afresh.
+  - Measured again with tasks 93 and 94 on the starter man subdivided twice (2.7 million points: the figure is denser now, so three levels is 10.9 million;
+    machine quiet, the pairs run back to back, 90 frames of turning both shoulders): the skin on the worker 37 and 39 ms through the air, 160 ms along the
+    surface, 170 and 182 ms with two rounds of smoothing (the walks are most of it; at 10.9 million points 0.7 to 0.8 s, the window's frames meanwhile
+    0.4 ms median, 3.7 worst). A turning frame on the window (the bench's wait for the card taken off) is 5.2 ms median either way; the card's own clock
+    median 2.1 and 2.4 ms with linear blending, 2.3, 2.7 and 2.8 with dual quaternions (the difference is inside the run-to-run spread on a shared card);
+    release worst 5.5 to 6.0 ms linear, 5.5 to 6.8 dual; rest pose worst 5.5 to 6.0 linear, 5.8 to 7.0 dual. Nothing per frame was added: the bones'
+    two vec4s a bone replace the three, and the weight view is one number a point sent once (and a page at a time while the brush works).
   - Measured on the starter man subdivided three times (3.0 million points, a level 9 sphere's worth; machine quiet): the skin of 16 joints and 15
     bones 42 ms on the worker (85 ms from the click, the window's frames meanwhile 3.7 ms); taking hold 1.4 ms, the press frame sends 26 MB; a frame of
     turning both shoulders 4.8 ms median, 5.9 worst on the window, 4.0 median and 5.5 worst on the card's own clock (a sphere's mask pose draws in

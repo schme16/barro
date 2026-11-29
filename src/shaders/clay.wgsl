@@ -125,7 +125,8 @@ fn posed(pos: vec3<f32>, nrm: vec3<f32>, vid: u32) -> Posed {
         }
         return o;
     }
-    if g.pose_a.w < 0.5 || vid < g.pose_n.x {
+    // 5 is the skin's weight view: the points stay where they are (see `vs_main`).
+    if g.pose_a.w < 0.5 || g.pose_a.w > 4.5 || vid < g.pose_n.x {
         return o;
     }
     if g.pose_a.w > 3.5 {
@@ -198,6 +199,16 @@ fn bone_row(bone: u32, row: u32) -> vec4<f32> {
     return vec4<f32>(pose_w[at], pose_w[at + 1u], pose_w[at + 2u], pose_w[at + 3u]);
 }
 
+// A bone as a dual quaternion (`pose::Dual`): eight numbers a bone, the turn then half the move times the turn.
+fn bone_dual(bone: u32, half: u32) -> vec4<f32> {
+    let at = g.pose_n.y + bone * 8u + half * 4u;
+    return vec4<f32>(pose_w[at], pose_w[at + 1u], pose_w[at + 2u], pose_w[at + 3u]);
+}
+
+fn quat_turn(q: vec4<f32>, v: vec3<f32>) -> vec3<f32> {
+    return v + 2.0 * cross(q.xyz, cross(q.xyz, v) + q.w * v);
+}
+
 fn skinned(pos: vec3<f32>, nrm: vec3<f32>, vid: u32) -> Posed {
     var o: Posed;
     o.p = pos;
@@ -205,6 +216,40 @@ fn skinned(pos: vec3<f32>, nrm: vec3<f32>, vid: u32) -> Posed {
     let ids = bitcast<u32>(pose_w[vid * 2u]);
     let ws = bitcast<u32>(pose_w[vid * 2u + 1u]);
     if ws == 0u {
+        return o;
+    }
+    if g.pose_b.y > 0.5 {
+        // Dual quaternion skinning, the same maths as `Skin::at`: the bones' turns and moves are blended as one, so a joint keeps its volume.
+        var r = vec4<f32>(0.0);
+        var d = vec4<f32>(0.0);
+        var first = vec4<f32>(0.0);
+        var any = false;
+        for (var k = 0u; k < 4u; k++) {
+            var wt = f32((ws >> (8u * k)) & 255u) / 255.0;
+            if wt > 0.0 {
+                let bone = (ids >> (8u * k)) & 255u;
+                let br = bone_dual(bone, 0u);
+                if !any {
+                    first = br;
+                    any = true;
+                }
+                if dot(br, first) < 0.0 {
+                    wt = -wt;
+                }
+                r += br * wt;
+                d += bone_dual(bone, 1u) * wt;
+            }
+        }
+        let len = length(r);
+        if len < 1e-9 {
+            return o;
+        }
+        r = r / len;
+        d = d / len;
+        // d * conjugate(r), the vector part, twice: the move.
+        let t = 2.0 * (d.w * -r.xyz + r.w * d.xyz + cross(d.xyz, -r.xyz));
+        o.p = quat_turn(r, pos) + t;
+        o.n = quat_turn(r, nrm);
         return o;
     }
     var p = vec3<f32>(0.0);
@@ -225,6 +270,12 @@ fn skinned(pos: vec3<f32>, nrm: vec3<f32>, vid: u32) -> Posed {
     return o;
 }
 
+// A share from 0 to 1 as a colour: blue, cyan, green, yellow, red.
+fn heat(w: f32) -> vec3<f32> {
+    let t = clamp(w, 0.0, 1.0);
+    return clamp(vec3<f32>(1.5 - abs(4.0 * t - 3.0), 1.5 - abs(4.0 * t - 2.0), 1.5 - abs(4.0 * t - 1.0)), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
 @vertex
 fn vs_main(@builtin(vertex_index) vid: u32, @location(0) pos_in: vec3<f32>, @location(1) nrm: vec4<f32>, @location(2) extra: vec2<u32>) -> VsOut {
     var o: VsOut;
@@ -235,7 +286,11 @@ fn vs_main(@builtin(vertex_index) vid: u32, @location(0) pos_in: vec3<f32>, @loc
     o.p_view = (g.view * vec4<f32>(pos, 1.0)).xyz;
     o.mask = f32(extra.y & 255u) / 255.0;
     o.p_world = pos;
-    let tint = set_tint(extra.y >> 8u);
+    var tint = set_tint(extra.y >> 8u);
+    if g.pose_a.w > 4.5 {
+        // The skin's weight view: how much of one bone this point follows, blue through green and yellow to red.
+        tint = vec4<f32>(heat(pose_w[vid]), 1.0);
+    }
     o.tinted = vec4<f32>(tint.rgb * tint.a, tint.a);
     return o;
 }

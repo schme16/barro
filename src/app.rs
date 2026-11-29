@@ -50,6 +50,7 @@ mod pose_bench;
 mod skeleton;
 mod skinwork;
 mod skeleton_bench;
+mod skinpaint;
 mod pose_demo;
 mod levels_bench;
 mod open_bench;
@@ -517,6 +518,28 @@ impl BarroApp {
         app.pose_bench = app.bench.as_ref().and_then(|_| pose_bench::PoseBench::from_env());
         app.skel_bench = app.bench.as_ref().and_then(|_| skeleton_bench::SkelBench::from_env());
         // BARRO_RIG=1 puts the person's skeleton in a starter figure (for the captures); BARRO_RIG_SELECT=<joint> lights one.
+        // For the captures too: BARRO_NOSETS=1 takes the figure's face sets away; BARRO_BLEND=linear|dual, BARRO_SKIN_GEO=0|1 and BARRO_SKIN_SMOOTH=<n> choose how it is
+        // skinned and blended; BARRO_WEIGHTS=1 opens the weight view on the lit joint's bone, with the brush; BARRO_JOINT_LOG=1 says where each joint is on the screen.
+        if std::env::var_os("BARRO_NOSETS").is_some() {
+            app.mesh.sets = Default::default();
+        }
+        if let Ok(b) = std::env::var("BARRO_BLEND") {
+            app.gizmo.skel.blend = if b == "linear" { crate::pose::Blend::Linear } else { crate::pose::Blend::Dual };
+        }
+        if let Ok(g) = std::env::var("BARRO_SKIN_GEO") {
+            app.gizmo.skel.params.geodesic = g != "0";
+        }
+        if let Some(n) = std::env::var("BARRO_SKIN_SMOOTH").ok().and_then(|n| n.parse().ok()) {
+            app.gizmo.skel.params.smooth = n;
+        }
+        if let Some(n) = std::env::var("BARRO_SKIN_BLEND").ok().and_then(|n| n.parse().ok()) {
+            app.gizmo.skel.params.blend = n;
+        }
+        app.gizmo.skel.names = std::env::var_os("BARRO_NAMES").is_some();
+        if std::env::var_os("BARRO_WEIGHTS").is_some() {
+            app.gizmo.skel.paint.view = true;
+            app.gizmo.skel.paint.brush = true;
+        }
         if std::env::var_os("BARRO_RIG").is_some() {
             app.gizmo.skel.skel = crate::skeleton::human_rig(&app.mesh);
             app.gizmo.skel.owner = Some(app.objs.current().id);
@@ -1615,6 +1638,7 @@ impl BarroApp {
         let painted = self.painted_list();
         let card = crate::corner::card(rect, self.screen.dock.gizmo_left()).filter(|_| self.view.corner);
         self.right_stack = crate::corner::stack_bottom(rect, card.is_some());
+        let weight_view_on = self.skel_shown() && !self.gizmo.posing();
         if let (Some(rs), Some(r)) = (frame.wgpu_render_state(), self.renderer.as_mut()) {
             // The paint of the painted models goes over a slice a frame; what is drawn changes when one is whole, or a triangle is hidden or shown.
             if r.painted_sync(rs, &painted) {
@@ -1690,8 +1714,8 @@ impl BarroApp {
             let mut bones = Vec::new();
             if let Some((deform, done)) = self.gizmo.on_card() {
                 globals = globals.with_pose(&deform, done);
-                if let crate::pose::Deform::Skin(m) = &deform {
-                    bones = crate::renderer::bone_floats(m);
+                if let crate::pose::Deform::Skin(m, blend) = &deform {
+                    bones = crate::renderer::bone_floats(m, *blend);
                     globals = globals.with_bones_at(self.gizmo.pose_weights().map_or(0, |(_, w)| w.len()));
                 }
             }
@@ -1701,7 +1725,23 @@ impl BarroApp {
             }
             self.stats.upload_bytes += self.layers.gpu_step(&self.mesh, r, &rs.device, &rs.queue);
             // A pose in hand: its weights go over once when it begins, and the card lets them go when it is done.
-            self.stats.upload_bytes += r.pose_weights(&rs.device, &rs.queue, self.gizmo.pose_weights(), &bones);
+            let held = self.gizmo.pose_weights().or_else(|| self.gizmo.skel.paint.weights().filter(|_| weight_view_on));
+            if self.gizmo.pose_weights().is_none() && held.is_some() {
+                globals = globals.with_weight_view();
+            }
+            let sent = r.pose_weights(&rs.device, &rs.queue, held, &bones);
+            self.stats.upload_bytes += sent;
+            if sent > 0 && weight_view_on {
+                // A new bone's numbers for the weight view: the globals are as they were, but the picture isn't.
+                self.drawn = None;
+            }
+            if held.is_some() {
+                // The brush's pages of numbers: the picture is the same as the last drawn as far as the globals go, so it is told to draw again.
+                for (page, data) in self.gizmo.skel.paint.take_dirty() {
+                    self.stats.upload_bytes += r.patch_pose_weights(&rs.queue, page * crate::mesh::PAGE, data);
+                    self.drawn = None;
+                }
+            }
             if let Some(size) = self.remesh.grid() {
                 globals = globals.with_grid(size);
             }

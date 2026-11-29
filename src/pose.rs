@@ -113,7 +113,7 @@ pub const MAX_BONES: usize = 48;
 
 /// Each point's bones, for a skeleton pose: two words a point. The first holds four bone numbers a byte each; the second four weights a byte
 /// each, adding to 255 (or all zero for a point no bone moves).
-#[derive(Default, Debug)]
+#[derive(Default, Debug, Clone, PartialEq)]
 pub struct Skin {
     pub words: Vec<u32>,
 }
@@ -123,10 +123,32 @@ impl Skin {
         [u32::from_le_bytes(bones), u32::from_le_bytes(weights)]
     }
 
-    /// Where the bones put point `v` at `p`.
+    /// Where the bones put point `v` at `p`: each bone's matrix blended by the point's shares (linear blend skinning), or, when `duals` holds the
+    /// bones' dual quaternions (`dual_bones`), their turns and moves blended as one (dual quaternion skinning, which keeps a joint's volume).
     #[inline]
-    pub fn at(&self, mats: &[Affine3A], v: usize, p: Vec3) -> Vec3 {
+    pub fn at(&self, mats: &[Affine3A], duals: &[Dual], v: usize, p: Vec3) -> Vec3 {
         let (b, w) = (self.words[v * 2].to_le_bytes(), self.words[v * 2 + 1].to_le_bytes());
+        if !duals.is_empty() {
+            let (mut r, mut d) = (Quat::from_xyzw(0.0, 0.0, 0.0, 0.0), Quat::from_xyzw(0.0, 0.0, 0.0, 0.0));
+            let mut first: Option<Quat> = None;
+            for k in 0..4 {
+                if w[k] > 0 {
+                    let (bone, wt) = (duals[b[k] as usize], w[k] as f32 / 255.0);
+                    // A turn and its negative are the same turn: the blend takes them the same way round as the first bone's.
+                    let reference = *first.get_or_insert(bone.r);
+                    let wt = if bone.r.dot(reference) < 0.0 { -wt } else { wt };
+                    r = r + bone.r * wt;
+                    d = d + bone.d * wt;
+                }
+            }
+            let len = r.length();
+            if len < 1e-9 {
+                return p;
+            }
+            let (r, d) = (r * (1.0 / len), d * (1.0 / len));
+            let t = d * r.conjugate();
+            return r * p + Vec3::new(t.x, t.y, t.z) * 2.0;
+        }
         let mut out = Vec3::ZERO;
         for k in 0..4 {
             if w[k] > 0 {
@@ -137,6 +159,35 @@ impl Skin {
     }
 }
 
+/// How the bones' turns are blended where a point has more than one: **linear** averages the matrices (a joint's volume shrinks as it turns: an
+/// arm raised pinches the chest), **dual** blends the turns as dual quaternions (the volume holds; a twist stays a twist).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Blend {
+    Linear,
+    #[default]
+    Dual,
+}
+
+/// A bone's matrix as a dual quaternion: its turn `r`, and `d` = half its move times `r`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Dual {
+    pub r: Quat,
+    pub d: Quat,
+}
+
+impl Dual {
+    pub fn of(a: &Affine3A) -> Dual {
+        let r = Quat::from_mat3a(&a.matrix3).normalize();
+        let t = Quat::from_xyzw(a.translation.x, a.translation.y, a.translation.z, 0.0);
+        Dual { r, d: (t * r) * 0.5 }
+    }
+}
+
+/// The dual quaternions of the bones' matrices, or none for linear blending (an empty list is what `Skin::at` takes as linear).
+pub fn dual_bones(mats: &[Affine3A], blend: Blend) -> Vec<Dual> {
+    if blend == Blend::Dual { mats.iter().map(Dual::of).collect() } else { Vec::new() }
+}
+
 /// One change to the clay: the gizmo's move, turn and stretch, a bend, a twist, or a skeleton's bones turned (one matrix a bone, from where
 /// each bone stood to where it is now).
 #[derive(Clone, Debug, PartialEq)]
@@ -144,10 +195,10 @@ pub enum Deform {
     Rigid(Op),
     Bend(Bend),
     Twist(Twist),
-    Skin(Vec<Affine3A>),
+    Skin(Vec<Affine3A>, Blend),
     /// A skeleton put back to its rest pose: each point goes to where it stood when the skin was made, less what the bones had done to it, so what was
     /// sculpted since stays (never drawn by the card: it is only put into the mesh).
-    Rest(Vec<Affine3A>),
+    Rest(Vec<Affine3A>, Blend),
 }
 
 impl From<Op> for Deform {
@@ -162,8 +213,8 @@ impl Deform {
             Deform::Rigid(o) => o.is_none(),
             Deform::Bend(b) => b.angle == 0.0,
             Deform::Twist(t) => t.angle == 0.0,
-            Deform::Skin(m) => m.iter().all(|a| *a == Affine3A::IDENTITY),
-            Deform::Rest(_) => false,
+            Deform::Skin(m, _) => m.iter().all(|a| *a == Affine3A::IDENTITY),
+            Deform::Rest(..) => false,
         }
     }
 
@@ -174,7 +225,7 @@ impl Deform {
             Deform::Rigid(o) => o.at(w, p),
             Deform::Bend(b) => p.lerp(b.whole(p).0, w),
             Deform::Twist(t) => t.pivot + Quat::from_axis_angle(t.axis, t.angle_at(w, p)) * (p - t.pivot),
-            Deform::Skin(_) | Deform::Rest(_) => p,
+            Deform::Skin(..) | Deform::Rest(..) => p,
         }
     }
 }
@@ -286,17 +337,17 @@ impl Session {
             }
         });
         static SERIAL: AtomicU64 = AtomicU64::new(1 << 40);
-        weights.iter().any(|&w| w > 0.0).then(|| Session { deform: Deform::Skin(Vec::new()), skin: Some(skin), rest: None, weights, serial: SERIAL.fetch_add(1, Ordering::Relaxed), commit: None })
+        weights.iter().any(|&w| w > 0.0).then(|| Session { deform: Deform::Skin(Vec::new(), Blend::default()), skin: Some(skin), rest: None, weights, serial: SERIAL.fetch_add(1, Ordering::Relaxed), commit: None })
     }
 
     /// Takes hold of the clay a skeleton's rest pose moves, with the matrices that carry each bone from the rest pose to where it stands.
-    pub fn begin_rest(mesh: &SculptMesh, skin: Arc<Skin>, rest: Arc<Vec<Vec3>>, mats: Vec<Affine3A>) -> Option<Session> {
+    pub fn begin_rest(mesh: &SculptMesh, skin: Arc<Skin>, rest: Arc<Vec<Vec3>>, mats: Vec<Affine3A>, blend: Blend) -> Option<Session> {
         if rest.len() != mesh.pos.len() {
             return None;
         }
         let mut s = Session::begin_skin(mesh, skin)?;
         s.rest = Some(rest);
-        s.deform = Deform::Rest(mats);
+        s.deform = Deform::Rest(mats, blend);
         Some(s)
     }
 
@@ -348,6 +399,11 @@ impl Session {
     pub fn step(&mut self, mesh: &mut SculptMesh, dirty: &mut Dirty, budget: Duration) -> Option<Step> {
         let started = Instant::now();
         let (deform, weights, skin, rest) = (&self.deform, &self.weights, self.skin.as_deref(), self.rest.as_ref().map(|r| r.as_slice()));
+        let duals = match deform {
+            Deform::Skin(m, b) | Deform::Rest(m, b) => dual_bones(m, *b),
+            _ => Vec::new(),
+        };
+        let duals = duals.as_slice();
         let c = self.commit.as_mut()?;
         let pages = mesh.pos.len().div_ceil(PAGE);
         loop {
@@ -369,10 +425,10 @@ impl Session {
                                     vs.push(v as u32);
                                     was.push(mesh.pos[v]);
                                     now.push(match (deform, skin) {
-                                        (Deform::Skin(mats), Some(skin)) => skin.at(mats, v, mesh.pos[v]),
-                                        (Deform::Rest(mats), Some(skin)) => {
+                                        (Deform::Skin(mats, _), Some(skin)) => skin.at(mats, duals, v, mesh.pos[v]),
+                                        (Deform::Rest(mats, _), Some(skin)) => {
                                             let r = rest.expect("a rest pose has the rest points")[v];
-                                            r + (mesh.pos[v] - skin.at(mats, v, r))
+                                            r + (mesh.pos[v] - skin.at(mats, duals, v, r))
                                         }
                                         _ => deform.at(w, mesh.pos[v]),
                                     });

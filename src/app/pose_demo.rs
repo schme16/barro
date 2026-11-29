@@ -147,7 +147,7 @@ impl BarroApp {
                     _ => {
                         let q = Quat::from_axis_angle(d.axis, angle);
                         self.gizmo.skel.preview = Some((d.joint, q));
-                        Deform::Skin(self.gizmo.skel.skel.turn_matrices(d.joint, q))
+                        Deform::Skin(self.gizmo.skel.skel.turn_matrices(d.joint, q), self.gizmo.skel.blend)
                     }
                 };
                 if let Some(s) = self.gizmo.session_mut() {

@@ -238,6 +238,19 @@ pub fn write(w: &mut impl Write, scene: &Scene, progress: &Progress) -> Result<(
         raw.extend_from_slice(bytes);
         put(w, b"rpic", &raw, false)?;
     }
+    // The skeleton's skin and rest shape (small-letter tags: a Barro from before them skips them, and the skin is made afresh).
+    if let Some(store) = scene.skeleton.as_ref().and_then(|k| k.skin.as_ref()).filter(|s| !s.skin.words.is_empty()) {
+        let mut raw = Vec::with_capacity(4 + store.skin.words.len() * 4);
+        raw.extend_from_slice(&((store.skin.words.len() / 2) as u32).to_le_bytes());
+        raw.extend_from_slice(bytemuck::cast_slice(&store.skin.words));
+        put(w, b"skns", &raw, true)?;
+        if !store.rest.is_empty() {
+            let mut raw = Vec::with_capacity(4 + store.rest.len() * 12);
+            raw.extend_from_slice(&(store.rest.len() as u32).to_le_bytes());
+            raw.extend_from_slice(bytemuck::cast_slice(&store.rest));
+            put(w, b"skrs", &raw, true)?;
+        }
+    }
     put(w, b"FEND", &[], false)?;
     Ok(())
 }
@@ -634,6 +647,7 @@ pub fn read(path: &Path, progress: &Progress) -> Result<Scene> {
     // The objects after the first, each finished when the next begins.
     let mut done: Vec<Scene> = Vec::new();
     let mut pictures: Vec<(u32, Arc<Vec<u8>>)> = Vec::new();
+    let (mut skin_words, mut skin_rest): (Vec<u32>, Vec<Vec3>) = (Vec::new(), Vec::new());
     let mut finished = false;
     let mut read_bytes = 0f32;
     let total = limit.max(1) as f32;
@@ -656,6 +670,18 @@ pub fn read(path: &Path, progress: &Progress) -> Result<Scene> {
                     pictures.push((u32::from_le_bytes(c.data[..4].try_into()?), Arc::new(c.data[4..].to_vec())));
                 }
             }
+            b"skns" if c.data.len() >= 4 => {
+                let n = u32::from_le_bytes(c.data[..4].try_into()?) as usize;
+                if c.data.len() == 4 + n * 8 {
+                    skin_words = vec_from_bytes::<u32>(&c.data[4..]);
+                }
+            }
+            b"skrs" if c.data.len() >= 4 => {
+                let n = u32::from_le_bytes(c.data[..4].try_into()?) as usize;
+                if c.data.len() == 4 + n * 12 {
+                    skin_rest = vec_from_bytes::<Vec3>(&c.data[4..]);
+                }
+            }
             b"FEND" => finished = true,
             tag if tag[0].is_ascii_lowercase() => {}
             tag => bail!("this project has a part ({}) from a newer Barro, and opening it here could lose work; update Barro to open it", String::from_utf8_lossy(tag)),
@@ -670,6 +696,10 @@ pub fn read(path: &Path, progress: &Progress) -> Result<Scene> {
     first.active = head.active.min(done.len());
     first.folders = head.folders;
     first.skeleton = head.skeleton;
+    // The skin only goes with joints, and the points it has must be the owner's (checked again where it is taken up).
+    if let Some(k) = first.skeleton.as_mut().filter(|_| !skin_words.is_empty()) {
+        k.skin = Some(Arc::new(crate::skeleton::SkinStore { skin: Arc::new(crate::pose::Skin { words: skin_words }), rest: Arc::new(skin_rest) }));
+    }
     first.more = done;
     first.pictures = pictures;
     Ok(first)
@@ -841,6 +871,37 @@ mod tests {
         let back = round_trip(&scene);
         assert_eq!(back.skeleton, scene.skeleton);
         assert_eq!(crate::skeleton::Skeleton::from_props(back.skeleton.as_ref().unwrap()).joints.len(), 3);
+    }
+
+    #[test]
+    fn a_posed_skeleton_comes_back_with_its_names_its_rest_and_its_skin() {
+        use crate::skeleton::{SkinStore, Skeleton};
+        let mut scene = sample();
+        let mut k = Skeleton::default();
+        let r = k.add(Vec3::ZERO, None, 0.01).unwrap();
+        let a = k.add(Vec3::new(0.5, 0.2, 0.0), Some(r), 0.01).unwrap();
+        k.rename(a, "upper arm.L");
+        k.set_roll(a, 0.7);
+        k.set_rest();
+        k.apply_turn(r, glam::Quat::from_rotation_z(0.6));
+        let n = scene.pos.len();
+        let words: Vec<u32> = (0..n * 2).map(|i| (i as u32).wrapping_mul(2654435761)).collect();
+        let rest: Vec<Vec3> = (0..n).map(|i| Vec3::new(i as f32, 1.0, 2.0)).collect();
+        let mut props = k.props(0);
+        props.skin = Some(Arc::new(SkinStore { skin: Arc::new(crate::pose::Skin { words: words.clone() }), rest: Arc::new(rest.clone()) }));
+        scene.skeleton = Some(props);
+        let back = round_trip(&scene);
+        let got = back.skeleton.as_ref().unwrap();
+        let store = got.skin.as_ref().expect("the skin came back");
+        assert_eq!(store.skin.words, words);
+        assert_eq!(*store.rest, rest);
+        let again = Skeleton::from_props(got);
+        assert_eq!(again.auto_name(a), "upper arm.L");
+        assert_eq!(again.auto_name(k.joints[a].twin.unwrap()), "upper arm.R");
+        assert!((again.joints[a].roll - 0.7).abs() < 1e-6);
+        assert_eq!(again.joints[a].rest, Vec3::new(0.5, 0.2, 0.0), "the rest is where it stood before the pose");
+        assert!(again.posed(), "and it is still posed");
+        assert!((again.joints[a].pos - k.joints[a].pos).length() < 1e-6);
     }
 
     #[test]

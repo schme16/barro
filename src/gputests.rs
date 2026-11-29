@@ -342,7 +342,7 @@ fn gpu_a_bend_a_twist_and_bones_drawn_by_the_card_are_the_pose_put_in_the_mesh()
     use glam::{Quat, Vec3};
     let _one_at_a_time = GPU.lock().unwrap_or_else(|e| e.into_inner());
     let Some(rs) = card() else { return };
-    for which in 0..3 {
+    for which in 0..4 {
         let base = SculptMesh::icosphere(5, 1.0);
         let mut mesh = SculptMesh::new(base.pos.iter().map(|p| Vec3::new(p.x * 0.5, p.y * 2.0, p.z * 0.5)).collect(), (*base.tris).clone());
         mesh.mask.ensure(mesh.pos.len());
@@ -357,10 +357,12 @@ fn gpu_a_bend_a_twist_and_bones_drawn_by_the_card_are_the_pose_put_in_the_mesh()
         let (mut session, deform, bones) = match which {
             0 => (Session::begin(&mesh).unwrap(), Deform::Bend(Bend { pivot: Vec3::new(0.0, 0.2, 0.0), axis: Vec3::Z, limb: Vec3::Y, angle: 1.2, length: 1.8 }), Vec::new()),
             1 => (Session::begin(&mesh).unwrap(), Deform::Twist(Twist { pivot: Vec3::new(0.0, 0.2, 0.0), axis: Vec3::Y, angle: 2.0, length: 1.8 }), Vec::new()),
+            // Bones, blended linearly (2) and as dual quaternions (3): the card's maths is `Skin::at`'s.
             _ => {
+                let blend = if which == 2 { crate::pose::Blend::Linear } else { crate::pose::Blend::Dual };
                 let skin = std::sync::Arc::new(compute_skin(&SkinJob::of(&mesh, skel.segments())));
                 let mats = skel.turn_matrices(1, Quat::from_rotation_z(0.9));
-                (Session::begin_skin(&mesh, skin).unwrap(), Deform::Skin(mats.clone()), crate::renderer::bone_floats(&mats))
+                (Session::begin_skin(&mesh, skin).unwrap(), Deform::Skin(mats.clone(), blend), crate::renderer::bone_floats(&mats, blend))
             }
         };
         let mut r = Renderer::new(&rs.device, &rs.queue);
@@ -389,6 +391,39 @@ fn gpu_a_bend_a_twist_and_bones_drawn_by_the_card_are_the_pose_put_in_the_mesh()
         assert!(outline < 30, "pose {which}: {outline} pixels are in the outline of one and not the other");
         assert!(off < 60, "pose {which}: {off} pixels are shaded very differently");
     }
+}
+
+/// The skin's weight view tints the clay by one number a point, and a patch of a page of those numbers (what the weight brush sends) shows at once.
+#[test]
+fn gpu_the_weight_view_tints_by_the_numbers_it_holds_and_a_patched_page_shows() {
+    let _one_at_a_time = GPU.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(rs) = card() else { return };
+    let mesh = SculptMesh::icosphere(5, 1.0);
+    let mut r = Renderer::new(&rs.device, &rs.queue);
+    r.set_mesh(&rs.device, &rs.queue, &mesh);
+    let cam = framed(&mesh);
+    let view = cam.view();
+    let globals = Globals::new(cam.projection(SIZE[0] as f32 / SIZE[1] as f32) * view, view, [0.50, 0.40, 0.33], 0.8, &View::default()).with_weight_view();
+    let draws = [Draw { id: None, ghost: false, model: glam::Mat4::IDENTITY }];
+    let still = draw_sphere(&rs, &cam, &mut r);
+    let mut data = vec![0.0f32; mesh.pos.len()];
+    r.pose_weights(&rs.device, &rs.queue, Some((7, &data)), &[]);
+    r.render(&rs, SIZE, &globals, GROUND, false, &draws);
+    let none = r.read_view(&rs);
+    assert_ne!(still, none, "the view's blue should show");
+    // Every point of the first pages now holds all of the bone.
+    for v in 0..mesh.pos.len() / 2 {
+        data[v] = 1.0;
+    }
+    let pages = (mesh.pos.len() / 2).div_ceil(crate::mesh::PAGE);
+    for p in 0..pages {
+        let (a, b) = (p * crate::mesh::PAGE, ((p + 1) * crate::mesh::PAGE).min(data.len()));
+        r.patch_pose_weights(&rs.queue, a, &data[a..b]);
+    }
+    r.render(&rs, SIZE, &globals, GROUND, false, &draws);
+    let some = r.read_view(&rs);
+    let differs = none.chunks_exact(4).zip(some.chunks_exact(4)).filter(|(a, b)| a.iter().zip(*b).any(|(x, y)| x.abs_diff(*y) > 30)).count();
+    assert!(differs > 500, "a patched page should change the picture: {differs} pixels did");
 }
 
 /// A picture of the mesh drawn as tiles of at most `max` a side (the way Save a picture does it), as RGBA bytes.

@@ -71,9 +71,17 @@ fn bones_stamp(m: &[glam::Affine3A]) -> f32 {
     m.iter().map(|a| a.to_cols_array().iter().enumerate().map(|(i, v)| v * (1.0 + i as f32 * 0.37)).sum::<f32>()).sum::<f32>() + m.len() as f32
 }
 
-/// The matrices of a skeleton pose as the card reads them: a row a vec4, three rows a bone.
-pub fn bone_floats(m: &[glam::Affine3A]) -> Vec<f32> {
+/// The bones of a skeleton pose as the card reads them: for linear blending the matrices, a row a vec4, three rows a bone; for dual quaternion
+/// blending the two quaternions, two vec4s a bone.
+pub fn bone_floats(m: &[glam::Affine3A], blend: crate::pose::Blend) -> Vec<f32> {
     let mut out = Vec::with_capacity(m.len() * 12);
+    if blend == crate::pose::Blend::Dual {
+        // Dual quaternions: eight numbers a bone, the turn then half the move times the turn.
+        for d in crate::pose::dual_bones(m, blend).iter().take(crate::pose::MAX_BONES) {
+            out.extend_from_slice(&[d.r.x, d.r.y, d.r.z, d.r.w, d.d.x, d.d.y, d.d.z, d.d.w]);
+        }
+        return out;
+    }
     for a in m.iter().take(crate::pose::MAX_BONES) {
         let (x, y, z, t) = (a.matrix3.x_axis, a.matrix3.y_axis, a.matrix3.z_axis, a.translation);
         out.extend_from_slice(&[x.x, y.x, z.x, t.x, x.y, y.y, z.y, t.y, x.z, y.z, z.z, t.z]);
@@ -115,13 +123,21 @@ impl Globals {
             // A skeleton: the bones' matrices follow the points' words in the weights' buffer (`Renderer::pose_weights`); `pose_b.x` says which
             // set of them, so the frame is drawn again when they change.
             // A rest pose is only put into the mesh: the card draws the points it holds, page by page as they are sent.
-            Deform::Rest(_) => {}
-            Deform::Skin(m) => {
+            Deform::Rest(..) => {}
+            Deform::Skin(m, blend) => {
                 self.pose_a = [0.0, 0.0, 0.0, 4.0];
-                self.pose_b = [bones_stamp(m), 0.0, 0.0, 0.0];
+                self.pose_b = [bones_stamp(m), if *blend == crate::pose::Blend::Dual { 1.0 } else { 0.0 }, 0.0, 0.0];
             }
         }
         self.pose_n = [done, 0, 0, 0];
+        self
+    }
+
+    /// The same, with the weight view on: the clay is tinted by the number the pose's buffer holds for each point (one bone's share).
+    pub fn with_weight_view(mut self) -> Globals {
+        self.pose_a = [0.0, 0.0, 0.0, 5.0];
+        self.pose_n = [0; 4];
+        self.sets = [1.0, 0.0, 0.0, 0.0];
         self
     }
 
@@ -1025,6 +1041,17 @@ impl Renderer {
 
     pub fn layer_held(&self) -> bool {
         self.layer_offsets.is_some()
+    }
+
+    /// Changes some of the numbers the card holds for the weight view (the brush's pages): `first` is the number of the first point.
+    pub fn patch_pose_weights(&mut self, queue: &wgpu::Queue, first: usize, data: &[f32]) -> usize {
+        match &self.pose_weights {
+            Some((_, b)) => {
+                queue.write_buffer(b, first as u64 * 4, bytemuck::cast_slice(data));
+                data.len() * 4
+            }
+            None => 0,
+        }
     }
 
     /// Sends how much of the pose in hand each point gets (one number a point, in the mesh's order), once for each pose (`serial`); `None`

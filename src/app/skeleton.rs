@@ -13,18 +13,27 @@ use glam::{Quat, Vec3};
 use super::BarroApp;
 use super::transform::Style;
 use crate::gizmo::Space;
-use crate::pose::{Session, Skin};
-use crate::skeleton::{Moved, Skeleton, SkinJob, compute_skin, middle_under};
+use crate::pose::{Blend, Session, Skin};
+use crate::skeleton::{Moved, Skeleton, SkinJob, SkinParams, SkinStore, compute_skin, middle_under};
 use crate::theme::{self, pal};
 
 /// What the skin was worked out for: the joints' shape, and the mesh (its points and its triangles).
-type Key = (u64, usize, usize);
+type Key = (u64, u64, usize, usize);
 
-struct Bound {
-    skin: Arc<Skin>,
+pub(super) struct Bound {
+    pub(super) skin: Arc<Skin>,
     key: Key,
     /// The points as they stood when the skin was made, for the rest pose.
     rest: Arc<Vec<Vec3>>,
+}
+
+/// A joint being dragged: which, and where it (and its twin) stood, for Escape.
+pub(super) struct JointDrag {
+    pub joint: usize,
+    pub from: Vec<(usize, Vec3)>,
+    /// The pointer has moved far enough to count as a drag, not a click.
+    pub moved: bool,
+    pub start: Pos2,
 }
 
 struct Job {
@@ -39,7 +48,21 @@ pub struct SkelState {
     pub owner: Option<u64>,
     /// The next click on the model puts a joint there.
     pub adding: bool,
-    bound: Option<Bound>,
+    /// How the bones' turns are blended where a point follows more than one (dual quaternions by default: they keep the volume of a shoulder).
+    pub blend: Blend,
+    /// Every joint's name is written beside it.
+    pub names: bool,
+    /// How the skin is worked out (along the surface or through the air, how much it is smoothed, how tight the blend between bones is).
+    pub params: SkinParams,
+    /// What the captures last heard of where the joints are (`BARRO_JOINT_LOG`).
+    logged: std::cell::RefCell<String>,
+    /// A joint being dragged to somewhere else.
+    pub(super) drag: Option<JointDrag>,
+    /// The skin and rest shape a project was opened with, taken up once the object they belong to is the one in hand.
+    loaded: Option<Arc<SkinStore>>,
+    /// The weight view and the weight brush (`skinpaint.rs`).
+    pub paint: super::skinpaint::Paint,
+    pub(super) bound: Option<Bound>,
     job: Option<Job>,
     /// How long the last skin took on the worker, and what it was made of, for the panel and the bench.
     pub bind_ms: Option<f32>,
@@ -51,7 +74,10 @@ pub struct SkelState {
 
 impl SkelState {
     pub fn reset(&mut self) {
-        *self = SkelState::default();
+        // What was chosen for how it is worked out and shown stays; the joints and the skin go.
+        let (blend, params, names) = (self.blend, self.params, self.names);
+        let paint = std::mem::take(&mut self.paint);
+        *self = SkelState { blend, params, names, paint: paint.keep_choices(), ..SkelState::default() };
     }
 
     pub fn hold_moved(&mut self, moved: Moved, label: &'static str) {
@@ -60,6 +86,11 @@ impl SkelState {
 
     pub fn take_pending(&mut self) -> Option<(Moved, &'static str)> {
         self.pending.take()
+    }
+
+    /// The skin, to be changed by the brush (the key is the same: it is the same skin, painted).
+    pub(super) fn bound_mut(&mut self) -> Option<&mut Bound> {
+        self.bound.as_mut()
     }
 
     pub fn working(&self) -> bool {
@@ -82,8 +113,8 @@ impl BarroApp {
         self.gizmo.on && self.gizmo.pose && self.gizmo.style == Style::Bones && self.skel_mine()
     }
 
-    fn skel_key(&self) -> Key {
-        (self.gizmo.skel.skel.shape_rev, self.mesh.pos.len(), Arc::as_ptr(&self.mesh.tris) as usize)
+    pub(super) fn skel_key(&self) -> Key {
+        (self.gizmo.skel.skel.shape_rev, self.gizmo.skel.params.stamp(), self.mesh.pos.len(), Arc::as_ptr(&self.mesh.tris) as usize)
     }
 
     /// The skin, if it is worked out for the joints and the mesh as they stand.
@@ -103,7 +134,7 @@ impl BarroApp {
             return;
         }
         let key = self.skel_key();
-        let job = SkinJob::of(&self.mesh, segments);
+        let job = SkinJob::with(&self.mesh, segments, self.gizmo.skel.params);
         let (tx, rx) = channel();
         std::thread::spawn(move || {
             let started = Instant::now();
@@ -116,6 +147,7 @@ impl BarroApp {
 
     /// Every frame: takes the skin when the worker has it.
     pub(super) fn skel_poll(&mut self, ctx: &egui::Context) {
+        self.skel_adopt();
         let Some(job) = &self.gizmo.skel.job else { return };
         match job.rx.try_recv() {
             Ok((skin, pos, ms)) => {
@@ -134,6 +166,32 @@ impl BarroApp {
             Err(std::sync::mpsc::TryRecvError::Empty) => ctx.request_repaint_after(std::time::Duration::from_millis(60)),
             Err(_) => self.gizmo.skel.job = None,
         }
+    }
+
+    /// A project was opened with a skin: it is taken up (with the rest shape it was saved with) once the skeleton's object is the one in hand and has
+    /// the points it was made for, and dropped when it hasn't.
+    fn skel_adopt(&mut self) {
+        if self.gizmo.skel.loaded.is_none() || !self.skel_mine() || self.gizmo.skel.skel.is_empty() {
+            return;
+        }
+        let Some(store) = self.gizmo.skel.loaded.take() else { return };
+        let n = self.mesh.pos.len();
+        if store.skin.words.len() != n * 2 {
+            self.files.say("The skin saved with this project doesn't fit the model any more, so it will be made afresh when you first turn a joint.");
+            return;
+        }
+        // Saved only when the joints were posed; otherwise the shape as it stands is the rest.
+        let rest = if store.rest.len() == n { store.rest.clone() } else { Arc::new(self.mesh.pos.clone()) };
+        let key = self.skel_key();
+        self.gizmo.skel.bound = Some(Bound { skin: store.skin.clone(), key, rest });
+        self.gizmo.skel.paint.stale();
+    }
+
+    /// The skin as it stands, to be held with a project, with the rest shape when the joints are away from their rest.
+    pub(super) fn skel_store(&self) -> Option<Arc<SkinStore>> {
+        let b = self.gizmo.skel.bound.as_ref().filter(|b| b.key == self.skel_key())?;
+        let rest = if self.gizmo.skel.skel.posed() { b.rest.clone() } else { Arc::new(Vec::new()) };
+        Some(Arc::new(SkinStore { skin: b.skin.clone(), rest }))
     }
 
     /// A press in the view while posing by bones, with no ring under it: puts a joint in the clay (when Add joints is on), or takes the one
@@ -156,7 +214,19 @@ impl BarroApp {
         }
         if let Some((_, k)) = best {
             self.gizmo.skel.skel.selected = Some(k);
+            if !self.gizmo.skel.paint.on() && !self.gizmo_blocked_for_skeleton() {
+                // Held, it drags the joint: it goes to the middle of the clay under the pointer, as a click would put it.
+                let s = &self.gizmo.skel.skel;
+                let mut from = vec![(k, s.joints[k].pos)];
+                if let Some(t) = s.joints[k].twin.filter(|_| s.mirror) {
+                    from.push((t, s.joints[t].pos));
+                }
+                self.gizmo.skel.drag = Some(JointDrag { joint: k, from, moved: false, start: p });
+            }
             return true;
+        }
+        if self.gizmo.skel.paint.on() {
+            return self.skel_paint_press(rect, p);
         }
         if !self.gizmo.skel.adding {
             return false;
@@ -181,7 +251,53 @@ impl BarroApp {
         true
     }
 
-    fn gizmo_blocked_for_skeleton(&mut self) -> bool {
+    /// Every frame with the gizmo on: carries a joint's drag along (the joint follows the pointer to the middle of the clay under it), and lets it go.
+    pub(super) fn skel_drag_frame(&mut self, ctx: &egui::Context, rect: Rect) {
+        self.skel_paint_frame(ctx, rect);
+        let Some(mut d) = self.gizmo.skel.drag.take() else { return };
+        let (down, pos, escape) = ctx.input(|i| (i.pointer.button_down(egui::PointerButton::Primary), i.pointer.latest_pos(), i.key_pressed(egui::Key::Escape)));
+        if escape || !self.skel_shown() {
+            let s = &mut self.gizmo.skel.skel;
+            if d.moved {
+                for &(k, p) in &d.from {
+                    s.joints[k].pos = p;
+                    s.joints[k].rest = p;
+                }
+                s.shape_rev += 1;
+            }
+            return;
+        }
+        if let Some(p) = pos {
+            if !d.moved && (p - d.start).length() > 4.0 {
+                if self.gizmo.skel.skel.posed() {
+                    self.files.say("A joint can't be moved while the model is posed. Press Rest pose first, then drag it.");
+                    return;
+                }
+                d.moved = true;
+            }
+            if d.moved && !self.skel_holding() {
+                let (o, dir) = self.ray(rect, p);
+                if let Some(at) = middle_under(&self.mesh, o, dir)
+                    && self.gizmo.skel.skel.move_joint(d.joint, at)
+                {
+                    ctx.request_repaint();
+                }
+            }
+        }
+        if down {
+            self.gizmo.skel.drag = Some(d);
+            ctx.request_repaint();
+        } else if d.moved {
+            self.files.changed();
+        }
+    }
+
+    /// Whether a pose is in hand or going into the mesh (a joint can't be moved then).
+    fn skel_holding(&self) -> bool {
+        self.gizmo.posing()
+    }
+
+    pub(super) fn gizmo_blocked_for_skeleton(&mut self) -> bool {
         self.history.busy() || self.swapping() || !self.editable()
     }
 
@@ -202,7 +318,7 @@ impl BarroApp {
             return;
         }
         let mats = self.gizmo.skel.skel.rest_matrices();
-        let Some(mut session) = Session::begin_rest(&self.mesh, skin, rest, mats) else {
+        let Some(mut session) = Session::begin_rest(&self.mesh, skin, rest, mats, self.gizmo.skel.blend) else {
             self.files.say("The model has changed since the skin was made, so there's no rest pose to go back to. Turn a joint to make the skin afresh.");
             return;
         };
@@ -227,7 +343,10 @@ impl BarroApp {
             return None;
         }
         let place = order.iter().position(|&i| self.objs.list[i].id == owner)?;
-        Some(s.skel.props(place))
+        let mut props = s.skel.props(place);
+        // The skin goes with the project only while it is the active object's and fits (the one in hand is the one the points are of).
+        props.skin = if self.objs.current().id == owner { self.skel_store() } else { s.loaded.clone() };
+        Some(props)
     }
 
     /// A project was opened: its skeleton (if any) belongs to the object it was saved with.
@@ -237,6 +356,7 @@ impl BarroApp {
             let at = p.object.min(self.objs.list.len().saturating_sub(1));
             self.gizmo.skel.owner = self.objs.list.get(at).map(|o| o.id);
             self.gizmo.skel.skel = Skeleton::from_props(&p);
+            self.gizmo.skel.loaded = p.skin.clone();
         }
     }
 
@@ -250,6 +370,13 @@ impl BarroApp {
             skel.apply_turn(j, q);
         }
         let to = |p: Vec3| space.at(self.object.transform_point3(p));
+        if std::env::var_os("BARRO_JOINT_LOG").is_some() {
+            let line = skel.joints.iter().enumerate().map(|(k, j)| to(j.pos).map_or(format!("{k}:-"), |p| format!("{k}:{:.0},{:.0}", p.x, p.y))).collect::<Vec<_>>().join(" ");
+            if *self.gizmo.skel.logged.borrow() != line {
+                eprintln!("JOINTS {line}");
+                *self.gizmo.skel.logged.borrow_mut() = line;
+            }
+        }
         let accent = pal().accent;
         for (k, j) in skel.joints.iter().enumerate() {
             let Some(parent) = j.parent else { continue };
@@ -267,10 +394,90 @@ impl BarroApp {
             if j.parent.is_none() {
                 painter.circle_stroke(c, 9.5, Stroke::new(1.2, accent.gamma_multiply(0.9)));
             }
+            if on || self.gizmo.skel.names {
+                let name = skel.auto_name(k);
+                let at = c + egui::vec2(10.0, -9.0);
+                let galley = painter.layout_no_wrap(name, theme::medium(12.0), Color32::WHITE);
+                painter.rect_filled(Rect::from_min_size(at - egui::vec2(3.0, 1.0), galley.size() + egui::vec2(6.0, 2.0)), 3.0, Color32::from_black_alpha(160));
+                painter.galley(at, galley, Color32::WHITE);
+            }
         }
         if self.gizmo.skel.adding {
             painter.text(space.rect.center_top() + egui::vec2(0.0, 36.0), egui::Align2::CENTER_CENTER, "Click the model to put a joint in the middle of it (it joins the lit joint)", theme::medium(13.0), pal().accent_soft_text);
         }
+    }
+
+    /// The weight view and brush's controls.
+    fn skel_weights_panel(&mut self, ui: &mut egui::Ui) {
+        let mine = self.skel_mine();
+        let ready = self.skel_ready().is_some();
+        ui.horizontal(|ui| {
+            let r = ui.checkbox(&mut self.gizmo.skel.paint.view, "Show weights").on_hover_text("Tint the clay by how much of one bone each point follows: blue none, red all. Without the brush it is the bone under the pointer; with it, the lit joint's");
+            if r.changed() && self.gizmo.skel.paint.view && !ready && mine {
+                self.skel_bind();
+            }
+            ui.add_enabled_ui(self.gizmo.skel.paint.view, |ui| {
+                ui.checkbox(&mut self.gizmo.skel.paint.brush, "Brush").on_hover_text("Press and drag on the clay to give the lit joint's bone more of each point it passes over (Take away turns it round). The other bones give way, along the surface");
+            });
+        });
+        if self.gizmo.skel.paint.on() {
+            ui.horizontal(|ui| {
+                let remove = &mut self.gizmo.skel.paint.remove;
+                ui.selectable_value(remove, false, "Add");
+                ui.selectable_value(remove, true, "Take away");
+                ui.label("Size");
+                ui.add(egui::DragValue::new(&mut self.gizmo.skel.paint.radius).range(6.0..=200.0).speed(0.5).suffix(" pt")).on_hover_text("The brush's radius in points of the view");
+                ui.label("Strength");
+                ui.add(egui::DragValue::new(&mut self.gizmo.skel.paint.strength).range(0.02..=1.0).speed(0.005).fixed_decimals(2)).on_hover_text("How much of a share one dab moves at the brush's middle");
+            });
+            ui.horizontal(|ui| {
+                ui.label("Bone");
+                let names: Vec<(usize, String)> = self.gizmo.skel.skel.bone_joints().into_iter().map(|j| (j, self.gizmo.skel.skel.auto_name(j))).collect();
+                let lit = self.gizmo.skel.skel.selected;
+                let shown = lit.and_then(|j| names.iter().find(|n| n.0 == j)).map_or("(light a joint)".to_string(), |n| n.1.clone());
+                egui::ComboBox::from_id_salt("weight bone").selected_text(shown).width(150.0).show_ui(ui, |ui| {
+                    for (j, name) in &names {
+                        if ui.selectable_label(lit == Some(*j), name).clicked() {
+                            self.gizmo.skel.skel.selected = Some(*j);
+                        }
+                    }
+                });
+                if ui.add_enabled(self.gizmo.skel.paint.strokes() > 0, egui::Button::new(format!("Undo stroke ({})", self.gizmo.skel.paint.strokes()))).on_hover_text("Take back the last stroke of the brush").clicked() {
+                    self.skel_paint_undo();
+                }
+            });
+        } else if self.gizmo.skel.paint.view {
+            ui.label(egui::RichText::new(if ready { "Move the pointer over the clay: it shows the bone there." } else { "Working out the skin..." }).font(theme::medium(11.0)).color(pal().text_3));
+        }
+    }
+
+    /// The lit joint's name and roll.
+    fn skel_joint_panel(&mut self, ui: &mut egui::Ui) {
+        let Some(j) = self.gizmo.skel.skel.selected.filter(|&j| j < self.gizmo.skel.skel.joints.len()) else {
+            ui.label(egui::RichText::new("Click a joint to light it. Drag a lit or unlit joint to move it (it goes to the middle of the clay under the pointer).").font(theme::medium(11.0)).color(pal().text_3));
+            return;
+        };
+        let auto = {
+            let mut s = self.gizmo.skel.skel.clone();
+            s.joints[j].name.clear();
+            s.auto_name(j)
+        };
+        let mut name = self.gizmo.skel.skel.joints[j].name.clone();
+        ui.horizontal(|ui| {
+            ui.label("Name");
+            let r = ui.add(egui::TextEdit::singleline(&mut name).hint_text(auto).desired_width(150.0)).on_hover_text("What this joint is called. Left empty it is named from where it sits (shoulder.L, knee.R); with Mirror on the twin gets the other side's name");
+            if r.changed() {
+                self.gizmo.skel.skel.rename(j, &name);
+                self.files.changed();
+            }
+            let mut deg = self.gizmo.skel.skel.joints[j].roll.to_degrees();
+            ui.label("Roll");
+            if ui.add(egui::DragValue::new(&mut deg).speed(0.5).range(-180.0..=180.0).suffix("\u{b0}")).on_hover_text("Turns the joint's own frame about its bone: with Local on, its rings stand in that frame").changed() {
+                self.gizmo.skel.skel.set_roll(j, deg.to_radians());
+                self.files.changed();
+            }
+        });
+        ui.label(egui::RichText::new("Drag a joint to move it, and Local puts its rings along its bone. Moving needs the rest pose.").font(theme::medium(11.0)).color(pal().text_3));
     }
 
     /// The skeleton's controls, in the gizmo's panel.
@@ -304,6 +511,43 @@ impl BarroApp {
                 self.gizmo.skel.reset();
             }
         });
+        ui.horizontal(|ui| {
+            let mut dual = self.gizmo.skel.blend == Blend::Dual;
+            if ui.checkbox(&mut dual, "Keep volume").on_hover_text("Blend the bones' turns as dual quaternions: a raised arm doesn't pinch the chest or shrink the shoulder. Off is linear blend skinning (the matrices averaged), which does").changed() {
+                self.gizmo.skel.blend = if dual { Blend::Dual } else { Blend::Linear };
+            }
+            ui.checkbox(&mut self.gizmo.skel.names, "Names").on_hover_text("Write each joint's name beside it");
+        });
+        let mut remake = false;
+        egui::CollapsingHeader::new(egui::RichText::new("Skin").font(theme::medium(12.0)).color(pal().text_2)).default_open(false).show(ui, |ui| {
+            let p = &mut self.gizmo.skel.params;
+            ui.horizontal(|ui| {
+                remake |= ui.checkbox(&mut p.geodesic, "Along the surface").on_hover_text("Measure how far each point is from a bone along the clay, not through the air, so a hand held against a thigh doesn't take the thigh's weight, with face sets or without").changed();
+            });
+            ui.horizontal(|ui| {
+                ui.label("Smooth");
+                let mut s = p.smooth as u32;
+                remake |= ui.add(egui::Slider::new(&mut s, 0..=8)).on_hover_text("How many times each point's shares are averaged with its neighbours' (0 leaves them as measured)").changed();
+                p.smooth = s as u8;
+            });
+            ui.horizontal(|ui| {
+                ui.label("Blend");
+                remake |= ui.add(egui::Slider::new(&mut p.blend, 0.05..=0.8).fixed_decimals(2)).on_hover_text("How wide the blend between two bones is, as a share of the clay's thickness: small is a tight hinge, large is soft").changed();
+            });
+            ui.horizontal(|ui| {
+                if ui.add_enabled(joints > 0 && mine, egui::Button::new("Remake skin")).on_hover_text("Work the skin out again (any weight painting is lost)").clicked() {
+                    remake = true;
+                }
+            });
+        });
+        if remake && joints > 0 && mine {
+            self.gizmo.skel.skel.shape_rev += 1;
+            if !self.gizmo.posing() {
+                self.skel_bind();
+            }
+        }
+        egui::CollapsingHeader::new(egui::RichText::new("Weights").font(theme::medium(12.0)).color(pal().text_2)).default_open(false).show(ui, |ui| self.skel_weights_panel(ui));
+        egui::CollapsingHeader::new(egui::RichText::new("Joint").font(theme::medium(12.0)).color(pal().text_2)).default_open(false).show(ui, |ui| self.skel_joint_panel(ui));
         let status = if self.gizmo.skel.working() {
             "Working out the skin...".to_string()
         } else if self.skel_ready().is_some() {
