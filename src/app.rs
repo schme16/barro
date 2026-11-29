@@ -39,6 +39,7 @@ mod open_bench;
 mod decimate;
 mod decimate_bench;
 mod remesh;
+mod prewalk;
 mod recent;
 mod remesh_bench;
 mod scene;
@@ -184,6 +185,8 @@ pub struct BarroApp {
     object: Affine3A,
     /// Counts every change to the model's shape, so the guides know when to look again.
     rev: u64,
+    /// Where the pointer rests over the clay with a Grab in hand, and the reach walked for it ahead of the press.
+    rest: prewalk::Rest,
     /// Scrape: hold the plane from where the stroke began.
     lock_plane: bool,
     /// What a stroke protects for itself (backface, cavity, peaks), apart from the painted mask.
@@ -320,6 +323,7 @@ impl BarroApp {
             guides: Guides::default(),
             object: Affine3A::IDENTITY,
             rev: 0,
+            rest: Default::default(),
             auto: Auto::from_env(),
             view: View::from_env(),
             mask_tools: MaskTools::default(),
@@ -596,7 +600,8 @@ impl BarroApp {
                 stroke.hook_begin(centre, radius);
                 stroke.grab_origin = centre;
             } else {
-                stroke.grab(&self.mesh, Dab { centre, radius, strength: 1.0, invert: false });
+                let ahead = self.rest.take(self.rev, self.objs.active);
+                stroke.grab_with(&self.mesh, Dab { centre, radius, strength: 1.0, invert: false }, ahead.as_ref());
             }
         }
         let first = self.current();
@@ -1356,6 +1361,7 @@ impl BarroApp {
             match under {
                 Some(h) => {
                     let spot = self.landing(rect, h, tool);
+                    self.rest_walk(&ctx, tool, at, h, spot.radius);
                     surfring::paint(&ui.painter().with_clip_rect(rect), &proj, &look, &spot, false, toward);
                     landed = Some((spot, look));
                 }

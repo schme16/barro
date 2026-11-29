@@ -291,11 +291,11 @@ fn a_square_tip_reaches_its_corners_past_the_ring() {
 
 #[test]
 fn the_tools_that_cut_their_own_shape_ignore_a_tip() {
-    for t in [Tool::DamStandard, Tool::Crease, Tool::ClayBuildup, Tool::Grab, Tool::Mask, Tool::SnakeHook, Tool::ElasticGrab] {
+    for t in [Tool::DamStandard, Tool::Crease, Tool::ClayBuildup, Tool::SnakeHook, Tool::ElasticGrab] {
         assert!(!t.takes_tip(), "{}", t.name());
     }
-    for t in [Tool::Draw, Tool::Clay, Tool::Smooth, Tool::Flatten] {
-        assert!(t.takes_tip() && t.takes_falloff());
+    for t in [Tool::Draw, Tool::Clay, Tool::Smooth, Tool::Flatten, Tool::Grab, Tool::Mask, Tool::History] {
+        assert!(t.takes_tip() && t.takes_falloff(), "{}", t.name());
     }
 }
 
@@ -315,7 +315,7 @@ fn elastic_timing() {
             let t = std::time::Instant::now();
             s.grab(&m, Dab { centre: Vec3::new(0.0, 0.0, 1.0), radius, strength: 1.0, invert: false });
             press.push(t.elapsed().as_secs_f32() * 1000.0);
-            held = s.grabbed.len();
+            held = s.grabbed.iter().map(Vec::len).sum();
             let mut d = Dirty::default();
             d.begin(m.pos.len());
             let t = std::time::Instant::now();
@@ -334,5 +334,99 @@ fn elastic_timing() {
         press.sort_by(f32::total_cmp);
         drag.sort_by(f32::total_cmp);
         eprintln!("{}: holds {held}, press median {:.2} ms, drag median {:.2} ms", tool.name(), press[4], drag[4]);
+    }
+}
+
+/// A tip whose top row is bright and bottom row dark: on a view with +Z towards you and +Y up, it lays on the +Y side.
+fn top_tip() -> Shape {
+    Shape { falloff: Falloff::default(), tip: Some(Tip { id: TipId::Made(Made::Square), stamp: Arc::new(Stamp::from_grey(1, 2, &[255, 0])) }), spin: Spin::View }
+}
+
+fn nearest(m: &SculptMesh, at: Vec3) -> usize {
+    (0..m.pos.len()).min_by(|&a, &b| m.pos[a].distance(at).total_cmp(&m.pos[b].distance(at))).unwrap()
+}
+
+#[test]
+fn the_mask_brush_paints_the_shape_of_its_tip() {
+    let (mut m, mut d) = fresh(7);
+    let mut s = Stroke::begin(Tool::Mask, &m, Before::default());
+    s.shaped(top_tip(), Vec3::X);
+    s.dab(&mut m, Dab { centre: Vec3::new(0.0, 0.0, 1.0), radius: 0.3, strength: 1.0, invert: false }, &mut d);
+    let (up, down) = (nearest(&m, Vec3::new(0.0, 0.15, 1.0).normalize()), nearest(&m, Vec3::new(0.0, -0.15, 1.0).normalize()));
+    assert!(m.mask.get(up) > 0.1 && m.mask.get(down) < m.mask.get(up) * 0.05, "{} {}", m.mask.get(up), m.mask.get(down));
+    // With no tip it is round, as it was.
+    let (mut r, mut rd) = fresh(7);
+    let mut s = Stroke::begin(Tool::Mask, &r, Before::default());
+    s.dab(&mut r, Dab { centre: Vec3::new(0.0, 0.0, 1.0), radius: 0.3, strength: 1.0, invert: false }, &mut rd);
+    assert!(r.mask.get(up) > 0.0 && r.mask.get(down) > 0.0);
+}
+
+#[test]
+fn grab_takes_hold_in_the_shape_of_its_tip() {
+    let (mut m, mut d) = fresh(7);
+    let start = m.pos.clone();
+    let mut s = Stroke::begin(Tool::Grab, &m, Before::default());
+    s.shaped(top_tip(), Vec3::X);
+    s.grab(&m, Dab { centre: Vec3::new(0.0, 0.0, 1.0), radius: 0.3, strength: 1.0, invert: false });
+    s.drag(&mut m, Vec3::new(0.0, 0.0, 0.2), &mut d);
+    let (up, down) = (Vec3::new(0.0, 0.15, 1.0).normalize(), Vec3::new(0.0, -0.15, 1.0).normalize());
+    assert!(lift(&m, &start, up) > 0.05 && lift(&m, &start, down) < 0.002, "{} {}", lift(&m, &start, up), lift(&m, &start, down));
+}
+
+#[test]
+fn the_history_brush_restores_in_the_shape_of_its_tip() {
+    let (mut m, mut d) = fresh(7);
+    let pin = Arc::new(m.pos.clone());
+    for v in 0..m.pos.len() {
+        let n = m.nrm[v];
+        m.pos[v] += n * 0.05;
+    }
+    let moved = m.pos.clone();
+    let mut s = Stroke::begin(Tool::History, &m, Before::default());
+    s.pinned(pin);
+    s.shaped(top_tip(), Vec3::X);
+    s.dab(&mut m, Dab { centre: Vec3::new(0.0, 0.0, 1.05), radius: 0.3, strength: 1.0, invert: false }, &mut d);
+    let (up, down) = (nearest(&m, Vec3::new(0.0, 0.15, 1.0).normalize()), nearest(&m, Vec3::new(0.0, -0.15, 1.0).normalize()));
+    assert!(m.pos[up].distance(moved[up]) > 0.001 && m.pos[down].distance(moved[down]) < m.pos[up].distance(moved[up]) * 0.05);
+}
+
+/// A rough ball, so the walks have something to go round.
+fn rough(level: u32) -> SculptMesh {
+    let mut m = SculptMesh::icosphere(level, 1.0);
+    for p in m.pos.iter_mut() {
+        let q = *p * 20.0;
+        *p *= 1.0 + 0.05 * (q.x.sin() * q.y.cos() + q.z.sin());
+    }
+    let all: Vec<u32> = (0..m.pos.len() as u32).collect();
+    m.refresh_normals(&all);
+    m.refit(&(0..m.pages.len()).collect::<Vec<_>>(), &all);
+    m
+}
+
+#[test]
+fn a_press_that_was_walked_ahead_holds_what_one_that_walked_for_itself_does() {
+    for tool in [Tool::Grab, Tool::ElasticGrab] {
+        let c = Vec3::new(0.2, 0.1, 1.0);
+        let dab = Dab { centre: c, radius: 0.3, strength: 1.0, invert: false };
+        let press = |ahead: Option<&Prewalk>| {
+            let mut m = rough(6);
+            let mut d = Dirty::default();
+            d.begin(m.pos.len());
+            let mut s = Stroke::begin(tool, &m, Before::default());
+            s.auto_mask(Auto { topological: true, ..Auto::default() }, &m);
+            s.grab_with(&m, dab, ahead);
+            s.drag(&mut m, Vec3::new(0.1, 0.0, 0.2), &mut d);
+            m.pos
+        };
+        let alone = press(None);
+        let m = rough(6);
+        let walked = Stroke::prewalk(tool, &m, c, 0.3, false);
+        assert!(walked.is_for(c, Stroke::grab_reach(tool, 0.3, false)));
+        assert_eq!(alone, press(Some(&walked)), "{}", tool.name());
+        // A walk made for somewhere else, or another size, is left unused.
+        let elsewhere = Stroke::prewalk(tool, &m, c + Vec3::new(0.0, 0.2, 0.0), 0.3, false);
+        assert!(!elsewhere.is_for(c, Stroke::grab_reach(tool, 0.3, false)));
+        assert_eq!(alone, press(Some(&elsewhere)), "{}", tool.name());
+        assert!(!walked.is_for(c, Stroke::grab_reach(tool, 0.4, false)));
     }
 }

@@ -339,64 +339,117 @@ pub fn paint(painter: &Painter, proj: &Projector, look: &Look, spot: &Spot, ghos
     }
 }
 
-/// A tip's picture lying on the clay: a soft tint where it's strong, and a line round what's more than half strength, so its shape reads on any clay.
+/// The line round what a tip's picture lays at half strength or more, as smooth loops in the picture's own space (each point `-1..1` across, the way `Stamp::sample` is read).
+/// Marching squares over the cells' middles, each crossing put along its side by how far the two weights are from a half, so the line runs through the picture's soft edge
+/// where a cell's own edge would step. The picture is taken to be 0 beyond its edge, so a tip that fills it is closed there.
+fn tip_outline(tip: &[u8], n: usize) -> Vec<Vec<(f32, f32)>> {
+    let at = |i: i32, j: i32| if i < 0 || j < 0 || i >= n as i32 || j >= n as i32 { 0.0 } else { tip[j as usize * n + i as usize] as f32 / 255.0 };
+    let pos = |i: i32, j: i32| ((i as f32 + 0.5) / n as f32 * 2.0 - 1.0, (j as f32 + 0.5) / n as f32 * 2.0 - 1.0);
+    // A crossing on a side between two cells' middles, named by the side so the squares that share it agree: twice the first corner, plus one along the side's way.
+    let cross = |(i0, j0): (i32, i32), (i1, j1): (i32, i32)| {
+        let (a, b) = (at(i0, j0), at(i1, j1));
+        let t = ((0.5 - a) / (b - a)).clamp(0.0, 1.0);
+        let (p, q) = (pos(i0, j0), pos(i1, j1));
+        ((2 * i0.min(i1) + (i1 - i0).abs(), 2 * j0.min(j1) + (j1 - j0).abs()), (p.0 + (q.0 - p.0) * t, p.1 + (q.1 - p.1) * t))
+    };
+    let mut ends: std::collections::HashMap<(i32, i32), Vec<(i32, i32)>> = std::collections::HashMap::new();
+    let mut spot: std::collections::HashMap<(i32, i32), (f32, f32)> = std::collections::HashMap::new();
+    for j in -1..n as i32 {
+        for i in -1..n as i32 {
+            // The square's corners, clockwise from the top left, and which are in.
+            let c = [(i, j), (i + 1, j), (i + 1, j + 1), (i, j + 1)];
+            let on = c.map(|(x, y)| at(x, y) >= 0.5);
+            let sides = [(0, 1), (1, 2), (2, 3), (3, 0)];
+            let crossing: Vec<usize> = (0..4).filter(|&k| on[sides[k].0] != on[sides[k].1]).collect();
+            let mut join = |k: usize, l: usize| {
+                let (ka, pa) = cross(c[sides[k].0], c[sides[k].1]);
+                let (kb, pb) = cross(c[sides[l].0], c[sides[l].1]);
+                spot.insert(ka, pa);
+                spot.insert(kb, pb);
+                ends.entry(ka).or_default().push(kb);
+                ends.entry(kb).or_default().push(ka);
+            };
+            match crossing.len() {
+                2 => join(crossing[0], crossing[1]),
+                4 => {
+                    // A saddle: the middle says whether the two corners that are in are joined across it.
+                    let middle = c.iter().map(|&(x, y)| at(x, y)).sum::<f32>() / 4.0 >= 0.5;
+                    if middle == on[0] {
+                        join(0, 1);
+                        join(2, 3);
+                    } else {
+                        join(3, 0);
+                        join(1, 2);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    // Chain the sides' crossings into loops (open ones too, which can't be but cost nothing to keep).
+    let mut loops = Vec::new();
+    let mut used: std::collections::HashSet<(i32, i32)> = std::collections::HashSet::new();
+    let mut keys: Vec<(i32, i32)> = ends.keys().copied().collect();
+    keys.sort_unstable();
+    for start in keys {
+        if used.contains(&start) {
+            continue;
+        }
+        let mut line = Vec::new();
+        let (mut prev, mut now) = (None, start);
+        loop {
+            used.insert(now);
+            line.push(spot[&now]);
+            let next = ends[&now].iter().copied().find(|k| Some(*k) != prev && !used.contains(k));
+            match next {
+                Some(k) => (prev, now) = (Some(now), k),
+                None => break,
+            }
+        }
+        if line.len() >= 3 {
+            loops.push(line);
+        }
+    }
+    loops
+}
+
+/// A tip's picture lying on the clay: a soft tint where it's strong, and a smooth line round what's more than half strength, so its shape reads on any clay.
 fn paint_tip(painter: &Painter, proj: &Projector, spot: &Spot, tip: &[u8; TIP_CELLS * TIP_CELLS], mode: Mode, ghost: bool, toward: Vec3) {
     let (u, v) = spot.basis(toward);
     let n = TIP_CELLS;
     // The picture's top is the stroke's left: image down is away from the way across.
-    let at = |i: usize, j: usize| {
-        let (x, y) = (i as f32 / n as f32 * 2.0 - 1.0, j as f32 / n as f32 * 2.0 - 1.0);
-        proj.at(spot.lifted(u * (x * spot.radius) - v * (y * spot.radius)))
-    };
-    let cell = |i: usize, j: usize| tip[j.min(n - 1) * n + i.min(n - 1)] as f32 / 255.0;
-    let grid: Vec<Option<Pos2>> = (0..=n).flat_map(|j| (0..=n).map(move |i| (i, j))).map(|(i, j)| at(i, j)).collect();
+    let lay = |x: f32, y: f32| proj.at(spot.lifted(u * (x * spot.radius) - v * (y * spot.radius)));
+    let cell = |i: i32, j: i32| if i < 0 || j < 0 || i >= n as i32 || j >= n as i32 { 0.0 } else { tip[j as usize * n + i as usize] as f32 / 255.0 };
     let tint = mode.tint();
     let k = if ghost { 0.5 } else { 1.0 };
+    // The tint is smooth: each corner of a cell takes the average of the four cells that meet there, and the triangles blend between.
+    let grid: Vec<Option<(Pos2, f32)>> = (0..=n as i32)
+        .flat_map(|j| (0..=n as i32).map(move |i| (i, j)))
+        .map(|(i, j)| lay(i as f32 / n as f32 * 2.0 - 1.0, j as f32 / n as f32 * 2.0 - 1.0).map(|p| (p, (cell(i - 1, j - 1) + cell(i, j - 1) + cell(i - 1, j) + cell(i, j)) * 0.25)))
+        .collect();
     let mut mesh = egui::Mesh::default();
     for j in 0..n {
         for i in 0..n {
-            let a = cell(i, j);
-            if a < 0.02 {
+            let corners = [(i, j), (i + 1, j), (i + 1, j + 1), (i, j + 1)];
+            let Some(pts) = corners.iter().map(|&(x, y)| grid[y * (n + 1) + x]).collect::<Option<Vec<(Pos2, f32)>>>() else { continue };
+            if pts.iter().all(|p| p.1 < 0.02) {
                 continue;
             }
-            let corners = [(i, j), (i + 1, j), (i + 1, j + 1), (i, j + 1)];
-            let Some(pts) = corners.iter().map(|&(x, y)| grid[y * (n + 1) + x]).collect::<Option<Vec<Pos2>>>() else { continue };
-            let col = Color32::from_rgba_unmultiplied(tint.r(), tint.g(), tint.b(), (a * 70.0 * k) as u8);
             let base = mesh.vertices.len() as u32;
-            for p in pts {
-                mesh.colored_vertex(p, col);
+            for (p, a) in pts {
+                mesh.colored_vertex(p, Color32::from_rgba_unmultiplied(tint.r(), tint.g(), tint.b(), (a * 70.0 * k) as u8));
             }
             mesh.add_triangle(base, base + 1, base + 2);
             mesh.add_triangle(base, base + 2, base + 3);
         }
     }
     painter.add(Shape::mesh(mesh));
-    // The edge of what's past half strength: the sides of cells that cross it.
+    // The edge of what's past half strength.
     let line = Stroke::new(1.5, mode.line().gamma_multiply(k));
-    for j in 0..n {
-        for i in 0..n {
-            let on = cell(i, j) >= 0.5;
-            let right = i + 1 < n && (cell(i + 1, j) >= 0.5) != on;
-            let below = j + 1 < n && (cell(i, j + 1) >= 0.5) != on;
-            let (edge_left, edge_top) = (i == 0 && on, j == 0 && on);
-            let (edge_right, edge_bottom) = (i + 1 == n && on, j + 1 == n && on);
-            let seg = |a: (usize, usize), b: (usize, usize)| {
-                if let (Some(p), Some(q)) = (grid[a.1 * (n + 1) + a.0], grid[b.1 * (n + 1) + b.0]) {
-                    painter.line_segment([p, q], line);
-                }
-            };
-            if right || edge_right {
-                seg((i + 1, j), (i + 1, j + 1));
-            }
-            if below || edge_bottom {
-                seg((i, j + 1), (i + 1, j + 1));
-            }
-            if edge_left {
-                seg((i, j), (i, j + 1));
-            }
-            if edge_top {
-                seg((i, j), (i + 1, j));
-            }
+    for outline in tip_outline(tip, n) {
+        let pts: Option<Vec<Pos2>> = outline.iter().map(|&(x, y)| lay(x, y)).collect();
+        if let Some(pts) = pts {
+            painter.add(Shape::closed_line(pts, line));
         }
     }
 }
@@ -436,6 +489,46 @@ fn mark(painter: &Painter, c: Pos2, mode: Mode, line: Color32) {
 
 #[cfg(test)]
 mod tests {
+    /// A picture of a soft disc `half` of the way across, the way the ring is given a tip.
+    fn disc(n: usize, half: f32) -> Vec<u8> {
+        (0..n * n)
+            .map(|k| {
+                let (x, y) = (((k % n) as f32 + 0.5) / n as f32 * 2.0 - 1.0, ((k / n) as f32 + 0.5) / n as f32 * 2.0 - 1.0);
+                ((1.0 - ((x * x + y * y).sqrt() - half * 0.8) / (half * 0.4)).clamp(0.0, 1.0) * 255.0) as u8
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_tips_outline_is_one_smooth_loop_where_the_picture_is_half_strength() {
+        let n = TIP_CELLS;
+        let tip = disc(n, 0.6);
+        let loops = tip_outline(&tip, n);
+        assert_eq!(loops.len(), 1);
+        // Every point of it is on the half-strength line (the picture's own cells are no more than a few per cent off, as the line runs between their middles),
+        // and the line is round: at the one radius all the way, where a line along the cells' edges would step by a cell (a twentieth of the radius here).
+        let radii: Vec<f32> = loops[0].iter().map(|&(x, y)| (x * x + y * y).sqrt()).collect();
+        let mean = radii.iter().sum::<f32>() / radii.len() as f32;
+        assert!((mean - 0.6).abs() < 0.03, "{mean}");
+        assert!(radii.iter().all(|r| (r - mean).abs() < 0.012), "{radii:?}");
+        assert!(loops[0].len() > 40);
+    }
+
+    #[test]
+    fn a_tips_outline_closes_at_the_edge_of_a_picture_that_fills_it_and_is_none_for_a_blank_one() {
+        let n = 8;
+        let full = vec![255u8; n * n];
+        let loops = tip_outline(&full, n);
+        assert_eq!(loops.len(), 1);
+        assert!(loops[0].iter().all(|&(x, y)| x.abs() <= 1.0 + 1.0 / n as f32 && y.abs() <= 1.0 + 1.0 / n as f32));
+        assert!(tip_outline(&vec![0u8; n * n], n).is_empty());
+        // Two blobs are two loops.
+        let mut two = vec![0u8; n * n];
+        for (i, j) in [(1, 1), (1, 2), (2, 1), (2, 2), (5, 5), (5, 6), (6, 5), (6, 6)] {
+            two[j * n + i] = 255;
+        }
+        assert_eq!(tip_outline(&two, n).len(), 2);
+    }
     use super::*;
 
     fn camera() -> (OrbitCamera, Rect) {

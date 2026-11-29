@@ -105,6 +105,8 @@ pub struct Bench {
     strokes: u32,
     /// Frames a leg of the zigzag takes (`BARRO_BENCH_LEG_FRAMES`, 1 unless a capture wants it slower).
     leg_frames: u32,
+    /// Frames each stroke's pointer rests over its first point before pressing (`BARRO_BENCH_HOVER`), as a hand does.
+    hover: u32,
     runs: u32,
     run: u32,
     frame: u32,
@@ -170,12 +172,13 @@ impl Bench {
         }
         b.warm_up = std::env::var("BARRO_BENCH_WARM_UP").ok().and_then(|v| v.parse().ok()).unwrap_or(WARM_UP);
         b.fast_strokes = std::env::var("BARRO_BENCH_FAST_STROKES").ok().and_then(|v| v.parse().ok()).unwrap_or(FAST_STROKES);
+        b.hover = std::env::var("BARRO_BENCH_HOVER").ok().and_then(|v| v.parse().ok()).filter(|v| *v < STROKE_FRAMES - 2).unwrap_or(0);
         b.leg_frames = std::env::var("BARRO_BENCH_LEG_FRAMES").ok().and_then(|v| v.parse().ok()).filter(|v| *v > 0).unwrap_or(1);
         Some(b)
     }
 
     fn new(level: u32, runs: u32, save: bool) -> Bench {
-        Bench { level, events: Vec::new(), pen: Vec::new(), save, keep: false, warm_up: WARM_UP, fast_strokes: FAST_STROKES, strokes: STROKES, leg_frames: 1, runs, run: 0, frame: 0, over: false, last: None, last_undo: None, now: Samples::default(), all: Samples::default(), summaries: Vec::new(), saves: 0, problems: Vec::new() }
+        Bench { level, events: Vec::new(), pen: Vec::new(), save, keep: false, warm_up: WARM_UP, fast_strokes: FAST_STROKES, strokes: STROKES, leg_frames: 1, hover: 0, runs, run: 0, frame: 0, over: false, last: None, last_undo: None, now: Samples::default(), all: Samples::default(), summaries: Vec::new(), saves: 0, problems: Vec::new() }
     }
 
     /// Called once a frame with the view's rectangle.
@@ -200,7 +203,7 @@ impl Bench {
             if let Some(last) = self.last {
                 self.now.frames.push((now - last).as_secs_f32() * 1000.0);
             }
-            if f <= fast_from && (f - self.warm_up) % STROKE_FRAMES == 1 {
+            if f <= fast_from && (f - self.warm_up) % STROKE_FRAMES == self.hover + 1 {
                 self.now.starts.push(s.brush_ms + s.finish_ms);
             }
             // The undo and redo frames (and the rests round them) are reported on their own, so the
@@ -233,14 +236,15 @@ impl Bench {
             return self.undo_phase(k - self.fast_strokes * FAST_FRAMES, now, &s);
         }
         // Each stroke a wavy line across the middle of the sphere, a little lower each time.
-        let t = (k % STROKE_FRAMES) as f32 / (STROKE_FRAMES - 1) as f32;
+        let at = (k % STROKE_FRAMES).saturating_sub(self.hover);
+        let t = at as f32 / (STROKE_FRAMES - 1 - self.hover) as f32;
         let c = rect.center();
         // Inside the sphere as the starting view frames it (about a quarter of the height across).
         let w = rect.height() * 0.17;
         let p = Pos2::new(c.x - w + 2.0 * w * t, c.y - w * 0.5 + stroke as f32 * w * 0.25 + (t * 12.0).sin() * 12.0);
         let mods = Modifiers::NONE;
         self.events.push(Event::PointerMoved(p));
-        if k % STROKE_FRAMES == 0 {
+        if k % STROKE_FRAMES == self.hover {
             self.events.push(Event::PointerButton { pos: p, button: PointerButton::Primary, pressed: true, modifiers: mods });
         } else if k % STROKE_FRAMES == STROKE_FRAMES - 1 {
             self.events.push(Event::PointerButton { pos: p, button: PointerButton::Primary, pressed: false, modifiers: mods });

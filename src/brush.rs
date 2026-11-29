@@ -6,12 +6,14 @@
 //! gathered in `Dirty`, so normals, bounds and the GPU upload cover only that.
 
 use glam::{Affine3A, Mat3A, Vec3};
+use std::sync::Arc;
+
 use rayon::prelude::*;
 
 use crate::automask::{Auto, Curve};
 use crate::geodesic::Reach;
-use crate::mesh::{DAB_PAR, SculptMesh, par_collect};
-use crate::shape::{Shape, Spin, TIP_REACH};
+use crate::mesh::{DAB_PAR, PAGE, SculptMesh, par_collect};
+use crate::shape::{Shape, Spin, Stamp, TIP_REACH};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tool {
@@ -122,9 +124,9 @@ impl Tool {
         !matches!(self, Tool::ClayBuildup | Tool::DamStandard | Tool::Crease | Tool::FaceSet | Tool::ElasticGrab)
     }
 
-    /// Whether it can stamp a tip: the brushes that lay or take away a dab's worth, not the ones that follow a line, drag, or paint a set.
+    /// Whether it can stamp a tip: the brushes that lay or take away a dab's worth, the mask and the history brush, and Grab (the tip is the shape of what it takes hold of); not the ones that follow a line, hook or spring, or paint a set.
     pub fn takes_tip(self) -> bool {
-        matches!(self, Tool::Draw | Tool::Clay | Tool::Inflate | Tool::Smooth | Tool::Flatten | Tool::Scrape | Tool::Polish | Tool::Pinch)
+        matches!(self, Tool::Draw | Tool::Clay | Tool::Inflate | Tool::Smooth | Tool::Flatten | Tool::Scrape | Tool::Polish | Tool::Pinch | Tool::Mask | Tool::History | Tool::Grab)
     }
 
     /// Whether the brush follows the stroke's heading, and so waits for the first bit of travel.
@@ -340,7 +342,7 @@ pub struct Stroke {
     pub tool: Tool,
     pub before: Before,
     /// Grab: the vertices it holds, how a drag turns into each one's own movement, and where they started.
-    grabbed: Vec<Held>,
+    grabbed: Vec<Vec<Held>>,
     pub grab_origin: Vec3,
     /// Clay buildup: which way the stroke is heading (smoothed) and where its last dab was, so the
     /// square tip can turn with it.
@@ -452,6 +454,20 @@ struct Held {
     w_max: f32,
     turn: Mat3A,
     start: Vec3,
+}
+
+/// A Topological walk made before the press it's for: where it started from, how far it went, and what it found.
+pub struct Prewalk {
+    centre: Vec3,
+    reach: f32,
+    walk: Reach,
+}
+
+impl Prewalk {
+    /// Whether this walk is the one a press at `centre` reaching `reach` would make.
+    pub fn is_for(&self, centre: Vec3, reach: f32) -> bool {
+        self.reach == reach && self.centre.distance_squared(centre) < 1e-12
+    }
 }
 
 /// A hold while the copies' finds are merged: vertex, holds summed, strongest hold, where it started, and each copy's linear part times its hold, summed.
@@ -727,27 +743,77 @@ impl Stroke {
         }
     }
 
+    /// How far a Grab (or Elastic grab) of this radius holds, which is how far its Topological walk goes.
+    pub fn grab_reach(tool: Tool, radius: f32, stamped: bool) -> f32 {
+        if tool == Tool::ElasticGrab {
+            radius * ELASTIC_REACH
+        } else if stamped && tool.takes_tip() {
+            radius * TIP_REACH
+        } else {
+            radius
+        }
+    }
+
+    /// The walk a press at `centre` would make, done ahead (while the pointer rests over the clay, before the press), for `grab_with` to take.
+    pub fn prewalk(tool: Tool, mesh: &SculptMesh, centre: Vec3, radius: f32, stamped: bool) -> Prewalk {
+        let reach = Stroke::grab_reach(tool, radius, stamped);
+        let pages = mesh.pages_near(centre, reach);
+        Prewalk { centre, reach, walk: Reach::walk(mesh, &pages, centre, reach) }
+    }
+
     /// Grab takes hold of what's under its first dab, and under each copy of it. A vertex two
     /// copies hold follows both drags, each by its weight, so a grab near a plane pulls the middle
     /// both ways at once instead of tearing along the line, and goes as far as the stronger hold says.
+    #[cfg(test)]
     pub fn grab(&mut self, mesh: &SculptMesh, dab: Dab) {
+        self.grab_with(mesh, dab, None);
+    }
+
+    /// The same, with the walk of the first dab's reach already done if it was (see `prewalk`; it is used only if it was
+    /// for this very place and size, on this very clay).
+    pub fn grab_with(&mut self, mesh: &SculptMesh, dab: Dab, ahead: Option<&Prewalk>) {
         self.grab_origin = dab.centre;
         let landings = self.landings(dab.centre, dab.radius);
         let r = dab.radius;
         let elastic = self.tool == Tool::ElasticGrab;
         // The spring reaches well past the ring; the ring is where it's still most of the way along.
-        let reach = if elastic { r * ELASTIC_REACH } else { r };
+        let stamp = self.shape.stamp().filter(|_| self.tool.takes_tip());
+        let reach = Stroke::grab_reach(self.tool, r, stamp.is_some());
         let fall = &self.shape.falloff;
-        // Each copy's find, in vertex order.
-        let mut lists: Vec<Vec<Hold>> = landings
+        let single = landings.len() == 1;
+        // Each copy's find, in vertex order, a page at a time (so no page's find is copied again into one long list).
+        let mut lists: Vec<Vec<Vec<Hold>>> = landings
             .iter()
             .map(|&(k, centre)| {
                 let turn = self.copies[k].matrix3;
                 let pages = mesh.pages_near(centre, reach);
                 // Topological: each copy walks the surface from where it lands, once, as the stroke begins.
-                let walk = self.auto.topological.then(|| Reach::walk(mesh, &pages, centre, reach));
-                let held = par_collect(&pages, DAB_PAR, |&p| {
-                    let mut out = Vec::new();
+                let walked;
+                let walk = if self.auto.topological {
+                    match ahead.filter(|a| a.is_for(centre, reach)) {
+                        Some(a) => Some(&a.walk),
+                        None => {
+                            walked = Reach::walk(mesh, &pages, centre, reach);
+                            Some(&walked)
+                        }
+                    }
+                } else {
+                    None
+                };
+                // A tip is laid on the clay as it would be for any brush: square to the view or turned by the pen's lean (a press has no heading yet).
+                let aim = stamp.and_then(|stamp| {
+                    let (normal, _) = self.surface(mesh, &pages, Dab { centre, radius: r, ..dab }, walk)?;
+                    let way = match self.shape.spin {
+                        Spin::View => self.view_way,
+                        Spin::Stroke => self.lean.or(self.view_way),
+                    };
+                    Some((stamp, Tip::new(normal, self.copies[k].transform_vector3(way.unwrap_or(Vec3::ZERO)), r)))
+                });
+                if stamp.is_some() && aim.is_none() {
+                    return Vec::new();
+                }
+                par_collect(&pages, DAB_PAR, |&p| {
+                    let mut out = Vec::with_capacity(PAGE);
                     for v in mesh.page_range(p) {
                         let free = mesh.free(v);
                         if free <= 0.0 || !mesh.alive(v) {
@@ -755,7 +821,7 @@ impl Stroke {
                         }
                         let pos = mesh.pos[v];
                         let d = pos.distance(centre);
-                        let d = match &walk {
+                        let d = match walk {
                             Some(walk) => match walk.reach_of(v, d) {
                                 Some(d) => d,
                                 None => continue,
@@ -768,15 +834,29 @@ impl Stroke {
                                 out.push((v as u32, 1.0, 1.0, pos, m * turn * free));
                                 continue;
                             }
-                            let w = fall.at(d / r) * free;
-                            out.push((v as u32, w, w, pos, turn * w));
+                            let w = match &aim {
+                                Some((stamp, tip)) => {
+                                    let off = pos - centre;
+                                    stamp.sample(off.dot(tip.along) / r, -off.dot(tip.across) / r) * free
+                                }
+                                None => fall.at(d / r) * free,
+                            };
+                            if w > 0.0 {
+                                out.push((v as u32, w, w, pos, turn * w));
+                            }
                         }
                     }
                     out
-                });
-                held.into_iter().flatten().collect()
+                })
             })
             .collect();
+        let held = |(v, w_sum, w_max, start, sum): Hold| Held { v, w_max, turn: if elastic { sum } else { sum * (1.0 / w_sum) }, start };
+        // One copy's find is kept as it is, a page to a chunk; more are merged, two at a time, into one chunk.
+        if single {
+            self.grabbed = lists.pop().unwrap_or_default().into_iter().filter(|c| !c.is_empty()).map(|c| c.into_iter().map(held).collect()).collect();
+            return;
+        }
+        let mut lists: Vec<Vec<Hold>> = lists.into_iter().map(|l| l.into_iter().flatten().collect()).collect();
         // Merge the copies' lists, which are each in vertex order, two at a time.
         while lists.len() > 1 {
             let mut next = Vec::with_capacity(lists.len().div_ceil(2));
@@ -790,7 +870,7 @@ impl Stroke {
             lists = next;
         }
         // The spring's copies add (each is a push, and pushes add); the grab's average, by how firmly each holds.
-        self.grabbed = lists.pop().unwrap_or_default().into_iter().map(|(v, w_sum, w_max, start, sum)| Held { v, w_max, turn: if elastic { sum } else { sum * (1.0 / w_sum) }, start }).collect();
+        self.grabbed = vec![lists.pop().unwrap_or_default().into_iter().map(held).collect()];
     }
 
     /// Snake hook takes hold at `at` (where the brush first touched the clay), `radius` big. With dynamic topology on the stroke
@@ -834,7 +914,7 @@ impl Stroke {
 
     /// Grab: move what it holds by `offset` from where the stroke began (each copy's own way).
     pub fn drag(&mut self, mesh: &mut SculptMesh, offset: Vec3, dirty: &mut Dirty) {
-        for h in &self.grabbed {
+        for h in self.grabbed.iter().flatten() {
             self.before.keep(h.v, mesh.pos[h.v as usize]);
             mesh.pos[h.v as usize] = h.start + h.turn.mul_vec3(offset) * h.w_max;
             dirty.note(h.v);
@@ -867,25 +947,51 @@ impl Stroke {
         if !walks || dabs.len() < 2 {
             return (0..dabs.len()).map(|_| Vec::new()).collect();
         }
-        let jobs: Vec<(usize, Vec3, f32)> = dabs
+        let jobs: Vec<(usize, usize, Vec3, f32)> = dabs
             .iter()
             .enumerate()
             .flat_map(|(i, site)| {
                 let (centre, radius) = site.unwrap_or((Vec3::ZERO, 0.0));
                 let search = radius * self.reach_of();
-                self.landings(centre, radius).into_iter().filter(|_| site.is_some()).map(move |(_, at)| (i, at, search))
+                self.landings(centre, radius).into_iter().filter(|_| site.is_some()).map(move |(k, at)| (i, k, at, search))
             })
             .collect();
-        let reaches: Vec<Option<Reach>> = jobs
+        // Each copy's dabs, in the order they come, in groups that walk once (see `geodesic::groups`).
+        let copies = jobs.iter().map(|j| j.1).max().map_or(0, |k| k + 1);
+        let mut plan: Vec<(Vec<usize>, crate::geodesic::Group)> = Vec::new();
+        for k in 0..copies {
+            let mine: Vec<usize> = (0..jobs.len()).filter(|&j| jobs[j].1 == k).collect();
+            let sites: Vec<(Vec3, f32)> = mine.iter().map(|&j| (jobs[j].2, jobs[j].3)).collect();
+            plan.extend(crate::geodesic::groups(&sites).into_iter().map(|g| (mine.clone(), g)));
+        }
+        let walked: Vec<Vec<(usize, Option<Reach>)>> = plan
             .par_iter()
-            .map(|&(_, centre, search)| {
-                let pages = mesh.pages_near(centre, search);
-                (!pages.is_empty()).then(|| Reach::walk(mesh, &pages, centre, search))
+            .map(|(mine, group)| {
+                let at = |t: usize| jobs[mine[t]];
+                let (_, _, centre, search) = at(group.anchor);
+                // The walk goes as far as the furthest ball it serves.
+                let far = group.others.iter().map(|&(t, back)| at(t).3 + back).fold(search, f32::max);
+                let pages = mesh.pages_near(centre, far);
+                if pages.is_empty() {
+                    return std::iter::once(group.anchor).chain(group.others.iter().map(|o| o.0)).map(|t| (mine[t], None)).collect();
+                }
+                let walk = Arc::new(Reach::walk(mesh, &pages, centre, far));
+                let mut out = Vec::with_capacity(group.others.len() + 1);
+                if group.others.is_empty() {
+                    // Alone, it has the walk to itself.
+                    out.push((mine[group.anchor], Arc::try_unwrap(walk).ok()));
+                } else {
+                    out.push((mine[group.anchor], Some(Reach::sharing(&walk, 0.0))));
+                    out.extend(group.others.iter().map(|&(t, back)| (mine[t], Some(Reach::sharing(&walk, back)))));
+                }
+                out
             })
             .collect();
         let mut out: Vec<Vec<Option<Reach>>> = (0..dabs.len()).map(|_| Vec::new()).collect();
-        for (&(i, ..), reach) in jobs.iter().zip(reaches) {
-            out[i].push(reach);
+        let mut ordered: Vec<(usize, Option<Reach>)> = walked.into_iter().flatten().collect();
+        ordered.sort_by_key(|(j, _)| *j);
+        for (j, reach) in ordered {
+            out[jobs[j].0].push(reach);
         }
         out
     }
@@ -1006,11 +1112,16 @@ impl Stroke {
         // measures by it, so a vertex the surface doesn't reach within the radius is left alone.
         let walk = walked.or_else(|| (self.auto.topological && self.tool != Tool::Grab).then(|| Reach::walk(mesh, &pages, dab.centre, search)));
         let walk = walk.as_ref();
-        if self.tool == Tool::Mask {
-            return self.mask_moves(mesh, &pages, dab, walk);
-        }
-        if self.tool == Tool::History {
-            return self.history_moves(mesh, &pages, dab, walk);
+        if matches!(self.tool, Tool::Mask | Tool::History) {
+            // A tip lays its picture on the clay as it does for the brushes that move it, and reaches past the ring at its corners.
+            let aim = match self.shape.stamp() {
+                Some(stamp) => match self.surface(mesh, &pages, dab, walk) {
+                    Some((normal, _)) => Some((stamp, Tip::new(normal, heading, r))),
+                    None => return Vec::new(),
+                },
+                None => None,
+            };
+            return if self.tool == Tool::Mask { self.mask_moves(mesh, &pages, dab, walk, aim.as_ref()) } else { self.history_moves(mesh, &pages, dab, walk, aim.as_ref()) };
         }
 
         let Some((normal, measured)) = self.surface(mesh, &pages, dab, walk) else {
@@ -1212,15 +1323,17 @@ impl Stroke {
 
     /// Draws each point under the brush back towards where it was pinned: by the falloff and the strength, and not at all
     /// where the mask holds it. Dabs that overlap close the gap a little more each time and never overshoot it.
-    fn history_moves(&self, mesh: &SculptMesh, pages: &[usize], dab: Dab, reach: Option<&Reach>) -> Vec<Move> {
+    fn history_moves(&self, mesh: &SculptMesh, pages: &[usize], dab: Dab, reach: Option<&Reach>, aim: Option<&(&Stamp, Tip)>) -> Vec<Move> {
         let Some(pin) = &self.pin else { return Vec::new() };
         let amount = dab.strength.max(0.05) * HISTORY_RATE;
+        // How far the dab looks: the ring, or past it to a tip's corners.
+        let search = if aim.is_some() { dab.radius * TIP_REACH } else { dab.radius };
         joined(par_collect(pages, DAB_PAR, |&p| {
             let mut out = Vec::new();
             for v in mesh.page_range(p) {
                 let pos = mesh.pos[v];
                 let d = pos.distance(dab.centre);
-                if d >= dab.radius {
+                if d >= search {
                     continue;
                 }
                 let free = mesh.free(v);
@@ -1229,10 +1342,16 @@ impl Stroke {
                     continue;
                 }
                 let Some(d) = reach.map_or(Some(d), |reach| reach.reach_of(v, d)) else { continue };
-                if d >= dab.radius {
+                if d >= search {
                     continue;
                 }
-                let w = self.shape.falloff.at(d / dab.radius) * free;
+                let w = match aim {
+                    Some((stamp, tip)) => {
+                        let off = pos - dab.centre;
+                        stamp.sample(off.dot(tip.along) / dab.radius, -off.dot(tip.across) / dab.radius)
+                    }
+                    None => self.shape.falloff.at(d / dab.radius),
+                } * free;
                 if w > 0.0 {
                     out.push(Move { v: v as u32, d: (then - pos) * (w * amount).min(1.0), w_sum: w, w_max: w, fresh: f32::NAN });
                 }
@@ -1243,25 +1362,32 @@ impl Stroke {
 
     /// Adds to the mask under the brush, or (inverted) rubs it out. Like the other brushes it
     /// works out the changes first, a page per core; each is the mask's change in `d.x`.
-    fn mask_moves(&self, mesh: &SculptMesh, pages: &[usize], dab: Dab, reach: Option<&Reach>) -> Vec<Move> {
+    fn mask_moves(&self, mesh: &SculptMesh, pages: &[usize], dab: Dab, reach: Option<&Reach>, aim: Option<&(&Stamp, Tip)>) -> Vec<Move> {
         let sign = if dab.invert { -1.0 } else { 1.0 };
         let amount = dab.strength * crate::mask::RATE * sign;
+        let search = if aim.is_some() { dab.radius * TIP_REACH } else { dab.radius };
         joined(par_collect(pages, DAB_PAR, |&p| {
             let mut out = Vec::new();
             for v in mesh.page_range(p) {
                 let d = mesh.pos[v].distance(dab.centre);
-                if d >= dab.radius || !mesh.alive(v) {
+                if d >= search || !mesh.alive(v) {
                     continue;
                 }
                 if mesh.hide.vert(v) {
                     continue;
                 }
                 let Some(d) = reach.map_or(Some(d), |reach| reach.reach_of(v, d)) else { continue };
-                if d >= dab.radius {
+                if d >= search {
                     continue;
                 }
                 let old = mesh.mask.get(v);
-                let w = self.shape.falloff.at(d / dab.radius);
+                let w = match aim {
+                    Some((stamp, tip)) => {
+                        let off = mesh.pos[v] - dab.centre;
+                        stamp.sample(off.dot(tip.along) / dab.radius, -off.dot(tip.across) / dab.radius)
+                    }
+                    None => self.shape.falloff.at(d / dab.radius),
+                };
                 let new = (old + amount * w).clamp(0.0, 1.0);
                 if new != old {
                     out.push(Move { v: v as u32, d: Vec3::new(new - old, 0.0, 0.0), w_sum: w, w_max: w, fresh: f32::NAN });
@@ -2109,17 +2235,20 @@ mod tests {
         let all: Vec<u32> = (0..m.pos.len() as u32).collect();
         m.refresh_normals(&all);
         m.refit(&(0..m.pages.len()).collect::<Vec<_>>(), &all);
-        for topological in [false, true] {
+        let centre = Vec3::new(0.0, 0.0, 1.0);
+        for (tool, topological, ahead) in [(Tool::Grab, false, false), (Tool::Grab, true, false), (Tool::Grab, true, true), (Tool::ElasticGrab, false, false), (Tool::ElasticGrab, true, false), (Tool::ElasticGrab, true, true)] {
             let mut times = Vec::new();
             for _ in 0..15 {
-                let mut s = Stroke::begin(Tool::Grab, &m, Before::default());
+                let mut s = Stroke::begin(tool, &m, Before::default());
                 s.auto_mask(Auto { topological, ..Auto::default() }, &m);
+                // Walked ahead, while the pointer rested: not part of the press.
+                let walked = ahead.then(|| Stroke::prewalk(tool, &m, centre, radius, false));
                 let started = std::time::Instant::now();
-                s.grab(&m, Dab { centre: Vec3::new(0.0, 0.0, 1.0), radius, strength: 1.0, invert: false });
+                s.grab_with(&m, Dab { centre, radius, strength: 1.0, invert: false }, walked.as_ref());
                 times.push(started.elapsed().as_secs_f32() * 1000.0);
             }
             times.sort_by(f32::total_cmp);
-            eprintln!("topological {topological}: press median {:.2} ms", times[times.len() / 2]);
+            eprintln!("{tool:?} topological {topological}{}: press median {:.2} ms", if ahead { " walked ahead" } else { "" }, times[times.len() / 2]);
         }
     }
 

@@ -71,7 +71,8 @@ stack, its look and its lessons (`docs/LESSONS.md`).
   and triangles, kept in a block for each page the ball touches, so walks share nothing and a big ball is walked
   a page to a thread); `brush.rs` takes it for Grab (once, as the stroke begins) and for every other brush per dab
   when **Topological** is on, per symmetry copy, all of a frame's dabs walked side by side as the frame begins
-  (`Stroke::walks_ahead`)
+  (`Stroke::walks_ahead`; dabs a fifth of a radius or less from the middle of a short run share that dab's walk, with the distance
+  between them taken off, `geodesic::groups`); `app/prewalk.rs` walks a Grab's reach once the pointer has rested over the clay, so the press finds it done
 - `src/automask.rs`: the auto-masks (backface, cavity, peaks, topological) a stroke works out per dab without touching the
   painted mask; `maskops::cavity_value` is the one curvature measure it shares with by-cavity and by-peaks
 - `src/symmetry.rs`: the symmetry settings and the copies of a dab they give (mirror planes, radial, world or local)
@@ -248,7 +249,8 @@ far side of cloth); **Cavity** keeps it to hollows and creases, **Peaks** to rid
 **Topological** measures the brush's reach along the surface instead of through the air, so Grab on one
 finger never pulls the next one and the upper lip can be worked without the lower: a vertex counts only if
 the surface gets to it within the radius, and the falloff uses the longer of the two distances. Grab walks
-the surface once as the stroke begins (each symmetry copy from where it lands); the other brushes, Mask
+the surface once as the stroke begins (each symmetry copy from where it lands), and does it before the press when the pointer has rested
+over the clay for 0.06 s (`app/prewalk.rs`, kept only for that place, size and revision of the clay), so the press finds it done; the other brushes, Mask
 included, walk it for every dab. On open clay it's the same brush, since there's nothing to go round.
 It costs a walk, about a quarter of a microsecond for every vertex under the brush, so it's skipped
 where the surface in the ball faces within about 75 degrees of the dab's own (a single sheet seen from above,
@@ -260,9 +262,10 @@ pages or more is walked by the pool a page to a thread, in bands of distance, so
 at a third of what one thread takes. The time counts in the dabs' cost the per-frame budget measures, so a
 slow walk spaces a fast stroke wider (down to the budget's floor of 12 dabs). Level 9 bench on a shared machine
 (brush ms, median / p95): a walk of 55 thousand vertices 14.5 ms on one thread, 4.0 to 4.5 by pages; Grab's press
-about 15 ms with the first walk, 6 to 8.7 now (4.7 against 0.5 with it off in `grab_timing`); Draw fast zigzags, 16 dabs a frame
-on a rough surface, 25.8 / 87 before, 12.4 / 25 now, 6.0 / 13.6 with it off (the frame alone, in `frame_timing`: 18.7 ms
-before, 4.4 now, 2.5 off).
+about 15 ms with the first walk, 6 to 8.7 with the walk in the press (4.6 against 0.5 with it off in `grab_timing`), and 0.5 ms with the walk made
+while the pointer rested (4.3 to 5.8 in the bench with `BARRO_BENCH_HOVER=4`, where the frame's other work is in it too, against 7 to 9 with none); Draw fast zigzags, 16 dabs a frame
+on a rough surface, 25.8 / 87 before, 12 / 25 now, 6.7 / 15 with it off (the frame alone, in `frame_timing`: 18.7 ms
+before, 4.4 now, 2.5 off). What is left of a Draw frame is the one longest walk (a ball of 15 thousand points takes 2 ms by pages), which the pool can't shorten.
 Backface, cavity and peaks apply to the sculpting brushes, not to Mask or Grab. Cavity and peaks read the curvature the way the
 Masking menu's by-cavity and by-peaks do, averaged over two rings of neighbours and measured once per
 vertex per stroke, so a stroke that builds a ridge doesn't find more ridge to build on.
@@ -655,7 +658,7 @@ tail of a single Kelvinlet taken out by subtracting a softer one, so it dies off
 point a 3 by 3 matrix on the pointer's move (the push along it and the push aside); the matrix is scaled so the point at the middle goes exactly
 as far as the pointer, a smooth window takes it to nothing at 2 radii, and the copies of a symmetric grab are added (Kelvinlets add), not averaged.
 Pulling a 0.35 radius lump 0.5 out of a unit ball changes its volume by 0.55%, where Grab changes it by 1.5% (`elastic_grab_keeps_the_volume_a_plain_grab_doesnt`).
-It reaches 2 rings, so its held list is about 4 times Grab's (175 thousand points to Grab's 44 thousand at level 9, ring 0.26: press 7.8 ms against 1.1, a drag frame 1.5 ms against 0.7 before the normals, which cover the pages it moved); use a small ring on a dense model (`elastic_timing`).
+It reaches 2 rings, so its held list is about 4 times Grab's (175 thousand points to Grab's 44 thousand at level 9, ring 0.26: press 7.8 ms against 1.1, until the held list was kept a page to a chunk instead of copied into one long one: 2.0 ms against 0.6 now, and 1.8 with Topological on when the walk was made while the pointer rested, 13 ms when it is not, a drag frame 1.5 ms against 0.7 before the normals, which cover the pages it moved); use a small ring on a dense model (`elastic_timing`).
 
 **Falloff** (`shape.rs`, `app/brushshape.rs`). Each brush has a `Falloff`: one of five shapes (Smooth, the old one and the
 default, which is worked out as it always was; Sphere, Linear, Sharp, Flat) or a curve of up to nine points dragged in the pen curve's editor
@@ -668,7 +671,7 @@ half a side is the brush's radius, and a vertex's weight is the picture's value 
 heading, else it's square to the view (**Turn with the stroke**), or stays square to the view as the stroke began (**Stay square to the view**). The picture's top is the stroke's left, so it reads
 upright when you draw to the right. The search reaches 1.415 radii so the corners aren't cut off. Seven tips are made in code
 (soft square, diamond, ring, star, cross, stripes, grain), and a greyscale PNG is read on a worker (`png`; colour by brightness, transparency by opacity; padded to a square, cut to 256 each way).
-The brushes that take one are Draw, Clay, Inflate, Smooth, Flatten, Scrape, Polish and Pinch. Brush settings (falloffs, tips) are saved in `brush-shapes.json`
+The brushes that take one are Draw, Clay, Inflate, Smooth, Flatten, Scrape, Polish, Pinch, Mask, History and Grab (Grab takes hold in the tip's shape, laid square to the view or turned by the pen's lean as no heading exists yet at a press; Mask and History reach 1.415 radii like the rest). The ring draws the tip's half-strength line as one smooth loop (marching squares over the preview's cells, `surfring::tip_outline`) and tints it smoothly. Brush settings (falloffs, tips) are saved in `brush-shapes.json`
 in the config folder as they change, not in the project. `BARRO_FALLOFF=<shape>`, `BARRO_TIP=<name or png path>` and `BARRO_TIP_SPIN=view` set every brush's for a bench or a capture, unsaved.
 
 Brush ms at level 9 (5.2 million triangles; median over the five wavy strokes, then the fast zigzags; the machine was shared, so read the

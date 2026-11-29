@@ -8,6 +8,7 @@
 //! costs about a quarter of a microsecond for each vertex in the ball, whatever the model's size, and is
 //! skipped altogether where the surface under the brush can't double back on itself (see `OPEN_DOT`).
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 
 use glam::Vec3;
@@ -105,6 +106,8 @@ pub enum Reach {
     /// The surface in the ball faces about one way throughout, so what the air reaches the surface does.
     Open,
     Walked(Field),
+    /// Another dab's walk, from a place a little way off, which this dab measures by (see `Reach::sharing`): the distance back to this dab's own place is taken off.
+    Shared(Arc<Reach>, f32),
 }
 
 /// The vertices waiting to be walked out from, nearest first, in buckets a fraction of an edge wide:
@@ -308,6 +311,50 @@ impl Walk<'_> {
     }
 }
 
+/// How far from the middle of its group (a share of its radius) a dab may be and still measure by the group's one walk.
+const SHARE: f32 = 0.2;
+/// How far from the first of a run of dabs (a share of the radius) the run goes on, so the run's middle is within `SHARE` of the dabs of it.
+const SPAN: f32 = 0.4;
+
+/// A group of the dabs of one frame that measure by one walk: the one it's walked from, and the others with how far each is from it.
+#[derive(Debug, PartialEq)]
+pub struct Group {
+    pub anchor: usize,
+    pub others: Vec<(usize, f32)>,
+}
+
+/// Which of a run of dabs (each a centre and how far it searches, in the order they come along the stroke) share a walk. A stroke lays
+/// its dabs a fraction of a radius apart, so each one walks nearly the ball the last did. A walk from the middle of a few of them, a
+/// little further out, serves them all: a dab's distance along the surface is the walk's less the distance from the walk's start to it,
+/// so on flat clay it is the air's, and a bump in the way only lengthens it. The other sheet stays out as long as it is further round than the
+/// ball plus the gap between the dabs. A dab too far from the middle of its run is a group of its own.
+pub fn groups(dabs: &[(Vec3, f32)]) -> Vec<Group> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < dabs.len() {
+        let mut j = i + 1;
+        while j < dabs.len() && dabs[j].0.distance(dabs[i].0) <= SPAN * dabs[i].1.min(dabs[j].1) {
+            j += 1;
+        }
+        let mid = (i + j - 1) / 2;
+        let mut others = Vec::new();
+        for t in i..j {
+            let away = dabs[t].0.distance(dabs[mid].0);
+            if t == mid {
+                continue;
+            }
+            if away <= SHARE * dabs[t].1 {
+                others.push((t, away));
+            } else {
+                out.push(Group { anchor: t, others: Vec::new() });
+            }
+        }
+        out.push(Group { anchor: mid, others });
+        i = j;
+    }
+    out
+}
+
 impl Reach {
     /// Walks from `centre` over `mesh`, to as far as `radius` through the air (`pages` are the
     /// pages that reach holds). Nothing is reached when no vertex lies within `radius`.
@@ -348,6 +395,7 @@ impl Reach {
             Reach::Nothing => None,
             Reach::Open => Some(through_air),
             Reach::Walked(field) => Some(field.get(v as u32)).filter(|d| d.is_finite()),
+            Reach::Shared(inner, _) => inner.along(v, through_air),
         }
     }
 
@@ -358,7 +406,20 @@ impl Reach {
     pub fn reach_of(&self, v: usize, through_air: f32) -> Option<f32> {
         match self {
             Reach::Open => Some(through_air),
+            // The way from the walk's own start, less the way from there to this dab, and never less than the air's.
+            Reach::Shared(inner, back) => inner.along(v, through_air).map(|g| through_air.max(g / STRETCH - back)),
             _ => self.along(v, through_air).map(|g| through_air.max(g / STRETCH)),
+        }
+    }
+
+    /// What a dab `back` away from the place `anchor` was walked from may measure by: that walk, with the distance to it taken off.
+    /// A ball of open ground or of nothing is the same for a dab inside it, so those need no wrapping. Only for a dab whose ball
+    /// the walk's covers (the walk's radius at least this dab's, plus `back`).
+    pub fn sharing(anchor: &Arc<Reach>, back: f32) -> Reach {
+        match &**anchor {
+            Reach::Nothing => Reach::Nothing,
+            Reach::Open => Reach::Open,
+            _ => Reach::Shared(anchor.clone(), back),
         }
     }
 
@@ -366,6 +427,7 @@ impl Reach {
     pub fn len(&self) -> usize {
         match self {
             Reach::Walked(field) => field.dist.iter().filter(|d| f32::from_bits(d.load(Relaxed)).is_finite()).count(),
+            Reach::Shared(inner, _) => inner.len(),
             _ => 0,
         }
     }
@@ -431,6 +493,66 @@ pub(crate) mod fixtures {
 mod tests {
     use super::fixtures::*;
     use super::*;
+
+    #[test]
+    fn a_run_of_close_dabs_shares_one_walk_from_its_middle_and_a_stray_walks_alone() {
+        let line = |gaps: &[f32]| -> Vec<(Vec3, f32)> {
+            let mut x = 0.0;
+            std::iter::once(0.0).chain(gaps.iter().map(|g| { x += g; x })).map(|x| (Vec3::new(x, 0.0, 0.0), 1.0)).collect()
+        };
+        // Five dabs a tenth of a radius apart: one group from the middle one, the others as far from it as they are.
+        let g = groups(&line(&[0.1, 0.1, 0.1, 0.1]));
+        assert_eq!(g.len(), 1);
+        assert_eq!(g[0].anchor, 2);
+        assert_eq!(g[0].others.iter().map(|o| o.0).collect::<Vec<_>>(), vec![0, 1, 3, 4]);
+        assert!(g[0].others.iter().all(|&(t, back)| (back - (t as f32 - 2.0).abs() * 0.1).abs() < 1e-5));
+        // Spaced a third of a radius apart, a dab is further than a fifth from the middle of a run, and walks alone.
+        let g = groups(&line(&[0.3, 0.3, 0.3, 0.3]));
+        let alone = g.iter().filter(|g| g.others.is_empty()).count();
+        assert!(g.len() >= 3 && alone >= 2, "{g:?}");
+        // Every dab is in exactly one group, and none shares from further than a fifth of its radius.
+        let mut seen: Vec<usize> = g.iter().flat_map(|g| std::iter::once(g.anchor).chain(g.others.iter().map(|o| o.0))).collect();
+        seen.sort_unstable();
+        assert_eq!(seen, vec![0, 1, 2, 3, 4]);
+        assert!(g.iter().flat_map(|g| g.others.iter()).all(|o| o.1 <= 0.2 + 1e-5));
+        // Far apart, or none at all.
+        assert_eq!(groups(&line(&[2.0, 2.0])).len(), 3);
+        assert!(groups(&[]).is_empty());
+    }
+
+    #[test]
+    fn a_shared_walk_measures_a_dab_nearly_as_its_own_does_and_keeps_the_other_sheet_out() {
+        // The flat sheet, then the fold: a dab 0.05 along from where the walk started.
+        for (m, top) in [(flat(30, 0.1), 0.0), (folded(30, 0.1, 0.15), 0.15)] {
+            let r = 0.5;
+            let at = |x: f32| Vec3::new(1.2 + x, 1.5, top);
+            let (anchor, member, back) = (at(0.0), at(0.08), 0.08);
+            let pages = m.pages_near(anchor, r + back);
+            let shared = Arc::new(Reach::walk(&m, &pages, anchor, r + back));
+            let mine = Reach::sharing(&shared, back);
+            let own_pages = m.pages_near(member, r);
+            let own = Reach::walk(&m, &own_pages, member, r);
+            let mut compared = 0;
+            for v in 0..m.pos.len() {
+                let air = m.pos[v].distance(member);
+                if air >= r {
+                    continue;
+                }
+                let (a, b) = (own.reach_of(v, air), mine.reach_of(v, air));
+                match (a, b) {
+                    (Some(a), Some(b)) => {
+                        // Never further than the dab's own, and never much nearer.
+                        assert!(b <= a + 0.02 * r && b >= a - 0.1 * r, "{a} against {b}");
+                        compared += 1;
+                    }
+                    (Some(a), None) => assert!(a > 0.9 * r, "the walk lost a vertex the dab's own reached at {a}"),
+                    (None, Some(b)) => assert!(b > 0.7 * r, "the walk let in a vertex the dab's own did not, at {b}"),
+                    (None, None) => {}
+                }
+            }
+            assert!(compared > 40, "{compared}");
+        }
+    }
 
     #[test]
     fn a_flat_sheet_reaches_as_far_as_the_air_does() {
