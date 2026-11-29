@@ -266,6 +266,27 @@ impl BarroApp {
         }
     }
 
+    /// Before a step that builds new triangles: is the sculpt still the surface that was sent to Umber (the same triangles, and no point moved by more than
+    /// two thousandths of its size)? If it is, the painting can follow the clay onto the new triangles (`umber_follow`); if it has moved, what Umber painted is
+    /// no longer a surface Barro has, and bringing the painting back lays it on the sculpt as it stands.
+    pub(super) fn umber_surface_kept(&self) -> bool {
+        let Some(a) = &self.umber.active else { return false };
+        if a.object != self.objs.current().id || a.pos.len() != self.mesh.pos.len() || !(Arc::ptr_eq(&a.tris, &self.mesh.tris) || *a.tris == *self.mesh.tris) {
+            return false;
+        }
+        let (lo, hi) = a.pos.iter().fold((Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)), |(lo, hi), p| (lo.min(*p), hi.max(*p)));
+        let slack = (hi - lo).length() * 0.002;
+        a.pos.iter().zip(self.mesh.pos.iter()).all(|(p, q)| p.distance_squared(*q) <= slack * slack)
+    }
+
+    /// After that step: the surface Umber painted is now this mesh's, so strokes from here on move the painting with the clay, as they did before the step.
+    pub(super) fn umber_follow(&mut self) {
+        let (pos, tris) = (Arc::new(self.mesh.pos.clone()), self.mesh.tris.clone());
+        if let Some(a) = &mut self.umber.active {
+            (a.pos, a.tris) = (pos, tris);
+        }
+    }
+
     /// Once a second while a hand-off is on: has Umber written a painted model into its folder?
     fn umber_watch(&mut self, ctx: &Context) {
         let Some(a) = &self.umber.active else { return };
@@ -530,7 +551,7 @@ fn write_for_umber(h: &Handoff, pos: &[Vec3], tris: &[[u32; 3]], paint: Option<&
     let (paint, charts) = match paint {
         Some(p) => (Some(p), None),
         None if unwrap => {
-            let u = crate::unwrap::unwrap(&pos, &tris);
+            let u = crate::rebake::unwrap(&pos, &tris, 2048, &Ctl { say: &say, cancel })?;
             (Some(Painting { uv: Arc::new(u.uv), mat: Arc::new(Vec::new()), source: Arc::default() }), Some(u.charts))
         }
         None => (None, None),

@@ -178,6 +178,12 @@ impl Skin {
         (*self.tris == **tris).then(|| Arc::new(Skin { id: self.id, side: self.side, layers: self.layers, levels: self.levels, maps: self.maps.clone(), uv: self.uv.clone(), mat: self.mat.clone(), tris: tris.clone(), source: self.source.clone() }))
     }
 
+    /// The same maps with other UVs and materials, for other triangles (`skincarry.rs`): a step that keeps the surface and only cuts its triangles up or
+    /// joins them again has no new pictures to make. The maps are shared, so it costs the UVs alone, but the card takes it as a new skin.
+    pub fn relaid(&self, uv: Vec<[f32; 2]>, mat: Vec<u8>, tris: Arc<Vec<[u32; 3]>>) -> Skin {
+        Skin { id: fresh_id(), side: self.side, layers: self.layers, levels: self.levels, maps: self.maps.clone(), uv: Arc::new(uv), mat: Arc::new(mat), tris, source: self.source.clone() }
+    }
+
     /// What it was made from, for saving.
     pub fn painting(&self) -> Painting {
         Painting { uv: self.uv.clone(), mat: self.mat.clone(), source: self.source.clone() }

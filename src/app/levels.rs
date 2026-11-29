@@ -125,6 +125,33 @@ pub(super) fn pool() -> &'static rayon::ThreadPool {
     })
 }
 
+/// The painting of the mesh a step made. The surface is the same one cut finer or joined again, so the new triangles take their UVs from the old ones
+/// and share the maps (`skincarry.rs`): nothing is baked, nothing is lost and it costs a few milliseconds, which is why a level step doesn't ask what to do with
+/// the painting. Where that can't be done (empty slots closed up first, a step down from UVs a subdivision didn't make, or `BARRO_LEVELS_REBAKE=1` for the
+/// bench) the old maps are baked onto the new triangles as a remesh does (`rebake.rs`).
+#[allow(clippy::too_many_arguments)]
+fn paint_level(old: &Arc<crate::skin::Skin>, op: Op, multi: Option<&Multires>, compacted: bool, pos: &[Vec3], tris: &[[u32; 3]], mesh: &mut SculptMesh, say: &(dyn Fn(f32) + Sync)) -> Result<(), crate::remesh::Stop> {
+    // Where each triangle of the level on screen after the step was made, as that level remembers it.
+    let made = |m: Option<&Multires>| m.and_then(|m| m.levels[m.current].made.clone());
+    let carried = if compacted || std::env::var_os("BARRO_LEVELS_REBAKE").is_some() {
+        None
+    } else {
+        match op {
+            Op::Subdivide | Op::SubdivideSimple | Op::Raise => crate::skincarry::up(old, made(mesh.multi.as_deref()).as_deref().map(|v| v.as_slice()), &mesh.tris),
+            Op::Lower => crate::skincarry::down(old, made(multi).as_deref().map(|v| v.as_slice()), &mesh.tris),
+            Op::DeleteAbove | Op::DeleteBelow => None,
+        }
+    };
+    match carried {
+        Some(skin) => {
+            mesh.skin = Some(Arc::new(skin));
+            say(1.0);
+            Ok(())
+        }
+        None => crate::rebake::keep(old, pos, tris, mesh, &std::sync::atomic::AtomicBool::new(false), say, 0.0, 1.0),
+    }
+}
+
 /// "1.3M", "330k", "5.2M": a triangle count the way the menus say it.
 pub(super) fn short_count(n: usize) -> String {
     if n >= 1_000_000 { format!("{:.1}M", n as f32 / 1e6) } else if n >= 1000 { format!("{}k", (n as f32 / 1000.0).round()) } else { n.to_string() }
@@ -164,7 +191,12 @@ impl BarroApp {
         if before.skin.is_none() {
             before.skin = self.mesh.skin().cloned();
         }
+        // The surface Umber was sent stays the sculpt's through the step, so strokes after it don't smear a painting brought back.
+        let kept = self.umber_surface_kept();
         self.install_mesh(mesh, pos_cache, true, false);
+        if kept {
+            self.umber_follow();
+        }
         self.history.push_topology(before, after);
         self.files.changed();
     }
@@ -225,6 +257,8 @@ impl BarroApp {
         let snap = self.snapshot_active();
         let adj = self.mesh.adj.clone();
         let multi = self.mesh.multi.clone();
+        // A painted model keeps its painting through a step (nothing asks: see `paint_level`).
+        let keep = self.mesh.skin().cloned();
         let progress = Progress::default();
         let (p, ctx2) = (progress.clone(), ctx.clone());
         let (tx, rx) = channel();
@@ -274,6 +308,16 @@ impl BarroApp {
                             (Op::Lower, Some(old)) => crate::multilayers::lowered(l, old, &mut mesh),
                             _ => {}
                         }
+                    }
+                    if let Some(old) = &keep {
+                        paint_level(old, op, multi.as_deref(), tidy.is_some(), &scene.pos, &scene.tris, &mut mesh, &|f| {
+                            p.set(f);
+                            ctx2.request_repaint();
+                        })
+                        .map_err(|e| match e {
+                            crate::remesh::Stop::Failed(why) => format!("the painting couldn't be kept: {why}"),
+                            crate::remesh::Stop::Cancelled => "stopped".to_string(),
+                        })?;
                     }
                     let after = MeshData::of(&mesh);
                     let pos_cache = PageCache::build(&mesh.pos);

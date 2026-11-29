@@ -363,13 +363,14 @@ impl BarroApp {
     }
 
     /// Starts cutting a set off on a worker.
-    fn split_start(&mut self, ctx: &Context, set: u16) {
+    pub(super) fn split_start(&mut self, ctx: &Context, set: u16) {
         self.sets.confirm = None;
-        if !self.sets_free() || !self.layers_gate(super::layerwork::Ask::Carry) {
+        if !self.sets_free() || !self.layers_gate(super::layerwork::Ask::Carry) || self.painting_ask(super::skinwork::Pending::Split(set)) {
             return;
         }
         let snap = self.snapshot_active();
         let multi = self.mesh.multi.clone();
+        let keep = self.painting_kept();
         let progress = Progress::default();
         let (p, ctx2) = (progress.clone(), ctx.clone());
         let (tx, rx) = channel();
@@ -385,8 +386,18 @@ impl BarroApp {
                     };
                     p.set(0.5);
                     // What's left keeps its own sets and hidden triangles; the piece starts plain, with its hidden ones and its mask.
-                    let mesh = MeshData { pos: rest.pos.clone(), tris: Arc::new(rest.tris.clone()), mask: rest.points(&mask), hidden: Arc::new(rest.bits(&scene.hidden)), sets: Arc::new(rest.numbers(&scene.sets)), multi: None, layers: None, skin: None }.into_mesh();
-                    let piece = MeshData { pos: cut.pos.clone(), tris: Arc::new(cut.tris.clone()), mask: cut.points(&mask), hidden: Arc::new(cut.bits(&scene.hidden)), sets: Default::default(), multi: None, layers: None, skin: None }.into_mesh();
+                    let mut mesh = MeshData { pos: rest.pos.clone(), tris: Arc::new(rest.tris.clone()), mask: rest.points(&mask), hidden: Arc::new(rest.bits(&scene.hidden)), sets: Arc::new(rest.numbers(&scene.sets)), multi: None, layers: None, skin: None }.into_mesh();
+                    let mut piece = MeshData { pos: cut.pos.clone(), tris: Arc::new(cut.tris.clone()), mask: cut.points(&mask), hidden: Arc::new(cut.bits(&scene.hidden)), sets: Default::default(), multi: None, layers: None, skin: None }.into_mesh();
+                    // A painted model's parts keep the painting they had: the triangles are the old ones, so each carries its UVs (`skincarry.rs`).
+                    if let Some(old) = &keep {
+                        let mut baker = None;
+                        let cancel = std::sync::atomic::AtomicBool::new(false);
+                        let say = |f: f32| p.set(0.5 + f * 0.45);
+                        let ctl = crate::remesh::Ctl { say: &say, cancel: &cancel };
+                        for (part, split) in [(&mut mesh, &rest), (&mut piece, &cut)] {
+                            crate::skincarry::keep_part(old, &scene.pos, &scene.tris, &split.tri_from, part, &mut baker, &ctl).map_err(|e| format!("the painting couldn't be kept: {e:?}"))?;
+                        }
+                    }
                     let after = MeshData::of(&mesh);
                     let pos_cache = PageCache::build(&mesh.pos);
                     let piece_cache = PageCache::build(&piece.pos);

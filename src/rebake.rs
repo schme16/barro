@@ -160,36 +160,88 @@ fn shelves(sizes: &[(u32, u32)], order: &[u32], side: u32) -> Option<Vec<(u32, u
     Some(at)
 }
 
-/// A flat copy of the new triangles in `side` by `side`: three UVs a triangle.
-pub fn unwrap(pos: &[Vec3], tris: &[[u32; 3]], side: u32, ctl: &Ctl) -> Result<Vec<[f32; 2]>, Stop> {
+/// What the unwrap made.
+pub struct Unwrapped {
+    /// Three UVs for each triangle, in the picture's way up (v counts down from the top, as a glTF has it), as the surface looks from outside. A blank slot has (0, 0) three times.
+    pub uv: Vec<[f32; 2]>,
+    /// How many charts the surface was cut into.
+    pub charts: usize,
+}
+
+/// The angles each chart is tried at when it is turned to the tightest box (in tenths of a right angle: a box has the same shape every quarter turn).
+const TURNS: usize = 9;
+
+/// Lays the new triangles flat in `side` by `side` (a unit square of UVs): three UVs a triangle, every chart at one scale and turned to its tightest box.
+/// This is the one unwrap Barro has: a re-bake uses it, and so does **Send to Umber** for a model that has no UVs.
+pub fn unwrap(pos: &[Vec3], tris: &[[u32; 3]], side: u32, ctl: &Ctl) -> Result<Unwrapped, Stop> {
     let ch = charts(pos, tris, ctl)?;
     let count = ch.axes.len();
+    // Each chart looked at from outside with u to the right and v down the picture, as an artist sees it (a mirrored map reads wrong in any other program).
     let basis: Vec<(Vec3, Vec3)> = ch
         .axes
         .iter()
         .map(|&a| {
             let reference = if a.x.abs() < 0.8 { Vec3::X } else { Vec3::Y };
             let u = reference.cross(a).normalize_or(Vec3::X);
-            (u, a.cross(u))
+            (u, u.cross(a))
         })
         .collect();
     let mut flat = vec![[0.0f32; 2]; tris.len() * 3];
-    let mut lo = vec![Vec2::splat(f32::MAX); count];
-    let mut hi = vec![Vec2::splat(f32::MIN); count];
-    for (t, tri) in tris.iter().enumerate() {
+    flat.par_chunks_mut(3).enumerate().for_each(|(t, out)| {
         let c = ch.of[t];
         if c == u32::MAX {
-            continue;
+            return;
         }
         let (u, v) = basis[c as usize];
-        for k in 0..3 {
-            let p = pos[tri[k] as usize];
-            let q = Vec2::new(p.dot(u), p.dot(v));
-            flat[t * 3 + k] = q.to_array();
-            lo[c as usize] = lo[c as usize].min(q);
-            hi[c as usize] = hi[c as usize].max(q);
+        for (k, q) in out.iter_mut().enumerate() {
+            let p = pos[tris[t][k] as usize];
+            *q = [p.dot(u), p.dot(v)];
         }
-    }
+    });
+    ctl.check()?;
+    // Turned to the tightest box: each of a few angles measures every chart's box, and a chart takes the angle that leaves the least empty space.
+    let turns: Vec<(f32, f32)> = (0..TURNS).map(|i| (i as f32 * 90.0 / TURNS as f32).to_radians().sin_cos()).collect();
+    let boxes: Vec<(Vec<Vec2>, Vec<Vec2>)> = turns
+        .par_iter()
+        .map(|&(s, c)| {
+            let mut lo = vec![Vec2::splat(f32::MAX); count];
+            let mut hi = vec![Vec2::splat(f32::MIN); count];
+            for (t, corners) in flat.chunks(3).enumerate() {
+                let k = ch.of[t];
+                if k == u32::MAX {
+                    continue;
+                }
+                for q in corners {
+                    let r = Vec2::new(q[0] * c - q[1] * s, q[0] * s + q[1] * c);
+                    lo[k as usize] = lo[k as usize].min(r);
+                    hi[k as usize] = hi[k as usize].max(r);
+                }
+            }
+            (lo, hi)
+        })
+        .collect();
+    let turn: Vec<usize> = (0..count)
+        .map(|k| {
+            let area = |i: usize| {
+                let d = boxes[i].1[k] - boxes[i].0[k];
+                d.x * d.y
+            };
+            (0..TURNS).fold(0, |best, i| if area(i) < area(best) * 0.999 { i } else { best })
+        })
+        .collect();
+    let lo: Vec<Vec2> = (0..count).map(|k| boxes[turn[k]].0[k]).collect();
+    let hi: Vec<Vec2> = (0..count).map(|k| boxes[turn[k]].1[k]).collect();
+    drop(boxes);
+    flat.par_chunks_mut(3).enumerate().for_each(|(t, corners)| {
+        let k = ch.of[t];
+        if k == u32::MAX {
+            return;
+        }
+        let (s, c) = turns[turn[k as usize]];
+        for q in corners {
+            *q = [q[0] * c - q[1] * s, q[0] * s + q[1] * c];
+        }
+    });
     ctl.check()?;
     // The biggest scale (texels to a unit of the model) at which every chart fits.
     let dims: Vec<Vec2> = (0..count).map(|c| hi[c] - lo[c]).collect();
@@ -231,7 +283,7 @@ pub fn unwrap(pos: &[Vec3], tris: &[[u32; 3]], side: u32, ctl: &Ctl) -> Result<V
             q[1] = ((q[1] - lo[c].y) * scale + (y + PAD) as f32) * inv;
         }
     });
-    Ok(flat)
+    Ok(Unwrapped { uv: flat, charts: count })
 }
 
 /// Texels between the point and the triangle (zero inside it).
@@ -351,9 +403,14 @@ impl<'a> Rebaker<'a> {
 
     /// Makes the painting for the model `pos` and `tris` (the triangles of a mesh, which the skin is then made for). `ctl.say` hears 0 to 1.
     pub fn bake(&self, pos: &[Vec3], tris: &Arc<Vec<[u32; 3]>>, ctl: &Ctl) -> Result<Skin, Stop> {
-        let side = self.old.side.clamp(SIDE.0, SIDE.1);
+        self.bake_at(pos, tris, self.old.side, ctl)
+    }
+
+    /// The same at a map of `side` (as sharp as the old ones when it is theirs; a piece that is a small part of the model needs less).
+    pub fn bake_at(&self, pos: &[Vec3], tris: &Arc<Vec<[u32; 3]>>, side: u32, ctl: &Ctl) -> Result<Skin, Stop> {
+        let side = side.clamp(SIDE.0, SIDE.1);
         (ctl.say)(0.02);
-        let uv = unwrap(pos, tris, side, ctl)?;
+        let uv = unwrap(pos, tris, side, ctl)?.uv;
         (ctl.say)(0.1);
         let ids = cover(&uv, tris, side);
         ctl.check()?;
@@ -495,7 +552,7 @@ mod tests {
         let m = SculptMesh::icosphere(4, 1.0);
         let (say, cancel) = quiet();
         let side = 1024;
-        let uv = unwrap(&m.pos, &m.tris, side, &Ctl { say: &say, cancel: &cancel }).unwrap();
+        let uv = unwrap(&m.pos, &m.tris, side, &Ctl { say: &say, cancel: &cancel }).unwrap().uv;
         assert!(uv.iter().all(|q| q[0] >= 0.0 && q[0] <= 1.0 && q[1] >= 0.0 && q[1] <= 1.0), "a corner is off the map");
         // No texel is covered by the middle of two triangles: the charts don't overlap.
         let ids = cover(&uv, &m.tris, side);
@@ -515,6 +572,68 @@ mod tests {
         let areas: Vec<f32> = (0..m.tris.len()).map(|t| flat_area(&uv, t, side)).collect();
         let mean = used / areas.len() as f32;
         assert!(areas.iter().all(|&a| a > mean * 0.05 && a < mean * 4.0));
+    }
+
+    /// The area of a triangle's UVs, signed in the picture's own way up (v counts down, so a triangle seen from outside that goes round anticlockwise is positive).
+    fn uv_area(uv: &[[f32; 2]]) -> f32 {
+        let (a, b, c) = (Vec2::from(uv[0]), Vec2::from(uv[1]), Vec2::from(uv[2]));
+        -0.5 * (b - a).perp_dot(c - a)
+    }
+
+    #[test]
+    fn a_ball_unwraps_into_charts_that_never_fold_over_or_mirror() {
+        let m = SculptMesh::icosphere(3, 1.0);
+        let (say, cancel) = quiet();
+        let got = unwrap(&m.pos, &m.tris, 2048, &Ctl { say: &say, cancel: &cancel }).unwrap();
+        assert_eq!(got.uv.len(), m.tris.len() * 3);
+        assert!(got.charts >= 4 && got.charts < 120, "{} charts", got.charts);
+        // Every triangle faces the way its UVs wind: an outward triangle goes round the same way in the picture as it does seen from outside, so a map isn't mirrored.
+        for (t, tri) in m.tris.iter().enumerate() {
+            let [a, b, c] = tri.map(|i| m.pos[i as usize]);
+            assert!(uv_area(&got.uv[t * 3..t * 3 + 3]) * (b - a).cross(c - a).dot(a + b + c).signum() > 0.0, "triangle {t} is mirrored or folded");
+        }
+    }
+
+    /// Texels per unit of surface are alike on every chart: a triangle of the same size has the same area in the picture wherever it is.
+    #[test]
+    fn every_chart_has_the_same_scale() {
+        // Two flat squares facing away from each other, one twice the size of the other: the picture's area is as the surface's.
+        let pos = vec![
+            Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0), Vec3::new(1.0, 1.0, 0.0), Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, 0.0, 5.0), Vec3::new(2.0, 0.0, 5.0), Vec3::new(2.0, 2.0, 5.0), Vec3::new(0.0, 2.0, 5.0),
+        ];
+        let tris = vec![[0, 2, 1], [0, 3, 2], [4, 5, 6], [4, 6, 7]];
+        let (say, cancel) = quiet();
+        let got = unwrap(&pos, &tris, 1024, &Ctl { say: &say, cancel: &cancel }).unwrap();
+        assert_eq!(got.charts, 2);
+        let small = uv_area(&got.uv[0..3]).abs() + uv_area(&got.uv[3..6]).abs();
+        let big = uv_area(&got.uv[6..9]).abs() + uv_area(&got.uv[9..12]).abs();
+        assert!((big / small - 4.0).abs() < 0.05, "areas {small} and {big}");
+    }
+
+    /// A chart is turned to its tightest box: a square tilted a third of the way round takes up no more of the map than one that sits square.
+    #[test]
+    fn a_tilted_chart_is_turned_to_a_tight_box() {
+        let (c, s) = (0.5f32.cos(), 0.5f32.sin());
+        let at = |x: f32, y: f32| Vec3::new(x * c - y * s, x * s + y * c, 0.0);
+        let pos = vec![at(0.0, 0.0), at(4.0, 0.0), at(4.0, 1.0), at(0.0, 1.0)];
+        let tris = vec![[0, 1, 2], [0, 2, 3]];
+        let (say, cancel) = quiet();
+        let got = unwrap(&pos, &tris, 1024, &Ctl { say: &say, cancel: &cancel }).unwrap();
+        let (lo, hi) = got.uv.iter().fold((Vec2::splat(f32::MAX), Vec2::splat(f32::MIN)), |(lo, hi), q| (lo.min(Vec2::from(*q)), hi.max(Vec2::from(*q))));
+        let box_area = (hi.x - lo.x) * (hi.y - lo.y);
+        let used = uv_area(&got.uv[0..3]).abs() + uv_area(&got.uv[3..6]).abs();
+        assert!(used / box_area > 0.9, "the chart fills {:.0}% of its box", used / box_area * 100.0);
+    }
+
+    #[test]
+    fn blank_slots_and_nothing_at_all_are_fine() {
+        let pos = vec![Vec3::ZERO, Vec3::X, Vec3::Y];
+        let (say, cancel) = quiet();
+        let ctl = Ctl { say: &say, cancel: &cancel };
+        let got = unwrap(&pos, &[[0, 1, 2], [1, 1, 1]], 512, &ctl).unwrap();
+        assert_eq!(&got.uv[3..], &[[0.0; 2]; 3]);
+        assert_eq!(unwrap(&[], &[], 512, &ctl).unwrap().uv.len(), 0);
     }
 
     /// A model of every kind of surface the maps are read from: the colour of a re-baked point is the colour of the old surface under it.

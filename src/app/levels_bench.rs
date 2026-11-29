@@ -80,7 +80,7 @@ impl BarroApp {
                     b.sending.push(dt);
                     b.phase = Phase::Sending;
                     let streaming = self.renderer.as_ref().is_some_and(|r| r.streaming());
-                    println!("levels: {:?} -> {} triangles: worker {:.0} ms ({:.0} ms from the click), swap on the window {:.2} ms, {} frames while it worked (median {:.1}, worst {:.1} ms)", t.op, t.tris, t.worker_ms, t.wall_ms, t.swap_ms, b.working.len(), pct(&mut b.working.clone(), 0.5), pct(&mut b.working.clone(), 1.0));
+                    println!("levels: {:?} -> {} triangles{}: worker {:.0} ms ({:.0} ms from the click), swap on the window {:.2} ms, {} frames while it worked (median {:.1}, worst {:.1} ms)", t.op, t.tris, if self.mesh.skin().is_some() { ", painted" } else { "" }, t.worker_ms, t.wall_ms, t.swap_ms, b.working.len(), pct(&mut b.working.clone(), 0.5), pct(&mut b.working.clone(), 1.0));
                     let _ = streaming;
                 } else {
                     b.working.push(dt);

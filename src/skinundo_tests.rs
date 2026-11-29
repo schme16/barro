@@ -171,3 +171,54 @@ fn undoing_dynamic_topology_and_its_stroke_brings_the_painting_back() {
     assert_eq!(back.pos, first);
     same_painting(&back, &was);
 }
+
+/// A level step keeps the painting (`app/levels.rs`): one undo has the old level with its painting, a redo the new level with the carried one, and one more undo the first again.
+#[test]
+fn a_level_step_that_carries_the_painting_undoes_and_redoes_with_it() {
+    let old = painted(3);
+    let (say, _) = quiet();
+    let src = crate::multires::Source { pos: &old.pos, tris: &old.tris, adj: &old.adj, mask: &[], hidden: old.hide.bits(), sets: old.sets.ids(), multi: old.multi.as_ref() };
+    let mut new = crate::multires::subdivide(&src, &say).unwrap();
+    let made = new.multi.as_ref().and_then(|m| m.levels[m.current].made.clone());
+    new.skin = crate::skincarry::up(old.skin().unwrap(), made.as_deref().map(|v| v.as_slice()), &new.tris).map(Arc::new);
+    let carried = new.skin().expect("the painting came up a level").clone();
+    let was = old.skin().unwrap().clone();
+    let mut h = History::new(1 << 30, || {});
+    let mut mesh = new;
+    let mut dirty = Dirty::default();
+    dirty.begin(mesh.pos.len());
+    h.push_topology(MeshData::of(&old), MeshData::of(&mesh));
+    settle(&mut h, &mut mesh, &mut dirty);
+    h.request(false);
+    let back = settle(&mut h, &mut mesh, &mut dirty).expect("the lower level came back");
+    same_painting(&back, &was);
+    mesh = back;
+    h.request(true);
+    let again = settle(&mut h, &mut mesh, &mut dirty).expect("the upper level came forward");
+    let now = again.skin().expect("the carried painting came forward too");
+    assert_eq!(now.id, carried.id);
+    assert_eq!(*now.uv, *carried.uv);
+    assert!(Arc::ptr_eq(&now.maps, &was.maps), "the level above shares the level below's maps");
+}
+
+/// A split keeps the painting on both parts, and one undo has the whole model with its painting again.
+#[test]
+fn a_split_that_keeps_the_painting_gives_each_part_its_own_triangles_and_one_undo_has_the_whole() {
+    let old = painted(3);
+    let ids: Vec<u16> = (0..old.tris.len()).map(|t| (old.pos[old.tris[t][0] as usize].y > 0.0) as u16).collect();
+    let (rest, cut) = crate::faceset::separate(&old.pos, &old.tris, &ids, 1).unwrap();
+    let mut parts = [rest, cut].map(|s| SculptMesh::from_shared(s.pos.clone(), Arc::new(s.tris.clone())));
+    let old_skin = old.skin().unwrap();
+    let from = |t: usize| -> Vec<u32> { (0..old.tris.len() as u32).filter(|&i| (ids[i as usize] == 1) == (t == 1)).collect() };
+    for (k, part) in parts.iter_mut().enumerate() {
+        let (say, cancel) = quiet();
+        crate::skincarry::keep_part(old_skin, &old.pos, &old.tris, &from(k), part, &mut None, &Ctl { say: &say, cancel: &cancel }).unwrap();
+        let skin = part.skin().expect("each part is painted");
+        assert_eq!(skin.uv.len(), part.tris.len() * 3);
+        for (n, &f) in from(k).iter().enumerate().take(50) {
+            assert_eq!(skin.uv[n * 3..n * 3 + 3], old_skin.uv[f as usize * 3..f as usize * 3 + 3]);
+        }
+    }
+    let [rest, _piece] = parts;
+    undo_brings_the_painting_back(old, rest);
+}

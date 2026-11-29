@@ -1,9 +1,10 @@
 //! The window's side of a painted model (`skin.rs`): which skins the card is shown, the question before something that would drop the painting,
 //! and the note when something has.
 //!
-//! A stroke only moves points, so the painting stays on the clay through any amount of sculpting. A remesh, a decimate and dynamic topology make
-//! new triangles, and the painting is laid on the old ones; Barro asks before it lets go of it, and says what a later change did (a cut, a split or a
-//! level step does the same without asking).
+//! A stroke only moves points, so the painting stays on the clay through any amount of sculpting. A remesh, a decimate, a split and dynamic topology make
+//! new triangles, and the painting is laid on the old ones; Barro asks before it lets go of it (all but dynamic topology can keep it). A cut keeps it
+//! without asking, and so does a level step: it is the same surface cut finer or joined again, so the UVs come across and the maps are the same maps
+//! (`skincarry.rs`). Whatever else makes new triangles, a note says it let the painting go.
 
 use egui::{Align2, Context, RichText};
 
@@ -17,6 +18,8 @@ pub enum Pending {
     Remesh,
     Decimate,
     Dyntopo,
+    /// Splitting a face set off as an object of its own.
+    Split(u16),
 }
 
 impl Pending {
@@ -25,6 +28,7 @@ impl Pending {
             Pending::Remesh => "Remesh",
             Pending::Decimate => "Decimate",
             Pending::Dyntopo => "Dynamic topology",
+            Pending::Split(_) => "Split off",
         }
     }
 
@@ -38,6 +42,7 @@ impl Pending {
             Pending::Remesh => "builds the whole model again from new triangles",
             Pending::Decimate => "joins triangles together",
             Pending::Dyntopo => "adds and takes away triangles under the brush",
+            Pending::Split(_) => "makes two meshes of the model",
         }
     }
 }
@@ -105,7 +110,7 @@ impl BarroApp {
     /// Every frame: the question, if it is asked, and the note when the object in hand has lost its painting some other way.
     pub(super) fn painting_frame(&mut self, ctx: &Context) {
         let now = self.mesh.skin().map(|s| s.id);
-        // The skin is still on the mesh but the triangles it was made for are gone (a cut, a split or a level step, which don't ask first).
+        // The skin is still on the mesh but the triangles it was made for are gone (something that makes new triangles and doesn't carry the painting across).
         if let (Some(was), None) = (self.skinwork.seen, now)
             && self.mesh.skin.as_ref().is_some_and(|s| s.id == was)
         {
@@ -120,6 +125,8 @@ impl BarroApp {
             ui.label(format!("This model came painted, and the painting is laid on the triangles it has now. {} {}.", what.name(), what.does()));
             if !what.can_keep() {
                 ui.label("Triangles change under every stroke, so there is nothing to lay the painting on, and the model goes on as plain clay.");
+            } else if matches!(what, Pending::Split(_)) {
+                ui.label("Keep the painting leaves each part the UVs it had, so the model looks as it did and the maps are shared. A small piece gets maps of its own, baked at the size it needs, so it doesn't carry the whole model's.");
             } else {
                 ui.label("Keep the painting gives the new triangles their own UVs and paints them from the old ones, so the model looks as it did. It takes a moment on a big model, and the maps come out about as sharp as they went in.");
             }
@@ -145,6 +152,7 @@ impl BarroApp {
                 Pending::Remesh => self.remesh_ask(ctx),
                 Pending::Decimate => self.decimate_ask(ctx),
                 Pending::Dyntopo => self.dyntopo_set(true),
+                Pending::Split(set) => self.split_start(ctx, set),
             }
         }
     }

@@ -230,7 +230,7 @@ stack, its look and its lessons (`docs/LESSONS.md`).
   `materials` for the names), so a replaced mesh keeps its UVs and each face's material slot. **Into a Multires level** (the add-on's fourth way back) takes the
   sculpt of a mesh sent with its Subdivision Surface or Multires applied and makes it the displacement of the Multires level with that many points
   (`multires_reshape` from a copy of the sent mesh moved to the reply's points), leaving the base mesh as it was
-- `src/umber.rs`, `src/app/umber.rs`, `src/io/painted.rs`, `src/unwrap.rs`, `src/transfer.rs`: Umber (task 109), see **Painted models**
+- `src/umber.rs`, `src/app/umber.rs`, `src/io/painted.rs`, `src/transfer.rs`: Umber (task 109; its unwrap is `rebake::unwrap`); `src/skincarry.rs`: a painting through level steps and splits (task 116), see **Painted models**
 - `src/app/levels.rs`: the **Levels** menu, D, Shift+D, Ctrl+D and Ctrl+Shift+D, the worker, the swap into the window;
   `levels_bench.rs` is its bench (`BARRO_BENCH_LEVELS`); `open_bench.rs` benches opening a file and a new sphere
   (`BARRO_BENCH_OPEN`, `BARRO_BENCH_NEW`)
@@ -1102,11 +1102,12 @@ transforms, a second set of UVs, alpha cut-outs.
   mesh's triangle order, which the open keeps through the weld (`weld::clean_tracked`) and the page sort (`SculptMesh::new_tracked`); a material byte a
   triangle when there are several. It holds the `tris` list it was made for and counts only while the mesh still has that same `Arc` (`SculptMesh::skin()`):
   a stroke only moves points so it stays, and a remesh, decimate, dynamic topology (even padding the last page), a cut or a level step makes new triangles and
-  leaves it nothing to lay on. The source pictures stay as they came (`Source`), so a save writes them back as they were.
+  leaves it nothing to lay on (unless the step lays one: `skincarry.rs`, `rebake.rs`). The source pictures stay as they came (`Source`), so a save writes them back as they were.
 - **In a project** (`io/barro.rs`, version 12): `skin` (JSON materials), `suvs`, `smat`, and a `simg` for each picture, after the object's other chunks.
 - **Asking first** (`app/skinwork.rs`): Remesh and Decimate ask **Keep the painting** (re-bake it onto the new triangles), **Drop the painting** or Cancel; turning
   on Dynamic topology can only drop it (its triangles change under every stroke), and does so as a step of its own. A cut keeps the painting without asking (on the
-  part left and on the piece); a split or a level step drops it and the status line says so.
+  part left and on the piece), and so does a level step (below). **Split off** (a face set cut off as an object) asks the same question; anything else that makes new
+  triangles and doesn't carry the painting drops it and the status line says so.
 - **Undo brings the painting back** (`history::MeshData::skin`): every whole-mesh step carries the skin it began with, so one undo gives back the clay and the
   painting exactly, and a redo and another undo again. The maps are shared by `Arc` (never copied; `Skin::on` lays the same skin on the copy of the triangles undo builds,
   keeping its id so the card keeps what it holds). Tests in `src/skinundo_tests.rs` (and one in `cut.rs`): remesh, decimate, cut, level step, dynamic topology and its stroke.
@@ -1116,6 +1117,17 @@ transforms, a second set of UVs, alpha cut-outs.
   normal goes through the world, out of the old triangle's frame and into the new one's. The result is one material at the old side (512 to 4096), whatever the old one had
   (each texel takes its material from the old triangle it landed on). Bench (`BARRO_BENCH_REBAKE=1 BARRO_BENCH_REMESH=0.004`, a 1.3 million triangle painted sphere remeshed to 2.36 million):
   worker 681 ms without the painting, 1286 ms with it (the re-bake is the other 600 ms), the window's worst frame meanwhile 10.1 ms against 3.9.
+- **Carry** (`skincarry.rs`, task 116): a step that keeps the surface and only cuts its triangles up or joins them again bakes nothing. A **level step** (`app/levels.rs`,
+  `paint_level`) takes the new triangles' UVs from the old ones: a subdivision cuts each triangle into four by the middles of its edges (`made` says which child is which),
+  and a UV is flat, so a corner on an edge's middle has the middle of the two UVs; a step down reads the corners of the children that sit on a triangle's corners, and checks
+  that cutting those up again gives the UVs it began with (to a quarter of a texel), else it bakes (`rebake.rs`) as it also does when empty slots were closed up first. The maps are
+  shared (`Skin::relaid`), nothing asks, and it costs nothing a person can see: a 1.3 million triangle painted sphere subdivided to 5.2 million, worker 342 to 359 ms and the
+  window's worst frame 1.0 ms, the same as the unpainted sphere's 354 ms and 1.2 ms in the same session; forced through the re-bake (`BARRO_LEVELS_REBAKE=1`) the same
+  step takes 1253 ms (a step down 1545, up 1717) with the worst frame 15 to 16 ms. **Split off** (a face set cut off as an object, `app/sets.rs`) asks Keep, Drop or Cancel
+  and each part carries the UVs of the old triangles it has (`part`, `keep_part`): a part that lies on more than about an eighth of the old map shares the whole map, a smaller
+  one is baked onto a map of its own at the smaller power of two it needs, so a piece doesn't hold the whole model's maps. One undo step either way (`adopt_mesh`).
+  Task 116 also folded Send to Umber's own simple unwrap into `rebake::unwrap` (stretch at the 99th percentile 1.5 against 2.6, 27 ms against 63 ms on 327 thousand
+  triangles; the re-bake's maps used to come out mirrored and now read the right way round).
 - **On the card** (`renderer/painted.rs`, `vs_paint` and `fs_paint`): the maps go over a slice a frame (2 MB and 2 ms at most) and the model is clay until
   they are all there. The painted look reads the clay's own vertex buffer (so a stroke shows) through the wireframe's route: a list of the skin's triangles,
   a UV for each corner, the material bytes and the hidden bits, one draw of 3 vertices a triangle. The tangent frame comes from the screen derivatives of the UVs.
@@ -1125,8 +1137,8 @@ transforms, a second set of UVs, alpha cut-outs.
 - **Limits**: 8 materials (layers) a model, and 8 over all the objects in a ray-traced picture, which holds the maps at up to 256 MB in all.
 - **Send to Umber** (task 109, `umber.rs`, `app/umber.rs`): **File > Send to Umber...** writes the object in hand to `<config folder>/umber/<name>/sent/<name>.glb`
   with UVs and opens it in Umber (`umber --send <file> --open`; an Umber Barro starts is told `UMBER_EXPORT_DIR=<folder>/painted`). The dialog asks for the whole
-  sculpt or a lighter copy to paint on (`decimate_copy`, default over 150k triangles), and unwraps a model that has no UVs (`unwrap.rs`: charts grown to within 60
-  degrees of their average, looked at straight on, turned to the tightest box, one scale for all, packed in rows); a painted model goes with its own UVs and maps
+  sculpt or a lighter copy to paint on (`decimate_copy`, default over 150k triangles), and unwraps a model that has no UVs (`rebake::unwrap`, the same unwrap a re-bake makes: charts grown to within about 45
+  degrees of their direction, looked at straight on, turned to the tightest box, one scale for all, shelf-packed; task 116 kept it and dropped a second, simpler one); a painted model goes with its own UVs and maps
   (laid over the copy by `transfer.rs`). Umber is found from `UMBER_EXECUTABLE`, the program chosen in the dialog (`umber.json`), its desktop entry, or the path.
   While a hand-off is on, the folder is looked at once a second for a glTF with maps newer than the send that has stopped changing; the line at the bottom
   offers it (**Bring it back**, or **File > Bring back from Umber...**, which also picks a file). Bringing back reads Umber's glTF (`glb::read`), lays its UVs

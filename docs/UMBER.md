@@ -18,8 +18,10 @@ This is how the two talk, and what Umber could change to make the trip smoother.
   It refuses a file whose box isn't the sculpt's. A triangle reads one piece of Umber's UVs (an island: triangles joined by edges with the same UVs on both sides) and each of
   its corners reads where it stands on that piece, so a coarse copy painted in Umber lands true on a fine sculpt, and nothing is read across a seam.
 - **Sculpting after the send.** While the sculpt's triangles are still the ones that were sent, the painting is laid on the surface as it was sent, so strokes since then
-  don't move it off its place. Once Barro has changed the triangles (a remesh, a decimate), the painting is laid on the surface as it stands, so the further the sculpt
-  has moved from what Umber painted, the more the painting smears: bring it back before heavy sculpting, or after a smooth model.
+  don't move it off its place. When Barro changes the triangles (a remesh, a decimate, a level step, a split) while the sculpt is still the surface that was sent
+  (no point moved by more than two thousandths of its size), the sent surface moves onto the new triangles with it, so strokes after the step don't smear the painting
+  either. If the sculpt had already moved from what Umber painted when the triangles changed, the painting is laid on the sculpt as it stands, and the further it has moved
+  the more the painting smears: bring it back before heavy sculpting, or after a smooth model.
 - **Blender, the same way** (`50b`): a mesh from Blender keeps its UVs and each face's material in Barro, and a remesh or decimate carries them over the new triangles
   by the same rule, so the reply to Blender has them.
 
