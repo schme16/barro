@@ -44,7 +44,8 @@ pub struct Globals {
     pub show: [f32; 4],
     /// The voxel grid drawn on the clay while a remesh's size is being set: x is the voxel size (0 is off), y how strongly it shows.
     pub grid: [f32; 4],
-    /// x: how strongly the face sets are tinted (0 is off).
+    /// x: how strongly the face sets are tinted (0 is off). y: 1 when the tint is a print check's (see `check_tint` in `clay.wgsl`),
+    /// z: which of its kinds show, a bit each (`printcheck::SHOW_*`).
     pub sets: [f32; 4],
     /// x: drawn as a ghost (1), y: how much of it shows through.
     pub ghost: [f32; 4],
@@ -105,6 +106,20 @@ impl Globals {
     /// The same, with the face sets tinted (or not).
     pub fn with_sets(mut self, on: bool) -> Globals {
         self.sets = [if on { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0];
+        self
+    }
+
+    /// The same, with a print check's tint showing the kinds in `bits` (instead of the face sets').
+    pub fn with_checks(mut self, bits: u32) -> Globals {
+        self.sets = [1.0, 1.0, bits as f32, 0.0];
+        self
+    }
+
+    /// The same, for an object a print check isn't showing on: its tint is its face sets', as ever.
+    fn without_checks(mut self) -> Globals {
+        if self.sets[1] > 0.5 {
+            self.sets = [0.0; 4];
+        }
         self
     }
 
@@ -785,7 +800,7 @@ impl Renderer {
                 let pages = ((limit - self.last_upload).min(self.uploads.room()) / page_bytes).clamp(1, 256).min(mesh.pages.len() - s.pages_done);
                 let start = s.pages_done * PAGE;
                 let end = ((s.pages_done + pages) * PAGE).min(mesh.pos.len());
-                let make = |v: usize| gpu_vertex(mesh.pos[v], mesh.nrm[v], mesh.mask.get(v), mesh.sets.slot(v));
+                let make = |v: usize| gpu_vertex(mesh.pos[v], mesh.nrm[v], mesh.mask.get(v), mesh.tint_slot(v));
                 if end - start >= 32 * PAGE {
                     // A big piece is made up on every core, a page a piece.
                     use rayon::prelude::*;
@@ -924,7 +939,7 @@ impl Renderer {
             let start = pages[i] * PAGE;
             let end = ((pages[j - 1] + 1) * PAGE).min(mesh.pos.len());
             self.scratch.clear();
-            self.scratch.extend((start..end).map(|v| gpu_vertex(mesh.pos[v], mesh.nrm[v], mesh.mask.get(v), mesh.sets.slot(v))));
+            self.scratch.extend((start..end).map(|v| gpu_vertex(mesh.pos[v], mesh.nrm[v], mesh.mask.get(v), mesh.tint_slot(v))));
             let bytes: &[u8] = bytemuck::cast_slice(&self.scratch);
             queue.write_buffer(vbuf, (start * std::mem::size_of::<GpuVertex>()) as u64, bytes);
             self.last_upload += bytes.len();
@@ -1026,6 +1041,8 @@ impl Renderer {
             .enumerate()
             .map(|(k, d)| {
                 let g = globals.placed(d.model);
+                // A print check is on the object in hand, and the others show what they always do.
+                let g = if d.id.is_some() { g.without_checks() } else { g };
                 (k as u64 * SLOT, if d.ghost { g.as_ghost(GHOST_ALPHA) } else { g })
             })
             .collect();

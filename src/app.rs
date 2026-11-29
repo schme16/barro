@@ -38,6 +38,10 @@ mod layerwork;
 mod layers_bench;
 mod primitives;
 mod printing;
+mod printcheck;
+mod printcut;
+mod printfix;
+mod printdemo;
 mod history_bench;
 mod pose_bench;
 mod levels_bench;
@@ -256,6 +260,9 @@ pub struct BarroApp {
     files: files::Files,
     /// The scene's unit, the size readout, the scale figures and the dialogs for Set size and printer exports.
     print: printing::Printing,
+    check: printcheck::Check,
+    printcut: printcut::PrintCut,
+    fixes: printfix::Fixes,
     updater: updater::Updater,
     /// The scene: every object, which one is in hand (its mesh, history and level are this struct's own fields) and which show (`objects.rs`).
     objs: Objects,
@@ -426,6 +433,9 @@ impl BarroApp {
             bench_wait: None,
             files,
             print: printing::Printing::from_env(),
+            check: printcheck::Check::from_env(),
+            printcut: printcut::PrintCut::from_env(),
+            fixes: Default::default(),
             updater: updater::Updater::new(on),
             objs: Objects::new("Sphere"),
             splits: Default::default(),
@@ -458,6 +468,13 @@ impl BarroApp {
         app.curve_bench = app.bench.as_ref().and_then(|_| curve_bench::CurveBench::from_env());
         app.boolean_bench = app.bench.as_ref().and_then(|_| boolean_bench::BooleanBench::from_env());
         app.open_bench = app.bench.as_ref().and_then(|_| open_bench::OpenBench::from_env());
+        if let Some(d) = printdemo::from_env() {
+            app.object = d.object();
+            app.mesh = d.mesh;
+            app.files.pos_cache = crate::io::snapshot::PageCache::build(&app.mesh.pos);
+            let b = app.mesh.bounds();
+            app.cam.frame(app.object.transform_point3(b.centre()), b.radius() * app.object.matrix3.x_axis.length());
+        }
         app.files_start(&cc.egui_ctx);
         app.update_start(&cc.egui_ctx);
         app
@@ -1038,6 +1055,7 @@ impl BarroApp {
             self.cut_menu(ui);
             self.curve_menu(ui);
             self.boolean_menu(ui);
+            self.print_menu(ui);
             self.view_menu(ui);
             ui.add_space(16.0);
             let size_label = ui.add(egui::Label::new("Size").sense(Sense::click()));
@@ -1303,6 +1321,8 @@ impl BarroApp {
                 if let Some(i) = self.object_under(rect, p) {
                     self.activate(i);
                 }
+            } else if !space && self.editable() && self.printcut_press(rect, p) {
+                // A peg or a drain hole is being placed by a click.
             } else if self.tool == Tool::Cut && !space && !self.gizmo.on {
                 // The Cut tool: the drag draws an outline to cut along, and nothing sculpts.
                 if self.editable() {
@@ -1419,6 +1439,7 @@ impl BarroApp {
         let size = [(rect.width() * ppp).round() as u32, (rect.height() * ppp).round() as u32];
         // With no triangle in a set the shader is told there's nothing to tint, so it skips the work.
         let tint = self.tint_sets() && self.any_sets();
+        let checks = self.check_bits();
         if let Some(rs) = frame.wgpu_render_state() {
             self.scene_upkeep(rs, &ctx);
             self.figure_upkeep(rs);
@@ -1490,6 +1511,9 @@ impl BarroApp {
             let aspect = rect.width() / rect.height().max(1.0);
             let view = self.cam.view();
             let mut globals = Globals::new(self.cam.projection(aspect) * view, view, [0.50, 0.40, 0.33], 0.8, &self.view).with_sets(tint);
+            if let Some(bits) = checks {
+                globals = globals.with_checks(bits);
+            }
             if let Some((op, done)) = self.gizmo.on_card() {
                 globals = globals.with_pose(&op, done);
             }
@@ -1628,6 +1652,8 @@ impl BarroApp {
         self.cut.tool.paint(ui.painter(), rect, mods.alt);
         self.curve_paint(ui, rect, hover);
         self.boolean_paint(ui.painter(), rect);
+        self.check_paint(&ui.painter().with_clip_rect(rect), rect);
+        self.printcut_paint(&ui.painter().with_clip_rect(rect), rect);
         self.camera_gizmo(ui, rect);
 
         // The pills, over everything else in the view. A click on one lands on it and not on the model beneath, which egui settles from the last frame's layout.
@@ -1763,6 +1789,9 @@ impl eframe::App for BarroApp {
         self.extract_frame(&ctx);
         self.boolean_frame(&ctx);
         self.print_frame(&ctx);
+        self.fix_frame(&ctx);
+        self.check_frame(&ctx);
+        self.printcut_frame(&ctx);
         self.sets_frame(&ctx);
         self.border_frame(&ctx);
         self.prim_frame(&ctx);

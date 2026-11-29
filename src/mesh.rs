@@ -285,9 +285,21 @@ pub struct SculptMesh {
     /// The subdivision levels this mesh is one of, with the detail of the ones above it (see
     /// `multires.rs`). Nothing until the model is first subdivided; a remesh leaves it empty.
     pub multi: Option<Arc<crate::multires::Multires>>,
+    /// A temporary tint for each point (a print check's, see `printcheck.rs`), shown in place of the face sets' while it's there. It never
+    /// goes into a save or a history step, and it's by point number, so anything that changes the points leaves it behind.
+    pub heat: Option<Arc<Vec<u8>>>,
 }
 
 impl SculptMesh {
+    /// What the card is told for a point's tint: the check's if one is showing, otherwise the face set's.
+    #[inline]
+    pub fn tint_slot(&self, v: usize) -> u8 {
+        match &self.heat {
+            Some(h) => h.get(v).copied().unwrap_or(0),
+            None => self.sets.slot(v),
+        }
+    }
+
     /// A sphere of even triangles: an icosahedron split `level` times (20 * 4^level triangles,
     /// so 7 is about 330 thousand and 8 about 1.3 million).
     pub fn icosphere(level: u32, radius: f32) -> SculptMesh {
@@ -360,6 +372,7 @@ impl SculptMesh {
             layers: Default::default(),
             sets: Default::default(),
             multi: None,
+            heat: None,
         };
         let (pages, tri_pages) = {
             let m = &mesh;

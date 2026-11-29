@@ -12,7 +12,7 @@ struct Globals {
     show: vec4<f32>,
     // x: voxel size of the grid drawn on the clay (0 is off), y: how strongly
     grid: vec4<f32>,
-    // x: how strongly the face sets are tinted (0 is off)
+    // x: how strongly the face sets are tinted (0 is off), y: 1 when the tint is a print check's, z: which of its kinds show (a bit each)
     sets: vec4<f32>,
     // x: drawn as a ghost (1), y: how much of it shows through
     ghost: vec4<f32>,
@@ -58,8 +58,29 @@ struct VsOut {
 
 // A face set's palette slot (1 to 255) as a colour: golden-angle hues, so sets close in number are far apart in colour.
 // 0 is no set, and has no tint. The same maths is in `faceset::colour_of`, for the swatches in the menus.
+// A print check's tint of a point: 1 to 200 is a thin wall's heat (yellow, hotter to red as it gets thinner), and the fixed slots are the other
+// problems (see `printcheck::colour_of`, which is this maths for the panel's swatches). `g.sets.z` says which kinds are shown.
+fn check_tint(slot: u32) -> vec4<f32> {
+    let on = u32(g.sets.z);
+    if slot >= 241u {
+        var rgb = vec3<f32>(0.0);
+        var bit = 0u;
+        if slot == 241u { rgb = vec3<f32>(0.20, 0.45, 1.0); bit = 8u; }
+        else if slot == 242u { rgb = vec3<f32>(0.85, 0.25, 0.95); bit = 4u; }
+        else if slot == 243u { rgb = vec3<f32>(1.0, 0.55, 0.0); bit = 16u; }
+        else if slot == 244u { rgb = vec3<f32>(0.05, 0.95, 0.85); bit = 2u; }
+        if (on & bit) == 0u { return vec4<f32>(0.0); }
+        return vec4<f32>(rgb, 1.0);
+    }
+    if (on & 1u) == 0u { return vec4<f32>(0.0); }
+    let t = f32(slot - 1u) / 199.0;
+    let k = t * t * (3.0 - 2.0 * t);
+    return vec4<f32>(mix(vec3<f32>(1.0, 0.78, 0.1), vec3<f32>(0.9, 0.05, 0.05), k), 1.0);
+}
+
 fn set_tint(slot: u32) -> vec4<f32> {
     if slot == 0u || g.sets.x <= 0.0 { return vec4<f32>(0.0); }
+    if g.sets.y > 0.5 { return check_tint(slot); }
     let h = fract(f32(slot) * 0.618034 + 0.08);
     let k = (vec3<f32>(5.0, 3.0, 1.0) + h * 6.0) % vec3<f32>(6.0);
     let rgb = 0.92 - 0.92 * 0.62 * clamp(min(k, vec3<f32>(4.0) - k), vec3<f32>(0.0), vec3<f32>(1.0));
@@ -186,7 +207,7 @@ fn shade(n_in: vec3<f32>, p_view: vec3<f32>, mask: f32, tinted: vec4<f32>, front
         let c = textureSampleLevel(matcaps, matcap_sampler, uv, i32(g.show.y + 0.5), 0.0).rgb;
         var lit = c * mix(1.0, cavity, 0.6);
         // A face set tints the matcap's own light, so it keeps the look's shading and shine.
-        lit = mix(lit, lit * (0.35 + 1.1 * set_rgb), set_a * 0.7);
+        lit = mix(lit, lit * (0.35 + 1.1 * set_rgb), set_a * (0.7 + 0.25 * g.sets.y));
         // A masked patch goes towards the mask's colour and keeps the matcap's shading.
         return mix(lit, mask_colour() * (0.3 + dot(lit, vec3<f32>(0.3, 0.59, 0.11))), mask * 0.85);
     }
@@ -206,7 +227,7 @@ fn shade(n_in: vec3<f32>, p_view: vec3<f32>, mask: f32, tinted: vec4<f32>, front
     // Masked clay: the colour moves towards the mask's own and loses its shine, while the shading
     // stays, so a masked shape still reads as a shape.
     var base = g.clay.rgb;
-    base = mix(base, set_rgb * 0.9, set_a * 0.55);
+    base = mix(base, set_rgb * 0.9, set_a * (0.55 + 0.4 * g.sets.y));
     let m = mask;
     base = mix(base, mask_colour(), m * 0.92);
     let shine = 1.0 - 0.7 * m;

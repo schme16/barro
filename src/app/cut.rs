@@ -32,6 +32,8 @@ struct Done {
     piece: Option<(SculptMesh, PageCache<Vec3>)>,
     report: cutparts::Report,
     worker_ms: f32,
+    /// What keying the split did or why it didn't (empty when it wasn't asked to).
+    note: String,
 }
 
 /// What was drawn and how it's to be cut, with the camera as it was when the outline was let go.
@@ -45,6 +47,8 @@ struct Request {
     cap_set: u16,
     visible_only: bool,
     cap_open: bool,
+    /// Pegs and sockets for a split (see `printkey.rs`).
+    keys: Option<crate::printkey::KeyOptions>,
     view: Mat4,
     view_proj: Mat4,
     origin: Vec2,
@@ -135,7 +139,8 @@ impl BarroApp {
         let t = &self.cut.tool;
         let frame = self.object;
         let models: Vec<Mat4> = if t.mirror && self.sym.is_on() { self.sym.copies(frame).iter().map(|c| Mat4::from(frame.inverse() * c.inverse() * frame)).collect() } else { vec![Mat4::IDENTITY] };
-        let own = t.own_set && t.fill != Fill::Open;
+        let keys = if t.what == What::Split && t.fill != Fill::Open { self.printcut.keys_for_cut(self.mm_per_unit()) } else { None };
+        let own = (t.own_set || keys.is_some()) && t.fill != Fill::Open;
         let top = self.mesh.sets.highest();
         let req = Request {
             what: t.what,
@@ -146,6 +151,7 @@ impl BarroApp {
             cap_set: if own && top < u16::MAX { top + 1 } else { 0 },
             visible_only: t.visible_only,
             cap_open: t.cap_open,
+            keys,
             view,
             view_proj: cam.projection(aspect) * view,
             origin: Vec2::new(rect.min.x, rect.min.y),
@@ -189,6 +195,21 @@ impl BarroApp {
                     }
                     let opts = Options { what: req.what, remove_inside: req.remove_inside, fill: req.fill, spread: req.spread, cap_set: req.cap_set, visible_only: req.visible_only, cap_open: req.cap_open };
                     let out = cutparts::run(&Input { pos: &scene.pos, tris: &scene.tris, mask: &mask, hidden: &scene.hidden, sets: &scene.sets }, &volumes, &opts, &Ctl { say: &say, cancel: &c })?;
+                    let mut note = String::new();
+                    let out = match (&req.keys, out.piece.is_some() && req.cap_set != 0) {
+                        (Some(k), true) => match crate::printkey::key_split(&out, k, req.cap_set, &Ctl { say: &say, cancel: &c }) {
+                            Ok((keyed, r)) => {
+                                note = format!(", with {}", if r.pegs == 1 { "1 peg".to_string() } else { format!("{} pegs", r.pegs) });
+                                keyed
+                            }
+                            Err(Stop::Failed(why)) => {
+                                note = format!(", no pegs: {why}");
+                                out
+                            }
+                            Err(e) => return Err(e),
+                        },
+                        _ => out,
+                    };
                     let mesh = into_mesh(out.main);
                     let after = MeshData::of(&mesh);
                     let pos_cache = PageCache::build(&mesh.pos);
@@ -197,7 +218,7 @@ impl BarroApp {
                         (m, cache)
                     });
                     p.set(1.0);
-                    Ok(Done { mesh, pos_cache, before, after, piece, report: out.report, worker_ms: t.elapsed().as_secs_f32() * 1000.0 })
+                    Ok(Done { mesh, pos_cache, before, after, piece, report: out.report, worker_ms: t.elapsed().as_secs_f32() * 1000.0, note })
                 })
             }));
             let done = done.unwrap_or_else(|_| Err(Stop::Failed("something went wrong inside Barro while doing this".to_string())));
@@ -230,7 +251,7 @@ impl BarroApp {
 
     fn cut_land(&mut self, done: Done, job: &Job) {
         let swap = Instant::now();
-        let Done { mesh, pos_cache, before, after, piece, report, worker_ms } = done;
+        let Done { mesh, pos_cache, before, after, piece, report, worker_ms, note } = done;
         let name = format!("{} part", self.objs.current().name);
         let parent = self.objs.current().id;
         self.adopt_mesh(mesh, pos_cache, before, after);
@@ -259,6 +280,7 @@ impl BarroApp {
         if report.caps > 0 {
             say += &format!(", {} {} capped", report.caps, if report.caps == 1 { "hole" } else { "holes" });
         }
+        say += &note;
         if report.left_open > 0 {
             say += &format!("; {} {} left open against the model's own edge (Cap open surfaces too closes {})", report.left_open, if report.left_open == 1 { "hole" } else { "holes" }, if report.left_open == 1 { "it" } else { "them" });
         }
