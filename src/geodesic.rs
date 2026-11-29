@@ -156,9 +156,12 @@ impl Queue {
 /// One walk's fixed things.
 struct Walk<'m> {
     mesh: &'m SculptMesh,
-    centre: Vec3,
-    radius: f32,
     limit: f32,
+    /// The balls the walk may enter (a centre and its radius squared), and where it starts in each (the point nearest the centre). A walk
+    /// that several dabs share starts in every one of their balls and walks the union of them, so each point is as far as it is from the
+    /// nearest dab. Never empty.
+    balls: &'m [(Vec3, f32)],
+    starts: &'m [u32],
     field: Field,
     /// Only one thread writes to the field (so a distance is stored, not minimised).
     alone: bool,
@@ -186,7 +189,7 @@ impl Walk<'_> {
     /// for whoever has it to take up.
     fn settle(&self, heap: &mut Queue, horizon: f32, mine: impl Fn(u32) -> bool, mut elsewhere: impl FnMut(u32, f32)) {
         let mesh = self.mesh;
-        let (centre, r2) = (self.centre, self.radius * self.radius);
+        let balls = self.balls;
         while let Some((g, v)) = heap.pop() {
             // A longer way to a vertex already settled by a shorter one is dropped here.
             if self.field.get(v) < g {
@@ -208,7 +211,7 @@ impl Walk<'_> {
                         continue;
                     }
                     let to = mesh.pos[a as usize];
-                    if to.distance_squared(centre) >= r2 {
+                    if !balls.iter().any(|&(c, r2)| to.distance_squared(c) < r2) {
                         continue;
                     }
                     let edge = at.distance(to);
@@ -231,20 +234,22 @@ impl Walk<'_> {
         }
     }
 
-    /// The start and its ring, each as far as it is from the point itself.
-    fn seeds(&self, start: u32, mut put: impl FnMut(u32, f32)) {
-        for v in std::iter::once(start).chain(self.mesh.neighbours(start).iter().copied()) {
-            let d = self.mesh.pos[v as usize].distance(self.centre);
-            if d < self.radius && self.lower(v, d) {
-                put(v, d);
+    /// Each start and its ring, each as far as it is from its own ball's centre.
+    fn seeds(&self, mut put: impl FnMut(u32, f32)) {
+        for (&start, &(centre, r2)) in self.starts.iter().zip(self.balls) {
+            for v in std::iter::once(start).chain(self.mesh.neighbours(start).iter().copied()) {
+                let d = self.mesh.pos[v as usize].distance(centre);
+                if d * d < r2 && self.lower(v, d) {
+                    put(v, d);
+                }
             }
         }
     }
 
     /// The whole ball on this thread.
-    fn straight(&self, start: u32) {
+    fn straight(&self) {
         let mut heap = Queue::new(self.limit);
-        self.seeds(start, |v, d| heap.push(d, v));
+        self.seeds(|v, d| heap.push(d, v));
         self.settle(&mut heap, f32::INFINITY, |_| true, |_, _| {});
     }
 
@@ -255,12 +260,12 @@ impl Walk<'_> {
     /// walk on from whatever distances its neighbours had got to so far, and walk most of it again when
     /// they were lowered; with them each page walks only what its neighbours have mostly settled.)
     /// The distances come out the same as the straight walk's (every update is a lowering the straight walk would also make).
-    fn by_pages(&self, start: u32, pages: &[usize]) {
+    fn by_pages(&self, pages: &[usize]) {
         let n = self.mesh.pos.len();
         let changed: Vec<AtomicBool> = (0..pages.len() * PAGE).map(|_| AtomicBool::new(false)).collect();
         let dirty: Vec<AtomicBool> = (0..pages.len()).map(|_| AtomicBool::new(false)).collect();
         let slot_of = |v: u32| self.field.slot[v as usize / PAGE] as usize;
-        self.seeds(start, |v, _| {
+        self.seeds(|v, _| {
             changed[self.field.cell(v).unwrap_or(0)].store(true, Relaxed);
         });
         let step = self.limit / BANDS as f32;
@@ -311,23 +316,22 @@ impl Walk<'_> {
     }
 }
 
-/// How far from the middle of its group (a share of its radius) a dab may be and still measure by the group's one walk.
-const SHARE: f32 = 0.2;
-/// How far from the first of a run of dabs (a share of the radius) the run goes on, so the run's middle is within `SHARE` of the dabs of it.
-const SPAN: f32 = 0.4;
+/// How far from the first of a run of dabs (a share of the radius) the run goes on: a run of dabs is one walk, and so no longer than a
+/// few of them, or the other sheet that has to be further round than the run and the ball stops being far enough.
+const SPAN: f32 = 1.2;
 
-/// A group of the dabs of one frame that measure by one walk: the one it's walked from, and the others with how far each is from it.
+/// Which of a run of dabs (each a centre and how far it searches, in the order they come along the stroke) share a walk: the dabs
+/// in the run, by their numbers.
 #[derive(Debug, PartialEq)]
 pub struct Group {
-    pub anchor: usize,
-    pub others: Vec<(usize, f32)>,
+    pub dabs: Vec<usize>,
 }
 
-/// Which of a run of dabs (each a centre and how far it searches, in the order they come along the stroke) share a walk. A stroke lays
-/// its dabs a fraction of a radius apart, so each one walks nearly the ball the last did. A walk from the middle of a few of them, a
-/// little further out, serves them all: a dab's distance along the surface is the walk's less the distance from the walk's start to it,
-/// so on flat clay it is the air's, and a bump in the way only lengthens it. The other sheet stays out as long as it is further round than the
-/// ball plus the gap between the dabs. A dab too far from the middle of its run is a group of its own.
+/// Which of the dabs of a frame share a walk. A stroke lays its dabs a fraction of a radius apart, so each one walks nearly the ball the
+/// last did. One walk that starts in the ball of every dab in a short run and goes over all of them (`Reach::walk_run`) measures each
+/// point from the nearest dab: on flat clay that is no more than the air, so each dab's reach is its own, and what the surface has to go
+/// round is as far round as it is from the run, which only lengthens it. The other sheet stays out as long as it is further round than
+/// the ball plus the length of the run. A dab too far from the first of a run starts the next.
 pub fn groups(dabs: &[(Vec3, f32)]) -> Vec<Group> {
     let mut out = Vec::new();
     let mut i = 0;
@@ -336,20 +340,7 @@ pub fn groups(dabs: &[(Vec3, f32)]) -> Vec<Group> {
         while j < dabs.len() && dabs[j].0.distance(dabs[i].0) <= SPAN * dabs[i].1.min(dabs[j].1) {
             j += 1;
         }
-        let mid = (i + j - 1) / 2;
-        let mut others = Vec::new();
-        for t in i..j {
-            let away = dabs[t].0.distance(dabs[mid].0);
-            if t == mid {
-                continue;
-            }
-            if away <= SHARE * dabs[t].1 {
-                others.push((t, away));
-            } else {
-                out.push(Group { anchor: t, others: Vec::new() });
-            }
-        }
-        out.push(Group { anchor: mid, others });
+        out.push(Group { dabs: (i..j).collect() });
         i = j;
     }
     out
@@ -359,31 +350,45 @@ impl Reach {
     /// Walks from `centre` over `mesh`, to as far as `radius` through the air (`pages` are the
     /// pages that reach holds). Nothing is reached when no vertex lies within `radius`.
     pub fn walk(mesh: &SculptMesh, pages: &[usize], centre: Vec3, radius: f32) -> Reach {
-        Reach::walk_unless(mesh, pages, centre, radius, OPEN_DOT, PAR_PAGES)
+        Reach::walk_unless(mesh, pages, &[(centre, radius)], OPEN_DOT, PAR_PAGES)
+    }
+
+    /// One walk for several dabs (each a centre and a radius): it starts in every one of their balls and goes over the union of them, so
+    /// each point is as far as it is from the nearest dab. For a run of dabs along a stroke that is nearly each dab's own reach, for
+    /// the price of a stadium of surface instead of a disc apiece.
+    pub fn walk_run(mesh: &SculptMesh, pages: &[usize], balls: &[(Vec3, f32)]) -> Reach {
+        Reach::walk_unless(mesh, pages, balls, OPEN_DOT, PAR_PAGES)
     }
 
     /// The same, with the turn that counts as open ground chosen (above 1 is never open, which the timing wants)
     /// and the size of ball that goes to the pool.
-    fn walk_unless(mesh: &SculptMesh, pages: &[usize], centre: Vec3, radius: f32, open_dot: f32, par_pages: usize) -> Reach {
-        // The vertex nearest the point stands in for the point: the walk starts from it and its
-        // ring, each as far as it is from the point itself.
-        let near = par_collect(pages, DAB_PAR, |&p| mesh.page_range(p).map(|v| (mesh.pos[v].distance_squared(centre), v as u32)).fold((f32::MAX, 0u32), |a, b| if b.0 < a.0 { b } else { a }));
-        let (best, start) = near.into_iter().fold((f32::MAX, 0u32), |a, b| if b.0 < a.0 { b } else { a });
-        if best >= radius * radius {
-            return Reach::Nothing;
+    fn walk_unless(mesh: &SculptMesh, pages: &[usize], dabs: &[(Vec3, f32)], open_dot: f32, par_pages: usize) -> Reach {
+        // The vertex nearest each centre stands in for the point: the walk starts from it and its ring, each as far as it is from the
+        // point itself. A dab with no vertex within its radius is left out.
+        let mut balls: Vec<(Vec3, f32)> = Vec::with_capacity(dabs.len());
+        let mut starts: Vec<u32> = Vec::with_capacity(dabs.len());
+        for &(centre, radius) in dabs {
+            let near = par_collect(pages, DAB_PAR, |&p| mesh.page_range(p).map(|v| (mesh.pos[v].distance_squared(centre), v as u32)).fold((f32::MAX, 0u32), |a, b| if b.0 < a.0 { b } else { a }));
+            let (best, start) = near.into_iter().fold((f32::MAX, 0u32), |a, b| if b.0 < a.0 { b } else { a });
+            if best < radius * radius {
+                balls.push((centre, radius * radius));
+                starts.push(start);
+            }
         }
+        let Some(&first) = starts.first() else { return Reach::Nothing };
         // The common case first: a ball of surface that faces one way, which needs no walk.
-        let facing = mesh.nrm[start as usize];
-        let turned = par_collect(pages, DAB_PAR, |&p| mesh.page_range(p).any(|v| mesh.pos[v].distance_squared(centre) < radius * radius && mesh.nrm[v].dot(facing) < open_dot));
+        let facing = mesh.nrm[first as usize];
+        let turned = par_collect(pages, DAB_PAR, |&p| mesh.page_range(p).any(|v| mesh.nrm[v].dot(facing) < open_dot && balls.iter().any(|&(c, r2)| mesh.pos[v].distance_squared(c) < r2)));
         if !turned.into_iter().any(|t| t) {
             return Reach::Open;
         }
         let big = pages.len() >= par_pages;
-        let walk = Walk { mesh, centre, radius, limit: radius * STRETCH, field: Field::new(mesh, pages), alone: !big };
+        let limit = balls.iter().fold(0.0f32, |m, b| m.max(b.1)).sqrt() * STRETCH;
+        let walk = Walk { mesh, limit, balls: &balls, starts: &starts, field: Field::new(mesh, pages), alone: !big };
         if big {
-            walk.by_pages(start, pages);
+            walk.by_pages(pages);
         } else {
-            walk.straight(start);
+            walk.straight();
         }
         Reach::Walked(walk.field)
     }
@@ -495,62 +500,59 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_run_of_close_dabs_shares_one_walk_from_its_middle_and_a_stray_walks_alone() {
+    fn a_run_of_close_dabs_shares_one_walk_and_a_stray_walks_alone() {
         let line = |gaps: &[f32]| -> Vec<(Vec3, f32)> {
             let mut x = 0.0;
             std::iter::once(0.0).chain(gaps.iter().map(|g| { x += g; x })).map(|x| (Vec3::new(x, 0.0, 0.0), 1.0)).collect()
         };
-        // Five dabs a tenth of a radius apart: one group from the middle one, the others as far from it as they are.
+        // Five dabs a tenth of a radius apart: one group.
         let g = groups(&line(&[0.1, 0.1, 0.1, 0.1]));
-        assert_eq!(g.len(), 1);
-        assert_eq!(g[0].anchor, 2);
-        assert_eq!(g[0].others.iter().map(|o| o.0).collect::<Vec<_>>(), vec![0, 1, 3, 4]);
-        assert!(g[0].others.iter().all(|&(t, back)| (back - (t as f32 - 2.0).abs() * 0.1).abs() < 1e-5));
-        // Spaced a third of a radius apart, a dab is further than a fifth from the middle of a run, and walks alone.
-        let g = groups(&line(&[0.3, 0.3, 0.3, 0.3]));
-        let alone = g.iter().filter(|g| g.others.is_empty()).count();
-        assert!(g.len() >= 3 && alone >= 2, "{g:?}");
-        // Every dab is in exactly one group, and none shares from further than a fifth of its radius.
-        let mut seen: Vec<usize> = g.iter().flat_map(|g| std::iter::once(g.anchor).chain(g.others.iter().map(|o| o.0))).collect();
-        seen.sort_unstable();
+        assert_eq!(g, vec![Group { dabs: vec![0, 1, 2, 3, 4] }]);
+        // Spaced half a radius apart, a run goes on while a dab is within `SPAN` of its first, so three and then two.
+        let g = groups(&line(&[0.5, 0.5, 0.5, 0.5]));
+        assert_eq!(g, vec![Group { dabs: vec![0, 1, 2] }, Group { dabs: vec![3, 4] }]);
+        // Every dab is in exactly one group, in the order they came.
+        let seen: Vec<usize> = g.iter().flat_map(|g| g.dabs.iter().copied()).collect();
         assert_eq!(seen, vec![0, 1, 2, 3, 4]);
-        assert!(g.iter().flat_map(|g| g.others.iter()).all(|o| o.1 <= 0.2 + 1e-5));
-        // Far apart, or none at all.
+        // Far apart, each is a group of its own; or none at all.
         assert_eq!(groups(&line(&[2.0, 2.0])).len(), 3);
         assert!(groups(&[]).is_empty());
     }
 
     #[test]
-    fn a_shared_walk_measures_a_dab_nearly_as_its_own_does_and_keeps_the_other_sheet_out() {
-        // The flat sheet, then the fold: a dab 0.05 along from where the walk started.
+    fn a_walk_for_a_run_measures_each_dab_nearly_as_its_own_does_and_keeps_the_other_sheet_out() {
+        // The flat sheet, then the fold: three dabs 0.2 apart along the sheet, 0.4 of a radius.
         for (m, top) in [(flat(30, 0.1), 0.0), (folded(30, 0.1, 0.15), 0.15)] {
             let r = 0.5;
             let at = |x: f32| Vec3::new(1.2 + x, 1.5, top);
-            let (anchor, member, back) = (at(0.0), at(0.08), 0.08);
-            let pages = m.pages_near(anchor, r + back);
-            let shared = Arc::new(Reach::walk(&m, &pages, anchor, r + back));
-            let mine = Reach::sharing(&shared, back);
-            let own_pages = m.pages_near(member, r);
-            let own = Reach::walk(&m, &own_pages, member, r);
+            let balls: Vec<(Vec3, f32)> = (0..3).map(|i| (at(0.2 * i as f32), r)).collect();
+            let mut pages: Vec<usize> = balls.iter().flat_map(|&(c, r)| m.pages_near(c, r)).collect();
+            pages.sort_unstable();
+            pages.dedup();
+            let shared = Arc::new(Reach::walk_run(&m, &pages, &balls));
+            let mine = Reach::sharing(&shared, 0.0);
             let mut compared = 0;
-            for v in 0..m.pos.len() {
-                let air = m.pos[v].distance(member);
-                if air >= r {
-                    continue;
-                }
-                let (a, b) = (own.reach_of(v, air), mine.reach_of(v, air));
-                match (a, b) {
-                    (Some(a), Some(b)) => {
-                        // Never further than the dab's own, and never much nearer.
-                        assert!(b <= a + 0.02 * r && b >= a - 0.1 * r, "{a} against {b}");
-                        compared += 1;
+            for &(member, _) in &balls {
+                let own = Reach::walk(&m, &m.pages_near(member, r), member, r);
+                for v in 0..m.pos.len() {
+                    let air = m.pos[v].distance(member);
+                    if air >= r {
+                        continue;
                     }
-                    (Some(a), None) => assert!(a > 0.9 * r, "the walk lost a vertex the dab's own reached at {a}"),
-                    (None, Some(b)) => assert!(b > 0.7 * r, "the walk let in a vertex the dab's own did not, at {b}"),
-                    (None, None) => {}
+                    let (a, b) = (own.reach_of(v, air), mine.reach_of(v, air));
+                    match (a, b) {
+                        (Some(a), Some(b)) => {
+                            // Never further than the dab's own, and never much nearer.
+                            assert!(b <= a + 0.02 * r && b >= a - 0.1 * r, "{a} against {b}");
+                            compared += 1;
+                        }
+                        (Some(a), None) => assert!(a > 0.9 * r, "the walk lost a vertex the dab's own reached at {a}"),
+                        (None, Some(b)) => assert!(b > 0.7 * r, "the walk let in a vertex the dab's own did not, at {b}"),
+                        (None, None) => {}
+                    }
                 }
             }
-            assert!(compared > 40, "{compared}");
+            assert!(compared > 120, "{compared}");
         }
     }
 
@@ -606,8 +608,8 @@ mod tests {
             let centre = centre.normalize();
             let pages = m.pages_near(centre, r);
             assert!(pages.len() > PAR_PAGES, "{} pages", pages.len());
-            let straight = Reach::walk_unless(&m, &pages, centre, r, 2.0, usize::MAX);
-            let by_pages = Reach::walk_unless(&m, &pages, centre, r, 2.0, 1);
+            let straight = Reach::walk_unless(&m, &pages, &[(centre, r)], 2.0, usize::MAX);
+            let by_pages = Reach::walk_unless(&m, &pages, &[(centre, r)], 2.0, 1);
             assert!(straight.len() > 1000);
             let (mut worst, mut missed) = (0.0f32, 0);
             for v in 0..m.pos.len() {
@@ -632,6 +634,58 @@ mod tests {
 
     /// `cargo test --release walk_timing -- --ignored --nocapture`: what one walk costs on a bumpy ball
     /// (level from `BARRO_BENCH`, default 9), at a few radii.
+    /// `cargo test --release walk_run_timing -- --ignored --nocapture`: a frame's dabs (13, 0.4 of a radius apart along a line, as a fast
+    /// stroke lays them) walked one each, and walked in runs as `groups` makes them, each walk on the one thread (`GEO_PAR=1` by pages),
+    /// to say what the sharing saves in work. `RADIUS` (default 0.2) and `BARRO_BENCH` (the level, default 9) change the ball.
+    #[test]
+    #[ignore]
+    fn walk_run_timing() {
+        let level = std::env::var("BARRO_BENCH").ok().and_then(|v| v.parse().ok()).unwrap_or(9);
+        let mut m = SculptMesh::icosphere(level, 1.0);
+        for p in m.pos.iter_mut() {
+            let q = *p * 9.0;
+            *p *= 1.0 + 0.03 * (q.x.sin() * q.y.cos() + q.z.sin());
+        }
+        let all: Vec<u32> = (0..m.pos.len() as u32).collect();
+        m.refresh_normals(&all);
+        m.refit(&(0..m.pages.len()).collect::<Vec<_>>(), &all);
+        let r = std::env::var("RADIUS").ok().and_then(|v| v.parse().ok()).unwrap_or(0.2f32);
+        let par = if std::env::var_os("GEO_PAR").is_some() { PAR_PAGES } else { usize::MAX };
+        let dabs: Vec<(Vec3, f32)> = (0..13).map(|i| (Vec3::new((i as f32 - 6.0) * 0.4 * r, 0.0, 1.0).normalize(), r)).collect();
+        let pages_of = |balls: &[(Vec3, f32)]| {
+            let mut pages: Vec<usize> = balls.iter().flat_map(|&(c, r)| m.pages_near(c, r)).collect();
+            pages.sort_unstable();
+            pages.dedup();
+            pages
+        };
+        let report = |name: &str, runs: Vec<Vec<(Vec3, f32)>>| {
+            let mut times = Vec::new();
+            let mut reached = 0;
+            for _ in 0..7 {
+                let started = std::time::Instant::now();
+                reached = runs.iter().map(|b| Reach::walk_unless(&m, &pages_of(b), b, 2.0, par).len()).sum::<usize>();
+                times.push(started.elapsed().as_secs_f32() * 1000.0);
+            }
+            times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            println!("level {level} radius {r}, {name}: {} walks, {reached} reached, {:.2} ms (median of 7)", runs.len(), times[3]);
+        };
+        // The frame as `walks_ahead` walks it: two lines of dabs (a mirror pair), every group at once on the pool, each by pages or on its own thread.
+        let lines: Vec<Vec<(Vec3, f32)>> = vec![dabs.clone(), dabs.iter().map(|&(c, r)| (Vec3::new(-c.x, c.y, c.z), r)).collect()];
+        let frame: Vec<Vec<(Vec3, f32)>> = lines.iter().flat_map(|l| groups(l).into_iter().map(|g| g.dabs.iter().map(|&t| l[t]).collect::<Vec<_>>()).collect::<Vec<_>>()).collect();
+        for par in [1usize, 12, 24, 48, 96, usize::MAX] {
+            let mut times = Vec::new();
+            for _ in 0..9 {
+                let started = std::time::Instant::now();
+                let _: usize = frame.par_iter().map(|b| Reach::walk_unless(&m, &pages_of(b), b, 2.0, par).len()).sum();
+                times.push(started.elapsed().as_secs_f32() * 1000.0);
+            }
+            times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            println!("level {level} radius {r}, a frame of {} walks, by pages from {par} pages: {:.2} ms (median of 9)", frame.len(), times[4]);
+        }
+        report("one walk a dab", dabs.iter().map(|&d| vec![d]).collect());
+        report("runs as grouped", groups(&dabs).iter().map(|g| g.dabs.iter().map(|&t| dabs[t]).collect()).collect());
+    }
+
     #[test]
     #[ignore]
     fn walk_timing() {
@@ -652,7 +706,7 @@ mod tests {
             let mut inside = 0;
             for _ in 0..9 {
                 let started = std::time::Instant::now();
-                let reach = Reach::walk_unless(&m, &pages, centre, r, 2.0, if std::env::var_os("GEO_SERIAL").is_some() { usize::MAX } else { PAR_PAGES });
+                let reach = Reach::walk_unless(&m, &pages, &[(centre, r)], 2.0, if std::env::var_os("GEO_SERIAL").is_some() { usize::MAX } else { PAR_PAGES });
                 times.push(started.elapsed().as_secs_f32() * 1000.0);
                 n = reach.len();
                 inside = (0..m.pos.len()).filter(|&v| m.pos[v].distance(centre) < r).count();

@@ -383,6 +383,8 @@ pub struct Stroke {
     locked: Option<(Vec3, Vec3)>,
     /// What this stroke protects for itself, and the model's size the curvature is measured against.
     auto: Auto,
+    /// The face set each copy of the stroke began in, for the Face set border auto-mask (found at a copy's first dab).
+    held: Vec<Option<u16>>,
     size: f32,
     /// Where each dab lands: the dab itself (the identity) and then its symmetry copies.
     copies: Vec<Affine3A>,
@@ -583,6 +585,12 @@ impl Tip {
     }
 }
 
+/// The face set under a dab: the set most of the nearest point's triangles are in.
+fn set_under(mesh: &SculptMesh, at: Vec3, radius: f32) -> u16 {
+    let near = mesh.pages_near(at, radius).into_iter().flat_map(|p| mesh.page_range(p)).filter(|&v| mesh.alive(v)).min_by(|&a, &b| mesh.pos[a].distance_squared(at).total_cmp(&mesh.pos[b].distance_squared(at)));
+    near.map_or(0, |v| mesh.sets.vert(v))
+}
+
 /// How many times a dab's reach a carving brush cuts at its deepest.
 const CARVE_DEPTH: f32 = 1.0;
 
@@ -696,7 +704,7 @@ impl Stroke {
     pub fn begin(tool: Tool, mesh: &SculptMesh, before: Before) -> Stroke {
         let mut before = before;
         before.begin(mesh.pos.len(), matches!(tool, Tool::Clay | Tool::ClayBuildup | Tool::Scrape));
-        Stroke { tool, before, grabbed: Vec::new(), grab_origin: Vec3::ZERO, heading: Vec3::ZERO, last_centre: None, lean: None, lock_plane: false, set_id: 0, locked: None, auto: Auto::default(), size: 1.0, copies: vec![Affine3A::IDENTITY], pin: None, topo: None, shape: Shape::default(), view_way: None, hook: None }
+        Stroke { tool, before, grabbed: Vec::new(), grab_origin: Vec3::ZERO, heading: Vec3::ZERO, last_centre: None, lean: None, lock_plane: false, set_id: 0, locked: None, auto: Auto::default(), held: Vec::new(), size: 1.0, copies: vec![Affine3A::IDENTITY], pin: None, topo: None, shape: Shape::default(), view_way: None, hook: None }
     }
 
     /// Turns on dynamic topology for the stroke: under each dab (and each symmetry copy of it) edges are split or collapsed to the settings' detail. Set once, as the stroke begins.
@@ -990,24 +998,20 @@ impl Stroke {
         let walked: Vec<Vec<(usize, Option<Reach>)>> = plan
             .par_iter()
             .map(|(mine, group)| {
-                let at = |t: usize| jobs[mine[t]];
-                let (_, _, centre, search) = at(group.anchor);
-                // The walk goes as far as the furthest ball it serves.
-                let far = group.others.iter().map(|&(t, back)| at(t).3 + back).fold(search, f32::max);
-                let pages = mesh.pages_near(centre, far);
+                let balls: Vec<(Vec3, f32)> = group.dabs.iter().map(|&t| (jobs[mine[t]].2, jobs[mine[t]].3)).collect();
+                // The walk goes over the balls of all the dabs it serves, and so over the pages they touch.
+                let mut pages: Vec<usize> = balls.iter().flat_map(|&(c, r)| mesh.pages_near(c, r)).collect();
+                pages.sort_unstable();
+                pages.dedup();
                 if pages.is_empty() {
-                    return std::iter::once(group.anchor).chain(group.others.iter().map(|o| o.0)).map(|t| (mine[t], None)).collect();
+                    return group.dabs.iter().map(|&t| (mine[t], None)).collect();
                 }
-                let walk = Arc::new(Reach::walk(mesh, &pages, centre, far));
-                let mut out = Vec::with_capacity(group.others.len() + 1);
-                if group.others.is_empty() {
+                let walk = Arc::new(Reach::walk_run(mesh, &pages, &balls));
+                if let [t] = group.dabs[..] {
                     // Alone, it has the walk to itself.
-                    out.push((mine[group.anchor], Arc::try_unwrap(walk).ok()));
-                } else {
-                    out.push((mine[group.anchor], Some(Reach::sharing(&walk, 0.0))));
-                    out.extend(group.others.iter().map(|&(t, back)| (mine[t], Some(Reach::sharing(&walk, back)))));
+                    return vec![(mine[t], Arc::try_unwrap(walk).ok())];
                 }
-                out
+                group.dabs.iter().map(|&t| (mine[t], Some(Reach::sharing(&walk, 0.0)))).collect()
             })
             .collect();
         let mut out: Vec<Vec<Option<Reach>>> = (0..dabs.len()).map(|_| Vec::new()).collect();
@@ -1077,7 +1081,18 @@ impl Stroke {
         if ahead.len() != landings.len() {
             ahead = landings.iter().map(|_| None).collect();
         }
-        let mut lists: Vec<Vec<Move>> = landings.iter().zip(ahead).map(|(&(k, centre), walked)| self.moves(mesh, Dab { centre, ..dab }, self.copies[k].transform_vector3(tip_way), self.lean.map(|l| self.copies[k].transform_vector3(l)), self.locked.filter(|_| self.lock_plane).map(|(n, p)| (self.copies[k].transform_vector3(n).normalize_or(n), self.copies[k].transform_point3(p))), walked)).collect();
+        if self.auto.face_set {
+            // The stroke holds to the set under each copy's first dab.
+            for &(k, at) in &landings {
+                if self.held.len() <= k {
+                    self.held.resize(k + 1, None);
+                }
+                if self.held[k].is_none() {
+                    self.held[k] = Some(set_under(mesh, at, dab.radius));
+                }
+            }
+        }
+        let mut lists: Vec<Vec<Move>> = landings.iter().zip(ahead).map(|(&(k, centre), walked)| self.moves(mesh, Dab { centre, ..dab }, self.held.get(k).copied().flatten(), self.copies[k].transform_vector3(tip_way), self.lean.map(|l| self.copies[k].transform_vector3(l)), self.locked.filter(|_| self.lock_plane).map(|(n, p)| (self.copies[k].transform_vector3(n).normalize_or(n), self.copies[k].transform_point3(p))), walked)).collect();
         // Copies that reach one another (a dab near a plane) are merged, so the seam isn't done twice.
         let search = dab.radius * self.reach_of();
         let reaching = landings.iter().enumerate().any(|(i, a)| landings[i + 1..].iter().any(|b| a.1.distance(b.1) < search * 2.0));
@@ -1117,7 +1132,7 @@ impl Stroke {
     }
 
     /// What one copy of a dab asks of the mesh as it stands, in vertex order.
-    fn moves(&self, mesh: &SculptMesh, dab: Dab, heading: Vec3, lean: Option<Vec3>, lock: Option<(Vec3, Vec3)>, walked: Option<Reach>) -> Vec<Move> {
+    fn moves(&self, mesh: &SculptMesh, dab: Dab, held: Option<u16>, heading: Vec3, lean: Option<Vec3>, lock: Option<(Vec3, Vec3)>, walked: Option<Reach>) -> Vec<Move> {
         // The square tip and the carving lines need to know which way the stroke goes, so they wait
         // for the first bit of travel (buildup's tip reaches back past it, so nothing is left bare).
         if self.tool.follows_heading() && heading == Vec3::ZERO {
@@ -1201,7 +1216,7 @@ impl Stroke {
                             fresh = curve;
                         }
                     }
-                    free * auto.facing_weight(mesh, v, normal) * curve
+                    free * auto.facing_weight(mesh, v, normal) * auto.set_weight(mesh, v, held) * curve
                 } else {
                     free
                 };
@@ -2114,6 +2129,32 @@ mod tests {
     }
 
     #[test]
+    fn the_face_set_border_holds_a_stroke_to_the_set_it_began_in() {
+        // The ball's right half is set 1, and a wide dab on the seam begins in set 1 (just inside it).
+        let ball = || {
+            let mut m = SculptMesh::icosphere(6, 1.0);
+            let ids: Vec<u16> = m.tris.iter().map(|t| if (m.pos[t[0] as usize] + m.pos[t[1] as usize] + m.pos[t[2] as usize]).x > 0.0 { 1 } else { 0 }).collect();
+            m.set_face_sets(ids);
+            m
+        };
+        let at = Vec3::new(0.05, 0.0, 1.0).normalize();
+        let (mut free, mut held) = (ball(), ball());
+        let start = held.pos.clone();
+        auto_stroke(&mut free, Auto::default(), at, 0.5);
+        auto_stroke(&mut held, Auto { face_set: true, ..Auto::default() }, at, 0.5);
+        let moved = |m: &SculptMesh, side: f32| (0..m.pos.len()).filter(|&v| m.pos[v] != start[v] && start[v].x * side > 0.0).count();
+        // Free, the brush works both halves; held, nothing of the other half moves (but for the points on the seam, which are partly in).
+        assert!(moved(&free, -1.0) > 20, "{}", moved(&free, -1.0));
+        assert!(moved(&held, 1.0) > 20);
+        let far = (0..held.pos.len()).filter(|&v| held.pos[v] != start[v] && start[v].x < -0.05).count();
+        assert_eq!(far, 0, "the other set was worked");
+        // The other way round: begun in set 0, it stays out of set 1.
+        let mut other = ball();
+        auto_stroke(&mut other, Auto { face_set: true, ..Auto::default() }, Vec3::new(-0.05, 0.0, 1.0).normalize(), 0.5);
+        assert_eq!((0..other.pos.len()).filter(|&v| other.pos[v] != start[v] && start[v].x > 0.05).count(), 0);
+    }
+
+    #[test]
     fn backface_leaves_the_far_face_of_a_thin_plate_alone() {
         let mut free = plate();
         let mut held = plate();
@@ -2503,9 +2544,10 @@ mod tests {
             m
         };
         let (live, ahead) = (run(false), run(true));
-        // The walks were made on the clay as the frame began, so the dabs after the first see it a touch differently.
+        // The walks were made on the clay as the frame began, so the dabs after the first see it a touch differently, and the three dabs
+        // share a walk that measures each point from the nearest of them (a few per cent of the radius different from each dab's own).
         let worst = (0..live.pos.len()).map(|v| live.pos[v].distance(ahead.pos[v])).fold(0.0, f32::max);
-        assert!(worst < 0.001, "a frame walked at once moved the clay differently, by {worst}");
+        assert!(worst < 0.002, "a frame walked at once moved the clay differently, by {worst}");
         // Both copies and both dabs did something, and the sheet below stayed.
         assert!((0..live.pos.len()).any(|v| live.pos[v].x < 0.0 && live.pos[v].z > 0.1 && live.pos[v].z != 0.15));
         assert!((0..live.pos.len()).all(|v| live.pos[v].z != 0.0 || ahead.pos[v].z == 0.0));

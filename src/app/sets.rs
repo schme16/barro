@@ -48,6 +48,9 @@ pub enum Op {
     Grow,
     Shrink,
     Split,
+    /// Ease the line of its border, or cut a groove along it (a panel with sliders and a live preview, `app/border.rs`).
+    PolishBorder,
+    CreaseBorder,
     /// A new set out of what's masked, or out of what's hidden.
     FromMask,
     FromHidden,
@@ -67,18 +70,21 @@ pub struct Sets {
     /// The right-click menu is open for this set.
     pub target: Option<u16>,
     job: Option<SplitJob>,
+    /// The border panel and its preview.
+    pub border: super::border::Tool,
     /// Asking whether to drop the levels before splitting this set.
     confirm: Option<u16>,
 }
 
 impl Sets {
     pub fn busy(&self) -> bool {
-        self.job.is_some()
+        self.job.is_some() || self.border.open
     }
 
     /// Drops what's under way (a new or opened model).
     pub fn reset(&mut self) {
         self.job = None;
+        self.border.reset();
         self.confirm = None;
         self.list_at = None;
         self.target = None;
@@ -188,6 +194,8 @@ impl BarroApp {
                 self.sets.current = new;
             }
             Op::ClearAll => self.sets_install(Vec::new()),
+            Op::PolishBorder => self.border_open(crate::setborder::Mode::Polish),
+            Op::CreaseBorder => self.border_open(crate::setborder::Mode::Crease),
             Op::Split => {
                 if self.mesh.multi.is_some() {
                     self.sets.confirm = Some(set);
@@ -271,6 +279,8 @@ impl BarroApp {
                 (Op::MaskRest, "Mask the rest", "Mask everything that doesn't touch it, to work on this part alone"),
                 (Op::Grow, "Grow", "Spread it a ring of triangles, into what isn't hidden"),
                 (Op::Shrink, "Shrink", "Take a ring of triangles off its edge, out of any set"),
+                (Op::PolishBorder, "Polish border...", "Ease the zigzag of its border into a smooth line along the surface, with sliders and a live preview"),
+                (Op::CreaseBorder, "Crease border...", "Cut a groove along its border, with sliders for the width and depth and a live preview"),
                 (Op::Split, "Split off as object", "Cut it loose from the rest as an object of its own, in the Objects panel (the points along its border are doubled, so the two no longer touch). Undo puts the shape back; the new object is deleted from the panel"),
             ] {
                 let can = self.sets_can(op);
@@ -333,7 +343,7 @@ impl BarroApp {
             self.tool = crate::brush::Tool::FaceSet;
             ui.close();
         }
-        for (op, name) in [(Op::Hide, "Hide it"), (Op::Isolate, "Isolate it"), (Op::Mask, "Mask it"), (Op::MaskRest, "Mask the rest"), (Op::Grow, "Grow it"), (Op::Shrink, "Shrink it"), (Op::Split, "Split it off as an object")] {
+        for (op, name) in [(Op::Hide, "Hide it"), (Op::Isolate, "Isolate it"), (Op::Mask, "Mask it"), (Op::MaskRest, "Mask the rest"), (Op::Grow, "Grow it"), (Op::Shrink, "Shrink it"), (Op::PolishBorder, "Polish its border..."), (Op::CreaseBorder, "Crease its border..."), (Op::Split, "Split it off as an object")] {
             let can = self.sets_can(op);
             let button = ui.add_enabled(can.is_ok(), egui::Button::new(name));
             let button = match can {

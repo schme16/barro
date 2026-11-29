@@ -6,7 +6,8 @@
 //! ear, the far side of a cloth). **Cavity** and **Peaks** keep it to the hollows or the ridges,
 //! measured the way the Masking menu's by-cavity and by-peaks measure them. **Topological** measures
 //! the brush's reach along the surface instead of through the air (see `geodesic.rs`), so a brush
-//! on one finger never pulls the next one, and the lower lip stays put while you work the upper.
+//! on one finger never pulls the next one, and the lower lip stays put while you work the upper. **Face set border**
+//! keeps a stroke inside the face set it began on (`faceset.rs`), so the brush stops at the border of a part.
 
 use glam::Vec3;
 
@@ -28,6 +29,8 @@ pub struct Auto {
     pub backface: bool,
     pub curve: Curve,
     pub topological: bool,
+    /// Held to the face set the stroke began in: clay that belongs to another set is left alone.
+    pub face_set: bool,
 }
 
 /// How far a facing away reaches before the clay counts as the back: a vertex whose normal sits
@@ -44,7 +47,7 @@ pub fn facing(dot: f32) -> f32 {
 
 impl Auto {
     pub fn is_on(&self) -> bool {
-        self.backface || self.curve != Curve::Off || self.topological
+        self.backface || self.curve != Curve::Off || self.topological || self.face_set
     }
 
     /// Whether the stroke needs the model's size (only the curvature measure does).
@@ -57,6 +60,19 @@ impl Auto {
     #[inline]
     pub fn facing_weight(&self, mesh: &SculptMesh, v: usize, normal: Vec3) -> f32 {
         if self.backface { facing(mesh.nrm[v].dot(normal)) } else { 1.0 }
+    }
+
+    /// How much vertex `v` belongs to the face set a stroke is held to, 0..1: the share of its triangles that are in it, so a point
+    /// on the border is part in and the brush fades out across it instead of cutting. 1 when no set is held.
+    #[inline]
+    pub fn set_weight(&self, mesh: &SculptMesh, v: usize, held: Option<u16>) -> f32 {
+        let Some(set) = held.filter(|_| self.face_set) else { return 1.0 };
+        let tris = mesh.tris_of(v as u32);
+        if tris.is_empty() {
+            return 1.0;
+        }
+        let inside = tris.iter().filter(|&&t| mesh.sets.id(t as usize) == set).count();
+        inside as f32 / tris.len() as f32
     }
 
     /// How hollow or ridged vertex `v` is as this stroke asked for it, 0..1, given the model's size.
@@ -90,7 +106,7 @@ impl Auto {
         }
     }
 
-    /// `backface`, `cavity`, `peaks`, `topological`, joined by `+`: what `BARRO_AUTO` takes.
+    /// `backface`, `cavity`, `peaks`, `topological`, `faceset`, joined by `+`: what `BARRO_AUTO` takes.
     pub fn parse(s: &str) -> Auto {
         let mut a = Auto::default();
         for word in s.split(['+', ',', ' ']) {
@@ -99,6 +115,7 @@ impl Auto {
                 "cavity" => a.curve = Curve::Cavity,
                 "peaks" => a.curve = Curve::Peaks,
                 "topological" => a.topological = true,
+                "faceset" | "face set" | "faceset border" => a.face_set = true,
                 _ => {}
             }
         }
@@ -116,7 +133,7 @@ impl Auto {
             Some("peaks") => Curve::Peaks,
             _ => Curve::Off,
         };
-        Some(Auto { backface, curve, topological: s["topological"].as_bool().unwrap_or(false) })
+        Some(Auto { backface, curve, topological: s["topological"].as_bool().unwrap_or(false), face_set: s["face_set"].as_bool().unwrap_or(false) })
     }
 }
 
@@ -149,10 +166,10 @@ mod tests {
 
     #[test]
     fn words_set_the_auto_masks() {
-        assert_eq!(Auto::parse("backface+peaks"), Auto { backface: true, curve: Curve::Peaks, topological: false });
+        assert_eq!(Auto::parse("backface+peaks"), Auto { backface: true, curve: Curve::Peaks, ..Auto::default() });
         assert_eq!(Auto::parse("nonsense"), Auto::default());
-        let a = Auto { backface: true, curve: Curve::Cavity, topological: true };
-        let saved = serde_json::json!({ "backface": a.backface, "curve": a.curve_name(), "topological": a.topological });
+        let a = Auto { backface: true, curve: Curve::Cavity, topological: true, face_set: true };
+        let saved = serde_json::json!({ "backface": a.backface, "curve": a.curve_name(), "topological": a.topological, "face_set": a.face_set });
         assert_eq!(Auto::from_saved(&saved), Some(a));
     }
 }

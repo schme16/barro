@@ -79,6 +79,11 @@ stack, its look and its lessons (`docs/LESSONS.md`).
 - `src/faceset.rs`: face sets (a `u16` a triangle, 0 for none), the point each patch is drawn by, the brush's reach, hide, isolate,
   mask, grow, shrink, new set from the mask or the hidden, the xor change undo keeps, how the numbers cross levels and a remesh,
   and the separation that cuts a set off as two meshes (`app/sets.rs` is the window's side: the menus and the split's worker)
+- `src/setborder.rs`: the border of a face set (the mesh edges with the set on one side and something else on the other) and what
+  polishing or creasing along it asks of the clay: Polish eases each border point along the tangent plane towards the middle of its
+  two neighbours on the line (Taubin's pull and push, so it doesn't shrink) and hands the move to the points within the width, fading
+  out; Crease digs the Crease brush's V along it. Moves in, moves out, so `app/border.rs` can lay them as a live preview, take them off
+  and keep the old places as the one undo step; a mask or hidden clay holds, and a symmetry's mirror image of the border is worked too
 - `src/objects.rs`: the scene (see **Objects** below): a list of objects with an eye, solo, lock and ghost each, which show solid or ghosted,
   which the brush and picks can reach, which are exported; GPU-free
 - `src/gizmo.rs`: the gizmo's maths (handle places on the screen, which handle a point is on, what a drag on each asks for, snapping,
@@ -97,9 +102,9 @@ stack, its look and its lessons (`docs/LESSONS.md`).
   and triangles, kept in a block for each page the ball touches, so walks share nothing and a big ball is walked
   a page to a thread); `brush.rs` takes it for Grab (once, as the stroke begins) and for every other brush per dab
   when **Topological** is on, per symmetry copy, all of a frame's dabs walked side by side as the frame begins
-  (`Stroke::walks_ahead`; dabs a fifth of a radius or less from the middle of a short run share that dab's walk, with the distance
-  between them taken off, `geodesic::groups`); `app/prewalk.rs` walks a Grab's reach once the pointer has rested over the clay, so the press finds it done
-- `src/automask.rs`: the auto-masks (backface, cavity, peaks, topological) a stroke works out per dab without touching the
+  (`Stroke::walks_ahead`; a run of dabs within 1.2 radii of its first share one walk that starts in every one of their balls and goes
+  over the union of them, so each point is as far as it is from the nearest dab, `geodesic::groups` and `Reach::walk_run`); `app/prewalk.rs` walks a Grab's reach once the pointer has rested over the clay, so the press finds it done
+- `src/automask.rs`: the auto-masks (backface, cavity, peaks, topological, face set border) a stroke works out per dab without touching the
   painted mask; `maskops::cavity_value` is the one curvature measure it shares with by-cavity and by-peaks
 - `src/symmetry.rs`: the symmetry settings and the copies of a dab they give (mirror planes, radial, world or local)
 - `src/sym_ui.rs`: the Symmetry menu, and the planes, cut lines and ghost rings drawn over the view
@@ -251,7 +256,10 @@ can work on one at a time. The **Face set** brush (**G**) paints the current set
 under the brush (and under each symmetry copy of it), never into hidden clay; Alt takes them out of any set. A right
 click on the model picks the set under the pointer and opens its menu, and the **Masking** menu has the same for the set
 in hand: **Hide**, **Isolate** (hide the rest), **Mask** (the set and its border), **Mask the rest** (every point that
-touches none of it), **Grow** and **Shrink** a ring, **Split off**, and a new set from the mask or from what's hidden.
+touches none of it), **Grow** and **Shrink** a ring, **Split off**, **Polish border...** and **Crease border...** (a panel with
+strength and width sliders and a live preview on the clay: the border's zigzag eased into a smooth line along the surface, or cut
+in as a groove; one undo step, and the mirror image of the border is worked too where a symmetry is on), and a new set from the
+mask or from what's hidden. The **Auto-mask** menu's **Face set border** keeps a stroke inside the set it began in.
 Each is one undo step and takes a few milliseconds even at 5 million triangles, so none runs as a job.
 
 - **Storage.** `FaceSets` holds the numbers in an `Arc<Vec<u16>>`, empty until the first paint (one comparison for a

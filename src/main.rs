@@ -18,6 +18,7 @@ mod io;
 mod camera;
 mod extract;
 mod faceset;
+mod setborder;
 mod frameclock;
 mod hide;
 mod layers;

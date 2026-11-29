@@ -54,6 +54,7 @@ mod prewalk;
 mod recent;
 mod remesh_bench;
 mod scene;
+mod border;
 mod sets;
 mod timeline;
 mod undo;
@@ -82,6 +83,7 @@ enum Switch {
     Backface,
     Curve,
     Topological,
+    FaceSet,
     Stabiliser,
     /// Shows everything again.
     Hidden,
@@ -1042,6 +1044,7 @@ impl BarroApp {
     fn auto_menu(&mut self, ui: &mut egui::Ui) {
         ui.checkbox(&mut self.auto.backface, "Backface").on_hover_text("Keep the brush off clay that faces away from the surface under it: the back of an ear, the far side of cloth");
         ui.checkbox(&mut self.auto.topological, "Topological").on_hover_text("Measure the brush's reach along the surface instead of through the air, so Grab on one finger never pulls the next, and the upper lip can be worked without the lower");
+        ui.checkbox(&mut self.auto.face_set, "Face set border").on_hover_text("Keep the brush inside the face set it began in, so a stroke stops at the border of the part (paint sets with the Face set brush, G)");
         for (curve, name, tip) in [
             (Curve::Cavity, "Cavity", "Work only in the hollows and creases"),
             (Curve::Peaks, "Peaks", "Work only on the ridges and bumps"),
@@ -1072,6 +1075,10 @@ impl BarroApp {
         if self.auto.topological {
             pills.push(Pill { label: "Topological".into(), tip: "Reach is measured along the surface, not through the air. Click to turn it off" });
             which.push(Switch::Topological);
+        }
+        if self.auto.face_set {
+            pills.push(Pill { label: "Face set border".into(), tip: "Strokes stay inside the face set they began in. Click to turn it off" });
+            which.push(Switch::FaceSet);
         }
         match self.auto.curve {
             Curve::Cavity => {
@@ -1597,6 +1604,7 @@ impl BarroApp {
             Some(Switch::Symmetry) => self.sym.off(),
             Some(Switch::Backface) => self.auto.backface = false,
             Some(Switch::Topological) => self.auto.topological = false,
+            Some(Switch::FaceSet) => self.auto.face_set = false,
             Some(Switch::Curve) => self.auto.curve = Curve::Off,
             Some(Switch::Stabiliser) => {
                 self.prefs.stabiliser = 0.0;
@@ -1719,6 +1727,7 @@ impl eframe::App for BarroApp {
         self.extract_frame(&ctx);
         self.boolean_frame(&ctx);
         self.sets_frame(&ctx);
+        self.border_frame(&ctx);
         self.prim_frame(&ctx);
         self.dyntopo_frame(&ctx);
         let saving = Instant::now();
