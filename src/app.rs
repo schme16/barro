@@ -141,6 +141,8 @@ struct Active {
 struct Stats {
     brush_ms: f32,
     finish_ms: f32,
+    /// What sending the frame's changed pages to the card took the window's thread (an undo walk counts it in what a point costs).
+    upload_ms: f32,
     /// Undo or redo on the UI thread this frame, for the bench.
     undo_ms: f32,
     upload_bytes: usize,
@@ -883,6 +885,14 @@ impl BarroApp {
     }
 
     fn begin_stroke(&mut self, ctx: &egui::Context, rect: Rect, p: Pos2) {
+        // A stroke on the card that is still waiting for its last pages to come back (the pen was lifted and put down again within a few frames) is
+        // finished first: its pages go into its own before picture, and its undo step is kept. (It was dropped, steps and all, when the press came first.)
+        if self.active.as_ref().is_some_and(|a| a.gpu) {
+            if let (Some(g), Some(a)) = (&mut self.gpu, &mut self.active) {
+                g.flush_blocking(&mut self.mesh, Some(&mut a.stroke.before));
+            }
+            self.end_stroke();
+        }
         self.prim_commit();
         let tool = self.stroke_tool(ctx);
         if !self.layers_allow_stroke(tool) {
@@ -1092,11 +1102,7 @@ impl BarroApp {
             if !g.clean() {
                 return;
             }
-            let mut pages = std::mem::take(&mut self.dirty.pages);
-            pages.extend(g.touched());
-            pages.sort_unstable();
-            pages.dedup();
-            self.dirty.pages = pages;
+            // The card made every one of these points and normals itself, so they aren't sent again (a long stroke's pages went over in one frame, 244 ms at 21 million triangles).
         }
         let Some(a) = self.active.take() else { return };
         self.tips.drag = None;
@@ -1785,6 +1791,7 @@ impl BarroApp {
         let f = &mut self.files;
         crate::io::snapshot::note_moved(&mut f.pos_cache, &mut f.mask_cache, &mut f.layer_cache, &self.mesh.layers, &self.dirty.pages, self.dirty.layer_rows);
         self.stats.finish_ms = finish.elapsed().as_secs_f32() * 1000.0;
+        self.stats.upload_ms = 0.0;
 
         let ppp = ctx.pixels_per_point();
         let size = [(rect.width() * ppp).round() as u32, (rect.height() * ppp).round() as u32];
@@ -1837,8 +1844,10 @@ impl BarroApp {
             } else if !self.dirty.pages.is_empty() || !self.dirty.tri_slots.is_empty() {
                 // Dynamic topology may have grown the mesh: the card gets room first, then the pages and triangles that changed.
                 r.make_room(&rs.device, &rs.queue, &self.mesh);
+                let sending = Instant::now();
                 r.upload_pages(&rs.queue, &self.mesh, &self.dirty.pages);
                 r.upload_tris(&rs.queue, &self.mesh, &mut self.dirty.tri_slots);
+                self.stats.upload_ms = sending.elapsed().as_secs_f32() * 1000.0;
                 self.stats.upload_bytes = r.last_upload;
                 self.drawn = None;
             }

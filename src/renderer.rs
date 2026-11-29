@@ -1007,6 +1007,21 @@ impl Renderer {
     pub fn upload_pages(&mut self, queue: &wgpu::Queue, mesh: &SculptMesh, pages: &[usize]) {
         let Some(vbuf) = &self.cur.vbuf else { return };
         self.last_upload = 0;
+        let lim = crate::smooth::Limits::now();
+        let make = |v: usize| gpu_vertex(mesh.pos[v], mesh.shading_normal(v, lim), mesh.mask.get(v), mesh.tint_slot(v));
+        // A lot of pages (an undo of a stroke with millions of points, whose pages lie all over the model) are made up on every core, a page a
+        // piece, before any goes over: the runs of neighbours are mostly a page or two, so splitting by run left it all on one core (190 ms at 21 million triangles).
+        let all = pages.len() >= 16;
+        if all {
+            use rayon::prelude::*;
+            self.scratch.resize(pages.len() * PAGE, GpuVertex::zeroed());
+            self.scratch.par_chunks_mut(PAGE).zip(pages.par_iter()).for_each(|(chunk, &page)| {
+                let start = page * PAGE;
+                for (j, out) in chunk.iter_mut().enumerate().take(mesh.pos.len().saturating_sub(start)) {
+                    *out = make(start + j);
+                }
+            });
+        }
         let mut i = 0;
         while i < pages.len() {
             let mut j = i + 1;
@@ -1015,10 +1030,13 @@ impl Renderer {
             }
             let start = pages[i] * PAGE;
             let end = ((pages[j - 1] + 1) * PAGE).min(mesh.pos.len());
-            self.scratch.clear();
-            let lim = crate::smooth::Limits::now();
-            self.scratch.extend((start..end).map(|v| gpu_vertex(mesh.pos[v], mesh.shading_normal(v, lim), mesh.mask.get(v), mesh.tint_slot(v))));
-            let bytes: &[u8] = bytemuck::cast_slice(&self.scratch);
+            let bytes: &[u8] = if all {
+                bytemuck::cast_slice(&self.scratch[i * PAGE..i * PAGE + (end - start)])
+            } else {
+                self.scratch.clear();
+                self.scratch.extend((start..end).map(make));
+                bytemuck::cast_slice(&self.scratch)
+            };
             queue.write_buffer(vbuf, (start * std::mem::size_of::<GpuVertex>()) as u64, bytes);
             self.last_upload += bytes.len();
             i = j;

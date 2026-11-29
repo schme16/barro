@@ -31,6 +31,10 @@ const LISTCAP: usize = 2048;
 const RINGCAP: usize = 262144;
 /// The most pages one read brings back.
 const TAKEMAX: usize = 256;
+/// The most a frame spends landing reads (see `land_ms`).
+const LAND_MS: f32 = 3.0;
+/// The pages of a read that go in at once (a quarter of the most one holds).
+const LAND_PAGES: usize = 64;
 const PAGE_WORDS: usize = PAGE * 5;
 /// Where things are in `ctl`, in words (the same numbers are at the top of `brush.wgsl`).
 const C_LIST: usize = 0;
@@ -203,6 +207,8 @@ struct Staging {
     ready: Arc<AtomicBool>,
     busy: bool,
     epoch: u64,
+    /// How many of the read's pages are in the window's copy already.
+    done: usize,
 }
 
 struct Pipes {
@@ -230,10 +236,10 @@ pub struct GpuBrush {
     tool: Option<Tool>,
     /// Grab: where each copy began and how big it is, for each drag.
     grab: Option<(Vec<CopyJob>, f32)>,
-    /// The pages the window's copy has been brought up to date with this stroke.
-    touched: Vec<usize>,
     /// Wait for the card after each frame's passes and time them (the bench turns this on).
     pub time: bool,
+    /// How long a frame may spend putting reads into the window's copy before it leaves the rest for the next (the one it began, at least).
+    land_ms: f32,
     /// What the passes of the last frame took the card (when `time` is on), and what they cost the window to hand over.
     pub last_ms: f32,
     pub last_submit_ms: f32,
@@ -270,9 +276,9 @@ impl GpuBrush {
             entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &uniform, offset: 0, size: std::num::NonZeroU64::new(SLOT as u64) }) }],
         });
         let staging = (0..STAGINGS)
-            .map(|_| Staging { buf: device.create_buffer(&wgpu::BufferDescriptor { label: Some("brush read"), size: (OUT_WORDS * 4) as u64, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }), ready: Arc::new(AtomicBool::new(false)), busy: false, epoch: 0 })
+            .map(|_| Staging { buf: device.create_buffer(&wgpu::BufferDescriptor { label: Some("brush read"), size: (OUT_WORDS * 4) as u64, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }), ready: Arc::new(AtomicBool::new(false)), busy: false, epoch: 0, done: 0 })
             .collect();
-        Some(GpuBrush { device, queue, pipes: Pipes { group0, group1, p }, uniform, uniform_bind, res: None, jobs: Vec::new(), staging, inflight: VecDeque::new(), epoch: 0, clean_epoch: 0, stamp: 0, stroke: 0, tool: None, grab: None, touched: Vec::new(), time: false, last_ms: 0.0, last_submit_ms: 0.0, last_read: 0 })
+        Some(GpuBrush { device, queue, pipes: Pipes { group0, group1, p }, uniform, uniform_bind, res: None, jobs: Vec::new(), staging, inflight: VecDeque::new(), epoch: 0, clean_epoch: 0, stamp: 0, stroke: 0, tool: None, grab: None, time: false, land_ms: LAND_MS, last_ms: 0.0, last_submit_ms: 0.0, last_read: 0 })
     }
 
     fn key_of(mesh: &SculptMesh, verts: &wgpu::Buffer) -> Key {
@@ -386,7 +392,6 @@ impl GpuBrush {
         self.stroke += 1;
         self.tool = Some(tool);
         self.grab = None;
-        self.touched.clear();
         let mut b: Vec<[f32; 4]> = Vec::with_capacity(res.n_pages * 2);
         for p in &mesh.pages {
             b.push([p.min.x, p.min.y, p.min.z, 0.0]);
@@ -432,9 +437,9 @@ impl GpuBrush {
                 st.buf.unmap();
             }
             st.busy = false;
+            st.done = 0;
         }
         self.clean_epoch = self.epoch;
-        self.touched.clear();
     }
 
     /// Lets go of the model on the card (it went under the triangle count, or was replaced).
@@ -446,13 +451,6 @@ impl GpuBrush {
     /// Whether everything the stroke did is on the window's copy: nothing waiting to go, nothing on its way back, and a read since that found nothing left.
     pub fn clean(&self) -> bool {
         self.jobs.is_empty() && self.inflight.is_empty() && self.clean_epoch == self.epoch
-    }
-
-    /// The pages the window's copy has been brought up to date with this stroke (sorted, once each).
-    pub fn touched(&mut self) -> Vec<usize> {
-        self.touched.sort_unstable();
-        self.touched.dedup();
-        self.touched.clone()
     }
 
     fn uniform_for(&self, res: &Resident, tool: u32, flags: u32, r: f32, strength: f32, reach: f32, layer: f32, search: f32, sign: f32, offset: Vec3, copies: &[CopyJob], stamp: u32) -> Vec<u8> {
@@ -615,22 +613,38 @@ impl GpuBrush {
     fn land_ready(&mut self, mesh: &mut SculptMesh, mut before: Option<&mut Before>) -> Vec<usize> {
         let mut pages: Vec<usize> = Vec::new();
         let mut moved: Vec<u32> = Vec::new();
+        let began = Instant::now();
+        let mut any = false;
         while let Some(&i) = self.inflight.front() {
             if !self.staging[i].ready.load(Ordering::Acquire) {
                 break;
             }
-            self.inflight.pop_front();
-            let (left, epoch) = {
-                let st = &self.staging[i];
+            // A read is a few hundred pages and takes a few milliseconds to put into the window's copy (more when every point in them moved, and the
+            // before picture keeps each): it goes in a slice of pages at a time and what is over waits for the next frame, so a stroke that has
+            // fallen behind doesn't land it all in one (25 ms). One slice always goes.
+            if any && began.elapsed().as_secs_f32() * 1000.0 > self.land_ms {
+                break;
+            }
+            any = true;
+            let (left, epoch, whole) = {
+                let st = &mut self.staging[i];
                 let view = st.buf.slice(..).get_mapped_range().expect("a read that came back maps");
-                // Only as much as the read brought: the count is its first word.
-                let n = u32::from_le_bytes([view[0], view[1], view[2], view[3]]) as usize;
-                let used = ((2 + TAKEMAX + n.min(TAKEMAX) * PAGE_WORDS) * 4).min(view.len());
-                let words: Vec<u32> = bytemuck::pod_collect_to_vec(&view[..used]);
-                drop(view);
-                (Self::land(&words, mesh, before.as_deref_mut(), self.tool, &mut pages, &mut moved), st.epoch)
+                // Only the words of the slice are copied out of the mapping (the card's memory is slow to read a point at a time from many cores).
+                let head: Vec<u32> = bytemuck::pod_collect_to_vec(&view[..(2 + TAKEMAX) * 4]);
+                let n = (head[0] as usize).min(TAKEMAX);
+                let to = (st.done + LAND_PAGES).min(n);
+                let from = 2 + TAKEMAX + st.done * PAGE_WORDS;
+                let data: Vec<u32> = bytemuck::pod_collect_to_vec(&view[from * 4..(2 + TAKEMAX + to * PAGE_WORDS) * 4]);
+                let left = Self::land(&head, &data, st.done..to, mesh, before.as_deref_mut(), self.tool, &mut pages, &mut moved);
+                st.done = to;
+                (left, st.epoch, to >= n)
             };
+            if !whole {
+                continue;
+            }
             let st = &mut self.staging[i];
+            st.done = 0;
+            self.inflight.pop_front();
             st.buf.unmap();
             st.busy = false;
             st.ready.store(false, Ordering::Release);
@@ -640,20 +654,17 @@ impl GpuBrush {
         }
         pages.sort_unstable();
         pages.dedup();
-        if !pages.is_empty() {
-            if !moved.is_empty() {
-                mesh.refit(&pages, &moved);
-            }
-            self.touched.extend_from_slice(&pages);
+        if !pages.is_empty() && !moved.is_empty() {
+            mesh.refit(&pages, &moved);
         }
         self.last_read = pages.len();
         pages
     }
 
     /// One read's pages into the window's copy: the points that moved (kept for undo as they were), their normals, and the mask. Returns how many pages the card still holds that it didn't send.
-    fn land(words: &[u32], mesh: &mut SculptMesh, mut before: Option<&mut Before>, tool: Option<Tool>, pages: &mut Vec<usize>, moved: &mut Vec<u32>) -> u32 {
+    fn land(words: &[u32], data: &[u32], range: std::ops::Range<usize>, mesh: &mut SculptMesh, mut before: Option<&mut Before>, tool: Option<Tool>, pages: &mut Vec<usize>, moved: &mut Vec<u32>) -> u32 {
         use rayon::prelude::*;
-        let (n, left) = (words[0] as usize, words[1]);
+        let left = words[1];
         let masking = tool == Some(Tool::Mask);
         if masking {
             mesh.mask.ensure(mesh.pos.len());
@@ -661,11 +672,12 @@ impl GpuBrush {
         let snorm = |x: u32| ((x as u16 as i16) as f32 / 32767.0).clamp(-1.0, 1.0);
         // What differs, a page a core (most of a page's points are where they were).
         let this = &*mesh;
-        let diffs: Vec<(usize, Vec<(u32, Vec3)>, Vec<(u32, Vec3)>, Vec<(u32, f32)>)> = (0..n.min(TAKEMAX))
+        let first = range.start;
+        let diffs: Vec<(usize, Vec<(u32, Vec3)>, Vec<(u32, Vec3)>, Vec<(u32, f32)>)> = range
             .into_par_iter()
             .map(|i| {
                 let page = words[2 + i] as usize;
-                let data = &words[2 + TAKEMAX + i * PAGE_WORDS..];
+                let data = &data[(i - first) * PAGE_WORDS..];
                 let (mut places, mut normals, mut masks) = (Vec::new(), Vec::new(), Vec::new());
                 for (j, v) in this.page_range(page).enumerate() {
                     let w = &data[j * 5..j * 5 + 5];
@@ -715,13 +727,16 @@ impl GpuBrush {
 
     /// Waits for the card to finish and every page to come back (end of a stroke, a test); the window uses `frame` and looks at `clean`.
     pub fn flush_blocking(&mut self, mesh: &mut SculptMesh, mut before: Option<&mut Before>) {
+        // Everything comes back before this returns, whatever it takes a frame.
+        self.land_ms = f32::INFINITY;
         for _ in 0..10_000 {
             if self.clean() {
-                return;
+                break;
             }
             self.frame(mesh, before.as_deref_mut());
             let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
         }
+        self.land_ms = LAND_MS;
     }
 
     /// The card's page bounds, for the tests.

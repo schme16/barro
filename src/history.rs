@@ -1414,8 +1414,9 @@ impl History {
                     let is_edit = step.edit.is_some();
                     let id = stack.back().unwrap().id;
                     let mut at = self.partial.filter(|p| p.id == id && p.redo == redo).map_or(Cursor::default(), |p| p.at);
-                    // A plain stroke's frame takes as many points as the walk has found fit; a held key does one whole step a frame.
-                    let cap = if walking { self.walk_verts.saturating_sub(dirty.moved.len()).max(1) } else { usize::MAX };
+                    // A plain stroke's frame takes as many points as the walk has found fit, a press of undo as much as a scrub (a stroke on the card
+                    // at 21 million triangles moves a million points, which went in one frame, normals, bounds and upload, in 283 ms).
+                    let cap = self.walk_verts.saturating_sub(dirty.moved.len()).max(1);
                     // A step with triangles is given a few milliseconds a frame, however it is asked for.
                     let until = (!step.tris.is_empty()).then(|| Instant::now() + self.slice);
                     let done = step.apply_until(mesh, dirty, &mut at, until, cap);
@@ -2691,6 +2692,39 @@ mod tests {
         assert_eq!(tight.pins().len(), 1);
         h.unpin_all();
         assert!(h.pins().is_empty() && h.pin_info().is_none());
+    }
+
+    #[test]
+    fn a_press_of_undo_takes_a_big_step_a_slice_a_frame_and_lands_where_one_go_would() {
+        let mut mesh = SculptMesh::icosphere(5, 1.0);
+        let mut dirty = Dirty::default();
+        dirty.begin(mesh.pos.len());
+        let mut h = history(1 << 30);
+        let before = mesh.pos.clone();
+        let step = nudge(&mut mesh, &mut dirty, Tool::Draw, Vec3::new(0.0, 1.0, 0.0), 1.2);
+        h.push(step, &mesh);
+        let after = mesh.pos.clone();
+        h.walk_verts = 1000;
+        let moved = (0..mesh.pos.len()).filter(|&v| before[v] != after[v]).count();
+        assert!(moved > 2 * h.walk_verts, "a step has {moved} points to a slice of {}", h.walk_verts);
+        settle(&mut h, &mut mesh, &mut dirty);
+        for redo in [false, true] {
+            h.request(redo);
+            let (mut frames, mut most) = (0, 0);
+            let end = Instant::now() + Duration::from_secs(30);
+            while !h.idle() {
+                h.update(&mut mesh, &mut dirty);
+                most = most.max(dirty.moved.len());
+                dirty.finish(&mut mesh);
+                dirty.begin(mesh.pos.len());
+                frames += 1;
+                assert!(Instant::now() < end);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(mesh.pos == if redo { after.clone() } else { before.clone() }, "redo {redo}");
+            assert!(frames > 2, "a press went in over {frames} frames");
+            assert!(most <= h.walk_verts + 1, "a frame moved {most} points");
+        }
     }
 
     #[test]
