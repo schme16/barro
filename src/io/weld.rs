@@ -42,6 +42,11 @@ fn key(p: Vec3) -> [u32; 3] {
 
 /// Joins vertices at identical positions, drops degenerate triangles and unused vertices.
 pub fn clean(pos: Vec<Vec3>, tris: Vec<[u32; 3]>) -> Result<(Vec<Vec3>, Vec<[u32; 3]>, Report)> {
+    clean_tracked(pos, tris).map(|(pos, tris, report, _)| (pos, tris, report))
+}
+
+/// The same, and which triangle of the old list each triangle of the new one is (the ones that survive keep their order), for a painting's UVs to follow.
+pub fn clean_tracked(pos: Vec<Vec3>, tris: Vec<[u32; 3]>) -> Result<(Vec<Vec3>, Vec<[u32; 3]>, Report, Vec<u32>)> {
     let n = pos.len();
     if let Some(t) = tris.iter().find(|t| t.iter().any(|&i| i as usize >= n)) {
         bail!("a triangle points at point {} but the file only has {n}", t.iter().max().unwrap());
@@ -68,12 +73,14 @@ pub fn clean(pos: Vec<Vec3>, tris: Vec<[u32; 3]>) -> Result<(Vec<Vec3>, Vec<[u32
 
     let mut report = Report { welded, ..Report::default() };
     let mut kept = Vec::with_capacity(tris.len());
-    for t in &tris {
+    let mut from = Vec::with_capacity(tris.len());
+    for (k, t) in tris.iter().enumerate() {
         let t = t.map(|i| rep[i as usize]);
         if t[0] == t[1] || t[1] == t[2] || t[0] == t[2] || t.iter().any(|&i| !finite[i as usize]) {
             report.dropped += 1;
         } else {
             kept.push(t);
+            from.push(k as u32);
         }
     }
     if kept.is_empty() {
@@ -99,7 +106,7 @@ pub fn clean(pos: Vec<Vec3>, tris: Vec<[u32; 3]>) -> Result<(Vec<Vec3>, Vec<[u32
         *t = t.map(|i| new_index[i as usize]);
     }
     report.unused = n - welded - out.len();
-    Ok((out, kept, report))
+    Ok((out, kept, report, from))
 }
 
 #[cfg(test)]

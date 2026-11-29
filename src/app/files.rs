@@ -100,6 +100,8 @@ fn object_snapshot(mesh: &SculptMesh, pos_cache: &mut PageCache<Vec3>, mask_cach
         multires: mesh.multi.clone(),
         hidden: mesh.hide.bits().clone(),
         sets: mesh.sets.ids().clone(),
+        // The painting of a model that came painted: shared, never copied (it doesn't change while you sculpt).
+        painting: mesh.skin().map(|s| s.painting()),
         ..Scene::default()
     };
     // The sculpt layers go the same way as the points: pages that moved are copied, the rest shared, the worker stitches.
@@ -304,10 +306,18 @@ fn short(path: &Path) -> String {
 }
 
 /// A mesh from a scene's parts, as the sculpt mesh wants it (a project's points are already in page order).
-fn mesh_of(format: Format, pos: Vec<Vec3>, tris: Arc<Vec<[u32; 3]>>, multires: Option<Arc<crate::multires::Multires>>, hidden: &Arc<Vec<u64>>, sets: &Arc<Vec<u16>>, layers: Vec<Layer>) -> SculptMesh {
+fn mesh_of(format: Format, pos: Vec<Vec3>, tris: Arc<Vec<[u32; 3]>>, multires: Option<Arc<crate::multires::Multires>>, hidden: &Arc<Vec<u64>>, sets: &Arc<Vec<u16>>, layers: Vec<Layer>, painting: Option<crate::skin::Painting>) -> (SculptMesh, Option<crate::skin::Painting>) {
     // Read fresh, so nothing else holds the triangles yet.
     let tris = Arc::try_unwrap(tris).unwrap_or_else(|shared| (*shared).clone());
-    let mut mesh = if format == Format::Barro { SculptMesh::from_paged(pos, tris) } else { SculptMesh::new(pos, tris) };
+    // A painting's UVs go by triangle, so they are put in the order the mesh sorts its triangles into.
+    let (mut mesh, painting) = match (format == Format::Barro, painting) {
+        (true, p) => (SculptMesh::from_paged(pos, tris), p),
+        (false, Some(p)) => {
+            let (mesh, from) = SculptMesh::new_tracked(pos, tris);
+            (mesh, Some(p.reordered(&from)))
+        }
+        (false, None) => (SculptMesh::new(pos, tris), None),
+    };
     mesh.multi = multires;
     if !hidden.is_empty() {
         mesh.hide.install((**hidden).clone(), &mesh.tris, &mesh.adj, mesh.pos.len());
@@ -317,23 +327,35 @@ fn mesh_of(format: Format, pos: Vec<Vec3>, tris: Arc<Vec<[u32; 3]>>, multires: O
     }
     crate::sculptlayers::import(&mut mesh, &layers);
     mesh.mask = crate::mask::Mask::from_layers(layers, mesh.pos.len());
-    mesh
+    (mesh, painting)
+}
+
+/// Lays a painting on a mesh (decoding its pictures, which is slow: this is on the worker). A painting that can't be laid is left off and says why.
+fn paint_mesh(mesh: &mut SculptMesh, painting: Option<crate::skin::Painting>, name: &str, notes: &mut Vec<String>) {
+    let Some(p) = painting else { return };
+    match crate::skin::Skin::build(&p, mesh.tris.clone()) {
+        Ok(skin) => mesh.skin = Some(Arc::new(skin)),
+        Err(e) => notes.push(format!("{name}: its painting was left off ({e:#})")),
+    }
 }
 
 /// Reads a file on a worker: every object in it, built into sculpt meshes, the one in hand set apart from the rest.
 fn load(path: &Path, progress: &Progress) -> anyhow::Result<Loaded> {
-    let io::Opened { mut scene, format, notes } = io::open(path, progress)?;
+    let io::Opened { mut scene, format, mut notes } = io::open(path, progress)?;
     // A file saved before it was put in order (a recovery copy, an older save) of a model worked with dynamic topology: closed up and sorted now.
     if format == Format::Barro {
         crate::tidy::tidy_scene(&mut scene);
     }
     let refs = crate::refpics::open(&scene.settings, &scene.pictures, path.parent());
-    let Scene { name, pos, tris, layers, view, settings, origin, multires, hidden, sets, props, more, active, folders, skeleton, thumb: _, pictures: _ } = scene;
+    let Scene { name, pos, tris, layers, view, settings, origin, multires, hidden, sets, props, more, active, folders, skeleton, thumb: _, pictures: _, painting } = scene;
     let first_name = if props.name.is_empty() { name.clone() } else { props.name.clone() };
     // Every object's mask is applied here, on the worker, in its mesh's vertex order: the window only swaps meshes in.
-    let mut parts = vec![(first_name, props, mesh_of(format, pos, tris, multires, &hidden, &sets, layers))];
+    let (mut mesh, painting) = mesh_of(format, pos, tris, multires, &hidden, &sets, layers, painting);
+    paint_mesh(&mut mesh, painting, &first_name, &mut notes);
+    let mut parts = vec![(first_name, props, mesh)];
     for s in more {
-        let mesh = mesh_of(format, s.pos, s.tris, s.multires, &s.hidden, &s.sets, s.layers);
+        let (mut mesh, painting) = mesh_of(format, s.pos, s.tris, s.multires, &s.hidden, &s.sets, s.layers, s.painting);
+        paint_mesh(&mut mesh, painting, &s.name, &mut notes);
         parts.push((s.name, s.props, mesh));
     }
     let at = active.min(parts.len() - 1);
@@ -733,7 +755,12 @@ impl BarroApp {
                     l.name = stem(&path);
                     (l.format == Format::Barro).then(|| path.clone())
                 };
+                // A model that came painted opens in the look that shows its painting.
+                let painted = l.mesh.skin.is_some() || l.others.iter().any(|p| p.mesh.skin.is_some());
                 self.apply_loaded(*l, project, recovered);
+                if painted {
+                    self.view.look = crate::view::Look::Painted;
+                }
                 if !recovered {
                     self.files.recent.list.add(&path, crate::update::now_secs());
                 }
@@ -748,7 +775,11 @@ impl BarroApp {
             (Kind::Import { path }, Ok(Output::Opened(mut l))) => {
                 let notes = std::mem::take(&mut l.notes);
                 let tris = l.mesh.tris.len() + l.others.iter().map(|p| p.mesh.tris.len()).sum::<usize>();
+                let painted = l.mesh.skin.is_some() || l.others.iter().any(|p| p.mesh.skin.is_some());
                 let n = self.import_loaded(*l);
+                if painted {
+                    self.view.look = crate::view::Look::Painted;
+                }
                 let mut text = format!("Added {}{}: {} triangles in {took:.1} s", short(&path), if n > 1 { format!(" ({n} objects)") } else { String::new() }, io::group_digits(tris));
                 if !notes.is_empty() {
                     text.push_str(&format!(" ({})", notes.join(", ")));

@@ -288,6 +288,8 @@ pub struct SculptMesh {
     /// A temporary tint for each point (a print check's, see `printcheck.rs`), shown in place of the face sets' while it's there. It never
     /// goes into a save or a history step, and it's by point number, so anything that changes the points leaves it behind.
     pub heat: Option<Arc<Vec<u8>>>,
+    /// The maps and UVs of a model painted somewhere else, laid on the triangles it was made for (see `skin.rs` and [`SculptMesh::skin`]).
+    pub skin: Option<Arc<crate::skin::Skin>>,
 }
 
 impl SculptMesh {
@@ -348,6 +350,30 @@ impl SculptMesh {
         SculptMesh::from_paged(pos, tris)
     }
 
+    /// The same, and which triangle of `tris` each triangle of the mesh is (`from[k]` is the old number of the new triangle `k`), for what goes by triangle (a painting's UVs).
+    pub fn new_tracked(pos: Vec<Vec3>, tris: Vec<[u32; 3]>) -> (SculptMesh, Vec<u32>) {
+        let order = paged_order(&pos);
+        let mut remap = vec![0u32; pos.len()];
+        for (new, &old) in order.iter().enumerate() {
+            remap[old as usize] = new as u32;
+        }
+        let sorted: Vec<Vec3> = order.iter().map(|&old| pos[old as usize]).collect();
+        let moved: Vec<[u32; 3]> = tris.into_par_iter().map(|t| t.map(|v| remap[v as usize])).collect();
+        let mut from: Vec<u32> = (0..moved.len() as u32).collect();
+        from.par_sort_unstable_by_key(|&k| {
+            let t = moved[k as usize];
+            (t[0].min(t[1]).min(t[2]), k)
+        });
+        let tris = from.par_iter().map(|&k| moved[k as usize]).collect();
+        (SculptMesh::from_paged(sorted, tris), from)
+    }
+
+    /// The skin, if the mesh still has the triangles it was made for: a stroke only moves points, so it stays, and anything that makes new triangles
+    /// (a remesh, a decimate, dynamic topology, a level, a cut) leaves it with nothing to lay on, and it isn't shown.
+    pub fn skin(&self) -> Option<&Arc<crate::skin::Skin>> {
+        self.skin.as_ref().filter(|s| Arc::ptr_eq(&s.tris, &self.tris))
+    }
+
     /// Takes a mesh that is already in page order (a saved `.barro`, which stores the vertices
     /// as they sit in memory, so per-vertex layers saved beside them still line up). Builds the
     /// adjacency, page bounds and normals without sorting again. Every index must be in range.
@@ -373,6 +399,7 @@ impl SculptMesh {
             sets: Default::default(),
             multi: None,
             heat: None,
+            skin: None,
         };
         let (pages, tri_pages) = {
             let m = &mesh;
@@ -687,6 +714,51 @@ mod tests {
         let fit = m.fit_radius(centre);
         assert!(m.pos.iter().all(|p| (*p - centre).length() <= fit + 1e-4));
         assert!(fit < 1.05 && fit < m.bounds().radius() * 0.65, "{fit} against {}", m.bounds().radius());
+    }
+
+    #[test]
+    fn a_tracked_sort_says_which_old_triangle_each_new_one_is() {
+        let base = SculptMesh::icosphere(3, 1.0);
+        // The same sphere as a loose list, its points and triangles shuffled by a fixed stride.
+        let n = base.pos.len() as u32;
+        let stride = 7919u32;
+        let to_new: Vec<u32> = (0..n).map(|i| i * stride % n).collect();
+        let mut pos = vec![Vec3::ZERO; n as usize];
+        for (old, &new) in to_new.iter().enumerate() {
+            pos[new as usize] = base.pos[old];
+        }
+        let m = base.tris.len() as u32;
+        let tris: Vec<[u32; 3]> = (0..m).map(|k| base.tris[(k * 37 % m) as usize].map(|v| to_new[v as usize])).collect();
+        let (mesh, from) = SculptMesh::new_tracked(pos.clone(), tris.clone());
+        assert_eq!(mesh.tris.len(), tris.len());
+        // Triangle k of the mesh has the corners (by place) of triangle from[k] of the loose list.
+        for (k, t) in mesh.tris.iter().enumerate() {
+            let want = tris[from[k] as usize].map(|v| pos[v as usize]);
+            assert_eq!(t.map(|v| mesh.pos[v as usize]), want, "triangle {k}");
+        }
+        let mut seen = from.clone();
+        seen.sort_unstable();
+        assert!(seen.iter().enumerate().all(|(i, &f)| i as u32 == f), "every old triangle is used once");
+    }
+
+    #[test]
+    fn a_skin_counts_only_while_the_mesh_has_the_triangles_it_was_made_for() {
+        use crate::skin::{MaterialSpec, Painting, Skin, Source};
+        let mut m = SculptMesh::icosphere(3, 1.0);
+        let painting = Painting { uv: Arc::new(vec![[0.5, 0.5]; m.tris.len() * 3]), mat: Arc::new(Vec::new()), source: Arc::new(Source { materials: vec![MaterialSpec::default()], images: vec![] }) };
+        m.skin = Some(Arc::new(Skin::build(&painting, m.tris.clone()).unwrap()));
+        assert!(m.skin().is_some());
+        // Moving points, as every stroke does, leaves it.
+        for p in &mut m.pos {
+            *p *= 1.1;
+        }
+        assert!(m.skin().is_some());
+        // New triangles (dynamic topology padding the last page, a remesh, a collapse) leave it nothing to lay on.
+        m.pad_pages();
+        assert!(m.skin().is_none() && m.skin.is_some());
+        let mut other = SculptMesh::icosphere(3, 1.0);
+        other.skin = m.skin.clone();
+        assert!(other.skin().is_none(), "a skin from another mesh's triangles");
     }
 
     #[test]

@@ -411,3 +411,120 @@ fn fs_wire(in: WireOut, @builtin(front_facing) front: bool) -> @location(0) vec4
     // On the silhouette the lines are the only thing inside the outline to see.
     return vec4<f32>(voxel_grid(mix(lit, line, edge * fade * 0.9), in.p_world), 1.0);
 }
+
+// ---- The painted look: a model that came with its paint (see `skin.rs`), lit by the studio (`studio.rs`, the constants at the top of this source) ----
+//
+// It reads the mesh from storage, like the wireframe, because a UV belongs to a corner of a triangle and not to a point: corner `i` of the draw is
+// corner `i % 3` of triangle `i / 3`, and the corner's point is `tris[i]` (group 1, here the triangles the paint was made for, all of them).
+@group(2) @binding(0) var<storage, read> corner_uv: array<vec2<f32>>;
+// Which material each triangle has, a byte each (empty: all the first), and which triangles are hidden, a bit each.
+@group(2) @binding(1) var<storage, read> tri_mat: array<u32>;
+@group(2) @binding(2) var<storage, read> tri_hidden: array<u32>;
+@group(3) @binding(0) var skin_albedo: texture_2d_array<f32>;
+@group(3) @binding(1) var skin_orm: texture_2d_array<f32>;
+@group(3) @binding(2) var skin_normal: texture_2d_array<f32>;
+@group(3) @binding(3) var skin_sampler: sampler;
+
+struct PaintOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) n_view: vec3<f32>,
+    @location(1) p_view: vec3<f32>,
+    @location(2) uv: vec2<f32>,
+    @location(3) @interpolate(flat) layer: u32,
+    @location(4) mask: f32,
+};
+
+@vertex
+fn vs_paint(@builtin(vertex_index) vi: u32) -> PaintOut {
+    var o: PaintOut;
+    let t = vi / 3u;
+    if (t >> 5u) < arrayLength(&tri_hidden) && ((tri_hidden[t >> 5u] >> (t & 31u)) & 1u) == 1u {
+        // A hidden triangle is put outside the view, all three corners in one place.
+        o.clip = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+        return o;
+    }
+    let vtx = tris[vi];
+    let b = vtx * 5u;
+    let pos_in = vec3<f32>(bitcast<f32>(verts[b]), bitcast<f32>(verts[b + 1u]), bitcast<f32>(verts[b + 2u]));
+    let nxy = unpack2x16snorm(verts[b + 3u]);
+    let nz = unpack2x16snorm(verts[b + 4u]).x;
+    let extra = verts[b + 4u] >> 16u;
+    let at = posed(pos_in, vec3<f32>(nxy, nz), vtx);
+    o.clip = g.view_proj * vec4<f32>(at.p, 1.0);
+    o.n_view = (g.view * vec4<f32>(at.n, 0.0)).xyz;
+    o.p_view = (g.view * vec4<f32>(at.p, 1.0)).xyz;
+    o.uv = corner_uv[vi];
+    if (t >> 2u) < arrayLength(&tri_mat) {
+        o.layer = (tri_mat[t >> 2u] >> ((t & 3u) * 8u)) & 255u;
+    }
+    o.mask = f32(extra & 255u) / 255.0;
+    return o;
+}
+
+// A highlight that rolls off instead of clipping (the ray-traced picture's, before the display's curve).
+fn shoulder(c: vec3<f32>) -> vec3<f32> {
+    var x = max(c, vec3<f32>(0.0));
+    let over = x - vec3<f32>(0.8);
+    let rolled = vec3<f32>(0.8) + 0.2 * vec3<f32>(tanh(over.x / 0.2), tanh(over.y / 0.2), tanh(over.z / 0.2));
+    x = select(x, rolled, x > vec3<f32>(0.8));
+    return min(x, vec3<f32>(1.0));
+}
+
+@fragment
+fn fs_paint(in: PaintOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    var n = normalize(in.n_view);
+    if !front { n = -n; }
+    let layer = i32(in.layer);
+    let albedo_t = textureSample(skin_albedo, skin_sampler, in.uv, layer);
+    let orm = textureSample(skin_orm, skin_sampler, in.uv, layer);
+    var nmap = textureSample(skin_normal, skin_sampler, in.uv, layer).xyz * 2.0 - 1.0;
+    // The tangent frame comes from how the UVs run across the screen (glTF's way: the bitangent is the normal crossed with the tangent).
+    let dp1 = dpdx(in.p_view);
+    let dp2 = dpdy(in.p_view);
+    let du1 = dpdx(in.uv);
+    let du2 = dpdy(in.uv);
+    let det = du1.x * du2.y - du2.x * du1.y;
+    if abs(det) > 1e-14 {
+        var t = (du2.y * dp1 - du1.y * dp2) / det;
+        t = normalize(t - n * dot(n, t));
+        let bt = cross(n, t);
+        nmap = normalize(nmap);
+        n = normalize(t * nmap.x + bt * nmap.y + n * nmap.z);
+    }
+    let albedo = albedo_t.rgb;
+    let ao = orm.r;
+    let rough = clamp(orm.g, 0.05, 1.0);
+    let metal = orm.b;
+    let v = normalize(-in.p_view);
+    let f0 = mix(vec3<f32>(0.04), albedo, metal);
+    let diffuse = albedo * (1.0 - metal);
+    let up = vec3<f32>(0.0, 1.0, 0.0);
+    // The soft box: the studio's key, its size as a solid angle, a diffuse lobe and a GGX highlight.
+    let l = normalize(STUDIO_KEY_VIEW);
+    let nl = max(dot(n, l), 0.0);
+    let h = normalize(l + v);
+    let nh = max(dot(n, h), 0.0);
+    let nv = max(dot(n, v), 0.0001);
+    let vh = max(dot(v, h), 0.0);
+    let a = rough * rough;
+    let a2 = a * a;
+    let dd = nh * nh * (a2 - 1.0) + 1.0;
+    let ndf = a2 / (3.14159265 * dd * dd);
+    let k = (rough + 1.0) * (rough + 1.0) / 8.0;
+    let vis = 1.0 / ((nl * (1.0 - k) + k) * (nv * (1.0 - k) + k) * 4.0 + 1e-4);
+    let fres = f0 + (vec3<f32>(1.0) - f0) * pow(1.0 - vh, 5.0);
+    let omega = 2.0 * 3.14159265 * (1.0 - STUDIO_KEY_COS);
+    let key = (diffuse / 3.14159265 * (vec3<f32>(1.0) - fres) + ndf * vis * fres) * nl * STUDIO_KEY_RADIANCE * omega;
+    // The sky: what a hemisphere of it gives a diffuse surface (its colour is linear in the direction, so the sum is exact), and its mirror blurred by the roughness.
+    let sky_a = (STUDIO_SKY_LOW + (STUDIO_SKY_HIGH - STUDIO_SKY_LOW) * 0.5) * STUDIO_SKY_SCALE;
+    let sky_b = (STUDIO_SKY_HIGH - STUDIO_SKY_LOW) * 0.5 * STUDIO_SKY_SCALE;
+    let irradiance = sky_a + sky_b * (2.0 / 3.0) * dot(n, up);
+    let r = reflect(-v, n);
+    let blurred = normalize(mix(r, n, a));
+    let env_brdf = f0 * (1.0 - rough * 0.55) + vec3<f32>(pow(1.0 - nv, 5.0)) * (1.0 - rough) * 0.5;
+    let sky = diffuse * irradiance * ao + studio_sky(0.5 + 0.5 * dot(blurred, up)) * env_brdf * mix(1.0, ao, 0.5);
+    var rgb = shoulder(key + sky);
+    // A masked patch goes towards the mask's colour, as it does on the clay.
+    rgb = mix(rgb, mask_colour() * (0.3 + dot(rgb, vec3<f32>(0.3, 0.59, 0.11))), in.mask * 0.85);
+    return vec4<f32>(rgb, 1.0);
+}

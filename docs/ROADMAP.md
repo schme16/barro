@@ -97,6 +97,7 @@ stack, its look and its lessons (`docs/LESSONS.md`).
   triangles at a time, each step sent only once the card has finished the last, and the pixels come back on a worker; `src/app/picture.rs`
   is the dialogs, the jobs and the progress line
 - `src/raytrace.rs`, `src/tracer.rs`, `src/shaders/trace.wgsl`, `src/app/trace.rs`: the ray-traced picture (see **Pictures**)
+- `src/skin.rs`, `src/studio.rs`, `src/renderer/painted.rs`, `src/app/skinwork.rs`, and `fs_paint` in `src/shaders/clay.wgsl`: a model painted in Umber, shown as painted (see **Painted models**)
 - `src/objects.rs`: the scene (see **Objects** below): a list of objects with an eye, solo, lock and ghost each, which show solid or ghosted,
   which the brush and picks can reach, which are exported, and the panel's folders and picks; GPU-free
 - `src/gizmo.rs`: the gizmo's maths (handle places on the screen, which handle a point is on, what a drag on each asks for, snapping,
@@ -991,12 +992,38 @@ triangles, node count known up front so subtrees build in parallel: 5.2M triangl
 pixel at a time in slices of a few milliseconds, two submissions in the queue (waiting on each alone cost a turn of the card's time slice
 when others share it, and a pass crawled). The light is the studio's key as a soft box, sampled directly (so its shadows are soft), and a
 sky found by rays that leave the model (so tucked-in clay is occluded); the clay is the look's colour and gloss, and where the mesh has
-layers named `colour` (3), `roughness` and `metal` (task 40) they are used instead, point by point. Fireflies are held to a bright
+layers named `colour` (3), `roughness` and `metal` they are used instead, point by point, and where the model came painted (see **Painted models**) its maps are read at each hit. Fireflies are held to a bright
 sample's worth; there is no denoise, the samples average out. A popover shows the sums so far (a small picture the card writes on its
 own), with **Stop and save** (finish the pass in hand and save) and **Cancel**. Bigger than the card's buffer it traces a band of rows
 at a time. wgpu's ray queries (`EXPERIMENTAL_RAY_QUERY`, wgpu 30) were considered and left: they are experimental, have to be asked for when
 the device is made (for every user, on every start), and need bottom-level structures built for 5.2M triangles each time, where the
 compute BVH is the same on every card Barro runs on. Not in it yet: face-set tints and masks (the raster picture has them), ghosts.
+
+## Painted models (`skin.rs`, `studio.rs`, `renderer/painted.rs`, `app/skinwork.rs`)
+
+Barro doesn't paint (that stays in Umber); it shows what Umber painted, as painted. **Open** or **Import** a `.glb` or `.gltf` whose materials have pictures
+(what Umber's export writes: base colour, a roughness-and-metal picture that is also the occlusion one, and a tangent-space normal map; the first set of UVs;
+one primitive for each material) and the model keeps them: the **Painted** look (View > Look, and on by itself when such a model opens) draws the maps
+under the studio light, and the ray-traced picture reads them at every hit. Not read: emissive, clear coat and the other `KHR_materials_*`, texture
+transforms, a second set of UVs, alpha cut-outs.
+
+- **What is kept** (`skin.rs`): `SculptMesh::skin`, an `Arc<Skin>`: the pictures decoded and laid out one layer to a material, at the biggest map's side (up to
+  4096), every mip down to one pixel; the UVs as three pairs a triangle (a seam is one point with two UVs, so a UV belongs to a corner, not a point), in the
+  mesh's triangle order, which the open keeps through the weld (`weld::clean_tracked`) and the page sort (`SculptMesh::new_tracked`); a material byte a
+  triangle when there are several. It holds the `tris` list it was made for and counts only while the mesh still has that same `Arc` (`SculptMesh::skin()`):
+  a stroke only moves points so it stays, and a remesh, decimate, dynamic topology (even padding the last page), a cut or a level step makes new triangles and
+  leaves it nothing to lay on. The source pictures stay as they came (`Source`), so a save writes them back as they were.
+- **In a project** (`io/barro.rs`, version 12): `skin` (JSON materials), `suvs`, `smat`, and a `simg` for each picture, after the object's other chunks.
+- **Asking first** (`app/skinwork.rs`): Remesh, Decimate and turning on Dynamic topology ask before dropping the painting (it says undo brings the clay back
+  and not the painting); a cut, a split or a level step drops it without asking and the status line says so. A re-bake onto the new triangles is not built.
+- **On the card** (`renderer/painted.rs`, `vs_paint` and `fs_paint`): the maps go over a slice a frame (2 MB and 2 ms at most) and the model is clay until
+  they are all there. The painted look reads the clay's own vertex buffer (so a stroke shows) through the wireframe's route: a list of the skin's triangles,
+  a UV for each corner, the material bytes and the hidden bits, one draw of 3 vertices a triangle. The tangent frame comes from the screen derivatives of the UVs.
+- **One studio** (`studio.rs`): the soft box (about 23 degrees wide, up and left of the camera) and the sky (brighter overhead, warmer below) are Rust constants that
+  reach both shaders as WGSL constants, so a picture saved as the view draws it and a ray-traced one are lit alike; the traced one adds shadows and bounces and
+  leaves the occlusion map out (it finds its own). The painted look has no shadows.
+- **Limits**: 8 materials (layers) a model, and 8 over all the objects in a ray-traced picture, which holds the maps at up to 256 MB in all.
+- **Not built**: Send to Umber (the other way round), exporting the painting in a glTF, re-baking the painting after a remesh.
 
 ## Research
 

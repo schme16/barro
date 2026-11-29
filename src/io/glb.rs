@@ -1,13 +1,15 @@
 //! glTF 2.0. In: `.glb` and `.gltf` (with its `.bin` beside it or the data inside), every mesh
-//! in the default scene with its node's place, scale and turn applied, joined into one. Only the
-//! shape is read: materials, textures, skins and animation are left out. Out: a `.glb` with one
-//! mesh, its points, normals and triangles.
+//! in the default scene with its node's place, scale and turn applied, joined into one. The shape is
+//! read, and so is the painting a model has (`skin.rs`): the base colour, roughness and metal, occlusion
+//! and normal pictures of each material and the first set of UVs, which is what Umber writes. Skins and
+//! animation are left out. Out: a `.glb` with one mesh, its points, normals and triangles.
 //!
 //! Draco and meshopt packed meshes aren't read (they say so); export from the other program
 //! without that option.
 
 use std::io::Write;
 use std::path::Path;
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use base64::Engine;
@@ -15,15 +17,91 @@ use glam::{Mat4, Vec3};
 use gltf::mesh::Mode;
 
 use super::{Progress, Scene};
+use crate::skin::{MAX_MATERIALS, MaterialSpec, Painting, Source};
 
-pub fn read(path: &Path, progress: &Progress) -> Result<(Vec<Vec3>, Vec<[u32; 3]>)> {
-    let bytes = std::fs::read(path).with_context(|| format!("couldn't read {}", path.display()))?;
-    progress.set(0.1);
-    parse(&bytes, path.parent())
+/// What a glTF holds: the shape, and the painting when its materials have pictures.
+pub struct Parsed {
+    pub pos: Vec<Vec3>,
+    pub tris: Vec<[u32; 3]>,
+    /// In the order of `tris`.
+    pub painting: Option<Painting>,
 }
 
-/// `folder` is where a `.gltf` looks for its `.bin` files.
+pub fn read(path: &Path, progress: &Progress) -> Result<Parsed> {
+    let bytes = std::fs::read(path).with_context(|| format!("couldn't read {}", path.display()))?;
+    progress.set(0.1);
+    parse_painted(&bytes, path.parent())
+}
+
+/// Just the shape. `folder` is where a `.gltf` looks for its `.bin` files.
 pub fn parse(bytes: &[u8], folder: Option<&Path>) -> Result<(Vec<Vec3>, Vec<[u32; 3]>)> {
+    let p = parse_painted(bytes, folder)?;
+    Ok((p.pos, p.tris))
+}
+
+/// The pictures and numbers of one material, put into the painting's lists as they are first wanted.
+struct Gather<'a> {
+    buffers: &'a [Vec<u8>],
+    folder: Option<&'a Path>,
+    /// Our place for each glTF material (by its number, `None` for a primitive with no material), in the order they came up.
+    slots: Vec<(Option<usize>, u8)>,
+    materials: Vec<MaterialSpec>,
+    /// The glTF's image numbers that have been read, and where each went.
+    images: Vec<Arc<Vec<u8>>>,
+    from: Vec<(usize, u32)>,
+}
+
+impl Gather<'_> {
+    /// The picture of a texture, read into the list if it isn't yet. A texture that wants another set of UVs than the first is left out.
+    fn picture(&mut self, tex: gltf::texture::Texture, tex_coord: u32) -> Result<Option<u32>> {
+        if tex_coord != 0 {
+            return Ok(None);
+        }
+        let image = tex.source();
+        if let Some(&(_, at)) = self.from.iter().find(|(i, _)| *i == image.index()) {
+            return Ok(Some(at));
+        }
+        let bytes = match image.source() {
+            gltf::image::Source::View { view, .. } => {
+                let b = self.buffers.get(view.buffer().index()).context("a picture is in a buffer the glTF doesn't have")?;
+                b.get(view.offset()..view.offset() + view.length()).context("a picture reaches past its data")?.to_vec()
+            }
+            gltf::image::Source::Uri { uri, .. } => load_uri(uri, self.folder)?,
+        };
+        self.images.push(Arc::new(bytes));
+        let at = self.images.len() as u32 - 1;
+        self.from.push((image.index(), at));
+        Ok(Some(at))
+    }
+
+    /// The slot of a material (its number in the glTF, or none), made the first time it comes up.
+    fn slot(&mut self, m: gltf::Material) -> Result<u8> {
+        if let Some(&(_, s)) = self.slots.iter().find(|(i, _)| *i == m.index()) {
+            return Ok(s);
+        }
+        let pbr = m.pbr_metallic_roughness();
+        let mut spec = MaterialSpec { colour: pbr.base_color_factor(), rough: pbr.roughness_factor(), metal: pbr.metallic_factor(), ..MaterialSpec::default() };
+        if let Some(t) = pbr.base_color_texture() {
+            spec.base = self.picture(t.texture(), t.tex_coord())?;
+        }
+        if let Some(t) = pbr.metallic_roughness_texture() {
+            spec.rough_metal = self.picture(t.texture(), t.tex_coord())?;
+        }
+        if let Some(t) = m.occlusion_texture() {
+            spec.occlusion = self.picture(t.texture(), t.tex_coord())?;
+        }
+        if let Some(t) = m.normal_texture() {
+            spec.normal = self.picture(t.texture(), t.tex_coord())?;
+        }
+        self.materials.push(spec);
+        let s = (self.materials.len() - 1) as u8;
+        self.slots.push((m.index(), s));
+        Ok(s)
+    }
+}
+
+/// The shape and the painting.
+pub fn parse_painted(bytes: &[u8], folder: Option<&Path>) -> Result<Parsed> {
     let gltf = gltf::Gltf::from_slice(bytes).context("this isn't a glTF file Barro can read")?;
     for ext in gltf.extensions_used() {
         if ext == "KHR_draco_mesh_compression" || ext == "EXT_meshopt_compression" || ext == "KHR_meshopt_compression" {
@@ -50,6 +128,11 @@ pub fn parse(bytes: &[u8], folder: Option<&Path>) -> Result<(Vec<Vec3>, Vec<[u32
     let scene = gltf.default_scene().or_else(|| gltf.scenes().next()).context("this glTF has no scene in it")?;
     let mut pos: Vec<Vec3> = Vec::new();
     let mut tris: Vec<[u32; 3]> = Vec::new();
+    // The painting: each point's first UV, and for each triangle its corners' UVs and its material.
+    let mut point_uv: Vec<[f32; 2]> = Vec::new();
+    let mut corner_uv: Vec<[f32; 2]> = Vec::new();
+    let mut tri_mat: Vec<u8> = Vec::new();
+    let mut gather = Gather { buffers: &buffers, folder, slots: Vec::new(), materials: Vec::new(), images: Vec::new(), from: Vec::new() };
     let mut stack: Vec<(gltf::Node, Mat4)> = scene.nodes().map(|n| (n, Mat4::IDENTITY)).collect();
     while let Some((node, parent)) = stack.pop() {
         let world = parent * Mat4::from_cols_array_2d(&node.transform().matrix());
@@ -62,6 +145,11 @@ pub fn parse(bytes: &[u8], folder: Option<&Path>) -> Result<(Vec<Vec3>, Vec<[u32
             let before = pos.len();
             pos.extend(points.map(|p| world.transform_point3(Vec3::from_array(p))));
             let count = (pos.len() - before) as u32;
+            let slot = gather.slot(prim.material())?;
+            match reader.read_tex_coords(0) {
+                Some(uv) => point_uv.extend(uv.into_f32().chain(std::iter::repeat([0.0; 2])).take(count as usize)),
+                None => point_uv.resize(pos.len(), [0.0; 2]),
+            }
             let index: Vec<u32> = match reader.read_indices() {
                 Some(i) => i.into_u32().collect(),
                 None => (0..count).collect(),
@@ -71,7 +159,12 @@ pub fn parse(bytes: &[u8], folder: Option<&Path>) -> Result<(Vec<Vec3>, Vec<[u32
             }
             let index = index.iter().map(|&i| i + base);
             let flip = world.determinant() < 0.0;
-            let mut push = |a: u32, b: u32, c: u32| tris.push(if flip { [a, c, b] } else { [a, b, c] });
+            let mut push = |a: u32, b: u32, c: u32| {
+                let t = if flip { [a, c, b] } else { [a, b, c] };
+                tris.push(t);
+                corner_uv.extend(t.map(|i| point_uv[i as usize]));
+                tri_mat.push(slot);
+            };
             let v: Vec<u32> = index.collect();
             match prim.mode() {
                 Mode::Triangles => v.chunks_exact(3).for_each(|t| push(t[0], t[1], t[2])),
@@ -88,7 +181,13 @@ pub fn parse(bytes: &[u8], folder: Option<&Path>) -> Result<(Vec<Vec3>, Vec<[u32
     if tris.is_empty() {
         bail!("there are no triangles in this glTF to sculpt");
     }
-    Ok((pos, tris))
+    // A model with no pictures on its materials has nothing to show but the clay.
+    let painted = gather.materials.iter().any(|m| m.base.is_some() || m.rough_metal.is_some() || m.occlusion.is_some() || m.normal.is_some());
+    let painting = (painted && gather.materials.len() <= MAX_MATERIALS).then(|| {
+        let one = gather.materials.len() == 1;
+        Painting { uv: Arc::new(corner_uv), mat: Arc::new(if one { Vec::new() } else { tri_mat }), source: Arc::new(Source { materials: gather.materials, images: gather.images }) }
+    });
+    Ok(Parsed { pos, tris, painting })
 }
 
 fn load_uri(uri: &str, folder: Option<&Path>) -> Result<Vec<u8>> {
@@ -221,6 +320,66 @@ mod tests {
         // Moved and scaled: the corner (1,0,0) lands at x = 12.
         assert!(pos.iter().any(|p| (p.x - 12.0).abs() < 1e-5));
         assert!(face(tris[0]).z > 0.0 && face(tris[1]).z > 0.0, "mirrored triangle faces the wrong way");
+    }
+
+    /// One triangle with UVs, a material with a base colour picture and an ORM picture that is one image, and a second material with none; two triangles
+    /// of the first, one of the second (the second mirrored by its node, so its corners are swapped).
+    #[test]
+    fn the_painting_comes_with_its_uvs_by_corner_and_its_pictures() {
+        let mut data = Vec::new();
+        for p in [[0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+            data.extend(p.iter().flat_map(|x| x.to_le_bytes()));
+        }
+        for uv in [[0.1f32, 0.2], [0.8, 0.2], [0.1, 0.9]] {
+            data.extend(uv.iter().flat_map(|x| x.to_le_bytes()));
+        }
+        let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+        let uri = format!("data:application/octet-stream;base64,{}", b64(&data));
+        let png = |rgba: [u8; 4]| format!("data:image/png;base64,{}", b64(&crate::skin::tests::flat_png(2, 2, rgba)));
+        let doc = serde_json::json!({
+            "asset": { "version": "2.0" }, "scene": 0, "scenes": [{ "nodes": [0, 1] }],
+            "nodes": [{ "mesh": 0 }, { "mesh": 1, "scale": [-1.0, 1.0, 1.0] }],
+            "meshes": [
+                { "primitives": [{ "attributes": { "POSITION": 0, "TEXCOORD_0": 1 }, "material": 0 }] },
+                { "primitives": [{ "attributes": { "POSITION": 0, "TEXCOORD_0": 1 }, "material": 1 }] },
+            ],
+            "materials": [
+                { "pbrMetallicRoughness": { "baseColorTexture": { "index": 0 }, "metallicRoughnessTexture": { "index": 1 }, "metallicFactor": 1.0 }, "occlusionTexture": { "index": 1 } },
+                { "pbrMetallicRoughness": { "baseColorFactor": [1.0, 0.0, 0.0, 1.0] } },
+            ],
+            "textures": [{ "source": 0 }, { "source": 1 }],
+            "images": [{ "uri": png([200, 100, 50, 255]) }, { "uri": png([255, 128, 64, 255]) }],
+            "buffers": [{ "byteLength": 60, "uri": uri }],
+            "bufferViews": [{ "buffer": 0, "byteOffset": 0, "byteLength": 36 }, { "buffer": 0, "byteOffset": 36, "byteLength": 24 }],
+            "accessors": [
+                { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0, 0, 0], "max": [1, 1, 0] },
+                { "bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC2" },
+            ],
+        });
+        let got = parse_painted(doc.to_string().as_bytes(), None).unwrap();
+        assert_eq!(got.tris.len(), 2);
+        let p = got.painting.expect("the material has pictures");
+        assert_eq!(p.source.materials.len(), 2);
+        // Two pictures, each read once even though the first material uses the second twice.
+        assert_eq!(p.source.images.len(), 2);
+        // The nodes are walked last first, so the mirrored one (with the red material) comes first.
+        let pictured = &p.source.materials[1];
+        assert_eq!((pictured.base, pictured.rough_metal, pictured.occlusion), (Some(0), Some(1), Some(1)));
+        assert_eq!(p.source.materials[0].colour, [1.0, 0.0, 0.0, 1.0]);
+        assert_eq!(*p.mat, vec![0, 1]);
+        // Corners are by triangle, in the triangle's own order: the mirrored one has its second and third corners swapped.
+        assert_eq!(p.uv.len(), 6);
+        assert_eq!(&p.uv[0..3], &[[0.1, 0.2], [0.1, 0.9], [0.8, 0.2]]);
+        assert_eq!(&p.uv[3..6], &[[0.1, 0.2], [0.8, 0.2], [0.1, 0.9]]);
+        // The shape alone still reads, and a model with no pictures has no painting.
+        assert!(parse(doc.to_string().as_bytes(), None).is_ok());
+        let flat = serde_json::json!({
+            "asset": { "version": "2.0" }, "scene": 0, "scenes": [{ "nodes": [0] }], "nodes": [{ "mesh": 0 }],
+            "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0 } }] }],
+            "buffers": [{ "byteLength": 36, "uri": uri }], "bufferViews": [{ "buffer": 0, "byteLength": 36 }],
+            "accessors": [{ "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0, 0, 0], "max": [1, 1, 0] }],
+        });
+        assert!(parse_painted(flat.to_string().as_bytes(), None).unwrap().painting.is_none());
     }
 
     #[test]

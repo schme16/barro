@@ -17,10 +17,12 @@ pub enum Look {
     Ceramic,
     DarkWax,
     Zebra,
+    /// A model painted somewhere else, as it was painted (`skin.rs`); anything unpainted is studio clay.
+    Painted,
 }
 
 impl Look {
-    pub const ALL: [Look; 7] = [Look::Studio, Look::Terracotta, Look::Chavant, Look::WarmClay, Look::Ceramic, Look::DarkWax, Look::Zebra];
+    pub const ALL: [Look; 8] = [Look::Studio, Look::Terracotta, Look::Chavant, Look::WarmClay, Look::Ceramic, Look::DarkWax, Look::Zebra, Look::Painted];
     /// How many of them are matcaps (the layers of the matcap texture).
     pub const MATCAPS: usize = 5;
 
@@ -33,6 +35,7 @@ impl Look {
             Look::Ceramic => "Glossy ceramic",
             Look::DarkWax => "Dark wax",
             Look::Zebra => "Zebra stripes",
+            Look::Painted => "Painted",
         }
     }
 
@@ -46,6 +49,7 @@ impl Look {
             Look::Ceramic => "Glossy white with window reflections: lumps and dents show up in the highlights",
             Look::DarkWax => "Dark wax lit from the side: silhouettes and ridges stand out",
             Look::Zebra => "Stripes reflected off the surface: they bend where the surface does and break where it kinks",
+            Look::Painted => "A model painted in Umber, shown as painted: its colour, roughness, metal and normal maps under the studio light. Clay with no painting stays studio clay",
         }
     }
 
@@ -59,6 +63,7 @@ impl Look {
             Look::Ceramic => "ceramic",
             Look::DarkWax => "wax",
             Look::Zebra => "zebra",
+            Look::Painted => "painted",
         }
     }
 
@@ -76,7 +81,7 @@ impl Look {
     /// The shader's shading mode: 0 studio, 1 matcap, 3 zebra (2 is the silhouette).
     fn shader_mode(self) -> f32 {
         match self {
-            Look::Studio => 0.0,
+            Look::Studio | Look::Painted => 0.0,
             Look::Zebra => 3.0,
             _ => 1.0,
         }
@@ -140,10 +145,10 @@ impl View {
         v
     }
 
-    /// The shader's view numbers: shading mode, matcap layer, wireframe on, spare.
+    /// The shader's view numbers: shading mode, matcap layer, wireframe on, the painted look on (an object with no paint is drawn as studio clay).
     pub fn shader_numbers(&self) -> [f32; 4] {
         let mode = if self.silhouette { 2.0 } else { self.look.shader_mode() };
-        [mode, self.look.layer(), if self.wire { 1.0 } else { 0.0 }, 0.0]
+        [mode, self.look.layer(), if self.wire { 1.0 } else { 0.0 }, if self.look == Look::Painted { 1.0 } else { 0.0 }]
     }
 }
 
@@ -274,8 +279,16 @@ mod tests {
             l = l.step(false);
         }
         assert_eq!(l, Look::Studio);
-        assert_eq!(Look::Studio.step(true), Look::Zebra);
-        assert_eq!(Look::Zebra.step(false), Look::Studio);
+        assert_eq!(Look::Studio.step(true), Look::Painted);
+        assert_eq!(Look::Painted.step(false), Look::Studio);
+    }
+
+    #[test]
+    fn the_painted_look_is_studio_shading_with_the_painted_flag_on() {
+        let painted = View::parse("painted").shader_numbers();
+        assert_eq!((painted[0], painted[3]), (0.0, 1.0));
+        assert_eq!(View::parse("studio").shader_numbers()[3], 0.0);
+        assert!(!Look::Painted.is_matcap());
     }
 
     #[test]

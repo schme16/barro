@@ -14,6 +14,7 @@ use glam::Mat4;
 use crate::mesh::{PAGE, SculptMesh};
 use crate::view::{Look, MATCAP_SIZE, View, matcap_pixels};
 
+pub mod painted;
 pub mod piece;
 
 const SAMPLES: u32 = 4;
@@ -378,6 +379,8 @@ struct Buffers {
 }
 
 pub struct Renderer {
+    /// Painted models (`painted.rs`): the maps and UVs the card holds, and the pipeline that draws them.
+    painted: painted::State,
     /// The reference pictures laid on the axis planes (`refquad.rs`), drawn inside the view's pass: those behind the model first, those in front last.
     pub pictures: crate::refquad::RefQuads,
     pipeline: wgpu::RenderPipeline,
@@ -492,7 +495,7 @@ impl GpuTimer {
 
 impl Renderer {
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Renderer {
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("clay"), source: wgpu::ShaderSource::Wgsl(include_str!("shaders/clay.wgsl").into()) });
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("clay"), source: wgpu::ShaderSource::Wgsl(format!("{}{}", crate::studio::wgsl(), include_str!("shaders/clay.wgsl")).into()) });
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("globals layout"),
             entries: &[
@@ -631,7 +634,7 @@ impl Renderer {
             multiview_mask: None,
             cache: None,
         });
-        Renderer { pictures: crate::refquad::RefQuads::new(device, SAMPLES), pipeline, ghost_pipeline, preview_pipeline, preview: None, wire_pipeline, wire_layout, globals, bind_group, layout, matcaps, sampler, no_weights, pose_weights: None, layer_offsets: None, cur: Buffers::default(), parked: Vec::new(), targets: None, scratch: Vec::new(), uploads: Uploads::new(device), gathered: Vec::new(), last_upload: 0, last_index_upload: 0, time_draws: false, last_draw_ms: 0.0, last_gpu_ms: None, timer: device.features().contains(wgpu::Features::TIMESTAMP_QUERY).then(|| GpuTimer::new(device, queue)), corner: None, corner_globals, corner_bind, corner_timer: device.features().contains(wgpu::Features::TIMESTAMP_QUERY).then(|| GpuTimer::new(device, queue)), last_corner_ms: None, thumb: None }
+        Renderer { painted: painted::State::new(device, &shader, &layout, &wire_layout), pictures: crate::refquad::RefQuads::new(device, SAMPLES), pipeline, ghost_pipeline, preview_pipeline, preview: None, wire_pipeline, wire_layout, globals, bind_group, layout, matcaps, sampler, no_weights, pose_weights: None, layer_offsets: None, cur: Buffers::default(), parked: Vec::new(), targets: None, scratch: Vec::new(), uploads: Uploads::new(device), gathered: Vec::new(), last_upload: 0, last_index_upload: 0, time_draws: false, last_draw_ms: 0.0, last_gpu_ms: None, timer: device.features().contains(wgpu::Features::TIMESTAMP_QUERY).then(|| GpuTimer::new(device, queue)), corner: None, corner_globals, corner_bind, corner_timer: device.features().contains(wgpu::Features::TIMESTAMP_QUERY).then(|| GpuTimer::new(device, queue)), last_corner_ms: None, thumb: None }
     }
 
     /// Fresh buffers for a mesh, and the bind group the wireframe reads them through. Nothing is sent yet.
@@ -1122,6 +1125,7 @@ impl Renderer {
             }
         }
         let started = std::time::Instant::now();
+        let painted_look = globals.show[3] > 0.5;
         let timer = self.timer.as_ref().filter(|_| self.time_draws);
         let mut enc = rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("view") });
         {
@@ -1155,6 +1159,9 @@ impl Renderer {
                     continue;
                 }
                 pass.set_bind_group(0, &self.bind_group, &at);
+                if painted_look && !wire && self.painted_draw(&mut pass, &rs.device, d.id, None) {
+                    continue;
+                }
                 if let (true, Some(mesh)) = (wire, &b.wire_bind) {
                     pass.set_pipeline(&self.wire_pipeline);
                     pass.set_bind_group(1, mesh, &[]);

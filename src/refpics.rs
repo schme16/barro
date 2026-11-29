@@ -276,7 +276,7 @@ fn exif_orientation(exif: &[u8]) -> u8 {
     1
 }
 
-fn decode_png(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
+pub(crate) fn decode_png(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
     let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
     decoder.set_transformations(png::Transformations::normalize_to_color8());
     let mut reader = decoder.read_info().context("the PNG can't be read")?;
@@ -296,7 +296,7 @@ fn decode_png(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
     Ok((w, h, rgba))
 }
 
-fn decode_jpeg(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
+pub(crate) fn decode_jpeg(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
     use zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions};
     let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGBA).set_max_width(20_000).set_max_height(20_000);
     let mut d = zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(bytes), options);

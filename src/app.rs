@@ -48,6 +48,7 @@ mod printdemo;
 mod history_bench;
 mod pose_bench;
 mod skeleton;
+mod skinwork;
 mod skeleton_bench;
 mod pose_demo;
 mod levels_bench;
@@ -237,6 +238,8 @@ pub struct BarroApp {
     world_size: bool,
     /// Detail added and taken away under the brush (`topo.rs`).
     dyntopo: dyntopo::DynTopo,
+    /// The painting of a model that came painted: the question before dropping it (`app/skinwork.rs`).
+    skinwork: skinwork::SkinWork,
     /// Where the view was last drawn, for the size switch in the top bar to read the zoom from.
     view_rect: Rect,
     /// Hold Q and drag to change the size and strength on the model (`adjust.rs`).
@@ -356,6 +359,12 @@ impl BarroApp {
             Some(f) => crate::starters::build_scaled(f, 1000.0),
             None => SculptMesh::icosphere(level, 1.0),
         };
+        // BARRO_SKIN=<a painted glTF> lays its maps on the starting sphere, for the bench and the captures.
+        if let Some(file) = std::env::var_os("BARRO_SKIN") {
+            if let Err(e) = crate::skin::demo_paint(&mut mesh, std::path::Path::new(&file)) {
+                log::error!("BARRO_SKIN: {e:#}");
+            }
+        }
         if bench.is_some() {
             crate::hide::hide_half_for_bench(&mut mesh);
             crate::faceset::paint_for_bench(&mut mesh);
@@ -442,6 +451,7 @@ impl BarroApp {
             // BARRO_WORLD_SIZE=1 opens with the size kept in the world, at a tenth of the model's reach (the captures use it).
             world_size: std::env::var_os("BARRO_WORLD_SIZE").is_some(),
             dyntopo: dyntopo::DynTopo::from_env(),
+            skinwork: Default::default(),
             radius: if std::env::var_os("BARRO_WORLD_SIZE").is_some() { b.radius() * 0.12 } else { 60.0 },
             view_rect: Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 700.0)),
             adjust: Adjust::default(),
@@ -1602,9 +1612,17 @@ impl BarroApp {
             self.curve_upkeep(rs, &ctx);
         }
         let draws = self.draws();
+        let painted = self.painted_list();
         let card = crate::corner::card(rect, self.screen.dock.gizmo_left()).filter(|_| self.view.corner);
         self.right_stack = crate::corner::stack_bottom(rect, card.is_some());
         if let (Some(rs), Some(r)) = (frame.wgpu_render_state(), self.renderer.as_mut()) {
+            // The paint of the painted models goes over a slice a frame; what is drawn changes when one is whole, or a triangle is hidden or shown.
+            if r.painted_sync(rs, &painted) {
+                self.drawn = None;
+            }
+            if !r.painted_ready() {
+                ctx.request_repaint();
+            }
             if std::mem::take(&mut self.mesh_new) {
                 if std::mem::take(&mut self.stream_new) && r.has_mesh() {
                     r.begin_stream(&rs.device, &self.mesh);
@@ -2030,6 +2048,7 @@ impl eframe::App for BarroApp {
         self.levels_ui(&ctx);
         self.remesh_frame(&ctx);
         self.decimate_frame(&ctx);
+        self.painting_frame(&ctx);
         self.cut_frame(&ctx);
         self.compose_frame(&ctx);
         self.curve_frame(&ctx);

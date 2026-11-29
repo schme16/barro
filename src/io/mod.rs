@@ -66,6 +66,8 @@ pub struct Scene {
     pub thumb: Option<Arc<Vec<u8>>>,
     /// The reference pictures saved inside the project (`refpics.rs`): each one's number and its file's bytes as they came, in `rpic` chunks. Their settings are in `settings["refs"]`.
     pub pictures: Vec<(u32, Arc<Vec<u8>>)>,
+    /// The maps and UVs of a model painted somewhere else (`skin.rs`), by this scene's triangles in the order they are in.
+    pub painting: Option<crate::skin::Painting>,
 }
 
 /// What an object keeps in the project besides its mesh. Solo is a way of looking, so it isn't kept.
@@ -216,16 +218,21 @@ pub fn open(path: &Path, progress: &Progress) -> Result<Opened> {
     let scene = match format {
         Format::Barro => barro::read(path, progress).with_context(|| format!("couldn't open {}", path.display()))?,
         Format::Obj | Format::Stl | Format::Gltf | Format::Threemf => {
-            let (pos, tris) = match format {
-                Format::Obj => obj::read(path, progress)?,
-                Format::Stl => stl::read(path, progress)?,
+            let (pos, tris, painting) = match format {
+                Format::Obj => obj::read(path, progress).map(|(p, t)| (p, t, None))?,
+                Format::Stl => stl::read(path, progress).map(|(p, t)| (p, t, None))?,
                 Format::Threemf => unreachable!(),
-                _ => glb::read(path, progress)?,
+                _ => glb::read(path, progress).map(|g| (g.pos, g.tris, g.painting))?,
             };
             progress.set(0.7);
-            let (pos, tris, report) = weld::clean(pos, tris)?;
+            let (pos, tris, report, from) = weld::clean_tracked(pos, tris)?;
             notes.extend(report.notes());
-            Scene { name, pos, tris: Arc::new(tris), ..Scene::default() }
+            // A painting's UVs are by corner, so they follow the triangles the weld kept.
+            let painting = painting.map(|p| if from.len() * 3 == p.uv.len() { p } else { p.reordered(&from) });
+            if let Some(p) = &painting {
+                notes.push(format!("painted with {} {}, shown in the Painted look", p.source.materials.len(), if p.source.materials.len() == 1 { "material" } else { "materials" }));
+            }
+            Scene { name, pos, tris: Arc::new(tris), painting, ..Scene::default() }
         }
     };
     progress.set(1.0);

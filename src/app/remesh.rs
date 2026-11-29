@@ -133,7 +133,7 @@ impl BarroApp {
 
     /// Asks for a remesh at the chosen size: after saying what it drops, if the model has levels.
     pub(super) fn remesh_ask(&mut self, ctx: &Context) {
-        if self.can_remesh().is_err() {
+        if self.can_remesh().is_err() || self.painting_ask(super::skinwork::Pending::Remesh) {
             return;
         }
         if self.mesh.multi.is_some() {

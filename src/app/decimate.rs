@@ -119,7 +119,7 @@ impl BarroApp {
 
     /// Asks for a decimate: after saying what it drops, if the model has levels.
     pub(super) fn decimate_ask(&mut self, ctx: &Context) {
-        if self.can_decimate().is_err() {
+        if self.can_decimate().is_err() || self.painting_ask(super::skinwork::Pending::Decimate) {
             return;
         }
         if self.mesh.multi.is_some() {

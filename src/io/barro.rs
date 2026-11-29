@@ -46,6 +46,10 @@
 //!   one chunk each, just before `FEND`. Their settings (where each is laid, how it looks, whether pictures are kept inside or linked by path) are in
 //!   `HEAD`'s `settings.refs`. A small-letter tag, so a Barro from before it skips it, but a project with pictures is version 10 all the same: an
 //!   older Barro would open it and lose the pictures on its next save.
+//! - A model that came painted (`skin.rs`) has, after its other chunks: `skin` (JSON: its `materials`, each with the places of its maps' pictures, and how many
+//!   `images` there are), `suvs` (three UVs a triangle, `f32` pairs, in the triangle order of `TRIS`), `smat` (which material each triangle has, a byte each; absent
+//!   for one material) and one `simg` for each picture: a `u32` number, then the PNG or JPEG file as it came. The lower-case tags mean an older Barro skips
+//!   them, but a project with a painting is version 12 all the same: an older Barro would open it as clay and lose the painting on its next save.
 //! - `FEND`: empty. A file without it was cut short.
 //!
 //! **Compatibility.** The version is 1 and changes only when an old chunk changes meaning or a file
@@ -77,7 +81,7 @@ const _: () = assert!(cfg!(target_endian = "little"), "the .barro format is litt
 pub const EXTENSION: &str = "barro";
 pub const MAGIC: [u8; 8] = *b"\x89BARRO\r\n";
 /// The newest version this Barro writes and the newest it reads.
-pub const VERSION: u32 = 11;
+pub const VERSION: u32 = 12;
 
 const RAW: u8 = 0;
 const LZ4: u8 = 1;
@@ -167,7 +171,7 @@ fn needed_version(scene: &Scene) -> u32 {
     let simple = scene.multires.as_ref().is_some_and(|m| m.levels.iter().any(|l| l.rule == Rule::Simple));
     let sets = scene.sets.iter().any(|&i| i != 0);
     let sculpt = scene.layers.iter().any(|l| crate::sculptlayers::is_saved(&l.name));
-    if sculpt { 7 } else if sets { 5 } else if simple { 4 } else if hidden { 3 } else if scene.multires.is_some() { 2 } else { 1 }
+    if scene.painting.is_some() { 12 } else if sculpt { 7 } else if sets { 5 } else if simple { 4 } else if hidden { 3 } else if scene.multires.is_some() { 2 } else { 1 }
 }
 
 /// Whether the project keeps reference pictures (`refpics.rs`): their settings are in `settings["refs"]`, and the ones saved inside have `rpic` chunks.
@@ -271,7 +275,29 @@ fn write_object(w: &mut impl Write, scene: &Scene, step: &mut impl FnMut(usize))
     if let Some(m) = &scene.multires {
         write_levels(w, m, step)?;
     }
+    if let Some(p) = &scene.painting {
+        ensure!(p.uv.len() == scene.tris.len() * 3, "the painting's UVs don't match the mesh");
+        put(w, b"skin", &serde_json::to_vec(&SkinHead { materials: p.source.materials.clone(), images: p.source.images.len() })?, false)?;
+        put(w, b"suvs", bytemuck::cast_slice(&p.uv), true)?;
+        if !p.mat.is_empty() {
+            put(w, b"smat", &p.mat, true)?;
+        }
+        // The pictures as they came (PNG and JPEG are packed already).
+        for (k, bytes) in p.source.images.iter().enumerate() {
+            let mut raw = Vec::with_capacity(4 + bytes.len());
+            raw.extend_from_slice(&(k as u32).to_le_bytes());
+            raw.extend_from_slice(bytes);
+            put(w, b"simg", &raw, false)?;
+        }
+    }
     Ok(())
+}
+
+/// What starts a painting in a project: its materials and how many pictures follow.
+#[derive(Serialize, Deserialize)]
+struct SkinHead {
+    materials: Vec<crate::skin::MaterialSpec>,
+    images: usize,
 }
 
 /// A chunk of a level's data: the level number, then the bytes.
@@ -488,12 +514,17 @@ struct ObjectRead {
     hidden: Vec<u64>,
     sets: Vec<u16>,
     levels: LevelsRead,
+    /// A painting's parts as they arrive (`skin`, `suvs`, `smat`, `simg`).
+    skin: Option<SkinHead>,
+    uvs: Vec<[f32; 2]>,
+    mats: Vec<u8>,
+    images: Vec<(u32, Arc<Vec<u8>>)>,
 }
 
 impl ObjectRead {
     fn new(name: String, props: Props, verts: u64, tris: u64) -> Result<ObjectRead> {
         ensure!(verts <= u32::MAX as u64 && tris <= u32::MAX as u64, "the project is larger than Barro can hold");
-        Ok(ObjectRead { name, props, n: verts as usize, tn: tris as usize, pos: None, tris: None, layers: Vec::new(), hidden: Vec::new(), sets: Vec::new(), levels: LevelsRead::default() })
+        Ok(ObjectRead { name, props, n: verts as usize, tn: tris as usize, pos: None, tris: None, layers: Vec::new(), hidden: Vec::new(), sets: Vec::new(), levels: LevelsRead::default(), skin: None, uvs: Vec::new(), mats: Vec::new(), images: Vec::new() })
     }
 
     /// Takes the chunk if it's one of an object's. `false` when it isn't (the caller decides what it is).
@@ -529,6 +560,19 @@ impl ObjectRead {
                 ensure!(c.data.len() == tn * 2, "the face sets don't match the project's description");
                 self.sets = vec_from_bytes::<u16>(&c.data);
             }
+            b"skin" => self.skin = Some(serde_json::from_slice(&c.data).context("the painting's description is damaged")?),
+            b"suvs" => {
+                ensure!(c.data.len() == tn * 3 * 8, "the painting's UVs don't match the project's description");
+                self.uvs = vec_from_bytes::<[f32; 2]>(&c.data);
+            }
+            b"smat" => {
+                ensure!(c.data.len() == tn, "the painting's materials don't match the project's description");
+                self.mats = c.data.clone();
+            }
+            b"simg" => {
+                ensure!(c.data.len() > 4 && self.images.len() < crate::skin::MAX_MATERIALS * 4, "a picture of the painting is damaged");
+                self.images.push((u32::from_le_bytes(c.data[..4].try_into()?), Arc::new(c.data[4..].to_vec())));
+            }
             b"HIDE" => {
                 ensure!(c.data.len() == crate::hide::words_for(tn) * 8, "the hidden triangles don't match the project's description");
                 self.hidden = vec_from_bytes::<u64>(&c.data);
@@ -545,7 +589,16 @@ impl ObjectRead {
         ensure!(tris.iter().all(|t| t.iter().all(|&i| (i as usize) < n)), "a triangle points outside the mesh");
         let tris = Arc::new(tris);
         let multires = if self.levels.head.is_some() { Some(Arc::new(self.levels.into_multires(n, tn).context("the project's subdivision levels are damaged")?)) } else { None };
-        Ok(Scene { name: self.name, pos, tris, layers: self.layers, multires, hidden: Arc::new(self.hidden), sets: Arc::new(self.sets), props: self.props, ..Scene::default() })
+        // A painting that doesn't add up is left off (the model opens as clay) rather than refuse the project.
+        let painting = self.skin.filter(|h| self.uvs.len() == tn * 3 && h.images == self.images.len() && !h.materials.is_empty()).and_then(|h| {
+            let mut images: Vec<Option<Arc<Vec<u8>>>> = vec![None; h.images];
+            for (k, bytes) in self.images {
+                *images.get_mut(k as usize)? = Some(bytes);
+            }
+            let images: Vec<Arc<Vec<u8>>> = images.into_iter().collect::<Option<_>>()?;
+            Some(crate::skin::Painting { uv: Arc::new(self.uvs), mat: Arc::new(self.mats), source: Arc::new(crate::skin::Source { materials: h.materials, images }) })
+        });
+        Ok(Scene { name: self.name, pos, tris, layers: self.layers, multires, hidden: Arc::new(self.hidden), sets: Arc::new(self.sets), props: self.props, painting, ..Scene::default() })
     }
 }
 
@@ -641,6 +694,36 @@ mod tests {
         let back = read(&path, &Progress::default()).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
         back
+    }
+
+    #[test]
+    fn a_painting_saved_with_a_project_comes_back_whole_and_an_older_reader_would_skip_its_chunks() {
+        use crate::skin::{MaterialSpec, Painting, Source};
+        let scene = sample();
+        let n = scene.tris.len();
+        let uv: Vec<[f32; 2]> = (0..n * 3).map(|i| [i as f32 * 0.01, 1.0 - i as f32 * 0.01]).collect();
+        let source = Source {
+            materials: vec![MaterialSpec { base: Some(0), normal: Some(1), rough: 0.4, ..Default::default() }, MaterialSpec::default()],
+            images: vec![Arc::new(crate::skin::tests::flat_png(2, 2, [9, 8, 7, 255])), Arc::new(crate::skin::tests::flat_png(4, 4, [128, 128, 255, 255]))],
+        };
+        let painting = Painting { uv: Arc::new(uv), mat: Arc::new((0..n).map(|t| (t % 2) as u8).collect()), source: Arc::new(source) };
+        let painted = Scene { painting: Some(painting.clone()), ..scene.clone() };
+        let back = round_trip(&painted);
+        assert_eq!(back.painting, Some(painting));
+        assert!(round_trip(&scene).painting.is_none());
+        // It is its own version, and the chunks have small-letter tags.
+        let (dir, path) = (temp_dir("barro-paint"), "p.barro");
+        crate::io::save(&dir.join(path), &painted, false, &Progress::default()).unwrap();
+        let bytes = std::fs::read(dir.join(path)).unwrap();
+        assert_eq!(u32::from_le_bytes(bytes[8..12].try_into().unwrap()), 12);
+        for tag in [b"skin", b"suvs", b"smat", b"simg"] {
+            assert!(bytes.windows(4).any(|w| w == tag), "{}", String::from_utf8_lossy(tag));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        // A painting that doesn't fit the triangles isn't saved at all.
+        let mut short = painted.clone();
+        short.painting.as_mut().unwrap().uv = Arc::new(vec![[0.0; 2]; 3]);
+        assert!(crate::io::save(&std::env::temp_dir().join("never.barro"), &short, false, &Progress::default()).is_err());
     }
 
     #[test]

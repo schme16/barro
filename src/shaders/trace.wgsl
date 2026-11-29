@@ -48,6 +48,13 @@ struct Node {
 @group(0) @binding(6) var<storage, read_write> accum: array<vec4<f32>>;
 @group(0) @binding(7) var<storage, read_write> pixels: array<u32>;
 @group(0) @binding(8) var preview_tex: texture_storage_2d<rgba8unorm, write>;
+// A model painted somewhere else (`skin.rs`): the UVs of each triangle's corners, and the maps, a layer to a material (a triangle's layer is its fourth word in `tris`,
+// counting from 1; 0 is no paint). The base colour is an sRGB texture, so the card gives it back in linear light.
+@group(0) @binding(9) var<storage, read> corner_uv: array<vec2<f32>>;
+@group(1) @binding(0) var skin_albedo: texture_2d_array<f32>;
+@group(1) @binding(1) var skin_orm: texture_2d_array<f32>;
+@group(1) @binding(2) var skin_normal: texture_2d_array<f32>;
+@group(1) @binding(3) var skin_sampler: sampler;
 
 const PI: f32 = 3.14159265;
 const NONE: u32 = 0xffffffffu;
@@ -100,9 +107,9 @@ struct Hit {
 
 // Moller-Trumbore, both faces. Writes the hit if it is nearer than the one held.
 fn tri_hit(k: u32, o: vec3<f32>, d: vec3<f32>, h: ptr<function, Hit>) -> bool {
-    let a = vpos(tris[3u * k]);
-    let b = vpos(tris[3u * k + 1u]);
-    let c = vpos(tris[3u * k + 2u]);
+    let a = vpos(tris[4u * k]);
+    let b = vpos(tris[4u * k + 1u]);
+    let c = vpos(tris[4u * k + 2u]);
     let e1 = b - a;
     let e2 = c - a;
     let p = cross(d, e2);
@@ -253,13 +260,14 @@ fn cone_dir(axis: vec3<f32>, cos_max: f32) -> vec3<f32> {
 
 // The sky the rays that leave the model see: brighter overhead, warmer below.
 fn sky(d: vec3<f32>) -> vec3<f32> {
-    let k = 0.5 + 0.5 * dot(d, P.sky_up.xyz);
-    return mix(vec3<f32>(0.20, 0.17, 0.15), vec3<f32>(0.34, 0.35, 0.38), k) * 0.95;
+    return studio_sky(0.5 + 0.5 * dot(d, P.sky_up.xyz));
 }
 
 struct Surface {
     p: vec3<f32>,
     n: vec3<f32>,
+    // The normal before a normal map bends it (the surface's own, facing the ray): a bounce that the bent one sends into the surface is turned back out by this.
+    ng: vec3<f32>,
     albedo: vec3<f32>,
     rough: f32,
     metal: f32,
@@ -267,15 +275,16 @@ struct Surface {
 
 fn surface_of(h: Hit, d: vec3<f32>) -> Surface {
     var s: Surface;
-    let i0 = tris[3u * h.tri];
-    let i1 = tris[3u * h.tri + 1u];
-    let i2 = tris[3u * h.tri + 2u];
+    let i0 = tris[4u * h.tri];
+    let i1 = tris[4u * h.tri + 1u];
+    let i2 = tris[4u * h.tri + 2u];
     let w = 1.0 - h.u - h.v;
     var n = normalize(vnrm(i0) * w + vnrm(i1) * h.u + vnrm(i2) * h.v);
     let ng = cross(vpos(i1) - vpos(i0), vpos(i2) - vpos(i0));
     // Both faces show: the normal faces the ray.
     if dot(n, d) > 0.0 { n = -n; }
     s.n = n;
+    s.ng = n;
     s.p = vpos(i0) * w + vpos(i1) * h.u + vpos(i2) * h.v;
     s.albedo = P.clay.rgb;
     s.rough = P.clay.w;
@@ -289,6 +298,31 @@ fn surface_of(h: Hit, d: vec3<f32>) -> Surface {
         if r >= 0.0 { s.rough = r; }
         s.metal = paint[2u * i0 + 1u].x * w + paint[2u * i1 + 1u].x * h.u + paint[2u * i2 + 1u].x * h.v;
     }
+    let layer = tris[4u * h.tri + 3u];
+    if (P.run.w & 4u) != 0u && layer != 0u {
+        let uv0 = corner_uv[3u * h.tri];
+        let uv1 = corner_uv[3u * h.tri + 1u];
+        let uv2 = corner_uv[3u * h.tri + 2u];
+        let uv = uv0 * w + uv1 * h.u + uv2 * h.v;
+        let l = i32(layer - 1u);
+        s.albedo = textureSampleLevel(skin_albedo, skin_sampler, uv, l, 0.0).rgb;
+        // Occlusion (red) is left out: a path tracer finds its own, and the baked one would darken the same corners twice.
+        let orm = textureSampleLevel(skin_orm, skin_sampler, uv, l, 0.0);
+        s.rough = max(orm.g, 0.03);
+        s.metal = orm.b;
+        // The normal map, in the frame the UVs make across this triangle (the bitangent is the normal crossed with the tangent, as glTF has it).
+        let nm = normalize(textureSampleLevel(skin_normal, skin_sampler, uv, l, 0.0).xyz * 2.0 - 1.0);
+        let e1 = vpos(i1) - vpos(i0);
+        let e2 = vpos(i2) - vpos(i0);
+        let d1 = uv1 - uv0;
+        let d2 = uv2 - uv0;
+        let det = d1.x * d2.y - d2.x * d1.y;
+        if abs(det) > 1e-20 {
+            var t = (e1 * d2.y - e2 * d1.y) / det;
+            t = normalize(t - s.n * dot(s.n, t));
+            s.n = normalize(t * nm.x + cross(s.n, t) * nm.y + s.n * nm.z);
+        }
+    }
     return s;
 }
 
@@ -300,7 +334,6 @@ fn radiance(o_in: vec3<f32>, d_in: vec3<f32>) -> vec4<f32> {
     var light = vec3<f32>(0.0);
     var covered = 0.0;
     let eps = P.mat.z * 2e-5;
-    let spec_p = clamp(P.mat.y, 0.0, 0.95);
     for (var bounce = 0u; bounce < DEPTH; bounce++) {
         let h = closest(o, d, FAR);
         if h.tri == NONE {
@@ -309,13 +342,15 @@ fn radiance(o_in: vec3<f32>, d_in: vec3<f32>) -> vec4<f32> {
         }
         if bounce == 0u { covered = 1.0; }
         let s = surface_of(h, d);
-        let origin = s.p + s.n * eps;
+        // A metal has no diffuse to send bounces to, so the mirror takes nearly all of them (the clay's share is the look's).
+        let spec_p = clamp(max(P.mat.y, s.metal * 0.9), 0.0, 0.95);
+        let origin = s.p + s.ng * eps;
         let f0 = mix(vec3<f32>(0.04), s.albedo, s.metal);
         let diffuse = s.albedo * (1.0 - s.metal);
         // The soft box, sampled straight: its shadow is as soft as its size and the distance to what shades.
         let l = cone_dir(P.key.xyz, P.key.w);
         let cosl = dot(s.n, l);
-        if cosl > 0.0 && !blocked(origin, l, FAR) {
+        if cosl > 0.0 && dot(s.ng, l) > 0.0 && !blocked(origin, l, FAR) {
             let omega = 2.0 * PI * (1.0 - P.key.w);
             let hv = normalize(l - d);
             let shin = 2.0 / max(s.rough * s.rough * s.rough * s.rough, 1e-3) - 2.0;
@@ -327,11 +362,13 @@ fn radiance(o_in: vec3<f32>, d_in: vec3<f32>) -> vec4<f32> {
             let r = reflect(d, s.n);
             var nd = normalize(r + s.rough * s.rough * (vec3<f32>(rnd(), rnd(), rnd()) * 2.0 - 1.0));
             if dot(nd, s.n) <= 0.0 { nd = r; }
+            if dot(nd, s.ng) <= 0.0 { nd = reflect(d, s.ng); }
             through *= f0 / spec_p;
             d = nd;
         } else {
             through *= diffuse / (1.0 - spec_p);
             d = cosine_dir(s.n);
+            if dot(d, s.ng) <= 0.0 { d = cosine_dir(s.ng); }
         }
         o = origin;
         if max(through.x, max(through.y, through.z)) < 0.01 { break; }

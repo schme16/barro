@@ -97,7 +97,7 @@ impl PieceOut {
 impl Renderer {
     /// Whether the card has the whole of every model (none is on its way), so a picture is of what's on the screen.
     pub fn piece_ready(&self) -> bool {
-        !self.streaming() && !self.indexing()
+        !self.streaming() && !self.indexing() && self.painted_ready()
     }
 
     /// Starts drawing a tile. `reuse` is the targets of the last tile if it was the same size.
@@ -140,10 +140,14 @@ impl Renderer {
     fn piece_pass(&mut self, rs: &RenderState, run: &mut PieceRun) -> Option<PieceOut> {
         // The next share of the model: up to `pass_tris` triangles of the draws that have anything.
         let want = PASS_TRIS * 3;
+        let painted_look = run.spec.globals.show[3] > 0.5;
         let mut share: Vec<(usize, u32, u32)> = Vec::new();
         let mut left = want;
         while run.draw < run.spec.draws.len() && left > 0 {
-            let total = self.buffers(run.spec.draws[run.draw].id).filter(|b| b.vbuf.is_some() && b.ibuf.is_some()).map_or(0, |b| b.index_count);
+            let id = run.spec.draws[run.draw].id;
+            let clay = self.buffers(id).filter(|b| b.vbuf.is_some() && b.ibuf.is_some()).map_or(0, |b| b.index_count);
+            // A painted model's corners are all its triangles', so the passes count those.
+            let total = if painted_look && !run.spec.wire && clay > 0 { self.painted_corners(id).unwrap_or(clay) } else { clay };
             let take = (total.saturating_sub(run.index)).min(left) / 3 * 3;
             if take > 0 {
                 share.push((run.draw, run.index, take));
@@ -186,6 +190,9 @@ impl Renderer {
                 let Some(b) = self.buffers(run.spec.draws[k].id) else { continue };
                 let (Some(v), Some(i)) = (&b.vbuf, &b.ibuf) else { continue };
                 pass.set_bind_group(0, &self.corner_bind, &[(k as u64 * SLOT) as u32]);
+                if painted_look && !run.spec.wire && self.painted_draw(&mut pass, &rs.device, run.spec.draws[k].id, Some(from..from + count)) {
+                    continue;
+                }
                 if let (true, Some(mesh)) = (run.spec.wire, &b.wire_bind) {
                     pass.set_pipeline(&self.wire_pipeline);
                     pass.set_bind_group(1, mesh, &[]);

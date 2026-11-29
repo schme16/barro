@@ -40,6 +40,8 @@ pub struct Part {
     pub place: Affine3A,
     /// A colour, a roughness and a metalness a point, if the clay has been painted (see `layers.rs`: the channels named `colour`, `roughness` and `metal`).
     pub paint: Option<Paint>,
+    /// The maps and UVs of a model painted somewhere else (`skin.rs`), if it has them for these triangles.
+    pub skin: Option<Arc<crate::skin::Skin>>,
 }
 
 #[derive(Default, Clone)]
@@ -75,7 +77,7 @@ impl Part {
 
     pub fn begin(mesh: &crate::mesh::SculptMesh, place: Affine3A) -> Part {
         let n = mesh.pos.len();
-        Part { pos: Vec::with_capacity(n), nrm: Vec::with_capacity(n), tris: mesh.tris.clone(), hidden: mesh.hide.bits().clone(), place, paint: Part::painted(mesh).then(Paint::default) }
+        Part { pos: Vec::with_capacity(n), nrm: Vec::with_capacity(n), tris: mesh.tris.clone(), hidden: mesh.hide.bits().clone(), place, paint: Part::painted(mesh).then(Paint::default), skin: mesh.skin().cloned() }
     }
 }
 
@@ -90,7 +92,15 @@ pub struct Scene {
     pub paint: Vec<[f32; 4]>,
     pub lo: Vec3,
     pub hi: Vec3,
+    /// For models painted somewhere else: which layer of the maps each triangle has (counting from 1, 0 for none), and its three corners' UVs, in the
+    /// tree's order; both empty when nothing is painted. `skins` says which skin each run of layers is.
+    pub layer: Vec<u32>,
+    pub uv: Vec<[f32; 2]>,
+    pub skins: Vec<(Arc<crate::skin::Skin>, u32)>,
 }
+
+/// The most layers of maps the ray tracer holds, over all the skins in the picture (a card holds them at full size, with no smaller pictures of them).
+pub const MAX_LAYERS: u32 = 8;
 
 impl Scene {
     pub fn radius(&self) -> f32 {
@@ -113,7 +123,21 @@ pub fn build(parts: Vec<Part>) -> Scene {
     let mut tris: Vec<[u32; 3]> = Vec::new();
     let any_paint = parts.iter().any(|p| p.paint.is_some());
     let mut paint: Vec<[f32; 4]> = Vec::new();
+    // The skins that fit, each with the first of its layers' numbers over all of them (counting from 1).
+    let mut skins: Vec<(Arc<crate::skin::Skin>, u32)> = Vec::new();
+    let mut next_layer = 1u32;
+    let mut skin_of: Vec<Option<usize>> = Vec::with_capacity(parts.len());
     for p in &parts {
+        let take = p.skin.as_ref().filter(|s| next_layer - 1 + s.layers <= MAX_LAYERS && Arc::ptr_eq(&s.tris, &p.tris));
+        skin_of.push(take.map(|s| {
+            skins.push((s.clone(), next_layer));
+            next_layer += s.layers;
+            skins.len() - 1
+        }));
+    }
+    let mut layer: Vec<u32> = Vec::new();
+    let mut uv: Vec<[f32; 2]> = Vec::new();
+    for (k, p) in parts.iter().enumerate() {
         let base = pos.len() as u32;
         let turn = p.place.matrix3.inverse().transpose();
         pos.extend(p.pos.par_iter().map(|&v| p.place.transform_point3(v)).collect::<Vec<_>>());
@@ -132,12 +156,32 @@ pub fn build(parts: Vec<Part>) -> Scene {
                 }
             }
         }
-        let shown: Vec<[u32; 3]> = p.tris.par_iter().enumerate().filter(|(t, tri)| !crate::mesh::is_blank(**tri) && !hidden(&p.hidden, *t)).map(|(_, tri)| [tri[0] + base, tri[1] + base, tri[2] + base]).collect();
-        tris.extend(shown);
+        let shown: Vec<(u32, [u32; 3])> = p.tris.par_iter().enumerate().filter(|(t, tri)| !crate::mesh::is_blank(**tri) && !hidden(&p.hidden, *t)).map(|(t, tri)| (t as u32, [tri[0] + base, tri[1] + base, tri[2] + base])).collect();
+        if !skins.is_empty() {
+            // A painted part's triangles carry their layer and UVs (an unpainted one's carry none), so they can go through the tree's reordering with them.
+            match skin_of[k] {
+                Some(i) => {
+                    let (skin, first) = &skins[i];
+                    layer.extend(shown.iter().map(|&(t, _)| first + skin.material_of(t as usize)));
+                    for &(t, _) in &shown {
+                        uv.extend_from_slice(&skin.uv[t as usize * 3..t as usize * 3 + 3]);
+                    }
+                }
+                None => {
+                    layer.extend(std::iter::repeat_n(0, shown.len()));
+                    uv.extend(std::iter::repeat_n([0.0; 2], shown.len() * 3));
+                }
+            }
+        }
+        tris.extend(shown.into_iter().map(|(_, t)| t));
     }
     let (lo, hi) = pos.par_iter().fold(|| (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)), |(lo, hi), &p| (lo.min(p), hi.max(p))).reduce(|| (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)), |a, b| (a.0.min(b.0), a.1.max(b.1)));
-    let nodes = build_tree(&pos, &mut tris);
-    Scene { pos, nrm, tris, nodes, paint, lo, hi }
+    let (nodes, order) = build_tree_ordered(&pos, &mut tris);
+    if !skins.is_empty() {
+        layer = order.iter().map(|&i| layer[i as usize]).collect();
+        uv = order.iter().flat_map(|&i| uv[i as usize * 3..i as usize * 3 + 3].iter().copied()).collect();
+    }
+    Scene { pos, nrm, tris, nodes, paint, lo, hi, layer, uv, skins }
 }
 
 fn node_count(n: usize, memo: &mut HashMap<usize, usize>) -> usize {
@@ -154,9 +198,14 @@ fn node_count(n: usize, memo: &mut HashMap<usize, usize>) -> usize {
 
 /// Builds the tree over `tris` and puts them in the leaves' order.
 pub fn build_tree(pos: &[Vec3], tris: &mut Vec<[u32; 3]>) -> Vec<Node> {
+    build_tree_ordered(pos, tris).0
+}
+
+/// The same, and which of the old triangles each of the new ones is (`order[new]` is the old number), for what goes with a triangle.
+pub fn build_tree_ordered(pos: &[Vec3], tris: &mut Vec<[u32; 3]>) -> (Vec<Node>, Vec<u32>) {
     let n = tris.len();
     if n == 0 {
-        return vec![Node::default()];
+        return (vec![Node::default()], Vec::new());
     }
     let cent: Vec<Vec3> = tris.par_iter().map(|t| (pos[t[0] as usize] + pos[t[1] as usize] + pos[t[2] as usize]) / 3.0).collect();
     let mut idx: Vec<u32> = (0..n as u32).collect();
@@ -167,7 +216,7 @@ pub fn build_tree(pos: &[Vec3], tris: &mut Vec<[u32; 3]>) -> Vec<Node> {
     rec(&ctx, &mut idx, &mut nodes, 0, 0);
     let ordered: Vec<[u32; 3]> = idx.par_iter().map(|&i| tris[i as usize]).collect();
     *tris = ordered;
-    nodes
+    (nodes, idx)
 }
 
 struct Ctx<'a> {
@@ -407,5 +456,38 @@ mod tests {
         let t = std::time::Instant::now();
         let s = build(vec![part]);
         println!("level {level}: {} triangles, {} nodes ({:.0} MB), built in {:.0} ms", s.tris.len(), s.nodes.len(), s.nodes.len() as f32 * 32.0 / 1e6, t.elapsed().as_secs_f32() * 1000.0);
+    }
+
+    /// A painted part's UVs and layers go through the tree's reordering with their triangles, and a hidden triangle's are left out with it.
+    #[test]
+    fn a_painted_models_uvs_follow_their_triangles_through_the_tree() {
+        use crate::skin::{MaterialSpec, Painting, Skin, Source};
+        let mut m = SculptMesh::icosphere(2, 1.0);
+        let n = m.tris.len();
+        // Corner c of triangle t has the UV (t, c), and the triangle's material is its number mod 2.
+        let uv: Vec<[f32; 2]> = (0..n).flat_map(|t| (0..3).map(move |c| [t as f32, c as f32])).collect();
+        let mat: Vec<u8> = (0..n).map(|t| (t % 2) as u8).collect();
+        let painting = Painting { uv: Arc::new(uv), mat: Arc::new(mat), source: Arc::new(Source { materials: vec![MaterialSpec::default(); 2], images: vec![] }) };
+        m.skin = Some(Arc::new(Skin::build(&painting, m.tris.clone()).unwrap()));
+        let mut part = Part::begin(&m, Affine3A::IDENTITY);
+        part.read(&m, usize::MAX);
+        let scene = build(vec![part]);
+        assert_eq!((scene.tris.len(), scene.layer.len(), scene.uv.len()), (n, n, n * 3));
+        for (k, tri) in scene.tris.iter().enumerate() {
+            let t = scene.uv[3 * k][0] as usize;
+            assert_eq!(*tri, m.tris[t], "triangle {k}");
+            assert_eq!((scene.uv[3 * k][1], scene.uv[3 * k + 1][1], scene.uv[3 * k + 2][1]), (0.0, 1.0, 2.0));
+            // Layers count from 1 over all the skins in the picture.
+            assert_eq!(scene.layer[k], 1 + (t % 2) as u32);
+        }
+        // An unpainted part beside it has no layer, and its UVs are nothing.
+        let plain = SculptMesh::icosphere(1, 1.0);
+        let mut a = Part::begin(&m, Affine3A::IDENTITY);
+        a.read(&m, usize::MAX);
+        let mut b = Part::begin(&plain, Affine3A::from_translation(Vec3::new(3.0, 0.0, 0.0)));
+        b.read(&plain, usize::MAX);
+        let both = build(vec![a, b]);
+        assert_eq!(both.layer.iter().filter(|&&l| l == 0).count(), plain.tris.len());
+        assert_eq!(both.uv.len(), both.tris.len() * 3);
     }
 }

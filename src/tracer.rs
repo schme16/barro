@@ -51,7 +51,7 @@ impl Material {
     pub fn of(look: crate::view::Look) -> Material {
         use crate::view::Look;
         let (colour, rough, gloss) = match look {
-            Look::Studio | Look::Zebra => ([0.50, 0.40, 0.33], 0.55, 0.10),
+            Look::Studio | Look::Zebra | Look::Painted => ([0.50, 0.40, 0.33], 0.55, 0.10),
             Look::Terracotta => ([0.56, 0.30, 0.20], 0.65, 0.08),
             Look::Chavant => ([0.36, 0.40, 0.34], 0.60, 0.08),
             Look::WarmClay => ([0.68, 0.56, 0.45], 0.70, 0.06),
@@ -79,7 +79,7 @@ pub struct Setup {
 impl Setup {
     /// The soft box's direction and the sky's up for a camera.
     pub fn lit_for(camera: &Camera) -> (Vec3, Vec3) {
-        let view_key = Vec3::new(-0.45, 0.6, 0.65).normalize();
+        let view_key = Vec3::from_array(crate::studio::KEY_VIEW).normalize();
         (camera.right * view_key.x + camera.up * view_key.y - camera.fwd * view_key.z, camera.up)
     }
 }
@@ -131,9 +131,7 @@ struct Params {
     prev: [u32; 4],
 }
 
-/// The cosine of the soft box's half angle (about 23 degrees), and the radiance that gives it the studio's key (about 0.85 of the light on the clay, face on).
-const KEY_COS: f32 = 0.92;
-const KEY_RADIANCE: [f32; 3] = [5.4, 5.2, 4.9];
+use crate::studio::{KEY_COS, KEY_RADIANCE};
 /// The most memory one band of sums takes (16 bytes a pixel): a picture bigger than this is traced a band of rows at a time.
 const BAND_BYTES: u64 = 512 << 20;
 /// How long one submission should take the card.
@@ -171,14 +169,20 @@ fn trace(device: &wgpu::Device, queue: &wgpu::Queue, parts: Vec<Part>, setup: &S
     }
     shared.say("Sending the model to the card");
     let limits = device.limits();
-    let biggest = (scene.nodes.len() * 32).max(scene.tris.len() * 12).max(scene.pos.len() * 12) as u64;
+    let biggest = (scene.nodes.len() * 32).max(scene.tris.len() * 16).max(scene.pos.len() * 12).max(scene.uv.len() * 8) as u64;
     if biggest > limits.max_storage_buffer_binding_size as u64 || biggest > limits.max_buffer_size {
         return Err(format!("This card can't hold the model for the ray tracer ({} MB in one buffer, it allows {} MB)", biggest >> 20, limits.max_storage_buffer_binding_size >> 20));
     }
     let storage = wgpu::BufferUsages::STORAGE;
     let init = |label: &str, bytes: &[u8]| device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents: if bytes.is_empty() { &[0u8; 32] } else { bytes }, usage: storage });
     let nodes = init("trace nodes", bytemuck::cast_slice(&scene.nodes));
-    let tris = init("trace triangles", bytemuck::cast_slice(&scene.tris));
+    // Four words a triangle: its corners, and its layer of the maps (0 for none).
+    let tris4: Vec<[u32; 4]> = scene.tris.iter().enumerate().map(|(k, t)| [t[0], t[1], t[2], scene.layer.get(k).copied().unwrap_or(0)]).collect();
+    let tris = init("trace triangles", bytemuck::cast_slice(&tris4));
+    drop(tris4);
+    let uv = init("trace uvs", bytemuck::cast_slice(&scene.uv));
+    let maps = skin_maps(device, queue, &scene.skins);
+    let textured = !scene.skins.is_empty();
     let pos = init("trace points", bytemuck::cast_slice(&scene.pos));
     let nrm = init("trace normals", bytemuck::cast_slice(&scene.nrm));
     let paint = init("trace paint", bytemuck::cast_slice(&scene.paint));
@@ -205,7 +209,7 @@ fn trace(device: &wgpu::Device, queue: &wgpu::Queue, parts: Vec<Part>, setup: &S
     });
     let preview_view = preview_tex.create_view(&Default::default());
 
-    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("trace"), source: wgpu::ShaderSource::Wgsl(include_str!("shaders/trace.wgsl").into()) });
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("trace"), source: wgpu::ShaderSource::Wgsl(format!("{}{}", crate::studio::wgsl(), include_str!("shaders/trace.wgsl")).into()) });
     let entry = |binding: u32, ty: wgpu::BindingType| wgpu::BindGroupLayoutEntry { binding, visibility: wgpu::ShaderStages::COMPUTE, ty, count: None };
     let buf = |read_only: bool| wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only }, has_dynamic_offset: false, min_binding_size: None };
     let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -220,6 +224,23 @@ fn trace(device: &wgpu::Device, queue: &wgpu::Queue, parts: Vec<Part>, setup: &S
             entry(6, buf(false)),
             entry(7, buf(false)),
             entry(8, wgpu::BindingType::StorageTexture { access: wgpu::StorageTextureAccess::WriteOnly, format: wgpu::TextureFormat::Rgba8Unorm, view_dimension: wgpu::TextureViewDimension::D2 }),
+            entry(9, buf(true)),
+        ],
+    });
+    let map_entry = |binding: u32| entry(binding, wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2Array, multisampled: false });
+    let maps_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("trace maps layout"),
+        entries: &[map_entry(0), map_entry(1), map_entry(2), entry(3, wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering))],
+    });
+    let sampler = device.create_sampler(&wgpu::SamplerDescriptor { label: Some("trace maps sampler"), address_mode_u: wgpu::AddressMode::Repeat, address_mode_v: wgpu::AddressMode::Repeat, mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default() });
+    let maps_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("trace maps"),
+        layout: &maps_layout,
+        entries: &[
+            wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&maps[0]) },
+            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&maps[1]) },
+            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&maps[2]) },
+            wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&sampler) },
         ],
     });
     let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -235,14 +256,15 @@ fn trace(device: &wgpu::Device, queue: &wgpu::Queue, parts: Vec<Part>, setup: &S
             wgpu::BindGroupEntry { binding: 6, resource: accum.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 7, resource: pixels.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(&preview_view) },
+            wgpu::BindGroupEntry { binding: 9, resource: uv.as_entire_binding() },
         ],
     });
-    let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("trace pipeline layout"), bind_group_layouts: &[Some(&layout)], immediate_size: 0 });
+    let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("trace pipeline layout"), bind_group_layouts: &[Some(&layout), Some(&maps_layout)], immediate_size: 0 });
     let pipeline = |name: &str| device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some(name), layout: Some(&pl), module: &module, entry_point: Some(name), compilation_options: Default::default(), cache: None });
     let (p_trace, p_finish, p_preview) = (pipeline("trace"), pipeline("finish"), pipeline("preview"));
 
     let cam = &setup.camera;
-    let flags = (painted as u32) | ((setup.transparent as u32) << 1);
+    let flags = (painted as u32) | ((setup.transparent as u32) << 1) | ((textured as u32) << 2);
     let m = &setup.material;
     let base = Params {
         eye: [cam.eye.x, cam.eye.y, cam.eye.z, cam.ortho as u32 as f32],
@@ -266,6 +288,7 @@ fn trace(device: &wgpu::Device, queue: &wgpu::Queue, parts: Vec<Part>, setup: &S
             let mut pass = enc.begin_compute_pass(&Default::default());
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, &bind, &[]);
+            pass.set_bind_group(1, &maps_bind, &[]);
             pass.dispatch_workgroups(groups[0], groups[1], 1);
         }
         queue.submit([enc.finish()])
@@ -375,4 +398,74 @@ fn trace(device: &wgpu::Device, queue: &wgpu::Queue, parts: Vec<Part>, setup: &S
         shared.started.elapsed().as_secs_f32(),
         trace_ms / 1000.0
     ))
+}
+
+/// The biggest the maps the ray tracer holds may weigh, all layers of the three together.
+const MAPS_BYTES: usize = 256 << 20;
+
+/// The side the maps are held at: the biggest skin's, halved until every layer of all three maps fits `MAPS_BYTES` (and never under 256).
+fn maps_side(skins: &[(Arc<crate::skin::Skin>, u32)]) -> u32 {
+    let layers: usize = skins.iter().map(|(s, _)| s.layers as usize).sum();
+    let mut side = skins.iter().map(|(s, _)| s.side).max().unwrap_or(1);
+    while side > 256 && (side as usize).pow(2) * 4 * 3 * layers > MAPS_BYTES {
+        side /= 2;
+    }
+    side
+}
+
+/// One layer of one map of a skin at `side` by `side`: the level of its pictures that is that size (or the nearest bigger one, sampled down), with no smaller ones kept.
+fn layer_pixels(skin: &crate::skin::Skin, map: usize, layer: u32, side: u32) -> Vec<u8> {
+    let level = (0..skin.levels).rev().find(|&l| crate::skin::level_side(skin.side, l) >= side).unwrap_or(0);
+    let (range, from) = skin.at(level, layer);
+    let src = &skin.maps[map][range];
+    if from == side {
+        return src.to_vec();
+    }
+    let mut out = vec![0u8; (side * side * 4) as usize];
+    for y in 0..side {
+        let sy = ((y as u64 * from as u64) / side as u64) as usize;
+        for x in 0..side {
+            let sx = ((x as u64 * from as u64) / side as u64) as usize;
+            let (o, i) = (((y * side + x) * 4) as usize, (sy * from as usize + sx) * 4);
+            out[o..o + 4].copy_from_slice(&src[i..i + 4]);
+        }
+    }
+    out
+}
+
+/// The skins' maps as three texture arrays (a layer to a material, in the order `Scene::skins` gives), or one white, flat and plain pixel each when nothing is painted.
+fn skin_maps(device: &wgpu::Device, queue: &wgpu::Queue, skins: &[(Arc<crate::skin::Skin>, u32)]) -> [wgpu::TextureView; 3] {
+    let side = maps_side(skins);
+    let layers: u32 = skins.iter().map(|(s, _)| s.layers).sum::<u32>().max(1);
+    let formats = [wgpu::TextureFormat::Rgba8UnormSrgb, wgpu::TextureFormat::Rgba8Unorm, wgpu::TextureFormat::Rgba8Unorm];
+    let plain: [[u8; 4]; 3] = [[255; 4], [255, 255, 0, 255], [128, 128, 255, 255]];
+    std::array::from_fn(|map| {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(["trace colour", "trace orm", "trace normal"][map]),
+            size: wgpu::Extent3d { width: side, height: side, depth_or_array_layers: layers },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: formats[map],
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let write = |layer: u32, pixels: &[u8]| {
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo { texture: &texture, mip_level: 0, origin: wgpu::Origin3d { x: 0, y: 0, z: layer }, aspect: wgpu::TextureAspect::All },
+                pixels,
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(side * 4), rows_per_image: Some(side) },
+                wgpu::Extent3d { width: side, height: side, depth_or_array_layers: 1 },
+            );
+        };
+        if skins.is_empty() {
+            write(0, &plain[map]);
+        }
+        for (skin, first) in skins {
+            for l in 0..skin.layers {
+                write(first - 1 + l, &layer_pixels(skin, map, l, side));
+            }
+        }
+        texture.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() })
+    })
 }

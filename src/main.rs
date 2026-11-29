@@ -94,6 +94,8 @@ mod starterfile;
 mod starters;
 mod surfring;
 mod seen;
+mod skin;
+mod studio;
 #[allow(dead_code)]
 mod theme;
 mod toolpanel;
