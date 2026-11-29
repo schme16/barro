@@ -863,6 +863,9 @@ pub struct History {
     redo: VecDeque<Entry>,
     /// Undo (false) and redo (true) asked for and not yet done.
     queue: VecDeque<bool>,
+    /// Undos and redos pressed while the model couldn't take one (a stroke in hand, a level or a remesh still going in): they wait here, in
+    /// the order pressed, and join `queue` when it can, so a press is never lost.
+    held: VecDeque<bool>,
     /// How long a frame gives a big step's triangles.
     slice: std::time::Duration,
     flight: Option<Flight>,
@@ -926,6 +929,7 @@ impl History {
             undo: VecDeque::new(),
             redo: VecDeque::new(),
             queue: VecDeque::new(),
+            held: VecDeque::new(),
             slice: std::time::Duration::from_micros(SLICE_US),
             flight: None,
             built: None,
@@ -1029,6 +1033,7 @@ impl History {
         self.undo.clear();
         self.redo.clear();
         self.queue.clear();
+        self.held.clear();
         self.flight = None;
         self.built = None;
         self.target = None;
@@ -1200,6 +1205,26 @@ impl History {
         self.target = None;
         if self.queue.len() < QUEUE_MAX {
             self.queue.push_back(redo);
+        }
+    }
+
+    /// A press of undo or redo when the model may not be touched yet: it is kept, and goes in as soon as [`release`](Self::release) is
+    /// called with the model free. The same few as [`request`](Self::request) takes.
+    pub fn keep_press(&mut self, redo: bool) {
+        if self.held.len() < QUEUE_MAX {
+            self.held.push_back(redo);
+        }
+    }
+
+    /// How many presses are waiting for the model to be free.
+    pub fn held(&self) -> usize {
+        self.held.len()
+    }
+
+    /// The model is free: the presses kept go in, oldest first.
+    pub fn release(&mut self) {
+        while let Some(redo) = self.held.pop_front() {
+            self.request(redo);
         }
     }
 
@@ -2184,6 +2209,32 @@ mod tests {
         let seen = settle(&mut h, &mut mesh, &mut dirty);
         assert!(seen.iter().any(|u| u.rebuilt.is_some()));
         assert!(!h.busy());
+    }
+
+    #[test]
+    fn an_undo_pressed_while_the_model_is_busy_waits_and_is_done_when_it_is_free() {
+        let a = SculptMesh::icosphere(3, 1.0);
+        let b = SculptMesh::icosphere(4, 1.0);
+        let mut h = history(1 << 30);
+        h.push_topology(MeshData::of(&a), MeshData::of(&b));
+        let mut mesh = SculptMesh::icosphere(4, 1.0);
+        let mut dirty = Dirty::default();
+        dirty.begin(mesh.pos.len());
+        // Pressed while the step is still packing and the card is still taking the mesh: kept, not lost, and not done yet either.
+        h.keep_press(false);
+        assert_eq!(h.held(), 1);
+        for _ in 0..3 {
+            let u = h.update(&mut mesh, &mut dirty);
+            assert!(!u.moved && u.rebuilt.is_none(), "a held press does nothing until it is released");
+        }
+        // The model is free: the press goes in, and the step is undone.
+        h.release();
+        assert_eq!(h.held(), 0);
+        let seen = settle(&mut h, &mut mesh, &mut dirty);
+        let rebuilt: Vec<usize> = seen.iter().filter_map(|u| u.rebuilt.as_ref().map(|r| r.mesh.pos.len())).collect();
+        assert_eq!(rebuilt.len(), 1, "the undo happened once the pack had landed");
+        assert_eq!(rebuilt[0], a.pos.len());
+        assert!(h.can_redo() && !h.can_undo());
     }
 
     #[test]

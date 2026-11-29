@@ -188,6 +188,15 @@ impl ChannelCaches {
     }
 }
 
+/// Tells the save's copies that these pages of the mesh moved (and the channels of the sculpt layers a bit each, as `Dirty::layer_rows`).
+/// The window calls it at the end of a frame with what the frame listed, and again just before a copy is taken with everything changed so
+/// far, because an undo or a dynamic topology step lands earlier in the frame than the list does, and a copy taken between would miss it.
+pub fn note_moved(pos: &mut PageCache<glam::Vec3>, mask: &mut PageCache<f32>, layer_cache: &mut ChannelCaches, layers: &crate::layers::Layers, pages: &[usize], channels: u64) {
+    pos.note(pages);
+    mask.note(pages);
+    layer_cache.note(layers, pages, channels);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -268,5 +277,146 @@ mod tests {
         assert_eq!(cache.snapshot(&bigger).flatten(), bigger);
         cache = PageCache::default();
         assert_eq!(cache.snapshot(&bigger).flatten(), bigger);
+    }
+
+    /// A tiny deterministic random source, so a failing run can be replayed from its seed.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    /// What a save was taken of, and the model as it stood at that moment, for comparing when the worker is through.
+    struct Taken {
+        pos: PageSnap<Vec3>,
+        mask: PageSnap<f32>,
+        layers: Vec<PageSnap<f32>>,
+        want_pos: Vec<Vec3>,
+        want_mask: Vec<f32>,
+        want_layers: Vec<Vec<f32>>,
+        frame: usize,
+    }
+
+    /// Moves a few points, their mask and their rows of the layers, as a stroke, an undo or a topology step does, listing them in `dirty`.
+    fn change(rng: &mut Rng, mesh: &mut crate::mesh::SculptMesh, dirty: &mut crate::brush::Dirty) {
+        let n = mesh.pos.len();
+        let layers = mesh.layers.len();
+        // Now and then a run of points in one page, now and then a few scattered ones.
+        let (start, count) = if rng.below(2) == 0 { (rng.below(n), 1 + rng.below(40)) } else { (rng.below(n), 1 + rng.below(3)) };
+        let layer = rng.below(layers);
+        for v in start..(start + count).min(n) {
+            mesh.pos[v] += Vec3::new(rng.below(100) as f32 + 1.0, 0.5, 0.0);
+            mesh.mask.set(v, rng.below(100) as f32 / 100.0);
+            let c = &mut mesh.layers.channel_mut(layer).values;
+            c[v * 3] += 1.0 + rng.below(9) as f32;
+            dirty.note(v as u32);
+            dirty.note_mask(v as u32);
+        }
+        dirty.note_layers(1 << layer);
+    }
+
+    /// Frames in the order the window runs them: an undo or a topology step lands first, then a save may be taken, then the stroke's dabs, then
+    /// the frame's changed pages are listed to the save's copies (and the pen resting tops them up a few at a time). Saves are taken at random
+    /// moments, compared a few frames later (when a worker would have written them) against the model as it was when each was taken.
+    /// `careful` is the fix: a copy hears of the points moved so far before it is taken.
+    fn run(seed: u64, frames: usize, careful: bool) -> Result<(), String> {
+        use crate::mesh::SculptMesh;
+        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        let mut mesh = SculptMesh::icosphere(4, 1.0);
+        let n = mesh.pos.len();
+        mesh.mask.ensure(n);
+        for (i, name) in ["base", "one", "two"].into_iter().enumerate() {
+            mesh.layers.add(name, 3, n, i as f32);
+        }
+        let (mut pos_cache, mut mask_cache, mut layer_cache) = (PageCache::build(&mesh.pos), PageCache::build(mesh.mask.values()), ChannelCaches::default());
+        let mut dirty = crate::brush::Dirty::default();
+        dirty.begin(n);
+        let mut open: Vec<Taken> = Vec::new();
+        for frame in 0..frames {
+            if rng.below(4) == 0 {
+                change(&mut rng, &mut mesh, &mut dirty);
+            }
+            if rng.below(6) == 0 {
+                if careful {
+                    note_moved(&mut pos_cache, &mut mask_cache, &mut layer_cache, &mesh.layers, &dirty.pending_pages(), dirty.layer_rows);
+                }
+                open.push(Taken {
+                    pos: pos_cache.snapshot(&mesh.pos),
+                    mask: mask_cache.snapshot(mesh.mask.values()),
+                    layers: layer_cache.snapshot(&mesh.layers),
+                    want_pos: mesh.pos.clone(),
+                    want_mask: mesh.mask.values().to_vec(),
+                    want_layers: (0..mesh.layers.len()).map(|i| mesh.layers.channel(i).values.clone()).collect(),
+                    frame,
+                });
+            }
+            for _ in 0..rng.below(3) {
+                change(&mut rng, &mut mesh, &mut dirty);
+            }
+            dirty.finish(&mut mesh);
+            note_moved(&mut pos_cache, &mut mask_cache, &mut layer_cache, &mesh.layers, &dirty.pages, dirty.layer_rows);
+            dirty.begin(n);
+            if rng.below(3) == 0 {
+                pos_cache.top_up(&mesh.pos, 2);
+                mask_cache.top_up(mesh.mask.values(), 2);
+                layer_cache.top_up(&mesh.layers, 2);
+            }
+            // A save's worker is through a few frames later: the copy must still be the model as it stood.
+            let mut i = 0;
+            while i < open.len() {
+                if frame >= open[i].frame + 1 + rng.below(4) {
+                    let t = open.swap_remove(i);
+                    if t.pos.flatten() != t.want_pos {
+                        return Err(format!("seed {seed}: points of the save taken in frame {} differ", t.frame));
+                    }
+                    if t.mask.flatten() != t.want_mask {
+                        return Err(format!("seed {seed}: mask of the save taken in frame {} differs", t.frame));
+                    }
+                    for (c, want) in t.layers.iter().zip(&t.want_layers) {
+                        if &c.flatten() != want {
+                            return Err(format!("seed {seed}: a layer of the save taken in frame {} differs", t.frame));
+                        }
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_save_is_the_model_as_it_stood_whenever_it_was_taken() {
+        for seed in 1..=60 {
+            if let Err(e) = run(seed, 150, true) {
+                panic!("{e}");
+            }
+        }
+    }
+
+    /// Without the fix the same frames lose a change that an undo made earlier in the frame than the save: the harness does catch it.
+    #[test]
+    fn the_stress_run_catches_a_copy_taken_before_the_frames_changes_are_listed() {
+        assert!((1..=60).any(|seed| run(seed, 150, false).is_err()));
+    }
+
+    /// Many more frames and seeds, for after touching the save's copy. `cargo test --release save_stress -- --ignored`.
+    #[test]
+    #[ignore]
+    fn save_stress_for_a_long_while() {
+        for seed in 1..=3000 {
+            if let Err(e) = run(seed, 400, true) {
+                panic!("{e}");
+            }
+        }
     }
 }

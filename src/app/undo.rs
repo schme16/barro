@@ -25,6 +25,14 @@ impl BarroApp {
                 self.history.note_frame(interval, self.stats.work_ms - self.stats.draw_ms - ms - self.stats.finish_ms);
             }
         }
+        // Presses of undo that came while the model was busy go in now it isn't, and the window keeps drawing until they have.
+        if self.history.held() > 0 {
+            if self.undo_free() {
+                self.history.release();
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_millis(50));
+            }
+        }
         // The points are still working themselves out from a change to the layers: the next step (an xor of what the points were) waits for them.
         if self.layers.busy() {
             ctx.request_repaint();

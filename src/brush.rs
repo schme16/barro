@@ -262,6 +262,23 @@ impl Dirty {
         }
     }
 
+    /// Every page the frame has changed so far, listed or not yet: the ones `finish` will list, and the pages of the points moved since (an
+    /// undo or a dynamic topology step lands before the frame's `finish`). A save copy taken in between has to know about all of them.
+    pub fn pending_pages(&self) -> Vec<usize> {
+        let mut pages: Vec<usize> = self.pages.iter().chain(&self.mask_pages).copied().collect();
+        let mut last = usize::MAX;
+        for &v in &self.moved {
+            let page = v as usize / crate::mesh::PAGE;
+            if page != last {
+                pages.push(page);
+                last = page;
+            }
+        }
+        pages.sort_unstable();
+        pages.dedup();
+        pages
+    }
+
     /// After the dabs: refresh normals of the moved vertices and their neighbours, refit the
     /// bounds, and list the pages to upload.
     pub fn finish(&mut self, mesh: &mut SculptMesh) {

@@ -943,9 +943,20 @@ impl BarroApp {
     fn undo(&mut self, redo: bool) {
         // A shape still being edited is made clay first, so undo takes it back rather than what was before it.
         self.prim_commit();
-        if self.active.is_none() && self.gizmo.live_is_none() && !self.swapping() && !self.layers.busy() && !self.mask_tools.busy() && self.editable() {
-            self.history.request(redo);
+        if !self.editable() {
+            return;
         }
+        // A press while the model is busy (a stroke in hand, a level or a remesh still going in, the card taking a big mesh) isn't lost: it waits and goes in when the model is free.
+        if self.undo_free() {
+            self.history.request(redo);
+        } else {
+            self.history.keep_press(redo);
+        }
+    }
+
+    /// Whether the model can take an undo or redo now.
+    pub(super) fn undo_free(&self) -> bool {
+        self.active.is_none() && self.gizmo.live_is_none() && !self.swapping() && !self.layers.busy() && !self.mask_tools.busy()
     }
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
@@ -1432,9 +1443,8 @@ impl BarroApp {
         self.layers_tick(&ctx);
         self.dirty.finish(&mut self.mesh);
         // The pages that moved are the ones the next save has to copy again.
-        self.files.pos_cache.note(&self.dirty.pages);
-        self.files.mask_cache.note(&self.dirty.pages);
-        self.files.layer_cache.note(&self.mesh.layers, &self.dirty.pages, self.dirty.layer_rows);
+        let f = &mut self.files;
+        crate::io::snapshot::note_moved(&mut f.pos_cache, &mut f.mask_cache, &mut f.layer_cache, &self.mesh.layers, &self.dirty.pages, self.dirty.layer_rows);
         self.stats.finish_ms = finish.elapsed().as_secs_f32() * 1000.0;
 
         let ppp = ctx.pixels_per_point();

@@ -138,6 +138,8 @@ times in one go; the usual lines then pool every frame, and a spread below them 
 number, the min, median, p95 and worst of the runs' medians and again of their p95s. Quote the
 spread, not the best run. Use at least five runs for the p95 column to mean anything.
 
+`cargo test --release a_save_is` runs the save's copy through a few thousand random frames with no window (strokes, an undo landing before the save is taken, pages topped up, three layers, saves compared a few frames later with the model as it was when each was taken); `cargo test --release save_stress -- --ignored` is the long version (3000 seeds).
+
 `BARRO_BENCH_SAVE=1` runs the bench with autosave on (off by default, since a save worker running
 beside the strokes moves the brush times and would break comparisons with older runs). Autosave
 is quick (every 0.05 s of idle, 0.2 s at most) and writes to a scratch recovery folder that's

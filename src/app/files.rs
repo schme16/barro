@@ -364,6 +364,10 @@ impl BarroApp {
     pub(super) fn snapshot_of(&mut self, wanted: impl Fn(&Objects, usize) -> bool) -> Snapshot {
         // The active object's place is kept in the window while it's in hand.
         self.objs.current_mut().transform = self.object;
+        // An undo or a topology step may have moved points earlier in this frame than the list of changed pages is made: the active object's copy
+        // hears of them now, so the file is the model as it stands.
+        let f = &mut self.files;
+        crate::io::snapshot::note_moved(&mut f.pos_cache, &mut f.mask_cache, &mut f.layer_cache, &self.mesh.layers, &self.dirty.pending_pages(), self.dirty.layer_rows);
         let mut order: Vec<usize> = (0..self.objs.len()).filter(|&i| wanted(&self.objs, i)).collect();
         if order.is_empty() {
             order.push(self.objs.active);
