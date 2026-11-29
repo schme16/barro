@@ -1,0 +1,254 @@
+//! The Tube: a surface of even triangles round a curve, with a radius and a twist at each point of it, a profile (round, square, flat,
+//! star) and each end closed with a dome, a flat cap or left open. The curve is `curve.rs` and the rings and strips of triangles
+//! are `rings.rs`; this puts them together. GPU-free, and quick: a 200 point tube is built in a few milliseconds.
+
+use glam::Vec3;
+
+use crate::curve::{self, CurvePt};
+use crate::rings::{self, CapAt, End, Profile, Ring, Solid};
+
+/// What a tube is like besides its curve.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Params {
+    pub profile: Profile,
+    /// How many points go round the thickest part of it; the triangles are as big everywhere else.
+    pub detail: u32,
+    pub start: End,
+    pub end: End,
+    /// Which way is up for the first frame (the profile's thin side is across it), so a flat tube lies the same way each time.
+    pub up: Vec3,
+}
+
+impl Default for Params {
+    fn default() -> Params {
+        Params { profile: Profile::Round, detail: 24, start: End::Round, end: End::Round, up: Vec3::Y }
+    }
+}
+
+/// The most triangles a tube is let to ask for.
+pub const MAX_TRIS: usize = 4_000_000;
+
+/// The size the triangles come out, for a curve with these points: the edge the thickest ring's points are apart.
+pub fn edge_for(pts: &[CurvePt], p: &Params) -> f32 {
+    let widest = pts.iter().map(|c| c.radius).fold(0.0f32, f32::max);
+    p.profile.perimeter() * widest / p.detail.max(3) as f32
+}
+
+/// The tube round `pts`, or why there isn't one.
+pub fn build(pts: &[CurvePt], p: &Params) -> Result<Solid, String> {
+    if pts.len() < 2 {
+        return Err("a tube needs two points".to_string());
+    }
+    let widest = pts.iter().map(|c| c.radius).fold(0.0f32, f32::max);
+    if !(widest > 1e-6) {
+        return Err("the radius is nothing".to_string());
+    }
+    let edge = edge_for(pts, p);
+    let ring_step = edge * 0.87;
+    let length = curve::length(pts);
+    let guess = (length / ring_step) * p.detail as f32 * 2.0;
+    if guess > MAX_TRIS as f32 {
+        return Err("that is more triangles than a tube can have (turn the detail down, or make the radius bigger)".to_string());
+    }
+    let samples = curve::sample(pts, ring_step);
+    if samples.len() < 2 {
+        return Err("the points are all in one place".to_string());
+    }
+    let frames = curve::frames(&samples, p.up);
+    let mut s = Solid::default();
+    let mut rings: Vec<Ring> = Vec::with_capacity(samples.len());
+    for (smp, (_, across, up)) in samples.iter().zip(&frames) {
+        // A ring too small for three points is a point.
+        let ring = if smp.radius * p.profile.perimeter() < edge * 0.25 {
+            Ring::pole(&mut s, smp.p)
+        } else {
+            let n = rings::count_for(p.profile.perimeter() * smp.radius, edge, p.profile.least());
+            rings::profile_ring(&mut s, p.profile, n, smp.p, *across, *up, smp.radius, smp.twist)
+        };
+        rings.push(ring);
+    }
+    for w in rings.windows(2) {
+        rings::stitch(&mut s, &w[0], &w[1], false);
+    }
+    let last = samples.len() - 1;
+    let ends = [(0usize, p.start, false, -1.0f32), (last, p.end, true, 1.0f32)];
+    for (i, end, after, sign) in ends {
+        let (t, across, up) = frames[i];
+        let r = samples[i].radius;
+        // A ring that is a point has nothing to close.
+        if rings[i].u.len() < 3 || r * p.profile.perimeter() < edge * 0.25 {
+            continue;
+        }
+        let at = CapAt { ring: rings[i].clone(), centre: samples[i].p, across, up, out: t * sign, radius: r, twist: samples[i].twist };
+        rings::cap(&mut s, &at, end, p.profile, edge, after);
+    }
+    if s.tris.len() > MAX_TRIS {
+        return Err("that is more triangles than a tube can have".to_string());
+    }
+    // A tube that doubled back through itself, or whose ends are open, is left as it came; a closed one that faces in is turned out.
+    if p.start != End::Open && p.end != End::Open && s.volume() < 0.0 {
+        s.flip();
+    }
+    Ok(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rings::is_closed;
+
+    fn pts(n: usize, r: f32) -> Vec<CurvePt> {
+        (0..n)
+            .map(|i| {
+                let a = i as f32 * 0.25;
+                CurvePt::at(Vec3::new(a.cos() * 3.0, i as f32 * 0.12, a.sin() * 3.0), r)
+            })
+            .collect()
+    }
+
+    /// The edge lengths: the mean, and the longest over the mean.
+    fn edges(s: &Solid) -> (f32, f32) {
+        let mut all = Vec::new();
+        for t in &s.tris {
+            for k in 0..3 {
+                all.push((s.pos[t[k] as usize] - s.pos[t[(k + 1) % 3] as usize]).length());
+            }
+        }
+        let mean = all.iter().sum::<f32>() / all.len() as f32;
+        (mean, all.iter().cloned().fold(0.0, f32::max) / mean)
+    }
+
+    #[test]
+    fn every_profile_and_end_makes_a_closed_surface_facing_out() {
+        for profile in Profile::ALL {
+            for start in [End::Round, End::Flat] {
+                for end in [End::Round, End::Flat] {
+                    let mut c = pts(30, 0.3);
+                    c[10].radius = 0.5;
+                    c[20].twist = 2.0;
+                    let s = build(&c, &Params { profile, start, end, detail: 16, ..Params::default() }).unwrap();
+                    assert!(is_closed(&s.tris), "{} {:?} {:?} is not closed", profile.name(), start, end);
+                    assert!(s.volume() > 0.0, "{} {:?} {:?} faces in", profile.name(), start, end);
+                    let (_, longest) = edges(&s);
+                    assert!(longest < 4.5, "{} {:?} {:?} has an edge {longest} times the mean", profile.name(), start, end);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_tube_is_a_closed_manifold_of_the_right_kind() {
+        let s = build(&pts(30, 0.3), &Params::default()).unwrap();
+        let (mut edge_count, mut seen) = (0, std::collections::HashSet::new());
+        for t in &s.tris {
+            for k in 0..3 {
+                let (a, b) = (t[k].min(t[(k + 1) % 3]), t[k].max(t[(k + 1) % 3]));
+                if seen.insert((a, b)) {
+                    edge_count += 1;
+                }
+            }
+        }
+        // A sphere's Euler number: V - E + F = 2.
+        assert_eq!(s.pos.len() as i64 - edge_count as i64 + s.tris.len() as i64, 2);
+        // No point is left over.
+        let used: std::collections::HashSet<u32> = s.tris.iter().flatten().copied().collect();
+        assert_eq!(used.len(), s.pos.len());
+    }
+
+    #[test]
+    fn the_triangles_are_even_where_the_radius_changes() {
+        let mut c = pts(40, 0.1);
+        for (i, p) in c.iter_mut().enumerate() {
+            p.radius = 0.1 + 0.4 * (i as f32 / 39.0);
+        }
+        let s = build(&c, &Params { detail: 24, ..Params::default() }).unwrap();
+        let (mean, longest) = edges(&s);
+        assert!(longest < 3.5, "longest {longest} times the mean {mean}");
+        assert!(is_closed(&s.tris));
+    }
+
+    #[test]
+    fn the_triangles_are_close_to_equilateral() {
+        let mut c = pts(40, 0.1);
+        for (i, p) in c.iter_mut().enumerate() {
+            p.radius = 0.1 + 0.4 * (i as f32 / 39.0);
+        }
+        for profile in [Profile::Round, Profile::Square] {
+            let s = build(&c, &Params { detail: 24, profile, ..Params::default() }).unwrap();
+            let mut q = crate::rings::shapes(&s);
+            q.sort_by(f32::total_cmp);
+            let mean = q.iter().sum::<f32>() / q.len() as f32;
+            println!("{}: {} triangles, mean {mean:.2}, worst 1% {:.2}, worst {:.2}", profile.name(), q.len(), q[q.len() / 100], q[0]);
+            assert!(mean > 0.75, "{} mean {mean}", profile.name());
+        }
+    }
+
+    #[test]
+    fn it_tapers_to_a_point_and_ends_open() {
+        let mut c = pts(20, 0.4);
+        c[19].radius = 0.0;
+        let s = build(&c, &Params { start: End::Flat, ..Params::default() }).unwrap();
+        assert!(is_closed(&s.tris));
+        assert!(s.volume() > 0.0);
+        let open = build(&pts(10, 0.3), &Params { start: End::Open, end: End::Open, ..Params::default() }).unwrap();
+        assert!(!is_closed(&open.tris));
+        // Two rings of open edges and nothing else.
+        let mut once = std::collections::HashMap::new();
+        for t in &open.tris {
+            for k in 0..3 {
+                *once.entry((t[k].min(t[(k + 1) % 3]), t[k].max(t[(k + 1) % 3]))).or_insert(0) += 1;
+            }
+        }
+        assert!(once.values().all(|&n| n == 1 || n == 2));
+    }
+
+    #[test]
+    fn the_radius_is_where_the_points_are() {
+        let c = vec![CurvePt::at(Vec3::new(-2.0, 0.0, 0.0), 0.5), CurvePt::at(Vec3::new(2.0, 0.0, 0.0), 0.5)];
+        let s = build(&c, &Params { detail: 32, ..Params::default() }).unwrap();
+        for p in &s.pos {
+            let off = Vec3::new(0.0, p.y, p.z).length();
+            // On the barrel the radius is 0.5; the domes are inside a ball of that radius about each end.
+            assert!(off <= 0.5 + 1e-4, "{p:?}");
+            assert!(p.x.abs() <= 2.5 + 1e-4);
+        }
+        let hi = s.pos.iter().map(|p| p.x).fold(f32::MIN, f32::max);
+        assert!((hi - 2.5).abs() < 1e-3);
+    }
+
+    #[test]
+    fn the_volume_is_a_tube_s() {
+        let c = vec![CurvePt::at(Vec3::new(0.0, 0.0, 0.0), 0.5), CurvePt::at(Vec3::new(4.0, 0.0, 0.0), 0.5)];
+        let s = build(&c, &Params { detail: 48, ..Params::default() }).unwrap();
+        let exact = std::f64::consts::PI * 0.25 * 4.0 + 4.0 / 3.0 * std::f64::consts::PI * 0.125;
+        assert!((s.volume() - exact).abs() / exact < 0.03, "{} against {exact}", s.volume());
+    }
+
+    #[test]
+    fn nothing_to_build_says_why() {
+        assert!(build(&pts(1, 0.3), &Params::default()).is_err());
+        assert!(build(&pts(5, 0.0), &Params::default()).is_err());
+        let same = vec![CurvePt::at(Vec3::ONE, 0.2), CurvePt::at(Vec3::ONE, 0.2)];
+        assert!(build(&same, &Params::default()).is_err());
+        // A huge detail on a long thin tube is turned down rather than tried.
+        let long = vec![CurvePt::at(Vec3::ZERO, 0.001), CurvePt::at(Vec3::new(1000.0, 0.0, 0.0), 0.001)];
+        assert!(build(&long, &Params { detail: 128, ..Params::default() }).is_err());
+    }
+
+    #[test]
+    fn the_same_curve_builds_the_same_tube() {
+        let a = build(&pts(30, 0.3), &Params::default()).unwrap();
+        let b = build(&pts(30, 0.3), &Params::default()).unwrap();
+        assert_eq!(a.pos, b.pos);
+        assert_eq!(a.tris, b.tris);
+    }
+
+    #[test]
+    fn it_becomes_a_mesh_the_sculpt_can_take() {
+        let s = build(&pts(30, 0.3), &Params::default()).unwrap();
+        let (v, t) = (s.pos.len(), s.tris.len());
+        let m = crate::mesh::SculptMesh::new(s.pos, s.tris);
+        assert_eq!(m.pos.len(), v);
+        assert_eq!(m.tris.len(), t);
+    }
+}

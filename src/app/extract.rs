@@ -173,6 +173,10 @@ fn spawn_build(src: Arc<Source>, params: Params, layers: Option<Layers>, ctx: &C
 impl BarroApp {
     /// Opens the panel on the active object's mask.
     pub(super) fn extract_open(&mut self) {
+        // The Tube's and the Lathe's preview is drawn in the same place, so they give it up.
+        if self.curve_kind().is_some() {
+            self.tool = crate::brush::Tool::Draw;
+        }
         self.extract.close();
         self.extract.open = true;
         // Half the longest side of the box round it: a unit sphere is 1, whatever its triangles do.

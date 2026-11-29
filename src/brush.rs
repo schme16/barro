@@ -53,10 +53,14 @@ pub enum Tool {
     ElasticGrab,
     /// Not a brush: a lasso, line or box drawn in the view trims, slices or splits the model along it (see `cut.rs`).
     Cut,
+    /// Not a brush: draw a curve on the clay or in the air and a tube is built along it, to make as an object of its own (see `tube.rs`).
+    Tube,
+    /// Not a brush: draw a side outline and spin it into a vase, column or helmet, to make as an object of its own (see `lathe.rs`).
+    Lathe,
 }
 
 impl Tool {
-    pub const ALL: [Tool; 18] = [Tool::Draw, Tool::Clay, Tool::ClayBuildup, Tool::Inflate, Tool::Smooth, Tool::Flatten, Tool::Scrape, Tool::Polish, Tool::Pinch, Tool::DamStandard, Tool::Crease, Tool::Grab, Tool::ElasticGrab, Tool::SnakeHook, Tool::Mask, Tool::FaceSet, Tool::History, Tool::Cut];
+    pub const ALL: [Tool; 20] = [Tool::Draw, Tool::Clay, Tool::ClayBuildup, Tool::Inflate, Tool::Smooth, Tool::Flatten, Tool::Scrape, Tool::Polish, Tool::Pinch, Tool::DamStandard, Tool::Crease, Tool::Grab, Tool::ElasticGrab, Tool::SnakeHook, Tool::Mask, Tool::FaceSet, Tool::History, Tool::Cut, Tool::Tube, Tool::Lathe];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -78,6 +82,8 @@ impl Tool {
             Tool::SnakeHook => "Snake hook",
             Tool::ElasticGrab => "Elastic grab",
             Tool::Cut => "Cut",
+            Tool::Tube => "Tube",
+            Tool::Lathe => "Lathe",
         }
     }
 
@@ -110,6 +116,8 @@ impl Tool {
             Tool::SnakeHook => K,
             Tool::ElasticGrab => E,
             Tool::Cut => L,
+            Tool::Tube => U,
+            Tool::Lathe => J,
         })
     }
 
@@ -1263,7 +1271,7 @@ impl Stroke {
                     Tool::Smooth => smooth_target(mesh, v as u32, pos, w * dab.strength.max(0.05)),
                     // The hook carries what's under it along the step this dab makes, the middle all of it and the rim none.
                     Tool::SnakeHook => pos + heading * (w * dab.strength),
-                    Tool::Grab | Tool::ElasticGrab | Tool::Mask | Tool::FaceSet | Tool::History | Tool::Cut => continue,
+                    Tool::Grab | Tool::ElasticGrab | Tool::Mask | Tool::FaceSet | Tool::History | Tool::Cut | Tool::Tube | Tool::Lathe => continue,
                 };
                 out.push(Move { v: v as u32, d: new - pos, w_sum: w, w_max: w, fresh });
             }

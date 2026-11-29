@@ -62,6 +62,12 @@ stack, its look and its lessons (`docs/LESSONS.md`).
 - `src/extract.rs`: mask extract: the triangles masked from a level on, copied, pushed along smoothed normals by the thickness (out,
   in or half each way) and joined by a band of side triangles, as one closed shell with a face set each for the outside, inside and
   rim; GPU-free, on a worker
+- `src/curve.rs`: a curve through points that each have a radius, a twist and a corner flag (centripetal Catmull-Rom, resampled an even
+  step apart with the corners kept as samples), and rotation-minimising frames along it; `src/rings.rs`: surfaces made of rings (a
+  zipper that stitches rings of different counts into even triangles, the round, square, flat and star profiles, dome and flat caps,
+  mirrored copies); `src/tube.rs` and `src/lathe.rs`: a tube along a curve and a side outline spun about an axis; all GPU-free
+- `src/curvetool.rs`: the curve editor the Tube and the Lathe share: the pen's stroke simplified to points, picking, moving, inserting
+  and removing points, snapping, its own undo, and the drawing of it over the view
 - `src/mask.rs`: the per-vertex mask (0 free, 1 protected), allocated on the first mask stroke; brushes
   skip masked clay, and the vertex's fourth normal slot carries it to the shader
 - `src/hide.rs`: hidden triangles (a bit each, and a bit a point when all its triangles are), the hide operations as chunked
@@ -133,6 +139,8 @@ stack, its look and its lessons (`docs/LESSONS.md`).
 - `src/app/cut.rs`: the **Cut** menu, what a drag does with the Cut tool in hand, the worker, the pill with Cancel and the question
   about dropping levels, and the swap (one undo step named "Trim with a lasso"; a split adds its object the way a face set's does);
   `cut_bench.rs` is its bench (`BARRO_BENCH_CUT`)
+- `src/app/curve.rs`: the Tube and the Lathe's side of the window: what a press and a drag do, the panel, the worker, the preview sent to
+  the card as a parked mesh (`Renderer::preview`, with ids of its own), and **Make it clay**; `curve_bench.rs` is its bench (`BARRO_BENCH_CURVE`)
 - `src/app/extract.rs`: **Extract as a shell...** in the **Masking** menu, its panel (level, thickness, side, smoothing), the copy and the
   builds on the worker, the preview sent to the card as a parked mesh drawn last (`Renderer::preview`), and **Make it**;
   `extract_bench.rs` is its bench (`BARRO_BENCH_EXTRACT`)
@@ -646,6 +654,49 @@ Turns the masked part into a shell of its own: plates, capes, collars, boots.
   path a split piece uses (`scene_upkeep` streams it), then makes it the one in hand.
 - **Not here yet.** No undo step on the model it came from (nothing of it changes); the new object has its own history, and deleting
   it is how you undo the extract. It doesn't carry the mask, hidden triangles or levels.
+## Tube and Lathe (`curve.rs`, `rings.rs`, `tube.rs`, `lathe.rs`, `curvetool.rs`, `app/curve.rs`)
+
+Two tools that make a new object from a curve drawn in the view. They share the curve, the editor, the preview and the commit; they
+differ in where a point may go (a tube's on the clay or in the air, a lathe's in the plane of its outline, which holds the axis and is
+fixed once the first point is down) and in what is built from it.
+
+- **Even triangles from rings.** A surface is rings of points one after another, and the strip between two rings is zipped by angle, so a
+  ring of 64 and a ring of 40 meet in triangles of the same size. A ring has as many points as its length asks for (the edge is the
+  thickest ring's perimeter over the Detail or Segments setting), the rings are 0.87 of an edge apart, and a ring too small for three points
+  is a pole, closed by a fan. That is what keeps the triangles even as a tube tapers, down to a point, and at the poles of a lathe, where a
+  plain fan from 64 points makes slivers. A flat cap is the same rings, shrinking to a point; a dome is the rings of a quarter sphere.
+- **In the window** (`BARRO_BENCH=8 BARRO_BENCH_CURVE=tube200,lathe64`, a 1.3 million triangle sphere in the scene): the first preview of a
+  200 point tube is on screen 65 ms after it is drawn (5.3 ms of it the build on the worker), then dragging a point for 240 frames builds a
+  preview a frame (3.2 ms median, worst 6.7 on the worker) and the window's own thread takes a median of 2.6 ms and a worst of 4.5 ms a
+  frame; **Make it clay** takes 39 ms to the new object (worst window frame 7.9 ms). A 64 segment lathe: first preview 35 ms, a drag builds
+  in 0.4 ms (worst 0.64), the window median 3.1 ms and worst 4.4 ms a frame, **Make it clay** 36 ms (worst frame 5.6 ms).
+- **Numbers.** Builds without a window (`curve_timing`): a 200 point tube (50 thousand triangles at detail 24) is 0.8 ms for the surface and
+  2.9 ms with the mesh the card is sent; at detail 64 (359 thousand triangles) 4.8 and 23 ms; a 64 segment lathe (4 thousand triangles) 0.08 and
+  0.35 ms, at 256 segments (64 thousand) 0.8 and 3.6 ms. How even the triangles are (4 root 3 times the area over the sum of the squared edges,
+  1 for equilateral): a lathe ball of 64 segments averages 0.94 with its worst 1% at 0.83 and the worst 0.54 (the poles included), a column
+  0.88 / 0.84, a round tube that thickens fivefold 0.86 / 0.82, a square one 0.85 / 0.72.
+- **The curve.** Centripetal Catmull-Rom through the points (it doesn't loop or overshoot when a pen's points are far apart on one side and
+  close on the other), the radius and twist smooth along it, and a point marked a corner (the Lathe's) is a sample and a straight-line
+  tangent. Frames are rotation-minimising (the double reflection method), so a flat or square tube doesn't spin; the twist turns the profile
+  on top of that. Polygon profiles keep every corner as a point (at least their corner count), spaced by length along each side.
+- **Facing out.** Everything is built so that the triangles face the way the surface runs; a closed lathe or tube then checks its volume
+  and turns itself out if it came out negative, and an open lathe goes by which way the outline runs. A mirrored copy turns its triangles over.
+- **Live.** The surface depends on the curve and the settings alone, never on the model, so a build is a few milliseconds and the preview
+  follows a dragged point every frame. The spec (points, settings, copies) is compared with what the last build was asked, so nothing is
+  rebuilt for no change; a change that comes during a build waits for it. The preview is `Renderer::preview` the way the extract's is, with
+  ids of its own, and the extract panel gives way when a curve tool is picked and the other way round.
+- **Editing.** A drag that starts away from the curve is the pen: starting on the clay it follows the clay, starting in the air it stays at
+  the depth of the last point (Alt makes a stroke that starts on the clay stay in the air). The stroke is cut down to a few points
+  (Ramer-Douglas-Peucker, 3 px) and goes on at whichever end of the curve it was drawn from. A press on a point picks it and a drag moves it
+  (a point put on the clay moves on the clay); a press on the curve puts a point there and carries it off; Ctrl+click or Delete removes.
+  Ctrl+Z and Ctrl+Shift+Z walk the points' own undo while the tool is in hand and fall through to the model's when it has nothing to undo.
+  A point within ten points of a mirror plane snaps onto it (the lathe's snap is to its axis, which makes a pole).
+- **Make it clay** adds the surface as a new object after the one in hand, placed as it is, with its own undo, and puts the Draw brush in
+  hand. The tube is made in the object's own space, so on a moved object it is drawn where the curve was. Joining it to the model waits for
+  the booleans (task 36); until they land it is a separate object, which is what a boolean join would start from anyway.
+- Not done: closed loops (a ring or a torus is two tubes for now), a sweep angle for the lathe, a per-point corner on tubes, radius from
+  pen pressure, and a tube that avoids folding where it bends tighter than its own radius.
+
 ## Cutting
 
 The **Cut** tool (**L**) trims, slices and splits the model along a lasso, a line or a box drawn in the view. The task asked for

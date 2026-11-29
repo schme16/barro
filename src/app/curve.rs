@@ -1,0 +1,893 @@
+//! The window's side of the Tube and the Lathe: what a press, a drag and a let go in the view do while one is in hand, the panel with their
+//! settings, the worker that builds the surface, the preview drawn over the model while the curve is edited, and the new object **Make it
+//! clay** adds.
+//!
+//! The curve editing is shared (`curvetool.rs`); only where a point may go differs (a tube's on the clay or in the air, a lathe's in the plane
+//! of its outline). The surface is built from the curve and the settings alone, never from the model, so a build is a few milliseconds
+//! and the preview follows a point being dragged on every frame. It rides the same path the extract's preview does: the mesh a worker built
+//! is sent to the card a slice a frame as a parked object that belongs to no one, and drawn last, tinted and see-through; two ids take turns
+//! so the old one stays on screen until the new one is whole. A change that comes while a build is under way waits for it, and the next
+//! build starts from the curve as it is by then.
+
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::time::{Duration, Instant};
+
+use egui::{Align2, Context, Pos2, Rect, RichText};
+use glam::{Affine3A, Vec3};
+
+use super::BarroApp;
+use super::levels::{pool, short_count};
+use crate::brush::Tool;
+use crate::curve::CurvePt;
+use crate::curvetool::{Edit, Hooks};
+use crate::io::snapshot::PageCache;
+use crate::lathe;
+use crate::mesh::SculptMesh;
+use crate::renderer::STREAM_BYTES;
+use crate::rings::{End, Profile, Solid};
+use crate::symmetry::Axis;
+use crate::theme::{self, pal};
+use crate::tube;
+
+/// The two ids the preview takes turns in on the card (the extract's are the two above these).
+const PREVIEW_IDS: [u64; 2] = [u64::MAX - 3, u64::MAX - 2];
+
+/// How near a point has to be to a mirror plane, or the lathe's axis, to be put on it, in points of the view.
+const SNAP_PX: f32 = 10.0;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    Tube,
+    Lathe,
+}
+
+/// Where the lathe's outline is drawn: the plane that holds the axis, in the object's own space. `radial` runs across the view,
+/// `axis` along the spin, and `origin` is on the axis.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Plane {
+    pub origin: Vec3,
+    pub axis: Vec3,
+    pub radial: Vec3,
+}
+
+impl Plane {
+    pub fn normal(&self) -> Vec3 {
+        self.axis.cross(self.radial).normalize_or(Vec3::Z)
+    }
+
+    /// The matrix that takes a surface spun about Y through the origin to this axis.
+    pub fn frame(&self) -> Affine3A {
+        Affine3A::from_cols(self.radial.into(), self.axis.into(), self.radial.cross(self.axis).into(), self.origin.into())
+    }
+
+    /// A point of the plane as the outline sees it: how far from the axis (across), and how far along it.
+    pub fn local(&self, p: Vec3) -> Vec3 {
+        let d = p - self.origin;
+        Vec3::new(d.dot(self.radial), d.dot(self.axis), 0.0)
+    }
+
+    /// The plane that holds `axis` and faces `back` (the way to the camera) as nearly as it can, with `right` as the way across.
+    pub fn facing(origin: Vec3, axis: Vec3, back: Vec3, right: Vec3, up: Vec3) -> Plane {
+        let mut n = back - axis * back.dot(axis);
+        if n.length_squared() < 1e-4 {
+            n = up - axis * up.dot(axis);
+        }
+        if n.length_squared() < 1e-4 {
+            n = axis.any_orthonormal_vector();
+        }
+        let n = n.normalize();
+        let mut radial = axis.cross(n).normalize();
+        if radial.dot(right + up * 0.01) < 0.0 {
+            radial = -radial;
+        }
+        Plane { origin, axis, radial }
+    }
+}
+
+/// What a build makes, and all it needs to: the same spec gives the same surface.
+#[derive(Clone, PartialEq, Debug)]
+pub enum Spec {
+    Tube { pts: Vec<CurvePt>, params: tube::Params, copies: Vec<Affine3A> },
+    Lathe { outline: Vec<CurvePt>, params: lathe::Params, plane: Plane },
+}
+
+impl Spec {
+    /// The surface, or why there isn't one.
+    pub fn solid(&self) -> Result<Solid, String> {
+        match self {
+            Spec::Tube { pts, params, copies } => Ok(tube::build(pts, params)?.with_copies(copies)),
+            Spec::Lathe { outline, params, plane } => {
+                let mut s = lathe::build(outline, params)?;
+                let m = plane.frame();
+                for p in &mut s.pos {
+                    *p = m.transform_point3(*p);
+                }
+                Ok(s)
+            }
+        }
+    }
+}
+
+/// A surface a worker built, as a mesh the card can take.
+pub struct Built {
+    mesh: SculptMesh,
+    pos_cache: PageCache<Vec3>,
+    spec: Spec,
+    tris: usize,
+    worker_ms: f32,
+}
+
+struct Job {
+    rx: Receiver<Result<Built, String>>,
+}
+
+impl Built {
+    #[cfg(test)]
+    pub fn tris_len(&self) -> usize {
+        self.tris
+    }
+}
+
+/// What a build took, for the bench and the panel.
+#[derive(Clone, Copy, Debug)]
+pub struct Timing {
+    pub tris: usize,
+    pub worker_ms: f32,
+}
+
+/// Builds on a worker; a panic in it doesn't take the window down.
+fn spawn_build(spec: Spec, ctx: &Context) -> Job {
+    let ctx = ctx.clone();
+    let (tx, rx) = channel();
+    std::thread::spawn(move || {
+        let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| build(spec)));
+        let done = done.unwrap_or_else(|_| Err("something went wrong inside Barro while doing this".to_string()));
+        let _ = tx.send(done);
+        ctx.request_repaint();
+    });
+    Job { rx }
+}
+
+/// The whole build: the surface, then the mesh made of it. (The bench and the tests time this.)
+pub fn build(spec: Spec) -> Result<Built, String> {
+    let t = Instant::now();
+    let solid = spec.solid()?;
+    let tris = solid.tris.len();
+    let (mesh, pos_cache) = pool().install(|| {
+        let mesh = SculptMesh::new(solid.pos, solid.tris);
+        let pos_cache = PageCache::build(&mesh.pos);
+        (mesh, pos_cache)
+    });
+    Ok(Built { mesh, pos_cache, spec, tris, worker_ms: t.elapsed().as_secs_f32() * 1000.0 })
+}
+
+pub struct Curve {
+    pub tube: Edit,
+    pub lathe: Edit,
+    pub profile: Profile,
+    pub detail: u32,
+    pub start: End,
+    pub end: End,
+    /// A new point's radius, as a share of the model's size (so it means the same on any model).
+    pub radius: f32,
+    /// How far off the clay a point put on it sits, in radii.
+    pub lift: f32,
+    /// Make the copies the symmetry would too.
+    pub mirror: bool,
+    pub axis: Axis,
+    pub segments: u32,
+    pub close_ends: bool,
+    pub plane: Option<Plane>,
+    job: Option<Job>,
+    asked: Option<Spec>,
+    staged: Option<(u64, Built, bool)>,
+    shown: Option<(u64, Built)>,
+    clear_card: bool,
+    problem: Option<String>,
+    pub last: Option<Timing>,
+    /// **Make it clay** was pressed and what it asked for isn't built yet.
+    making: Option<Job>,
+    /// Whether the panel is on the pointer, so a press on it isn't a point.
+    pub over: bool,
+    ids: [Option<egui::Id>; 2],
+    /// The object the points were drawn for (they are in its own space, so another object can't have them).
+    owner: u64,
+}
+
+impl Default for Curve {
+    fn default() -> Curve {
+        Curve {
+            tube: Edit::default(),
+            lathe: Edit::default(),
+            profile: Profile::Round,
+            detail: 24,
+            start: End::Round,
+            end: End::Round,
+            radius: 0.03,
+            lift: 0.0,
+            mirror: false,
+            axis: Axis::Y,
+            segments: 48,
+            close_ends: true,
+            plane: None,
+            job: None,
+            asked: None,
+            staged: None,
+            shown: None,
+            clear_card: false,
+            problem: None,
+            last: None,
+            making: None,
+            over: false,
+            ids: [None, None],
+            owner: 0,
+        }
+    }
+}
+
+impl Curve {
+    pub fn kind_of(tool: Tool) -> Option<Kind> {
+        match tool {
+            Tool::Tube => Some(Kind::Tube),
+            Tool::Lathe => Some(Kind::Lathe),
+            _ => None,
+        }
+    }
+
+    pub fn edit(&self, kind: Kind) -> &Edit {
+        match kind {
+            Kind::Tube => &self.tube,
+            Kind::Lathe => &self.lathe,
+        }
+    }
+
+    pub fn edit_mut(&mut self, kind: Kind) -> &mut Edit {
+        match kind {
+            Kind::Tube => &mut self.tube,
+            Kind::Lathe => &mut self.lathe,
+        }
+    }
+
+    pub fn dragging(&self) -> bool {
+        self.tube.dragging() || self.lathe.dragging()
+    }
+
+    /// Puts the card's preview away (and the unfinished one with it).
+    pub fn put_away(&mut self) {
+        self.job = None;
+        self.asked = None;
+        self.shown = None;
+        self.staged = None;
+        // Even with nothing of ours recorded as shown (Make it clay takes the preview's mesh) the card may still hold the preview.
+        self.clear_card = true;
+    }
+
+    /// The tube a worker would build now, if there are points enough.
+    pub fn tube_spec(&self, copies: Vec<Affine3A>, up: Vec3) -> Option<Spec> {
+        (self.tube.pts.len() >= 2).then(|| Spec::Tube { pts: self.tube.pts.clone(), params: tube::Params { profile: self.profile, detail: self.detail, start: self.start, end: self.end, up }, copies })
+    }
+
+    /// The lathe a worker would build now, if there are points enough.
+    pub fn lathe_spec(&self) -> Option<Spec> {
+        let plane = self.plane?;
+        (self.lathe.pts.len() >= 2).then(|| {
+            let outline = self.lathe.pts.iter().map(|c| CurvePt { p: plane.local(c.p), radius: 0.0, twist: 0.0, ..*c }).collect();
+            Spec::Lathe { outline, params: lathe::Params { segments: self.segments, close_ends: self.close_ends }, plane }
+        })
+    }
+}
+
+impl BarroApp {
+    /// Whether the preview on the card is the whole of what the curve asks for.
+    pub(super) fn curve_settled(&self) -> bool {
+        self.curve.job.is_none() && self.curve.staged.is_none() && self.curve.making.is_none() && self.curve.shown.as_ref().is_some_and(|(_, b)| self.curve_kind().and_then(|k| self.curve_spec(k)).as_ref() == Some(&b.spec))
+    }
+
+    /// Which of the two is in hand.
+    pub(super) fn curve_kind(&self) -> Option<Kind> {
+        Curve::kind_of(self.tool)
+    }
+
+    /// The scene's size in the active object's own units: half the longest side of the box round every object (a unit sphere is 1). It is the
+    /// scene's and not the object's, so a tube made after a tube is as thick as the first one was.
+    fn curve_scale(&self) -> f32 {
+        let b = self.scene_bounds();
+        let size = (b.max - b.min).max_element() * 0.5;
+        (size / self.object.matrix3.x_axis.length().max(1e-6)).max(1e-4)
+    }
+
+    /// The lathe's plane as the camera sees the axis now.
+    fn lathe_plane_now(&self) -> Plane {
+        let cam = self.ocam();
+        let right = cam.rot * Vec3::X;
+        let up = cam.rot * Vec3::Y;
+        let origin = self.mesh.bounds().centre();
+        Plane::facing(origin, self.curve.axis.dir(), -cam.forward(), right, up)
+    }
+
+    /// Where the clay is under a point of the view, and which way it faces (towards the camera).
+    fn clay_under(&self, rect: Rect, p: Pos2) -> Option<(Vec3, Vec3)> {
+        let (o, d) = self.ray(rect, p);
+        if !self.objs.reachable(self.objs.active) {
+            return None;
+        }
+        let scale = self.object.matrix3.x_axis.length();
+        let (t, tri) = self.mesh.raycast(o, d)?;
+        if self.objs.many() {
+            let (wo, wd) = self.world_ray(rect, p);
+            if self.covered_by_other(wo, wd, t * scale) {
+                return None;
+            }
+        }
+        let tri = self.mesh.tris[tri as usize];
+        let (a, b, c) = (self.mesh.pos[tri[0] as usize], self.mesh.pos[tri[1] as usize], self.mesh.pos[tri[2] as usize]);
+        let mut n = (b - a).cross(c - a).try_normalize().unwrap_or(-d);
+        if n.dot(d) > 0.0 {
+            n = -n;
+        }
+        Some((o + d * t, n))
+    }
+
+    /// Runs `f` on the editor in hand, with what it needs to know about the view. The editor is taken out of the window for the time, so the
+    /// closures can look at the model.
+    fn with_curve_hooks<R>(&mut self, rect: Rect, kind: Kind, f: impl FnOnce(&mut Edit, &Hooks) -> R) -> R {
+        // With nothing drawn the lathe's plane follows the camera; once there are points it stays where they are.
+        if kind == Kind::Lathe && (self.curve.plane.is_none() || self.curve.lathe.is_empty()) {
+            self.curve.plane = Some(self.lathe_plane_now());
+        }
+        let mut edit = std::mem::take(self.curve.edit_mut(kind));
+        let cam = self.ocam();
+        let planes: Vec<(Axis, Vec3, Vec3)> = if kind == Kind::Tube { self.sym.planes_in(self.object) } else { Vec::new() };
+        let plane = self.curve.plane.filter(|_| kind == Kind::Lathe);
+        let per_px = |p: Vec3| cam.world_per_point(cam.depth_of(p), rect.height());
+        let snap = |p: Vec3| -> Vec3 {
+            let reach = SNAP_PX * per_px(p);
+            if let Some(pl) = plane {
+                let across = (p - pl.origin).dot(pl.radial);
+                return if across.abs() < reach { p - pl.radial * across } else { p };
+            }
+            let mut p = p;
+            for (_, at, n) in &planes {
+                let off = (p - *at).dot(*n);
+                if off.abs() < reach {
+                    p -= *n * off;
+                }
+            }
+            p
+        };
+        let ray = |p: Pos2| self.ray(rect, p);
+        let project = |p: Vec3| crate::sym_ui::to_screen(&cam, rect, p);
+        let hit = |p: Pos2| self.clay_under(rect, p);
+        let hooks = Hooks {
+            rect,
+            ray: &ray,
+            project: &project,
+            hit: &hit,
+            forward: cam.forward(),
+            right: cam.rot * Vec3::X,
+            pivot: self.mesh.bounds().centre(),
+            snap: &snap,
+            plane: plane.map(|p| (p.origin, p.normal())),
+            radius: self.curve.radius * self.curve_scale(),
+            lift: self.curve.lift,
+        };
+        let out = f(&mut edit, &hooks);
+        *self.curve.edit_mut(kind) = edit;
+        out
+    }
+
+    /// A press in the view while the Tube or the Lathe is in hand.
+    pub(super) fn curve_press(&mut self, rect: Rect, p: Pos2, ctrl: bool, alt: bool) {
+        let Some(kind) = self.curve_kind() else { return };
+        self.with_curve_hooks(rect, kind, |e, h| e.press(h, p, ctrl, alt));
+    }
+
+    /// The pointer moves, or lets go, in the view with the button down.
+    pub(super) fn curve_drag(&mut self, rect: Rect, p: Pos2, down: bool) {
+        let Some(kind) = self.curve_kind() else { return };
+        if !self.curve.edit(kind).dragging() {
+            return;
+        }
+        if down {
+            self.with_curve_hooks(rect, kind, |e, h| e.drag_to(h, p));
+        } else {
+            let changed = self.with_curve_hooks(rect, kind, |e, h| e.release(h));
+            if changed {
+                self.sync_radius_to_pick(kind);
+            }
+        }
+    }
+
+    /// A picked point's radius is the one new points get.
+    fn sync_radius_to_pick(&mut self, kind: Kind) {
+        let scale = self.curve_scale();
+        let e = self.curve.edit(kind);
+        if kind == Kind::Tube && let Some(c) = e.sel.and_then(|i| e.pts.get(i)) {
+            self.curve.radius = (c.radius / scale).clamp(0.001, 0.5);
+        }
+    }
+
+    /// Ctrl+Z and Ctrl+Shift+Z while one is in hand undo and redo the curve's points. False when there's nothing of the curve's to undo.
+    pub(super) fn curve_undo(&mut self, redo: bool) -> bool {
+        let Some(kind) = self.curve_kind() else { return false };
+        let e = self.curve.edit_mut(kind);
+        if redo { e.redo() } else { e.undo() }
+    }
+
+    /// The keys that belong to the curve: Delete takes the picked point away, Enter makes it clay.
+    pub(super) fn curve_keys(&mut self, ctx: &Context) {
+        let Some(kind) = self.curve_kind() else { return };
+        let (del, enter) = ctx.input_mut(|i| {
+            let del = i.consume_key(egui::Modifiers::NONE, egui::Key::Delete) || i.consume_key(egui::Modifiers::NONE, egui::Key::Backspace);
+            (del, i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
+        });
+        if del {
+            self.curve.edit_mut(kind).remove_selected();
+        }
+        if enter {
+            self.curve_make(ctx);
+        }
+    }
+
+    /// The curve and its points over the view.
+    pub(super) fn curve_paint(&mut self, ui: &egui::Ui, rect: Rect, hover: Option<Pos2>) {
+        let Some(kind) = self.curve_kind() else { return };
+        if hover.is_some() && !(self.brushes.over || self.objpanel.over || self.curve.over) && self.nav.is_none() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+        }
+        let painter = ui.painter().clone();
+        let axis_line = (kind == Kind::Lathe).then(|| self.curve.plane).flatten();
+        let scale = self.curve_scale();
+        self.with_curve_hooks(rect, kind, |e, h| {
+            if let Some(pl) = axis_line {
+                let (a, b) = ((h.project)(pl.origin - pl.axis * scale * 2.0), (h.project)(pl.origin + pl.axis * scale * 2.0));
+                if let (Some(a), Some(b)) = (a, b) {
+                    painter.with_clip_rect(rect).add(egui::Shape::dashed_line(&[a, b], egui::Stroke::new(1.0, pal().accent.gamma_multiply(0.9)), 6.0, 4.0));
+                }
+            }
+            e.paint(&painter, h);
+        });
+    }
+
+    /// What is to be built now, from the points and the settings.
+    fn curve_spec(&self, kind: Kind) -> Option<Spec> {
+        match kind {
+            Kind::Tube => {
+                let copies = if self.curve.mirror { self.sym.copies_in(self.object) } else { vec![Affine3A::IDENTITY] };
+                self.curve.tube_spec(copies, Vec3::Y)
+            }
+            Kind::Lathe => self.curve.lathe_spec(),
+        }
+    }
+
+    /// Once a frame: collects a finished build, starts the next if the curve moved on, and draws the panel.
+    pub(super) fn curve_frame(&mut self, ctx: &Context) {
+        // The points are in the space of the object they were drawn for: another object starts a new curve.
+        let owner = self.objs.current().id;
+        if self.curve.owner != owner {
+            if self.curve.owner != 0 {
+                self.curve.tube.reset();
+                self.curve.lathe.reset();
+                self.curve.plane = None;
+            }
+            self.curve.owner = owner;
+        }
+        let Some(kind) = self.curve_kind() else {
+            // Another tool: the preview goes (the curve itself stays, to come back to).
+            if self.curve.shown.is_some() || self.curve.staged.is_some() || self.curve.job.is_some() {
+                self.curve.put_away();
+            }
+            self.curve.over = false;
+            return;
+        };
+        if self.extract.open {
+            self.extract.close();
+        }
+        self.curve_collect(ctx);
+        let spec = self.curve_spec(kind);
+        match spec {
+            None => {
+                self.curve.problem = None;
+                if self.curve.shown.is_some() || self.curve.staged.is_some() {
+                    self.curve.put_away();
+                }
+            }
+            Some(spec) => {
+                if self.curve.job.is_none() && self.curve.asked.as_ref() != Some(&spec) {
+                    self.curve.asked = Some(spec.clone());
+                    self.curve.job = Some(spawn_build(spec, ctx));
+                }
+            }
+        }
+        self.curve_ui(ctx, kind);
+    }
+
+    fn curve_collect(&mut self, ctx: &Context) {
+        if let Some(job) = &self.curve.job {
+            match job.rx.try_recv() {
+                Err(TryRecvError::Empty) => ctx.request_repaint_after(Duration::from_millis(10)),
+                Err(TryRecvError::Disconnected) => self.curve.job = None,
+                Ok(result) => {
+                    self.curve.job = None;
+                    match result {
+                        Ok(built) => {
+                            self.curve.problem = None;
+                            self.curve.last = Some(Timing { tris: built.tris, worker_ms: built.worker_ms });
+                            let on = self.curve.shown.as_ref().map(|s| s.0);
+                            let id = PREVIEW_IDS.into_iter().find(|&i| Some(i) != on).unwrap();
+                            self.curve.staged = Some((id, built, false));
+                        }
+                        Err(why) => {
+                            // Nothing to show at these settings: the old preview goes, and the reason stands until they change.
+                            self.curve.problem = Some(why);
+                            self.curve.staged = None;
+                            if self.curve.shown.take().is_some() {
+                                self.curve.clear_card = true;
+                            }
+                        }
+                    }
+                    ctx.request_repaint();
+                }
+            }
+        }
+        if let Some(job) = &self.curve.making {
+            match job.rx.try_recv() {
+                Err(TryRecvError::Empty) => ctx.request_repaint_after(Duration::from_millis(10)),
+                Err(TryRecvError::Disconnected) => self.curve.making = None,
+                Ok(result) => {
+                    self.curve.making = None;
+                    match result {
+                        Ok(built) => self.curve_add(built),
+                        Err(why) => self.files.problem = Some(format!("Couldn't make it: {why}.")),
+                    }
+                }
+            }
+        }
+    }
+
+    /// **Make it clay**: the preview's own mesh when it is the one the curve asks for, else a build on a worker.
+    pub(super) fn curve_make(&mut self, ctx: &Context) {
+        let Some(kind) = self.curve_kind() else { return };
+        let Some(spec) = self.curve_spec(kind) else { return };
+        if self.curve.making.is_some() || self.curve.problem.is_some() {
+            return;
+        }
+        if self.curve.staged.is_none() && let Some((_, b)) = self.curve.shown.take_if(|(_, b)| b.spec == spec) {
+            self.curve_add(b);
+            return;
+        }
+        self.curve.making = Some(spawn_build(spec, ctx));
+    }
+
+    /// The surface joins the scene as an object after the one in hand (placed as it is), and becomes the one in hand once the card has it.
+    fn curve_add(&mut self, built: Built) {
+        let Built { mesh, pos_cache, tris, spec, .. } = built;
+        let (name, kind) = match spec {
+            Spec::Tube { .. } => ("Tube", Kind::Tube),
+            Spec::Lathe { .. } => ("Lathe", Kind::Lathe),
+        };
+        let slot = self.new_slot(mesh, pos_cache);
+        let at = self.objs.add(name, slot);
+        self.objs.list[at].transform = self.object;
+        let id = self.objs.list[at].id;
+        self.pending = Some(id);
+        self.files.changed();
+        self.files.say(format!("Made {} triangles as {}", short_count(tris), self.objs.list[at].name));
+        self.curve.edit_mut(kind).reset();
+        self.curve.plane = None;
+        self.curve.put_away();
+        self.tool = Tool::Draw;
+    }
+
+    /// Once a frame with the card at hand: the preview on its way goes over a slice a frame and then shows, and what is no longer wanted goes.
+    pub(super) fn curve_upkeep(&mut self, rs: &eframe::egui_wgpu::RenderState, ctx: &Context) {
+        let Some(r) = self.renderer.as_mut() else { return };
+        let model = glam::Mat4::from(self.object);
+        let cv = &mut self.curve;
+        if std::mem::take(&mut cv.clear_card) {
+            // The extract's preview may be up; only ours goes.
+            if r.preview.is_some_and(|(id, _)| PREVIEW_IDS.contains(&id)) {
+                r.preview = None;
+            }
+            for id in PREVIEW_IDS {
+                r.forget(id);
+            }
+            self.drawn = None;
+        }
+        if let Some((id, built, started)) = &mut cv.staged {
+            if !std::mem::replace(started, true) {
+                r.park_stream(&rs.device, *id, &built.mesh);
+            }
+            if r.pump_parked(&rs.device, &rs.queue, *id, &built.mesh, STREAM_BYTES) {
+                let (id, built, _) = cv.staged.take().unwrap();
+                let old = cv.shown.replace((id, built));
+                r.preview = Some((id, model));
+                if let Some((old, _)) = old {
+                    r.forget(old);
+                }
+                self.drawn = None;
+            } else {
+                ctx.request_repaint();
+            }
+        }
+        // The preview sits where the object does, which a gizmo may be moving.
+        if let Some((id, at)) = r.preview.as_mut() {
+            if PREVIEW_IDS.contains(id) && *at != model {
+                *at = model;
+                self.drawn = None;
+            }
+        }
+        // A new scene took every parked buffer, ours with them.
+        if let Some(id) = cv.shown.as_ref().map(|s| s.0) {
+            if !r.knows(id) {
+                cv.shown = None;
+                cv.asked = None;
+                if r.preview.is_some_and(|(p, _)| p == id) {
+                    r.preview = None;
+                }
+            }
+        }
+    }
+
+    fn curve_ui(&mut self, ctx: &Context, kind: Kind) {
+        let p = pal();
+        let scale = self.curve_scale();
+        let sym_on = self.sym.is_on();
+        let mut make = false;
+        let mut start_again = false;
+        let mut new_axis: Option<Axis> = None;
+        let title = if kind == Kind::Tube { "Tube" } else { "Lathe" };
+        let id = *self.curve.ids[kind as usize].get_or_insert_with(|| egui::Id::unique("curve panel"));
+        let busy = self.curve.making.is_some();
+        let (problem, last) = (self.curve.problem.clone(), self.curve.last);
+        let resp = egui::Window::new(title).id(id).collapsible(false).resizable(false).anchor(Align2::RIGHT_TOP, [-16.0, 190.0]).show(ctx, |ui| {
+            ui.set_width(290.0);
+            let cv = &mut self.curve;
+            let empty = cv.edit(kind).is_empty();
+            let few = cv.edit(kind).pts.len() < 2;
+            let hint = match (kind, empty, few) {
+                (Kind::Tube, true, _) => "Drag on the model to draw a curve on it, or off the model to draw in the air. Click to put down points.",
+                (Kind::Tube, false, true) => "Click or drag for the next point. A tube needs two.",
+                (Kind::Tube, false, false) => "Drag a point to move it. Press on the curve to add one. Ctrl+click or Delete takes one away.",
+                (Kind::Lathe, true, _) => "Draw the side of it: one side, from one end to the other. A point on the dashed line is on the axis, a pole.",
+                (Kind::Lathe, false, true) => "Click or drag for the next point of the outline. It needs two.",
+                (Kind::Lathe, false, false) => "Drag a point to move it. Press on the outline to add one. Ctrl+click or Delete takes one away.",
+            };
+            ui.label(RichText::new(hint).size(11.5).color(p.text_3));
+            ui.add_space(6.0);
+            let sel = cv.edit(kind).sel.filter(|&i| i < cv.edit(kind).pts.len());
+            egui::Grid::new(if kind == Kind::Tube { "tube grid" } else { "lathe grid" }).num_columns(3).spacing([8.0, 6.0]).show(ui, |ui| {
+                if kind == Kind::Tube {
+                    ui.label(RichText::new("Radius").color(p.text_2));
+                    let mut r = cv.radius;
+                    let tip = if sel.is_some() { "How thick the tube is at the picked point (new points take this too)" } else { "How thick the tube is, at every point; new points take it too. Pick a point to give it a radius of its own" };
+                    let changed = ui.add(egui::Slider::new(&mut r, 0.001..=0.5).logarithmic(true).show_value(false)).on_hover_text(tip).changed();
+                    ui.label(RichText::new(format!("{:.3}", r * scale)).font(theme::mono(12.0)).color(p.text));
+                    ui.end_row();
+                    if changed {
+                        cv.radius = r;
+                        let e = cv.edit_mut(kind);
+                        if sel.is_none() {
+                            e.checkpoint();
+                        }
+                        e.set_radius(r * scale);
+                    }
+                    ui.label(RichText::new("Twist").color(p.text_2));
+                    let mut w = sel.map_or(0.0, |i| cv.tube.pts[i].twist.to_degrees());
+                    let turned = ui.add_enabled(sel.is_some(), egui::Slider::new(&mut w, -360.0..=360.0).show_value(false)).on_hover_text("Turns the profile about the curve at the picked point (a flat tube turns over)").changed();
+                    ui.label(RichText::new(format!("{:.0}\u{b0}", w)).font(theme::mono(12.0)).color(p.text));
+                    ui.end_row();
+                    if turned && let Some(i) = sel {
+                        cv.tube.pts[i].twist = w.to_radians();
+                    }
+                    ui.label(RichText::new("Detail").color(p.text_2));
+                    let mut d = cv.detail as f32;
+                    ui.add(egui::Slider::new(&mut d, 8.0..=128.0).logarithmic(true).show_value(false)).on_hover_text("How many points go round the thickest part. The triangles are as big everywhere else");
+                    cv.detail = d.round() as u32;
+                    ui.label(RichText::new(format!("{}", cv.detail)).font(theme::mono(12.0)).color(p.text));
+                    ui.end_row();
+                    ui.label(RichText::new("Lift").color(p.text_2));
+                    ui.add(egui::Slider::new(&mut cv.lift, 0.0..=1.5).show_value(false)).on_hover_text("How far a point put on the clay sits above it, in radii: 0 half buries the tube, 1 lays it on top");
+                    ui.label(RichText::new(format!("{:.2}", cv.lift)).font(theme::mono(12.0)).color(p.text));
+                    ui.end_row();
+                } else {
+                    ui.label(RichText::new("Segments").color(p.text_2));
+                    let mut d = cv.segments as f32;
+                    ui.add(egui::Slider::new(&mut d, 6.0..=256.0).logarithmic(true).show_value(false)).on_hover_text("How many points go round the widest ring. Narrower rings have fewer, so the triangles are even");
+                    cv.segments = d.round() as u32;
+                    ui.label(RichText::new(format!("{}", cv.segments)).font(theme::mono(12.0)).color(p.text));
+                    ui.end_row();
+                }
+            });
+            ui.add_space(4.0);
+            if kind == Kind::Tube {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Profile").color(p.text_2));
+                    for pr in Profile::ALL {
+                        ui.selectable_value(&mut cv.profile, pr, pr.name()).on_hover_text(pr.tip());
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Start").color(p.text_2));
+                    for e in End::ALL {
+                        ui.selectable_value(&mut cv.start, e, e.name());
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("End").color(p.text_2));
+                    for e in End::ALL {
+                        ui.selectable_value(&mut cv.end, e, e.name());
+                    }
+                });
+                if sym_on {
+                    ui.checkbox(&mut cv.mirror, "Make the symmetry's copies too").on_hover_text("Builds a copy of the tube for each mirror or radial copy of the symmetry. Points close to a mirror plane snap onto it");
+                }
+            } else {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Axis").color(p.text_2));
+                    for a in Axis::ALL {
+                        if ui.selectable_label(cv.axis == a, a.name()).on_hover_text("Spin about this axis of the model").clicked() && cv.axis != a {
+                            new_axis = Some(a);
+                        }
+                    }
+                });
+                ui.checkbox(&mut cv.close_ends, "Close the ends").on_hover_text("Cap an end that isn't on the axis with a flat disc; off, it stays open, like the mouth of a vase");
+                let mut corner = sel.is_some_and(|i| cv.lathe.pts[i].sharp);
+                if ui.add_enabled(sel.is_some(), egui::Checkbox::new(&mut corner, "Corner at the picked point")).on_hover_text("A sharp turn in the outline (the edge of a flat top) instead of a smooth bend").changed() && let Some(i) = sel {
+                    cv.lathe.pts[i].sharp = corner;
+                }
+            }
+            ui.add_space(6.0);
+            if let Some(why) = &problem {
+                ui.label(RichText::new(why).color(p.text_2));
+            } else if let Some(t) = last.filter(|_| cv.edit(kind).pts.len() >= 2) {
+                ui.label(RichText::new(format!("{} triangles, built in {:.1} ms", short_count(t.tris), t.worker_ms)).color(p.text_2));
+            } else {
+                ui.label(RichText::new(" ").color(p.text_2));
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                let can = cv.edit(kind).pts.len() >= 2 && problem.is_none() && !busy;
+                let b = ui.add_enabled(can, egui::Button::new("Make it clay"));
+                make = (if can { b.on_hover_text("Add it as a new object, next to this one, with its own undo (Enter). The clay you are sculpting isn't touched") } else { b.on_disabled_hover_text("Draw a curve first") }).clicked();
+                start_again = ui.add_enabled(!cv.edit(kind).is_empty(), egui::Button::new("Start again")).on_hover_text("Throw the curve away and begin another (Ctrl+Z gets it back)").clicked();
+                let e = cv.edit_mut(kind);
+                if ui.add_enabled(e.can_undo(), egui::Button::new("Undo")).on_hover_text("Take the last change to the points back (Ctrl+Z)").clicked() {
+                    e.undo();
+                }
+                if ui.add_enabled(e.can_redo(), egui::Button::new("Redo")).clicked() {
+                    e.redo();
+                }
+            });
+        });
+        self.curve.over = resp.is_some_and(|r| ctx.input(|i| i.pointer.hover_pos()).is_some_and(|p| r.response.rect.contains(p)));
+        if let Some(a) = new_axis {
+            self.curve_new_axis(a);
+        }
+        if start_again {
+            self.curve.edit_mut(kind).clear();
+            if kind == Kind::Lathe {
+                self.curve.plane = None;
+            }
+        }
+        if make {
+            self.curve_make(ctx);
+        }
+    }
+
+    /// The **Curves** menu: pick the Tube or the Lathe, make what's drawn into clay, or start again.
+    pub(super) fn curve_menu(&mut self, ui: &mut egui::Ui) {
+        let kind = self.curve_kind();
+        let ctx = ui.ctx().clone();
+        let menu = ui.menu_button(if kind.is_some() { "Curves \u{2022}" } else { "Curves" }, |ui| {
+            for (tool, tip) in [
+                (Tool::Tube, "Draw a curve on the model or in the air and build a tube along it, with a radius and a profile for each point"),
+                (Tool::Lathe, "Draw a side outline and spin it into a vase, column or helmet"),
+            ] {
+                let label = match tool.key_label() {
+                    Some(k) => format!("{} ({k})", tool.name()),
+                    None => tool.name().to_string(),
+                };
+                if ui.selectable_label(self.tool == tool, label).on_hover_text(tip).clicked() {
+                    self.tool = tool;
+                    ui.close();
+                }
+            }
+            ui.separator();
+            let can = kind.is_some_and(|k| self.curve.edit(k).pts.len() >= 2) && self.curve.problem.is_none();
+            if ui.add_enabled(can, egui::Button::new("Make it clay")).on_hover_text("Add what's drawn as a new object, with its own undo (Enter)").clicked() {
+                self.curve_make(&ctx);
+                ui.close();
+            }
+            if ui.add_enabled(kind.is_some_and(|k| !self.curve.edit(k).is_empty()), egui::Button::new("Start again")).on_hover_text("Throw the curve away").clicked() {
+                if let Some(k) = kind {
+                    self.curve.edit_mut(k).clear();
+                    if k == Kind::Lathe {
+                        self.curve.plane = None;
+                    }
+                }
+                ui.close();
+            }
+        });
+        menu.response.on_hover_text("Tube and Lathe: shapes made from a curve you draw, added as objects of their own");
+    }
+
+    /// Changes the axis the lathe spins about, keeping each point where it is in the outline (across the axis and along it).
+    fn curve_new_axis(&mut self, axis: Axis) {
+        let old = self.curve.plane;
+        self.curve.axis = axis;
+        let now = self.lathe_plane_now();
+        if let Some(old) = old.filter(|_| !self.curve.lathe.is_empty()) {
+            for c in &mut self.curve.lathe.pts {
+                let l = old.local(c.p);
+                c.p = now.origin + now.radial * l.x + now.axis * l.y;
+            }
+        }
+        self.curve.plane = Some(now);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rings::is_closed;
+
+    fn spec_tube(copies: Vec<Affine3A>) -> Spec {
+        let pts = (0..8).map(|i| CurvePt::at(Vec3::new(0.5 + i as f32 * 0.1, i as f32 * 0.3, 0.0), 0.15)).collect();
+        Spec::Tube { pts, params: tube::Params::default(), copies }
+    }
+
+    #[test]
+    fn a_mirrored_tube_is_two_closed_tubes_facing_out() {
+        let one = spec_tube(vec![Affine3A::IDENTITY]).solid().unwrap();
+        let mirror = Affine3A::from_scale(Vec3::new(-1.0, 1.0, 1.0));
+        let two = spec_tube(vec![Affine3A::IDENTITY, mirror]).solid().unwrap();
+        assert_eq!(two.tris.len(), one.tris.len() * 2);
+        assert!(is_closed(&two.tris));
+        assert!((two.volume() - one.volume() * 2.0).abs() < 1e-3 * one.volume());
+        assert!(two.pos.iter().any(|p| p.x < -0.4) && two.pos.iter().any(|p| p.x > 0.4));
+    }
+
+    #[test]
+    fn the_same_spec_is_the_same_spec() {
+        assert_eq!(spec_tube(vec![Affine3A::IDENTITY]), spec_tube(vec![Affine3A::IDENTITY]));
+        let mut b = spec_tube(vec![Affine3A::IDENTITY]);
+        if let Spec::Tube { pts, .. } = &mut b {
+            pts[3].radius = 0.2;
+        }
+        assert_ne!(spec_tube(vec![Affine3A::IDENTITY]), b);
+    }
+
+    #[test]
+    fn the_plane_faces_the_camera_holds_the_axis_and_runs_across() {
+        // Looking down -Z from the front, spinning about Y: the plane is z = 0 and across is +X.
+        let pl = Plane::facing(Vec3::new(1.0, 2.0, 3.0), Vec3::Y, Vec3::Z, Vec3::X, Vec3::Y);
+        assert!(pl.radial.dot(Vec3::X) > 0.999 && pl.normal().dot(Vec3::Z).abs() > 0.999);
+        // Spinning about X from the front: across runs up the screen, and the outline's plane is still z = 0.
+        let px = Plane::facing(Vec3::ZERO, Vec3::X, Vec3::Z, Vec3::X, Vec3::Y);
+        assert!(px.radial.dot(Vec3::Y).abs() > 0.999 && px.normal().dot(Vec3::Z).abs() > 0.999);
+        // Looking along the axis, it still makes a plane.
+        let top = Plane::facing(Vec3::ZERO, Vec3::Y, Vec3::Y, Vec3::X, Vec3::Z);
+        assert!(top.radial.dot(top.axis).abs() < 1e-4 && top.radial.length() > 0.99);
+        // A point is where the plane says.
+        let l = pl.local(pl.origin + pl.radial * 2.0 + pl.axis * 5.0);
+        assert!((l.x - 2.0).abs() < 1e-5 && (l.y - 5.0).abs() < 1e-5);
+        let there = pl.frame().transform_point3(Vec3::new(0.0, 0.0, 0.0));
+        assert!((there - pl.origin).length() < 1e-6);
+    }
+
+    #[test]
+    fn a_lathe_spun_about_x_comes_out_there_and_closed() {
+        let pl = Plane::facing(Vec3::new(0.0, 0.0, 1.0), Vec3::X, Vec3::Z, Vec3::X, Vec3::Y);
+        let at = |r: f32, t: f32| CurvePt::at(pl.local(pl.origin + pl.radial * r + pl.axis * t), 0.0);
+        let spec = Spec::Lathe { outline: vec![at(0.0, 0.0), at(1.0, 0.5), at(1.0, 2.0), at(0.0, 2.5)], params: lathe::Params { segments: 32, close_ends: true }, plane: pl };
+        let s = spec.solid().unwrap();
+        assert!(is_closed(&s.tris));
+        assert!(s.volume() > 0.0);
+        // It runs along X, through z = 1.
+        let (lo, hi) = (s.pos.iter().map(|p| p.x).fold(f32::MAX, f32::min), s.pos.iter().map(|p| p.x).fold(f32::MIN, f32::max));
+        assert!((hi - lo - 2.5).abs() < 1e-3, "{lo} to {hi}");
+        let mid = s.pos.iter().fold(Vec3::ZERO, |a, p| a + *p) / s.pos.len() as f32;
+        assert!((mid.z - 1.0).abs() < 0.05 && mid.y.abs() < 0.05);
+    }
+}
