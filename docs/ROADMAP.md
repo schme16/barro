@@ -243,11 +243,14 @@ stack, its look and its lessons (`docs/LESSONS.md`).
   man 180 cm, woman 168 cm, child 115 cm (the stylised man with a bigger head and a rounder body: the bundle has no child), 100 to 340 thousand
   triangles, each with face sets by part (head, torso, arms, legs, hands, feet, eyes; the head and hand have their own). Where they came from and
   the licence check are in `assets/starters/LICENCE.md`. `Settings::per_m` turns metres into the scene's unit (1000 in millimetres, which is the
-  default), so a new man is 1800 units tall in a scene in millimetres. The dog, cat and bird are still made in code (until a CC0 animal source
-  turns up): each a list of parts (round cones and ellipsoids, each in a face set) joined with the blend's smooth minimum into one distance
-  field on the folded point `(|x|, y, z)`, walked on a lattice into surface nets and relaxed along the skin; the face sets come from the part
-  nearest each triangle. GPU-free; about 100 thousand triangles each, sized as real animals (a dog 95 cm, a cat 65 cm, a bird 28 cm long). They
-  are `Kind::Male` to `Kind::Bird`, so File > New, the Objects panel's Add and Shift+A all have them. The conversion is `scripts/starters/make.sh`
+  default), so a new man is 1800 units tall in a scene in millimetres. The dog, cat and bird are CC0 too, from
+  other makers (Quaternius's husky, Poly Haven's Concrete Cat Statue, Isa Lousberg's bird: `assets/starters/LICENCE.md` has each one's page and licence
+  line), made by `scripts/starters/make_animals.sh` (Blender 5.1 in background mode welds, smooths and subdivides: the low-poly husky three levels,
+  the statue one, the bird's loose shells rebuilt as one skin by a voxel remesh; then numpy turns them to Barro's axes, cuts and mirrors them, names
+  the parts from the rig's bone names, the statue's shape or the bird's shells, and packs them). Real sizes: a dog 95 cm nose to tail (184 thousand
+  triangles), a cat 28 cm seated (84 thousand), a bird 20 cm (111 thousand). The face sets: head, torso, legs, tail for the dog and cat; head, torso,
+  wings, legs, tail for the bird. The statue cat sits, so a rig for four legs won't fit it as it stands. They
+  are `Kind::Male` to `Kind::Bird`, so File > New, the Objects panel's Add and Shift+A all have them. The people's conversion is `scripts/starters/make.sh`
   (Blender 5.1 in background mode to evaluate the multires and subdivision levels, then numpy to weld, cut, mirror, label and pack)
 - `src/app/remesh.rs`: the **Remesh** menu, V held and dragged, Ctrl+R, the worker, the progress pill with Cancel and
   the question about dropping levels; `remesh_bench.rs` is its bench (`BARRO_BENCH_REMESH`)

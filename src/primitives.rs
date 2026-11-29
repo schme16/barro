@@ -721,7 +721,7 @@ mod tests {
             let mesh = Settings::starting(kind).build();
             assert!(mesh.sets.any(), "{} has no face sets", kind.name());
             assert_eq!(mesh.sets.highest() as usize, f.parts().len(), "{}", kind.name());
-            assert!(Settings::starting(kind).support(Vec3::Y) > 0.1);
+            assert!(Settings::starting(kind).support(Vec3::Y) > 0.05);
             assert!(!kind.hint().is_empty());
         }
         assert!(Kind::ALL.iter().all(|k| k.figure().is_none()));

@@ -108,3 +108,7 @@ The starter figures (**File > New > Starter figures**: the man, woman, child, he
 (version 1.4.1), CC0 (public domain), by the Blender Studio and its community: Dan Ulrich (the realistic bodies, head and hand), Julien Kaspar (the
 stylised bodies, from his characters Snow and Rain) and Paul Kotelevets. Where it came from, how we checked the licence and what we changed
 is in `assets/starters/LICENCE.md`.
+
+The starter animals (the dog, cat and bird) are CC0 as well, from three other makers: the dog is the husky from Quaternius's Ultimate Animated Animals
+(Quaternius, via Poly Pizza), the cat is the Concrete Cat Statue from Poly Haven (Rico Cilliers and Riley Queen), and the bird is "Bird" by Isa Lousberg
+(Poly Pizza). The same file says where each one is and what its page says.
