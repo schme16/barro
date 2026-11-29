@@ -231,7 +231,7 @@ impl BarroApp {
         if let Some((text, at)) = &self.updater.note {
             if at.elapsed() < Duration::from_secs(6) {
                 ctx.request_repaint_after(Duration::from_secs(6).saturating_sub(at.elapsed()) + Duration::from_millis(50));
-                egui::Area::new(egui::Id::unique("update note")).anchor(Align2::LEFT_BOTTOM, [16.0, -84.0]).interactable(false).show(ctx, |ui| {
+                crate::layout::note(ctx, egui::Area::new(egui::Id::unique("update note")), -84.0).interactable(false).show(ctx, |ui| {
                     egui::Frame::new().fill(p.panel).stroke(egui::Stroke::new(1.0, p.panel_line)).corner_radius(8).inner_margin(egui::Margin::symmetric(12, 8)).show(ui, |ui| {
                         ui.add(egui::Label::new(RichText::new(text).font(theme::medium(13.0)).color(p.text)).extend());
                     });

@@ -19,7 +19,7 @@ use crate::theme::{self, pal};
 /// How far the gizmo's dots sit from its centre, in points.
 const REACH: f32 = 30.0;
 /// How far the gizmo sits in from the view's top right corner.
-const INSET: f32 = 62.0;
+pub const INSET: f32 = 62.0;
 /// How far down from the view's top the gizmo and the words under it reach, so what sits below it keeps clear.
 pub const GIZMO_BOTTOM: f32 = INSET + REACH + DOT_NEAR + 20.0;
 /// A dot's radius, large for the sides that are nearer to you and small for the far ones.
@@ -107,9 +107,9 @@ pub struct Gizmo {
 }
 
 impl Gizmo {
-    /// Draws the gizmo in the top right of `rect` and returns the side a click chose, if one did.
-    pub fn show(&mut self, ui: &mut egui::Ui, rect: Rect, cam: &OrbitCamera) -> Option<Snap> {
-        let centre = Pos2::new(rect.right() - INSET, rect.top() + INSET);
+    /// Draws the gizmo in the top right of `rect` (the top left for a left-handed layout) and returns the side a click chose, if one did.
+    pub fn show(&mut self, ui: &mut egui::Ui, rect: Rect, cam: &OrbitCamera, left: bool) -> Option<Snap> {
+        let centre = Pos2::new(if left { rect.left() + INSET } else { rect.right() - INSET }, rect.top() + INSET);
         let area = Rect::from_center_size(centre, Vec2::splat((REACH + DOT_NEAR + GRAB) * 2.0));
         let r = ui.interact(area, ui.make_persistent_id("axis_gizmo"), Sense::click());
         let ends = ends(cam.rot, REACH);

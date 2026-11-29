@@ -100,23 +100,32 @@ impl Default for Panel {
 }
 
 const WIDTH: f32 = 164.0;
-const ROW: f32 = 25.0;
+/// The height of a row when the brushes go two to a row.
+const TWO_ROW: f32 = 28.0;
 
 impl Panel {
     /// Draws the panel at the top left of `vp`. `smooth` is Smooth's strength, which the panel
     /// keeps handy because Shift uses it with every brush; `lock_plane` is Scrape's, shown beside it
     /// while Scrape is in hand.
     pub fn show(&mut self, ctx: &egui::Context, vp: Rect, tool: &mut Tool, smooth: &mut f32, lock_plane: &mut bool, set: &mut SetInHand, cut: &mut crate::cuttool::CutTool) {
-        // On a short window the group names go, and the panel is just the brushes.
-        let tall = 4.0 + 28.0 + Tool::ALL.len() as f32 * ROW + Group::ALL.len() as f32 * 20.0 + 56.0 + if *tool == Tool::Scrape || *tool == Tool::FaceSet { 30.0 } else { 0.0 } + if *tool == Tool::Cut { 40.0 } else { 0.0 };
+        let dock = crate::layout::dock(ctx);
+        let row_h = dock.row();
+        // On a short window the group names go, and the panel is just the brushes; shorter still and the brushes go two to a row.
+        // What the panel measures when drawn: a row and its 2 points of spacing, a group's name and the room round it (22, or 6 with no names), the header, the frame, and the foot (the Shift smooths slider; the lock plane, set and cut rows add to it).
+        let extra = 28.0 + 20.0 + 80.0 + if *tool == Tool::Scrape || *tool == Tool::FaceSet { 30.0 } else { 0.0 } + if *tool == Tool::Cut { 40.0 } else { 0.0 };
+        let rows = Tool::ALL.len() as f32 * (row_h + 2.0);
+        let tall = extra + rows + Group::ALL.len() as f32 * 22.0;
         let labels = vp.height() - 32.0 >= tall;
+        let two = !labels && vp.height() - 32.0 < extra + rows + Group::ALL.len() as f32 * 6.0;
+        let w = if two { WIDTH * 2.0 + 4.0 } else { WIDTH };
         let folded = self.folded;
-        let resp = Area::new(Id::unique("brush panel")).order(Order::Foreground).fixed_pos(vp.min + Vec2::splat(16.0)).show(ctx, |ui| {
+        let (pivot, at) = dock.tools_pos(vp);
+        let resp = Area::new(Id::unique("brush panel")).order(Order::Foreground).pivot(pivot).fixed_pos(at).show(ctx, |ui| {
             theme::panel_frame().show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
-                ui.set_width(WIDTH);
+                ui.set_width(w);
                 // The header: its name and a fold, or, folded, the brush in hand.
-                let (head, r) = ui.allocate_exact_size(Vec2::new(WIDTH, 26.0), Sense::click());
+                let (head, r) = ui.allocate_exact_size(Vec2::new(w, 26.0), Sense::click());
                 let r = r.on_hover_text(if folded { "Show every brush" } else { "Fold the panel down to the brush in hand" }).on_hover_cursor(egui::CursorIcon::PointingHand);
                 let p = ui.painter();
                 if folded {
@@ -141,22 +150,47 @@ impl Panel {
                 if folded {
                     return;
                 }
-                for group in Group::ALL {
+                if two {
+                    // Two to a row, no group names, a hair of room where a group ended.
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    // Rows a little shorter than a large target so ten of them fit a short view; the row's own minimum height goes with it.
+                    let short = row_h.min(TWO_ROW);
+                    let (kept_x, kept_y) = (ui.spacing().item_spacing.x, ui.spacing().interact_size.y);
+                    ui.spacing_mut().interact_size.y = short;
+                    let mut line: Vec<Tool> = Vec::new();
+                    for group in Group::ALL {
+                        for t in Tool::ALL.into_iter().filter(|t| t.group() == group) {
+                            line.push(t);
+                        }
+                    }
+                    for pair in line.chunks(2) {
+                        ui.horizontal(|ui| {
+                            for t in pair {
+                                if row(ui, *t, *tool == *t, short, (w - 4.0) / 2.0) {
+                                    *tool = *t;
+                                }
+                            }
+                        });
+                    }
+                    ui.spacing_mut().interact_size.y = kept_y;
+                    ui.spacing_mut().item_spacing.x = kept_x;
+                }
+                for group in Group::ALL.into_iter().filter(|_| !two) {
                     if labels {
                         ui.add_space(6.0);
-                        let (at, _) = ui.allocate_exact_size(Vec2::new(WIDTH, 14.0), Sense::hover());
+                        let (at, _) = ui.allocate_exact_size(Vec2::new(w, 14.0), Sense::hover());
                         ui.painter().text(at.left_center() + Vec2::new(6.0, 0.0), Align2::LEFT_CENTER, group.name().to_uppercase(), theme::semibold(9.5), pal().text_3);
                     } else {
                         ui.add_space(4.0);
                     }
                     for t in Tool::ALL.into_iter().filter(|t| t.group() == group) {
-                        if row(ui, t, *tool == t) {
+                        if row(ui, t, *tool == t, row_h, w) {
                             *tool = t;
                         }
                     }
                 }
                 ui.add_space(8.0);
-                let (line, _) = ui.allocate_exact_size(Vec2::new(WIDTH, 1.0), Sense::hover());
+                let (line, _) = ui.allocate_exact_size(Vec2::new(w, 1.0), Sense::hover());
                 ui.painter().rect_filled(line, 0.0, pal().panel_line);
                 ui.add_space(4.0);
                 if *tool == Tool::Scrape {
@@ -194,7 +228,7 @@ impl Panel {
                         ui.add_space(6.0);
                         ui.label(egui::RichText::new("Shift smooths").font(theme::medium(11.5)).color(pal().text_2));
                     });
-                    ui.spacing_mut().slider_width = WIDTH - 12.0;
+                    ui.spacing_mut().slider_width = w - 12.0;
                     ui.horizontal(|ui| {
                         ui.add_space(6.0);
                         ui.add(Slider::new(smooth, 0.0..=1.0).show_value(false)).on_hover_text("How hard Smooth works, including when you hold Shift with any brush");
@@ -215,8 +249,8 @@ impl Panel {
 }
 
 /// One brush: its name, and its key on the right. True when it was clicked (on press, so a pen tap that slides a little still lands).
-fn row(ui: &mut egui::Ui, tool: Tool, on: bool) -> bool {
-    let (rect, r) = ui.allocate_exact_size(Vec2::new(WIDTH, ROW), Sense::click());
+fn row(ui: &mut egui::Ui, tool: Tool, on: bool, height: f32, width: f32) -> bool {
+    let (rect, r) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
     let r = r.on_hover_text(tool.tip()).on_hover_cursor(egui::CursorIcon::PointingHand);
     let p = ui.painter();
     if on {

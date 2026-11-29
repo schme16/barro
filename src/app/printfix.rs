@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
-use egui::{Align2, Context, RichText};
+use egui::{Context, RichText};
 use glam::Vec3;
 
 use super::BarroApp;
@@ -161,7 +161,7 @@ impl BarroApp {
         let id = *self.fixes.id.get_or_insert_with(|| egui::Id::unique("print fix pill"));
         let text = format!("{}: {:.0}%", j.label, j.progress.get() * 100.0);
         let mut stop = false;
-        egui::Area::new(id).anchor(Align2::LEFT_BOTTOM, [16.0, -84.0]).show(ctx, |ui| {
+        crate::layout::note(ctx, egui::Area::new(id), -84.0).show(ctx, |ui| {
             egui::Frame::new().fill(p.panel).stroke(egui::Stroke::new(1.0, p.panel_line)).corner_radius(8).inner_margin(egui::Margin::symmetric(12, 8)).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.add(egui::Label::new(RichText::new(text).font(theme::medium(13.0)).color(p.text)).extend());

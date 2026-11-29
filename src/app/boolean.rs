@@ -609,7 +609,7 @@ impl BarroApp {
         if let Some(j) = &self.boolean.job {
             let text = format!("{}: {:.0}%", verb(j.op, j.smooth), j.progress.get() * 100.0);
             let mut stop = false;
-            egui::Area::new(pill_id).anchor(Align2::LEFT_BOTTOM, [16.0, -84.0]).show(ctx, |ui| {
+            crate::layout::note(ctx, egui::Area::new(pill_id), -84.0).show(ctx, |ui| {
                 frame().show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.add(egui::Label::new(RichText::new(text).font(theme::medium(13.0)).color(p.text)).extend());
@@ -625,7 +625,7 @@ impl BarroApp {
                 self.boolean.said = None;
             } else {
                 let text = text.clone();
-                egui::Area::new(said_id).anchor(Align2::LEFT_BOTTOM, [16.0, -84.0]).interactable(false).show(ctx, |ui| {
+                crate::layout::note(ctx, egui::Area::new(said_id), -84.0).interactable(false).show(ctx, |ui| {
                     frame().show(ui, |ui| {
                         ui.add(egui::Label::new(RichText::new(text).font(theme::medium(13.0)).color(p.text)).extend());
                     });

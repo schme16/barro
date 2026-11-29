@@ -306,7 +306,7 @@ impl BarroApp {
         if let Some(j) = &self.remesh.job {
             let text = format!("Remeshing at {}: {:.0}%", size_text(j.size), j.progress.get() * 100.0);
             let mut stop = false;
-            egui::Area::new(pill_id).anchor(Align2::LEFT_BOTTOM, [16.0, -84.0]).show(ctx, |ui| {
+            crate::layout::note(ctx, egui::Area::new(pill_id), -84.0).show(ctx, |ui| {
                 frame().show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.add(egui::Label::new(RichText::new(text).font(theme::medium(13.0)).color(p.text)).extend());
@@ -320,7 +320,7 @@ impl BarroApp {
         } else if self.remesh.sizing && self.remesh.size > 0.0 {
             let est = remesh::estimate_tris(self.remesh.area, self.remesh.size);
             let text = format!("Voxel size {} \u{b7} about {} triangles \u{b7} Ctrl+R remeshes", size_text(self.remesh.size), short_count(est));
-            egui::Area::new(size_id).anchor(Align2::LEFT_BOTTOM, [16.0, -84.0]).interactable(false).show(ctx, |ui| {
+            crate::layout::note(ctx, egui::Area::new(size_id), -84.0).interactable(false).show(ctx, |ui| {
                 frame().show(ui, |ui| {
                     ui.add(egui::Label::new(RichText::new(text).font(theme::medium(13.0)).color(p.text)).extend());
                 });

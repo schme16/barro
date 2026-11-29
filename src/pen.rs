@@ -45,6 +45,8 @@ pub struct PenStatus {
     pub sample: PenSample,
     /// Why there is no pen input, when there is none.
     pub problem: Option<String>,
+    /// A button on the pen's barrel is held (the quick menu opens on it). Drivers send them as buttons 2 and 3, and 8 and 9 on some, from the pen's own device.
+    pub barrel: bool,
 }
 
 /// What the pen reported since the frame before, oldest first (one per raw event, each with its
@@ -178,8 +180,10 @@ impl PenInput {
                     }
                     ToolEvent::Out => {
                         st.active = false;
+                        st.barrel = false;
                         st.sample.at = None;
                     }
+                    ToolEvent::Button { pressed, .. } => st.barrel = pressed,
                     ToolEvent::Down => st.sample.touching = true,
                     ToolEvent::Up => st.sample.touching = false,
                     ToolEvent::Frame(stamp) => {
@@ -359,6 +363,14 @@ mod xinput2 {
             let event = conn.wait_for_event()?;
             let changed = match event {
                 Event::XinputRawMotion(e) => on_raw(shared, queue, &mut devices, e.sourceid, &e.valuator_mask, &e.axisvalues, None),
+                Event::XinputRawButtonPress(e) if is_barrel(e.detail) && devices.pens.contains_key(&e.sourceid) => {
+                    shared.lock().unwrap().barrel = true;
+                    true
+                }
+                Event::XinputRawButtonRelease(e) if is_barrel(e.detail) && devices.pens.contains_key(&e.sourceid) => {
+                    shared.lock().unwrap().barrel = false;
+                    true
+                }
                 Event::XinputRawButtonPress(e) if e.detail == 1 => {
                     on_raw(shared, queue, &mut devices, e.sourceid, &e.valuator_mask, &e.axisvalues, Some(true))
                 }
@@ -376,6 +388,11 @@ mod xinput2 {
                 ctx.request_repaint();
             }
         }
+    }
+
+    /// The buttons on a pen's barrel: the second and third, and the eighth and ninth that some drivers use (the wheel is 4 to 7).
+    fn is_barrel(detail: u32) -> bool {
+        matches!(detail, 2 | 3 | 8 | 9)
     }
 
     fn scan(conn: &impl Connection, atoms: &Atoms) -> anyhow::Result<Devices> {

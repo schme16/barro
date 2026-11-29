@@ -185,11 +185,13 @@ impl BarroApp {
         let mut choose = false;
         let (open, summary) = (self.shapes.open, shape_summary(self.shapes.of(tool), tool));
         let tall = 34.0 + if open { 40.0 + if tool.takes_falloff() { 215.0 } else { 24.0 } + if tool.takes_tip() { 100.0 } else { 0.0 } } else { 0.0 };
+        let dock = crate::layout::dock(ctx);
         let below = vp.min.y + 16.0 + self.brushes.bottom + 8.0;
-        let pos = if below + tall <= vp.max.y - 8.0 { egui::pos2(vp.min.x + 16.0, below) } else { egui::pos2(vp.min.x + 16.0 + WIDTH + 24.0, (vp.max.y - tall - 40.0).max(vp.min.y + 16.0)) };
+        // Under the brushes when there is room, else in a column of its own beside the stack (in compact, the panel is alone and sits where the brushes do).
+        let (pivot, pos) = if dock.compact || below + tall <= vp.max.y - 8.0 { dock.tools_pos_below(vp, if dock.compact { 0.0 } else { self.brushes.bottom + 8.0 }) } else { dock.beside_pos(vp) };
         let note = self.shapes.note.clone();
         let busy = self.shapes.pending.is_some();
-        let resp = Area::new(Id::NULL.with("brush shape panel")).order(Order::Foreground).fixed_pos(pos).show(ctx, |ui| {
+        let resp = Area::new(Id::NULL.with("brush shape panel")).order(Order::Foreground).pivot(pivot).fixed_pos(pos).show(ctx, |ui| {
             theme::panel_frame().show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 4.0;
                 ui.set_width(WIDTH);

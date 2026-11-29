@@ -29,9 +29,9 @@ const MIN_VIEW_HEIGHT: f32 = 460.0;
 const PAD: f32 = 1.12;
 const ROUNDING: f32 = 8.0;
 
-/// Where the card goes in the view `view`: under the gizmo, at the right. Nothing if the view is too short for it.
-pub fn card(view: Rect) -> Option<Rect> {
-    (view.height() >= MIN_VIEW_HEIGHT && view.width() >= 2.0 * SIZE).then(|| Rect::from_min_size(Pos2::new(view.right() - MARGIN - SIZE, view.top() + GIZMO_BOTTOM + BELOW_GIZMO), Vec2::splat(SIZE)))
+/// Where the card goes in the view `view`: under the gizmo, at the right (the left in a left-handed layout, `left`). Nothing if the view is too short for it.
+pub fn card(view: Rect, left: bool) -> Option<Rect> {
+    (view.height() >= MIN_VIEW_HEIGHT && view.width() >= 2.0 * SIZE).then(|| Rect::from_min_size(Pos2::new(if left { view.left() + MARGIN } else { view.right() - MARGIN - SIZE }, view.top() + GIZMO_BOTTOM + BELOW_GIZMO), Vec2::splat(SIZE)))
 }
 
 /// How far down from the view's top the right-hand corner is taken up, for the updater's popup to sit below it.
@@ -171,13 +171,13 @@ mod tests {
     #[test]
     fn the_card_sits_under_the_gizmo_at_the_right_and_a_short_view_has_none() {
         let view = Rect::from_min_size(Pos2::new(0.0, 40.0), Vec2::new(1600.0, 960.0));
-        let c = card(view).unwrap();
+        let c = card(view, false).unwrap();
         assert_eq!(c.size(), Vec2::splat(SIZE));
         assert!((view.right() - c.right() - 16.0).abs() < 1e-3);
         assert!(c.top() >= view.top() + GIZMO_BOTTOM, "clear of the gizmo and its words");
         assert!(c.bottom() < view.bottom() - 100.0, "clear of the chords along the bottom");
         assert!(stack_bottom(view, true) >= c.bottom() && stack_bottom(view, false) < c.top());
-        assert!(card(Rect::from_min_size(Pos2::ZERO, Vec2::new(1600.0, 300.0))).is_none());
+        assert!(card(Rect::from_min_size(Pos2::ZERO, Vec2::new(1600.0, 300.0)), false).is_none());
     }
 
     #[test]

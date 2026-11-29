@@ -132,7 +132,8 @@ impl Panel {
         let folded = self.folded;
         // Over the Layers and Objects panels at the bottom right; the gizmo and the corner card sit above, so it gets what room is between.
         let room = (vp.height() - lift - 210.0).max(150.0);
-        let area = Area::new(Id::NULL.with("pinboard")).order(Order::Foreground).pivot(Align2::RIGHT_BOTTOM).fixed_pos(vp.right_bottom() - Vec2::new(16.0, lift));
+        let (pivot, at) = crate::layout::dock(ctx).stack_pos(vp, lift);
+        let area = Area::new(Id::NULL.with("pinboard")).order(Order::Foreground).pivot(pivot).fixed_pos(at);
         let resp = area.show(ctx, |ui| {
             theme::panel_frame().show(ui, |ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(GAP, 2.0);

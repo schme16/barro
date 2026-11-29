@@ -37,6 +37,7 @@ stack, its look and its lessons (`docs/LESSONS.md`).
   renumbered; GPU-free, with its own tests (see **Dynamic topology**)
 - `src/tidy.rs`: a worked model put in order for the file: empty slots closed up, pages sorted tight again, every layer (mask,
   hidden bits, face sets) carried through the permutation; runs on the worker at a save and on an open of an unordered file
+- `src/layout.rs`: the screen's layout for pen displays: the scale, which side the panels dock on (opposite the pen hand), compact (a rail of icons), large targets, and the `Dock` every panel asks for its place; `src/radial.rs`: the quick menu's ring (state machine, flick by direction, twelve places kept in `radial.json`); `src/app/quick.rs`: what a pick does and **View > Screen and pen** (see **Pen displays**)
 - `src/brush.rs`: the brushes, strokes, the dirty set and the plain before picture of a stroke
 - `src/frameclock.rs`: the interval between the window's frames and the share of it a slice of work may take.
 - `src/history.rs`: undo and redo (see **Undo** below): packed steps on a worker, a memory budget, and
@@ -248,7 +249,7 @@ most, in the panel's order: Draw 1, Clay 2, Clay buildup 3, Inflate 4, Smooth 5,
 Grab 8, Dam standard 9, Mask 0. Every other brush takes a letter that says its name (Crease is **C**, Scrape **R**, Polish **P**, Snake hook **K**, Elastic grab **E**).
 A new brush takes the nearest free letter; the letters already spoken for are **X** (the X mirror plane), **M**,
 **S**, **W** (look, silhouette, wireframe), **F** (frame), **G** (face sets), **D** (levels), **H** (hide, held for a box), **I** (invert, with Ctrl),
-**N**, **O**, **Z**, **Y**, **V** (voxel size), **Q** (size and strength) and **A** (align the turn to the nearest side). A test in `toolpanel.rs` fails when two brushes share a key or one takes a
+**N**, **O**, **Z**, **Y**, **V** (voxel size), **Q** (size and strength), **A** (align the turn to the nearest side) and the backtick (the quick menu, held). A test in `toolpanel.rs` fails when two brushes share a key or one takes a
 reserved letter. The key editor (task 48) is where people change them.
 
 **Size and strength on the model** (`adjust.rs`). Hold **Q** over the model and move the pointer: the first
@@ -1135,3 +1136,12 @@ spread): Draw 1.9 and 9.6 before, 1.9 and 6.0 after (no cost for the falloff or 
 - **Hollow** needs a closed model (it says so if not). 60 mm across at 2 mm wall: a 0.67 mm voxel (a third of the wall), 0.9 million samples, 106 ms on 330 thousand triangles in, 190 ms with two drain holes; every cavity point is within 0.2 mm of the asked wall, and the print check reads the wall at 1.8 to 2.3.
 - `BARRO_PRINTDEMO=check|egg|ball`, `BARRO_CHECK=thin1+only=holes+fix=close`, `BARRO_PRINTCUT=y50+keyed+go+apart` and `BARRO_HOLLOW=2+drains+go` open the panels on demo models and do the work by themselves, for captures (`scripts/captures/print-*.sh`).
 
+## Pen displays: the layout and the quick menu (`layout.rs`, `radial.rs`, `app/quick.rs`)
+
+Barro runs from an 8-inch pen display at 1280 x 800 to a big monitor, with a hand resting on the glass. **View > Screen and pen** has the settings, kept in `layout.json` (the quick menu's in `radial.json`); `BARRO_SCALE=1.5`, `BARRO_HAND=left`, `BARRO_COMPACT=on|off`, `BARRO_LARGE=on|off` and `BARRO_RADIAL=<name>,<name>,...` set them for a capture and are never saved.
+
+- **Scale.** Auto leaves a system that already scales (1.25 and over) alone, and otherwise reads the X server's dots per inch (`screen_dpi`: its pixels against its millimetres, which on a lone pen display is the display's own and on several monitors is the server's 96) in quarter steps from 100% to 200%. Or pick 100% to 300%. It is egui's zoom factor, so everything follows.
+- **Hand.** The panels dock on the side away from the pen hand, so it never rests on one: right-handed puts the brushes at the left edge and Objects, Layers and Pictures in a second column beside them, and the gizmo and the corner card go to the right; left-handed is the mirror. Every panel asks `layout::dock(ctx)` for its place (`tools_pos`, `stack_pos`, `beside_pos`), and the pills, the history strip and the notes along the bottom (`layout::note`) sit in what the columns leave. The brushes go two to a row when the view is too short for one column.
+- **Compact.** A window under 1000 x 640 points (an 8-inch display at 150% is 853 x 533) folds the panels to a rail of named icons down the docked edge, with the one you tap open beside it and the rest away (taking a brush closes the brushes). A greyed icon says why (a curve has no falloff). The top bar's menus fold under one **Menu** whenever the bar drawn in full is wider than the window (it measures itself, so a new menu never overflows it): that is under about 1500 points today.
+- **Large targets.** Rows 34 points and buttons 38, on by Auto in compact.
+- **The quick menu.** Hold the pen's barrel button (X11: raw buttons 2, 3, 8 and 9 from the pen's own device; Wayland: the tablet protocol's buttons) or hold **`** (every letter is taken) and a ring of twelve places opens round the pen. **Flick** the way of one and let go (the button, the key, or the pen's tip lifting): the direction alone picks, not the distance, with 16 points of dead zone. A tap with the pen still leaves it open to tap one (also **View > Screen and pen > Open it now** and the rail's **Quick**, for a pen with no button); Escape or a tap in the middle puts it away. While it is up and for 0.3 s after, the stroke, the turning of the view and the right click the barrel button sends stand aside. The usual twelve, clockwise from the top: Draw, Clay, Stronger, Bigger, Invert mask, Redo, Symmetry, Undo, Softer, Smaller, Grab, Smooth; **Choose what is on it** changes any, and a line says what a pick did.

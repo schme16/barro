@@ -192,7 +192,7 @@ impl BarroApp {
 
     /// The gizmo in the corner; a click on a side starts the swing there.
     pub(super) fn camera_gizmo(&mut self, ui: &mut egui::Ui, rect: egui::Rect) {
-        if let Some(side) = self.camui.gizmo.show(ui, rect, &self.cam) {
+        if let Some(side) = self.camui.gizmo.show(ui, rect, &self.cam, self.screen.dock.gizmo_left()) {
             self.cam.snap_to(side, Self::now(ui.ctx()));
             ui.ctx().request_repaint();
         }

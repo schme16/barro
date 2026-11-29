@@ -393,7 +393,7 @@ impl BarroApp {
                 Op::DeleteAbove | Op::DeleteBelow => "Deleting levels",
             };
             let text = if j.op.deletes() { format!("{what}...") } else { format!("{what} level {}: {:.0}%", j.to, j.progress.get() * 100.0) };
-            egui::Area::new(egui::Id::unique("levels line")).anchor(Align2::LEFT_BOTTOM, [16.0, -84.0]).interactable(false).show(ctx, |ui| {
+            crate::layout::note(ctx, egui::Area::new(egui::Id::unique("levels line")), -84.0).interactable(false).show(ctx, |ui| {
                 egui::Frame::new().fill(p.panel).stroke(egui::Stroke::new(1.0, p.panel_line)).corner_radius(8).inner_margin(egui::Margin::symmetric(12, 8)).show(ui, |ui| {
                     ui.add(egui::Label::new(RichText::new(text).font(theme::medium(13.0)).color(p.text)).extend());
                 });

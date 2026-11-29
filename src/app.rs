@@ -10,6 +10,7 @@ use crate::automask::{Auto, Curve};
 use crate::history::{self, History};
 use crate::brush::{Before, Dab, Dirty, Step, Stroke, Tool};
 use crate::geodesic::Reach;
+use crate::layout::Flyout;
 use crate::camera::OrbitCamera;
 use crate::mask_ui::{Ask, MaskTools, Pick};
 use crate::mesh::SculptMesh;
@@ -64,6 +65,7 @@ mod border_bench;
 mod picture_bench;
 mod remesh;
 mod prewalk;
+mod quick;
 mod recent;
 mod refwork;
 mod remesh_bench;
@@ -199,6 +201,14 @@ pub struct BarroApp {
     numpad: crate::numpad::Numpad,
     /// Where the stack down the view's right edge ends, in window points (the gizmo, and the corner silhouette when it's on), so the updater's popup sits below it.
     right_stack: f32,
+    /// The scale, the pen hand's side, compact and large targets, and what folds to the rail (`layout.rs`).
+    screen: crate::layout::Screen,
+    /// The quick menu round the pen (`radial.rs`, `app/quick.rs`).
+    quick: crate::radial::Radial,
+    /// What the last pick on the quick menu did, and when, shown a moment.
+    quick_said: Option<(String, Instant)>,
+    /// The View menu asked for the quick menu to open (for a pen with no button).
+    quick_ask: bool,
     pen: PenInput,
     /// What the pen reported since the frame before, through the curves.
     readings: Vec<Reading>,
@@ -402,6 +412,10 @@ impl BarroApp {
             corner: Default::default(),
             numpad,
             right_stack: 64.0,
+            screen: crate::layout::Screen::new(crate::layout::Layout::from_env(bench.is_some())),
+            quick: crate::radial::Radial::new(crate::radial::Prefs::from_env(bench.is_some())),
+            quick_said: None,
+            quick_ask: false,
             pen: PenInput::start(cc.egui_ctx.clone()),
             readings: Vec::new(),
             prefs: PenPrefs::from_env(bench.is_some()),
@@ -1085,28 +1099,21 @@ impl BarroApp {
 
     /// The top bar holds the menus and what you reach for mid-stroke; the brushes are in their own panel over the view (`toolpanel.rs`), so adding a brush or a menu entry never widens it.
     fn top_bar(&mut self, ui: &mut egui::Ui) {
+        // The menus run out of room before anything else does: when the bar drawn in full is wider than the window (as it is under about 1500 points, and always on a small pen display) they fold under one Menu.
+        let full = self.screen.bar_fits(ui.available_width());
+        if !full {
+            ui.spacing_mut().slider_width = 64.0;
+            ui.spacing_mut().item_spacing.x = 6.0;
+        }
+        let start = ui.cursor().min.x;
         ui.horizontal_centered(|ui| {
-            ui.label(egui::RichText::new("Barro").font(theme::semibold(16.0)).color(pal().text));
-            self.file_menu(ui);
-            let masked = !self.mesh.mask.is_empty();
-            let hidden = self.mesh.hide.any();
-            let menu = ui.menu_button(if masked || hidden || self.mesh.sets.any() || self.mask_tools.busy() { "Masking \u{2022}" } else { "Masking" }, |ui| {
-                if let Some(ask) = self.mask_tools.menu(ui, !masked, hidden) {
-                    self.mask_ask(ask);
-                    ui.close();
-                }
-                self.sets_menu(ui);
-            });
-            menu.response.on_hover_text("Protect parts of the model from the brushes (invert, grow, blur, box and lasso), hide parts of it, or divide it into face sets to work on one part at a time");
-            let auto = ui.menu_button(if self.auto.is_on() { "Auto-mask \u{2022}" } else { "Auto-mask" }, |ui| self.auto_menu(ui));
-            auto.response.on_hover_text("Let each stroke protect what it shouldn't touch, without painting the mask");
-            self.levels_menu(ui);
-            self.remesh_menu(ui);
-            self.cut_menu(ui);
-            self.curve_menu(ui);
-            self.boolean_menu(ui);
-            self.print_menu(ui);
-            self.view_menu(ui);
+            if full {
+                ui.label(egui::RichText::new("Barro").font(theme::semibold(16.0)).color(pal().text));
+                self.top_menus(ui);
+            } else {
+                let menu = ui.menu_button("Menu", |ui| self.top_menus(ui));
+                menu.response.on_hover_text("File, Masking, Auto-mask, Levels, Remesh, Cut, Curves, Boolean, Print and View");
+            }
             ui.add_space(16.0);
             let size_label = ui.add(egui::Label::new("Size").sense(Sense::click()));
             self.size_switch(ui, size_label);
@@ -1127,7 +1134,35 @@ impl BarroApp {
             tf.on_hover_text("Move, turn and scale the object, or pose the clay the mask leaves free (B)");
             ui.add_space(8.0);
             self.undo_buttons(ui);
+            // How wide the bar is when drawn in full, kept for the frames when it is folded.
+            if full {
+                self.screen.bar_need = ui.min_rect().max.x - start + 4.0;
+            }
         });
+    }
+
+    /// The menus along the top bar, or in its one Menu when they don't fit.
+    fn top_menus(&mut self, ui: &mut egui::Ui) {
+        self.file_menu(ui);
+        let masked = !self.mesh.mask.is_empty();
+        let hidden = self.mesh.hide.any();
+        let menu = ui.menu_button(if masked || hidden || self.mesh.sets.any() || self.mask_tools.busy() { "Masking \u{2022}" } else { "Masking" }, |ui| {
+            if let Some(ask) = self.mask_tools.menu(ui, !masked, hidden) {
+                self.mask_ask(ask);
+                ui.close();
+            }
+            self.sets_menu(ui);
+        });
+        menu.response.on_hover_text("Protect parts of the model from the brushes (invert, grow, blur, box and lasso), hide parts of it, or divide it into face sets to work on one part at a time");
+        let auto = ui.menu_button(if self.auto.is_on() { "Auto-mask \u{2022}" } else { "Auto-mask" }, |ui| self.auto_menu(ui));
+        auto.response.on_hover_text("Let each stroke protect what it shouldn't touch, without painting the mask");
+        self.levels_menu(ui);
+        self.remesh_menu(ui);
+        self.cut_menu(ui);
+        self.curve_menu(ui);
+        self.boolean_menu(ui);
+        self.print_menu(ui);
+        self.view_menu(ui);
     }
 
     /// The auto-masks: the back of a surface, reach along the surface, or only hollows, or only ridges. Cavity and peaks
@@ -1231,6 +1266,8 @@ impl BarroApp {
             ui.add(egui::Checkbox::new(&mut self.view.corner, "Whole model in the corner")).on_hover_text("A small black silhouette of the whole model, turned the way you look, with a box for what the view covers. Click it to frame the model (F)");
             self.units_menu(ui);
             self.camera_menu(ui);
+            ui.separator();
+            self.screen_menu(ui);
         });
         menu.response.on_hover_text("How the model looks: its lighting, silhouette, wireframe and the corner view");
     }
@@ -1315,13 +1352,16 @@ impl BarroApp {
         let ctx = ui.ctx().clone();
         let hover = ctx.input(|i| i.pointer.hover_pos()).filter(|p| rect.contains(*p));
         // A right click on the model picks the set it's on and opens what can be done with it; a right drag still turns the view.
-        if resp.secondary_clicked() && !(self.brushes.over || (self.objpanel.over || self.layers.panel.over)) {
+        let quick_busy = self.quick.busy(Instant::now());
+        if resp.secondary_clicked() && !quick_busy && !(self.brushes.over || (self.objpanel.over || self.layers.panel.over)) {
             self.sets.target = hover.and_then(|p| self.set_under(rect, p));
             if let Some(t) = self.sets.target {
                 self.sets.current = t;
             }
         }
-        resp.context_menu(|ui| self.sets_context(ui));
+        if !quick_busy {
+            resp.context_menu(|ui| self.sets_context(ui));
+        }
 
         // Start: sculpt on the model, move the view off it (so a pen alone can do both).
         let (pressed, down, space) = ctx.input(|i| (i.pointer.button_pressed(egui::PointerButton::Primary), i.pointer.button_down(egui::PointerButton::Primary), i.key_down(egui::Key::Space)));
@@ -1339,7 +1379,8 @@ impl BarroApp {
             self.radius = size;
             self.strengths[self.tool as usize] = strength;
         }
-        let adjusting = self.adjust.active();
+        // The quick menu holds the pointer too: a press, a turn of the view and the right click its button sends all stand aside while it is up and a moment after.
+        let adjusting = self.adjust.active() || self.quick.busy(Instant::now());
         let pressed = pressed && !adjusting;
         // The gizmo takes a press that lands on one of its handles (or sets its pivot), before a stroke or the view can.
         let gizmo_took = pressed && resp.hovered() && hover.is_some_and(|p| self.gizmo_press(rect, p));
@@ -1505,7 +1546,7 @@ impl BarroApp {
             self.curve_upkeep(rs, &ctx);
         }
         let draws = self.draws();
-        let card = crate::corner::card(rect).filter(|_| self.view.corner);
+        let card = crate::corner::card(rect, self.screen.dock.gizmo_left()).filter(|_| self.view.corner);
         self.right_stack = crate::corner::stack_bottom(rect, card.is_some());
         if let (Some(rs), Some(r)) = (frame.wgpu_render_state(), self.renderer.as_mut()) {
             if std::mem::take(&mut self.mesh_new) {
@@ -1674,7 +1715,7 @@ impl BarroApp {
         // The brush ring, lying on the clay where it would land, and a fainter one at each symmetry copy.
         let proj = surfring::Projector::new(&self.ocam(), rect);
         let toward = self.ocam().view().row(0).truncate();
-        let shown = hover.is_some() && (!self.gizmo.on || mods.ctrl || self.tool == Tool::Mask) && !self.gizmo.posing() && !(self.brushes.over || (self.objpanel.over || self.layers.panel.over)) && !self.camui.gizmo.over && !self.corner.over && self.nav.is_none() && !self.mask_tools.dragging() && !self.adjust.live() && self.tool != Tool::Cut && self.curve_kind().is_none();
+        let shown = hover.is_some() && !self.quick.active() && (!self.gizmo.on || mods.ctrl || self.tool == Tool::Mask) && !self.gizmo.posing() && !(self.brushes.over || (self.objpanel.over || self.layers.panel.over)) && !self.camui.gizmo.over && !self.corner.over && self.nav.is_none() && !self.mask_tools.dragging() && !self.adjust.live() && self.tool != Tool::Cut && self.curve_kind().is_none();
         if self.tool == Tool::Cut && hover.is_some() && !(self.brushes.over || (self.objpanel.over || self.layers.panel.over)) && self.nav.is_none() {
             ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
         }
@@ -1733,7 +1774,7 @@ impl BarroApp {
         // The pills, over everything else in the view. A click on one lands on it and not on the model beneath, which egui settles from the last frame's layout.
         self.size_readout(ui, rect);
         let (pills, which) = self.pill_list();
-        let shown = crate::pills::show(ui, rect.left_top() + Vec2::new(self.brushes.right + 12.0, 12.0), &pills);
+        let shown = crate::pills::show(ui, rect.left_top() + Vec2::new(self.screen.dock.pills_x(self.brushes.right), 12.0), &pills);
         match shown.clicked.map(|i| which[i]) {
             Some(Switch::Symmetry) => self.sym.off(),
             Some(Switch::Backface) => self.auto.backface = false,
@@ -1752,26 +1793,77 @@ impl BarroApp {
             None => {}
         }
 
-        // The brushes, over the view at the left; the pills above sit clear of them (from last frame's width).
+        // The panels dock on the side away from the pen hand (`layout.rs`). In compact they fold to a rail of icons down that side, and only the one asked for is drawn.
+        let dock = self.screen.dock;
+        let before = self.tool;
+        let ask_quick = self.screen.rail(&ctx, rect, self.curve_kind().is_none(), true) | std::mem::take(&mut self.quick_ask);
+        // The brushes; the pills sit clear of them (from last frame's width).
         let mut in_hand = crate::toolpanel::SetInHand { current: self.sets.current, new: false };
-        self.brushes.show(&ctx, rect, &mut self.tool, &mut self.strengths[Tool::Smooth as usize], &mut self.lock_plane, &mut in_hand, &mut self.cut.tool);
+        if self.screen.shows(Flyout::Brushes) {
+            if dock.compact {
+                self.brushes.folded = false;
+            }
+            self.brushes.show(&ctx, rect, &mut self.tool, &mut self.strengths[Tool::Smooth as usize], &mut self.lock_plane, &mut in_hand, &mut self.cut.tool);
+            // Taking a brush from the flyout puts it away, so the view is clear to use it.
+            if dock.compact && self.tool != before {
+                self.screen.flyout = None;
+            }
+        } else {
+            self.brushes.over = false;
+            self.brushes.bottom = 0.0;
+            self.brushes.right = dock.rail();
+        }
         // A curve tool has no falloff or tip to choose.
-        if self.curve_kind().is_none() {
+        self.shapes.over = false;
+        if self.curve_kind().is_none() && self.screen.shows(Flyout::Shape) {
             self.shape_panel(&ctx, rect);
             self.brushes.over |= self.shapes.over;
         }
-        self.timeline_ui(&ctx);
+        if self.screen.shows(Flyout::History) {
+            if dock.compact {
+                self.timeline.folded = false;
+            }
+            self.timeline_ui(&ctx);
+        } else {
+            self.timeline.over = false;
+        }
         if in_hand.new {
             self.sets.current = self.next_set();
         }
 
-        // The objects, over the view at the bottom right, above the chords line.
-        let gates = crate::objpanel::Gates { switch: self.switch_blocked(), compose: self.compose_blocked(), merge: self.merge_blocked() };
-        let counts: Vec<usize> = (0..self.objs.len()).map(|i| self.tris_of_object(i)).collect();
-        let actions = self.objpanel.show(&ctx, rect, 30.0, &mut self.objs, gates, &|i| counts[i]);
-        self.objects_actions(&ctx, actions);
-        self.layers_panel(&ctx, rect);
-        self.refs_panel(&ctx, rect);
+        // The objects, layers and pictures in the stack beside the brushes, above the chords line.
+        if self.screen.shows(Flyout::Objects) {
+            if dock.compact {
+                self.objpanel.folded = false;
+            }
+            let gates = crate::objpanel::Gates { switch: self.switch_blocked(), compose: self.compose_blocked(), merge: self.merge_blocked() };
+            let counts: Vec<usize> = (0..self.objs.len()).map(|i| self.tris_of_object(i)).collect();
+            let actions = self.objpanel.show(&ctx, rect, 30.0, &mut self.objs, gates, &|i| counts[i]);
+            self.objects_actions(&ctx, actions);
+        } else {
+            self.objpanel.over = false;
+            self.objpanel.height = 0.0;
+        }
+        if self.screen.shows(Flyout::Layers) {
+            if dock.compact {
+                self.layers.panel.folded = false;
+            }
+            self.layers_panel(&ctx, rect);
+        } else {
+            self.layers.panel.over = false;
+            self.layers.panel.height = 0.0;
+        }
+        if self.screen.shows(Flyout::Pictures) {
+            if dock.compact {
+                self.refs.panel.folded = false;
+            }
+            self.refs_panel(&ctx, rect);
+        } else {
+            self.refs.panel.over = false;
+            self.refs.panel.height = 0.0;
+        }
+        self.brushes.over |= self.screen.over;
+        self.quick_frame(&ctx, rect, ask_quick);
         self.refs_drop_hint(ui, rect);
 
         self.gizmo_panel(&ctx, rect);
@@ -1790,7 +1882,7 @@ impl BarroApp {
         // The chords, always in view, the held ones lit.
         let held = ctx.input(|i| i.modifiers);
         let mut at = rect.right_bottom() + Vec2::new(-14.0, -12.0);
-        for (name, what, on) in [("Shift", "smooth", held.shift), ("Ctrl", "mask", held.ctrl), ("Alt", "invert", held.alt), ("Q", "size, strength", self.adjust.active())] {
+        for (name, what, on) in [("Shift", "smooth", held.shift), ("Ctrl", "mask", held.ctrl), ("Alt", "invert", held.alt), ("Q", "size, strength", self.adjust.active()), ("`", "quick menu", self.quick.active())] {
             let col = if on { pal().accent } else { pal().text_3 };
             let r = ui.painter().text(at, egui::Align2::RIGHT_BOTTOM, format!("{name} {what}"), theme::mono(11.0), col);
             at.x = r.min.x - 14.0;
@@ -1850,6 +1942,7 @@ impl eframe::App for BarroApp {
         self.pen.feed_touches(&ctx);
         self.stats.undo_ms = 0.0;
         self.stats.waited_ms = 0.0;
+        self.screen.begin(&ctx);
         if self.pen_demo {
             self.play_demo_pen(&ctx);
         }

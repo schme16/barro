@@ -85,7 +85,7 @@ impl BarroApp {
             true => crate::history::PinWhy::NoPin,
             false => self.history.pin_points(true, &self.mesh).err().unwrap_or(crate::history::PinWhy::Unwanted),
         });
-        let resp = Area::new(Id::NULL.with("history panel")).order(Order::Foreground).anchor(Align2::CENTER_BOTTOM, [0.0, -34.0]).show(ctx, |ui| {
+        let resp = Area::new(Id::NULL.with("history panel")).order(Order::Foreground).anchor(Align2::CENTER_BOTTOM, [crate::layout::dock(ctx).strip_dx(), -34.0]).show(ctx, |ui| {
             theme::panel_frame().show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 ui.set_width(WIDTH);

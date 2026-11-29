@@ -71,7 +71,8 @@ impl Panel {
         let st = stack.unwrap_or(&empty);
         let n = st.list.len();
         let folded = self.folded;
-        let area = Area::new(Id::NULL.with("layers panel")).order(Order::Foreground).pivot(Align2::RIGHT_BOTTOM).fixed_pos(vp.right_bottom() - Vec2::new(16.0, lift));
+        let (pivot, at) = crate::layout::dock(ctx).stack_pos(vp, lift);
+        let area = Area::new(Id::NULL.with("layers panel")).order(Order::Foreground).pivot(pivot).fixed_pos(at);
         let resp = area.show(ctx, |ui| {
             theme::panel_frame().show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;

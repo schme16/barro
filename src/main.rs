@@ -4,6 +4,8 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod adjust;
+mod layout;
+mod radial;
 mod app;
 mod automask;
 mod geodesic;
@@ -129,7 +131,7 @@ fn main() -> eframe::Result {
     bench::prepare_env();
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("barro=info,wgpu=warn")).init();
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_title("Barro").with_app_id("barro").with_icon(icon::window_icon()).with_inner_size([1600.0, 1000.0]).with_min_inner_size([800.0, 560.0]),
+        viewport: egui::ViewportBuilder::default().with_title("Barro").with_app_id("barro").with_icon(icon::window_icon()).with_inner_size([1600.0, 1000.0]).with_min_inner_size([640.0, 420.0]),
         renderer: eframe::Renderer::Wgpu,
         wgpu_options: wgpu_options(),
         ..Default::default()
