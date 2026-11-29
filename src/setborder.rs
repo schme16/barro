@@ -18,7 +18,9 @@ use std::collections::{BinaryHeap, HashMap, HashSet};
 use glam::{Affine3A, Vec3};
 use rayon::prelude::*;
 
-use crate::mesh::SculptMesh;
+use std::sync::Arc;
+
+use crate::mesh::{Adjacency, Bounds, SculptMesh};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode {
@@ -46,6 +48,70 @@ const SQUEEZE: f32 = 0.08;
 const PULL: f32 = 0.5;
 const PUSH: f32 = -0.53;
 
+/// What the border's work reads of the model, copied off it: the points and their normals as they stand, how free each is of mask and hiding, the
+/// face sets, and the triangles and neighbours (shared, not copied). It is a copy so that a worker can go over it while the window carries on with
+/// the live preview, and it is made a slice at a time (`read`) so that copying a 5 million triangle model costs a frame no more than a stroke does.
+pub struct Clay {
+    pub pos: Vec<Vec3>,
+    pub nrm: Vec<Vec3>,
+    free: Vec<f32>,
+    ids: Arc<Vec<u16>>,
+    tris: Arc<Vec<[u32; 3]>>,
+    adj: Arc<Adjacency>,
+    pages: Vec<Bounds>,
+}
+
+impl Clay {
+    /// A copy with nothing read yet: `read` fills it in.
+    pub fn begin(mesh: &SculptMesh) -> Clay {
+        let n = mesh.pos.len();
+        Clay { pos: Vec::with_capacity(n), nrm: Vec::with_capacity(n), free: Vec::with_capacity(n), ids: mesh.sets.ids().clone(), tris: mesh.tris.clone(), adj: mesh.adj.clone(), pages: mesh.pages.clone() }
+    }
+
+    /// Reads on from where it got to, up to `count` more points. True once it has them all.
+    pub fn read(&mut self, mesh: &SculptMesh, count: usize) -> bool {
+        let from = self.pos.len();
+        let to = (from + count).min(mesh.pos.len());
+        self.pos.extend_from_slice(&mesh.pos[from..to]);
+        self.nrm.extend_from_slice(&mesh.nrm[from..to]);
+        self.free.extend((from..to).map(|v| mesh.free(v)));
+        to == mesh.pos.len()
+    }
+
+    /// The whole of it at once (for the tests and the bench).
+    #[cfg(test)]
+    pub fn of(mesh: &SculptMesh) -> Clay {
+        let mut c = Clay::begin(mesh);
+        c.read(mesh, usize::MAX);
+        c
+    }
+
+    #[inline]
+    fn free(&self, v: usize) -> f32 {
+        self.free[v]
+    }
+
+    fn neighbours(&self, v: u32) -> &[u32] {
+        self.adj.neighbours(v)
+    }
+
+    fn tris_of(&self, v: u32) -> &[u32] {
+        self.adj.tris_of(v)
+    }
+
+    fn alive(&self, v: usize) -> bool {
+        self.adj.alive(v as u32)
+    }
+
+    fn page_range(&self, page: usize) -> std::ops::Range<usize> {
+        page * crate::mesh::PAGE..((page + 1) * crate::mesh::PAGE).min(self.pos.len())
+    }
+
+    fn pages_near(&self, c: Vec3, r: f32) -> Vec<usize> {
+        self.pages.iter().enumerate().filter(|(_, b)| b.touches_sphere(c, r)).map(|(i, _)| i).collect()
+    }
+}
+
 /// The border of one set: its points (in order of number), and for each the points next to it along the border.
 pub struct Border {
     pub verts: Vec<u32>,
@@ -56,8 +122,8 @@ pub struct Border {
 
 impl Border {
     /// The points where `set` meets something else (another set, or no set at all).
-    pub fn of(mesh: &SculptMesh, set: u16) -> Border {
-        let ids = mesh.sets.ids();
+    pub fn of(mesh: &Clay, set: u16) -> Border {
+        let ids = &mesh.ids;
         let at = |t: u32| ids.get(t as usize).copied().unwrap_or(0);
         // Every point of the set's triangles, once.
         let mut seen = vec![false; mesh.pos.len()];
@@ -128,7 +194,7 @@ impl Border {
 }
 
 /// How the points of the border go when each is eased towards the middle of its two neighbours along the line, as moves along the surface.
-fn polished(mesh: &SculptMesh, border: &Border, strength: f32) -> Vec<Vec3> {
+fn polished(mesh: &Clay, border: &Border, strength: f32) -> Vec<Vec3> {
     let n = border.verts.len();
     let old: Vec<Vec3> = border.verts.iter().map(|&v| mesh.pos[v as usize]).collect();
     let mut at = old.clone();
@@ -161,7 +227,7 @@ struct Near {
 }
 
 /// Every point within `width` of a border point along the mesh's edges, with the nearest border point (the border's own are at nought).
-fn within(mesh: &SculptMesh, border: &Border, width: f32) -> HashMap<u32, Near> {
+fn within(mesh: &Clay, border: &Border, width: f32) -> HashMap<u32, Near> {
     let mut found: HashMap<u32, Near> = HashMap::with_capacity(border.verts.len() * 4);
     let mut heap: BinaryHeap<(Reverse<u32>, u32)> = BinaryHeap::new();
     for (i, &v) in border.verts.iter().enumerate() {
@@ -203,7 +269,7 @@ fn smooth(x: f32) -> f32 {
 }
 
 /// What the border asks of the clay: each point to move, and by how much. Sorted by point number.
-pub fn moves(mesh: &SculptMesh, border: &Border, p: &Params) -> Vec<(u32, Vec3)> {
+pub fn moves(mesh: &Clay, border: &Border, p: &Params) -> Vec<(u32, Vec3)> {
     if border.is_empty() || p.strength <= 0.0 {
         return Vec::new();
     }
@@ -257,7 +323,7 @@ pub fn moves(mesh: &SculptMesh, border: &Border, p: &Params) -> Vec<(u32, Vec3)>
 }
 
 /// The nearest point of the mesh to `q` within `tol`.
-fn nearest(mesh: &SculptMesh, q: Vec3, tol: f32) -> Option<u32> {
+fn nearest(mesh: &Clay, q: Vec3, tol: f32) -> Option<u32> {
     let mut best = (tol * tol, None);
     for page in mesh.pages_near(q, tol) {
         for v in mesh.page_range(page) {
@@ -272,7 +338,7 @@ fn nearest(mesh: &SculptMesh, q: Vec3, tol: f32) -> Option<u32> {
 
 /// The same moves on the other side of each symmetry the brushes mirror by (`copies` are the transforms, the model's own first):
 /// where a mirror image of a moved point lands on a point that isn't moved already, that point goes by the move as the copy sees it.
-pub fn mirrored(mesh: &SculptMesh, done: &[(u32, Vec3)], copies: &[Affine3A]) -> Vec<(u32, Vec3)> {
+pub fn mirrored(mesh: &Clay, done: &[(u32, Vec3)], copies: &[Affine3A]) -> Vec<(u32, Vec3)> {
     let mine: HashSet<u32> = done.iter().map(|m| m.0).collect();
     let mut taken: HashSet<u32> = HashSet::new();
     let mut out = Vec::new();
@@ -340,15 +406,18 @@ mod tests {
         let mut m = SculptMesh::icosphere(level, 1.0);
         crate::faceset::paint_for_bench(&mut m);
         let t = std::time::Instant::now();
-        let b = Border::of(&m, 3);
+        let c = Clay::of(&m);
+        println!("level {level}: reading the clay in one go, {:.1} ms", t.elapsed().as_secs_f32() * 1000.0);
+        let t = std::time::Instant::now();
+        let b = Border::of(&c, 3);
         println!("level {level}: border of a set, {} points, {:.1} ms", b.verts.len(), t.elapsed().as_secs_f32() * 1000.0);
         for (mode, width) in [(Mode::Polish, 0.01), (Mode::Polish, 0.05), (Mode::Crease, 0.03), (Mode::Crease, 0.1)] {
             let p = Params { mode, strength: 0.8, width, raise: false };
             let t = std::time::Instant::now();
-            let moved = moves(&m, &b, &p);
+            let moved = moves(&c, &b, &p);
             let ms = t.elapsed().as_secs_f32() * 1000.0;
             let t = std::time::Instant::now();
-            let _ = mirrored(&m, &moved, &[Affine3A::IDENTITY, Affine3A::from_scale(Vec3::new(-1.0, 1.0, 1.0))]);
+            let _ = mirrored(&c, &moved, &[Affine3A::IDENTITY, Affine3A::from_scale(Vec3::new(-1.0, 1.0, 1.0))]);
             println!("  {mode:?} width {width}: {} points moved in {ms:.1} ms, mirrored in {:.1} ms", moved.len(), t.elapsed().as_secs_f32() * 1000.0);
         }
     }
@@ -356,7 +425,7 @@ mod tests {
     #[test]
     fn the_border_is_the_points_where_the_set_meets_the_rest_and_each_has_two_neighbours_along_it() {
         let m = jagged();
-        let b = Border::of(&m, 1);
+        let b = Border::of(&Clay::of(&m), 1);
         assert!(b.verts.len() > 30, "{}", b.verts.len());
         assert!(b.verts.windows(2).all(|w| w[0] < w[1]));
         for &v in &b.verts {
@@ -367,16 +436,16 @@ mod tests {
         let twos = (0..b.verts.len()).filter(|&i| b.links(i).len() == 2).count();
         assert!(twos as f32 > b.verts.len() as f32 * 0.9, "{twos} of {}", b.verts.len());
         // The rest of the model has the same border.
-        assert_eq!(Border::of(&m, 0).verts, b.verts);
+        assert_eq!(Border::of(&Clay::of(&m), 0).verts, b.verts);
     }
 
     #[test]
     fn polish_eases_the_zigzag_and_keeps_the_points_on_the_sphere() {
         let mut m = jagged();
-        let b = Border::of(&m, 1);
+        let b = Border::of(&Clay::of(&m), 1);
         let before = roughness(&m, &b);
         let p = Params { mode: Mode::Polish, strength: 1.0, width: 0.05, raise: false };
-        let moved = moves(&m, &b, &p);
+        let moved = moves(&Clay::of(&m), &b, &p);
         assert!(moved.len() >= b.verts.len());
         for &(v, d) in &moved {
             m.pos[v as usize] += d;
@@ -388,8 +457,8 @@ mod tests {
         assert!(worst < 0.01, "{worst}");
         // A stronger polish eases more than a weaker one.
         let mut weak = jagged();
-        let bw = Border::of(&weak, 1);
-        for (v, d) in moves(&weak, &bw, &Params { strength: 0.3, ..p }) {
+        let bw = Border::of(&Clay::of(&weak), 1);
+        for (v, d) in moves(&Clay::of(&weak), &bw, &Params { strength: 0.3, ..p }) {
             weak.pos[v as usize] += d;
         }
         assert!(roughness(&weak, &bw) > after);
@@ -398,9 +467,9 @@ mod tests {
     #[test]
     fn crease_cuts_a_groove_along_the_line_that_fades_out_at_its_width() {
         let m = jagged();
-        let b = Border::of(&m, 1);
+        let b = Border::of(&Clay::of(&m), 1);
         let p = Params { mode: Mode::Crease, strength: 0.5, width: 0.1, raise: false };
-        let moved = moves(&m, &b, &p);
+        let moved = moves(&Clay::of(&m), &b, &p);
         let by: HashMap<u32, Vec3> = moved.iter().copied().collect();
         // The border points go in the deepest, along the line's inward side; points past the half width don't go at all.
         let depth = |v: u32| -by[&v].dot(m.nrm[v as usize]);
@@ -409,41 +478,41 @@ mod tests {
         // The groove runs down the eased line, so a border point a jag off it is a little less deep, but on average the border is well down in it (this mesh is coarse, so the jags are a good part of the groove's width).
         let mean = b.verts.iter().map(|&v| depth(v)).sum::<f32>() / b.verts.len() as f32;
         assert!(mean > deepest * 0.3, "{mean} against {deepest}");
-        assert!(moved.iter().all(|&(v, _)| within(&m, &b, 0.1).contains_key(&v)));
+        assert!(moved.iter().all(|&(v, _)| within(&Clay::of(&m), &b, 0.1).contains_key(&v)));
         // Raised, the same ridge stands up.
-        let up = moves(&m, &b, &Params { raise: true, ..p });
+        let up = moves(&Clay::of(&m), &b, &Params { raise: true, ..p });
         assert!(up.iter().all(|&(v, d)| d.dot(m.nrm[v as usize]) > -1e-6));
         // Nothing moves with no strength.
-        assert!(moves(&m, &b, &Params { strength: 0.0, ..p }).is_empty());
+        assert!(moves(&Clay::of(&m), &b, &Params { strength: 0.0, ..p }).is_empty());
     }
 
     #[test]
     fn a_mask_holds_the_clay_and_a_hidden_point_stays() {
         let mut m = jagged();
-        let b = Border::of(&m, 1);
+        let b = Border::of(&Clay::of(&m), 1);
         let p = Params { mode: Mode::Crease, strength: 1.0, width: 0.1, raise: false };
-        let all = moves(&m, &b, &p);
+        let all = moves(&Clay::of(&m), &b, &p);
         m.mask.ensure(m.pos.len());
         for &(v, _) in &all {
             m.mask.set(v as usize, 1.0);
         }
-        assert!(moves(&m, &b, &p).is_empty());
+        assert!(moves(&Clay::of(&m), &b, &p).is_empty());
     }
 
     #[test]
     fn the_mirror_image_of_a_one_sided_border_is_worked_too() {
         let m = jagged();
-        let b = Border::of(&m, 1);
+        let b = Border::of(&Clay::of(&m), 1);
         let p = Params { mode: Mode::Crease, strength: 0.5, width: 0.08, raise: false };
-        let done = moves(&m, &b, &p);
+        let done = moves(&Clay::of(&m), &b, &p);
         // The model above the equator is set 1: mirror it through the X plane and the border goes to itself, so nothing new moves.
         let flip = Affine3A::from_scale(Vec3::new(-1.0, 1.0, 1.0));
         let mine: HashSet<u32> = done.iter().map(|m| m.0).collect();
-        let mirror = mirrored(&m, &done, &[Affine3A::IDENTITY, flip]);
+        let mirror = mirrored(&Clay::of(&m), &done, &[Affine3A::IDENTITY, flip]);
         assert!(mirror.iter().all(|m| !mine.contains(&m.0)));
         // Mirror through the Y plane instead and the same border lands below: a second line of points moves, by the mirrored moves.
         let flip = Affine3A::from_scale(Vec3::new(1.0, -1.0, 1.0));
-        let mirror = mirrored(&m, &done, &[Affine3A::IDENTITY, flip]);
+        let mirror = mirrored(&Clay::of(&m), &done, &[Affine3A::IDENTITY, flip]);
         assert!(mirror.len() * 2 > done.len(), "{} of {}", mirror.len(), done.len());
         for &(w, d) in mirror.iter().take(50) {
             assert!(m.pos[w as usize].y < 0.2 && d.length() < 0.1);

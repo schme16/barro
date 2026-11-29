@@ -60,6 +60,7 @@ mod decimate;
 mod decimate_bench;
 mod extract;
 mod extract_bench;
+mod border_bench;
 mod remesh;
 mod prewalk;
 mod recent;
@@ -176,6 +177,7 @@ pub struct BarroApp {
     decimate_bench: Option<decimate_bench::DecimateBench>,
     cut_bench: Option<cut_bench::CutBench>,
     extract_bench: Option<extract_bench::ExtractBench>,
+    border_bench: Option<border_bench::BorderBench>,
     curve_bench: Option<curve_bench::CurveBench>,
     /// Join, subtract and intersect between two objects (`app/boolean.rs`).
     boolean: boolean::Boolean,
@@ -381,6 +383,7 @@ impl BarroApp {
             decimate_bench: None,
             cut_bench: None,
             extract_bench: None,
+            border_bench: None,
             curve_bench: None,
             boolean: Default::default(),
             compose: Default::default(),
@@ -489,6 +492,7 @@ impl BarroApp {
         app.decimate_bench = app.bench.as_ref().and_then(|_| decimate_bench::DecimateBench::from_env());
         app.cut_bench = app.bench.as_ref().and_then(|_| cut_bench::CutBench::from_env());
         app.extract_bench = app.bench.as_ref().and_then(|_| extract_bench::ExtractBench::from_env());
+        app.border_bench = app.bench.as_ref().and_then(|_| border_bench::BorderBench::from_env());
         app.curve_bench = app.bench.as_ref().and_then(|_| curve_bench::CurveBench::from_env());
         app.boolean_bench = app.bench.as_ref().and_then(|_| boolean_bench::BooleanBench::from_env());
         app.open_bench = app.bench.as_ref().and_then(|_| open_bench::OpenBench::from_env());
