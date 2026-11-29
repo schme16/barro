@@ -244,13 +244,13 @@ stack, its look and its lessons (`docs/LESSONS.md`).
   man 180 cm, woman 168 cm, child 115 cm (the stylised man with a bigger head and a rounder body: the bundle has no child), 100 to 340 thousand
   triangles, each with face sets by part (head, torso, arms, legs, hands, feet, eyes; the head and hand have their own). Where they came from and
   the licence check are in `assets/starters/LICENCE.md`. `Settings::per_m` turns metres into the scene's unit (1000 in millimetres, which is the
-  default), so a new man is 1800 units tall in a scene in millimetres. The dog, cat and bird are CC0 too, from
-  other makers (Quaternius's husky, Poly Haven's Concrete Cat Statue, Isa Lousberg's bird: `assets/starters/LICENCE.md` has each one's page and licence
-  line), made by `scripts/starters/make_animals.sh` (Blender 5.1 in background mode welds, smooths and subdivides: the low-poly husky three levels,
-  the statue one, the bird's loose shells rebuilt as one skin by a voxel remesh; then numpy turns them to Barro's axes, cuts and mirrors them, names
-  the parts from the rig's bone names, the statue's shape or the bird's shells, and packs them). Real sizes: a dog 95 cm nose to tail (184 thousand
-  triangles), a cat 28 cm seated (84 thousand), a bird 20 cm (111 thousand). The face sets: head, torso, legs, tail for the dog and cat; head, torso,
-  wings, legs, tail for the bird. The statue cat sits, so a rig for four legs won't fit it as it stands. They
+  default), so a new man is 1800 units tall in a scene in millimetres. The dog and bird are CC0 too, from
+  other makers (Quaternius's husky, Isa Lousberg's bird), and the cat is Empire's "Cat 3D Model (FREE)" from Sketchfab, **CC BY 4.0, so it is credited in the
+  app** (its tooltip and **Help > Credits**, `src/credits.rs`; `assets/starters/LICENCE.md` has each one's page, licence line, hash and what we changed), made by `scripts/starters/make_animals.sh` (Blender 5.1 in background mode welds, smooths and subdivides: the low-poly husky three levels,
+  the cat as the FBX comes (already one closed skin of quads), the bird's loose shells rebuilt as one skin by a voxel remesh; then numpy turns them to Barro's axes, cuts and mirrors them, names
+  the parts from the rig's bone names, the cat's shape or the bird's shells, and packs them; the script takes the cat's zip and checks its hash). Real sizes: a dog 95 cm nose to tail (184 thousand
+  triangles), a standing cat 71 cm with its tail, a 46 cm body (71 thousand), a bird 20 cm (111 thousand). The face sets: head, torso, legs, tail for the dog and cat; head, torso,
+  wings, legs, tail for the bird. Rig it reads the cat as four-legged with a tail, and Stand, Sit and Walk lay on it. They
   are `Kind::Male` to `Kind::Bird`, so File > New, the Objects panel's Add and Shift+A all have them. The people's conversion is `scripts/starters/make.sh`
   (Blender 5.1 in background mode to evaluate the multires and subdivision levels, then numpy to weld, cut, mirror, label and pack)
 - `src/app/remesh.rs`: the **Remesh** menu, V held and dragged, Ctrl+R, the worker, the progress pill with Cancel and

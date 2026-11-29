@@ -109,6 +109,8 @@ The starter figures (**File > New > Starter figures**: the man, woman, child, he
 stylised bodies, from his characters Snow and Rain) and Paul Kotelevets. Where it came from, how we checked the licence and what we changed
 is in `assets/starters/LICENCE.md`.
 
-The starter animals (the dog, cat and bird) are CC0 as well, from three other makers: the dog is the husky from Quaternius's Ultimate Animated Animals
-(Quaternius, via Poly Pizza), the cat is the Concrete Cat Statue from Poly Haven (Rico Cilliers and Riley Queen), and the bird is "Bird" by Isa Lousberg
-(Poly Pizza). The same file says where each one is and what its page says.
+The starter animals come from three other makers. The dog is the husky from Quaternius's Ultimate Animated Animals (CC0, via Poly Pizza) and the bird is
+"Bird" by Isa Lousberg (CC0, Poly Pizza). The cat is **"Cat 3D Model (FREE)" by Empire (@empire2ofearth)**,
+https://sketchfab.com/3d-models/cat-3d-model-free-0db8c53b5b3d474b8a7c90e2350994f6, licensed under **CC BY 4.0**
+(http://creativecommons.org/licenses/by/4.0/): we changed it (welded, mirrored, resized, given face sets), and the app credits it under **Help > Credits** and in
+its menu tooltip. The same file says where each one is, what was changed and the hash of what we read.

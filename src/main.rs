@@ -60,6 +60,7 @@ mod pencurve;
 mod penbuttons;
 mod penprefs;
 mod keymap;
+mod credits;
 mod keysui;
 mod navpreset;
 mod pills;

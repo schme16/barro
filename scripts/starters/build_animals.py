@@ -55,17 +55,17 @@ def dog_labels(sp, bone, p, tris):
         else: lab[i] = 2
     return lab[nearest(sp, p)]
 
-CAT_NECK = 0.68
-
 def cat_labels(sp, bone, p, tris):
-    """A statue has no rig: the head is above the neck, the legs are the two in front and their paws, the tail is the one curled at the back
-    of the plinth. Cut by height and by how far forward, in shares of the box, from looking at it."""
+    """Empire's cat has no rig, so the parts are cut by where they sit in the side view, in shares of the box (found by looking at it, with the
+    nose to the left): the head is what stands in front of the neck and above the line from the withers down to the throat, the legs are
+    everything below the belly line and the haunch down to the hind leg, and the tail is what trails behind the rump."""
     lo, hi = p.min(0), p.max(0)
-    u = (p[:, 1] - lo[1]) / (hi[1] - lo[1]); w = (p[:, 2] - lo[2]) / (hi[2] - lo[2])
+    x = (1 - (p[:, 2] - lo[2]) / (hi[2] - lo[2])) * 827.0   # along the cat from the nose, in the pixels of the side view this was cut by
+    y = (1 - (p[:, 1] - lo[1]) / (hi[1] - lo[1])) * 511.0   # down from the ear tips
     lab = np.full(len(p), 2, np.int64)
-    lab[(u < 0.55) & (w > 0.62)] = 3
-    lab[(u < 0.22) & (w < 0.34)] = 4
-    lab[u > CAT_NECK] = 1
+    lab[(y > 335) | ((x > 440) & (y > 290))] = 3
+    lab[(x >= 537) & (y < 270)] = 4
+    lab[(x < 215) & (y < 130 + (215 - x) * 0.35)] = 1
     return lab
 
 def bird_labels(sp, bone, p, tris):
@@ -102,7 +102,7 @@ def build(name, raw, labeller, scale_by, size):
     ext = p.max(0) - p.min(0)
     s = size / {'length': ext[2], 'height': ext[1], 'longest': ext.max()}[scale_by]
     p, sp = p * s, sp * s
-    mid = (p.min(0) + p.max(0)) / 2     # the middle plane is the middle of its box (the files are modelled symmetric; the statue a hair less)
+    mid = (p.min(0) + p.max(0)) / 2     # the middle plane is the middle of its box (the files are modelled symmetric)
     p, sp = p - mid, sp - mid
     vlab = labeller(sp, d['src_bone'], p, d['src_tris'])
     finish(name, p, q, vlab)
@@ -131,7 +131,7 @@ if __name__ == '__main__':
     jobs = [
         # (name, export, labeller, what size measures, size in metres)
         ('dog', 'dog', dog_labels, 'length', 0.95),
-        ('cat', 'cat', cat_labels, 'height', 0.283),
+        ('cat', 'cat', cat_labels, 'length', 0.709),
         ('bird', 'bird', bird_labels, 'length', 0.20),
     ]
     for name, raw, lab, by, size in jobs:

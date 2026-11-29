@@ -5,10 +5,11 @@
 //! real person (a man 180 cm, a woman 168 cm, a child 115 cm; the figure is built in metres and the scene's unit scales it), and split into face
 //! sets by part. The child is the stylised man with a bigger head and a rounder body: Blender's bundle has no child.
 //!
-//! The dog (Quaternius's husky), the cat (Poly Haven's Concrete Cat Statue) and the bird (Isa Lousberg's round crested bird) are CC0 too, made
-//! the same way (`scripts/starters/make_animals.sh`): the low-poly dog smoothed three levels, the statue one, the bird's loose shells (a body
-//! ball with a wing each side, feet, a beak, a crest and a tail) rebuilt as one skin, then cut on the middle plane, mirrored, given face sets
-//! by part and sized as real animals (a dog 95 cm nose to tail, a cat 28 cm seated, a bird 20 cm).
+//! The dog (Quaternius's husky) and the bird (Isa Lousberg's round crested bird) are CC0 too, and the cat is Empire's "Cat 3D Model (FREE)"
+//! (CC BY 4.0, so it is credited in the app: `credit`). All three are made the same way (`scripts/starters/make_animals.sh`): the low-poly dog
+//! smoothed three levels, the cat as it comes (a closed skin of quads already), the bird's loose shells (a body ball with a wing each side,
+//! feet, a beak, a crest and a tail) rebuilt as one skin, then cut on the middle plane, mirrored, given face sets by part and sized as real
+//! animals (a dog 95 cm nose to tail, a cat 71 cm with its tail, a bird 20 cm).
 //!
 //! Figures face +Z and stand on Y, and are moved to sit in the middle of the scene. GPU-free.
 
@@ -105,8 +106,16 @@ impl Figure {
             Figure::Head => "A realistic head, neck and shoulders with eyes, from Blender's CC0 base meshes. Face sets: 1 head, 2 ears, 3 neck and shoulders, 4 eyes",
             Figure::Hand => "A realistic hand and wrist with fingers, from Blender's CC0 base meshes. Face sets: 1 palm and wrist, 2 thumb, 3 to 6 the fingers from index to little",
             Figure::Dog => "A standing husky 95 cm long, nose to tail, from Quaternius's CC0 animals, smoothed. Face sets: 1 head, 2 torso, 3 legs, 4 tail",
-            Figure::Cat => "A seated cat 28 cm tall, from Poly Haven's CC0 Concrete Cat Statue. Face sets: 1 head, 2 torso, 3 legs, 4 tail (the lower back)",
+            Figure::Cat => "A standing cat 71 cm long with its tail, a 46 cm body. Face sets: 1 head, 2 torso, 3 legs, 4 tail. Credit: \"Cat 3D Model (FREE)\" by Empire (@empire2ofearth), CC BY 4.0 (Help > Credits)",
             Figure::Bird => "A plump crested bird 20 cm long, with wings, a beak and tail, from Isa Lousberg's CC0 bird, rebuilt as one skin. Face sets: 1 head, 2 torso, 3 wings, 4 legs, 5 tail",
+        }
+    }
+
+    /// The credit its licence asks for, if it does (CC BY): shown in its tooltip and under **Help > Credits**.
+    pub fn credit(self) -> Option<&'static crate::credits::Credit> {
+        match self {
+            Figure::Cat => Some(&crate::credits::CREDITS[0]),
+            _ => None,
         }
     }
 
@@ -121,7 +130,7 @@ impl Figure {
             Figure::Head => Vec3::new(0.1312, 0.1825, 0.1222),
             Figure::Hand => Vec3::new(0.0752, 0.1412, 0.0323),
             Figure::Dog => Vec3::new(0.1186, 0.3902, 0.4750),
-            Figure::Cat => Vec3::new(0.0764, 0.1415, 0.1243),
+            Figure::Cat => Vec3::new(0.0731, 0.2190, 0.3545),
             Figure::Bird => Vec3::new(0.0803, 0.0803, 0.1000),
         }
     }
@@ -134,7 +143,7 @@ impl Figure {
             Figure::MaleStylised | Figure::FemaleStylised | Figure::Child => 103_000,
             Figure::Head | Figure::Hand => 106_000,
             Figure::Dog => 184_000,
-            Figure::Cat => 84_000,
+            Figure::Cat => 71_000,
             Figure::Bird => 111_000,
         }
     }
@@ -289,8 +298,8 @@ mod tests {
 
     #[test]
     fn the_animals_are_a_real_size() {
-        // (which side, how long in metres): the dog nose to tail, the seated cat tall, the bird nose to tail
-        for (f, side, long) in [(Figure::Dog, 2, 0.95), (Figure::Cat, 1, 0.283), (Figure::Bird, 2, 0.20)] {
+        // (which side, how long in metres): the dog nose to tail, the cat nose to tail tip, the bird nose to tail
+        for (f, side, long) in [(Figure::Dog, 2, 0.95), (Figure::Cat, 2, 0.709), (Figure::Bird, 2, 0.20)] {
             let (pos, _) = solid(f);
             let (lo, hi) = pos.iter().fold((Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)), |(l, h), p| (l.min(*p), h.max(*p)));
             let e = (hi - lo)[side];

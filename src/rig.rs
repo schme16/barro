@@ -601,7 +601,7 @@ fn put_tail(b: &mut Build, probe: &Probe, hips: usize, hips_z: f32, low: f32, jo
 }
 
 /// A four-legged animal: hips, spine, chest, neck and head along its length, a tail, and a leg off each corner. It stands on four feet (a husky), or
-/// sits with its feet together in one patch (a cat statue), in which case the legs are put where a sitting animal has them.
+/// sits with its feet together in one patch (a statue of a seated cat), in which case the legs are put where a sitting animal has them.
 fn place_four_legged(mesh: &SculptMesh, probe: &Probe) -> Option<Skeleton> {
     let feet = probe.feet();
     if feet.is_empty() {
@@ -662,7 +662,7 @@ fn place_four_legged(mesh: &SculptMesh, probe: &Probe) -> Option<Skeleton> {
         let neck_p = lerp(b.s.joints[chest].pos, head_c, 0.5);
         let neck = b.put(Role::new(Part::Body, NECK), Vec3::new(0.0, neck_p.y, neck_p.z), Some(chest))?;
         b.put(Role::new(Part::Body, HEAD), Vec3::new(0.0, head_c.y, head_c.z), Some(neck))?;
-        // Its tail lies on the floor behind it (a cat statue has only the end of its back there): one short joint.
+        // Its tail lies on the floor behind it (a statue of a seated cat has only the end of its back there): one short joint.
         b.put(Role::new(Part::Tail, 0), Vec3::new(0.0, ground + 0.12 * bh, zmin + 0.08 * length), Some(hips))?;
     }
     // Each leg: root up in the body at the shoulder or the hip, middle at the elbow or the knee, end near the paw, tip at its toes.
@@ -1070,8 +1070,8 @@ mod tests {
         assert!(p(st.limb(Part::FrontLeg, 1).unwrap().end()).z > p(st.limb(Part::HindLeg, 1).unwrap().end()).z + 0.3);
     }
 
-    /// The seated cat statue (a stand-in until the cat is replaced): read as a four-legged animal with a head, four legs and some tail, whether it
-    /// stands or sits.
+    /// The standing cat (Empire's): read as a four-legged animal with a head, four legs on the floor and a tail straight back, and the library's
+    /// Stand, Sit and Walk have joints to lay on.
     #[test]
     fn a_cat_is_a_four_legged_animal_with_a_head_legs_and_a_tail_standing_or_sitting() {
         let (m, s) = rig_of(Figure::Cat);
@@ -1082,6 +1082,16 @@ mod tests {
         assert_eq!(st.limbs.iter().filter(|l| l.part == Part::HindLeg).count(), 2);
         assert!(!st.tail.is_empty());
         assert_inside(Figure::Cat, &m, &s);
+        // It stands on four paws, the tail runs back from the hips, and the head is in front of the chest.
+        let ground = m.bounds().min.y;
+        for l in st.limbs.iter() {
+            assert!(s.joints[l.end()].pos.y < ground + 0.05, "{:?} reaches the floor", l.part);
+        }
+        assert!(s.joints[*st.tail.last().unwrap()].pos.z < s.joints[st.body[0]].pos.z - 0.1, "the tail trails behind the hips");
+        assert!(s.joints[st.body[4]].pos.z > s.joints[st.body[2]].pos.z, "the head is ahead of the chest");
+        for pose in ["Stand", "Sit", "Walk"] {
+            assert!(crate::rigpose::library(Kind::FourLegged).iter().any(|p| p.name == pose), "{pose}");
+        }
         // The head is the highest of the middle line.
         assert!(st.body.iter().all(|&j| s.joints[j].pos.y <= s.joints[st.body[4]].pos.y));
     }

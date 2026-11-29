@@ -215,6 +215,8 @@ pub struct BarroApp {
     /// Every key, pen button and the navigation preset (`keymap.rs`), and the window that changes them (`keysui.rs`).
     keys: KeyMap,
     keysui: crate::keysui::Panel,
+    /// The Credits window under Help (`credits.rs`).
+    credits: crate::credits::Panel,
     /// Whether the drag in hand (a slide) began with Alt held, so letting go of Alt can carry it on as a zoom (ZBrush's way).
     nav_alt: bool,
     /// Fingers on the screen (`navpreset::Device::Touch`).
@@ -471,6 +473,7 @@ impl BarroApp {
             numpad,
             keys: KeyMap::load(bench.is_some()),
             keysui: Default::default(),
+            credits: crate::credits::Panel { open: std::env::var_os("BARRO_CREDITS").is_some() },
             nav_alt: false,
             touch: Default::default(),
             right_stack: 64.0,
@@ -1292,7 +1295,7 @@ impl BarroApp {
                 self.top_menus(ui);
             } else {
                 let menu = ui.menu_button("Menu", |ui| self.top_menus(ui));
-                menu.response.on_hover_text("File, Masking, Auto-mask, Levels, Remesh, Cut, Curves, Boolean, Print and View");
+                menu.response.on_hover_text("File, Masking, Auto-mask, Levels, Remesh, Cut, Curves, Boolean, Print, View and Help");
             }
             ui.add_space(16.0);
             let size_label = ui.add(egui::Label::new("Size").sense(Sense::click()));
@@ -1344,6 +1347,18 @@ impl BarroApp {
         self.boolean_menu(ui);
         self.print_menu(ui);
         self.view_menu(ui);
+        self.help_menu(ui);
+    }
+
+    /// The **Help** menu: for now the credits for the models Barro ships that others made.
+    fn help_menu(&mut self, ui: &mut egui::Ui) {
+        let menu = ui.menu_button("Help", |ui| {
+            if ui.button("Credits...").on_hover_text("Who made the starter models, where they came from and the licence each comes under").clicked() {
+                self.credits.open = true;
+                ui.close();
+            }
+        });
+        menu.response.on_hover_text("Credits for the models Barro ships");
     }
 
     /// The auto-masks: the back of a surface, reach along the surface, or only hollows, or only ridges. Cavity and peaks
@@ -2190,6 +2205,8 @@ impl BarroApp {
         self.refs_drop_hint(ui, rect);
 
         self.gizmo_panel(&ctx, rect);
+
+        self.credits.show(&ctx);
 
         // The pen popover, hung from the top bar's Pen button.
         if self.pen_open {
