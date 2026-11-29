@@ -40,6 +40,8 @@ mod cutspecks;
 mod cuttool;
 mod decimate;
 mod history;
+#[cfg(test)]
+mod skinundo_tests;
 mod icon;
 mod mask;
 mod mask_ui;

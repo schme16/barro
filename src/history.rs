@@ -543,17 +543,20 @@ pub struct MeshData {
     /// The sculpt layers the mesh had (`layers.rs`, `sculptlayers.rs`): a step that can't carry them keeps them here, so undoing it brings
     /// them back by itself. Kept as they are, not packed, and shared.
     pub layers: Option<Arc<crate::layers::Layers>>,
+    /// The painting a model opened painted had on these triangles (`skin.rs`), so undoing a step that builds the model again brings the painting back
+    /// with the clay. Its maps are shared, never copied.
+    pub skin: Option<Arc<crate::skin::Skin>>,
 }
 
 impl MeshData {
     /// A copy of a mesh's data (the points and mask are copied; the triangles and levels are shared).
     pub fn of(mesh: &SculptMesh) -> MeshData {
-        MeshData { pos: mesh.pos.clone(), tris: mesh.tris.clone(), mask: mesh.mask.values().to_vec(), hidden: mesh.hide.bits().clone(), sets: mesh.sets.ids().clone(), multi: mesh.multi.clone(), layers: (!mesh.layers.is_empty()).then(|| Arc::new(mesh.layers.clone())) }
+        MeshData { pos: mesh.pos.clone(), tris: mesh.tris.clone(), mask: mesh.mask.values().to_vec(), hidden: mesh.hide.bits().clone(), sets: mesh.sets.ids().clone(), multi: mesh.multi.clone(), layers: (!mesh.layers.is_empty()).then(|| Arc::new(mesh.layers.clone())), skin: mesh.skin().cloned() }
     }
 
     /// A copy of the data (the points and mask are copied; the triangles, hidden bits, sets and levels are shared).
     pub fn clone_data(&self) -> MeshData {
-        MeshData { pos: self.pos.clone(), tris: self.tris.clone(), mask: self.mask.clone(), hidden: self.hidden.clone(), sets: self.sets.clone(), multi: self.multi.clone(), layers: self.layers.clone() }
+        MeshData { pos: self.pos.clone(), tris: self.tris.clone(), mask: self.mask.clone(), hidden: self.hidden.clone(), sets: self.sets.clone(), multi: self.multi.clone(), layers: self.layers.clone(), skin: self.skin.clone() }
     }
 
     /// The mesh itself, with its adjacency and bounds built (slow on a dense one: a worker's job).
@@ -574,12 +577,19 @@ impl MeshData {
         if let Some(l) = self.layers {
             mesh.layers = Arc::try_unwrap(l).unwrap_or_else(|shared| (*shared).clone());
         }
+        // The painting goes back on the triangles it was made for (these are a copy of them, built from the packed step).
+        mesh.skin = self.skin.and_then(|s| s.on(&mesh.tris));
         mesh
     }
 
     fn raw_bytes(&self) -> usize {
-        self.layers.as_ref().map_or(0, |l| l.bytes()) + self.pos.len() * 12 + self.tris.len() * 12 + self.mask.len() * 4 + self.hidden.len() * 8 + self.sets.len() * 2 + self.multi.as_ref().map_or(0, |m| m.bytes())
+        self.layers.as_ref().map_or(0, |l| l.bytes()) + self.skin.as_ref().map_or(0, |s| skin_bytes(s)) + self.pos.len() * 12 + self.tris.len() * 12 + self.mask.len() * 4 + self.hidden.len() * 8 + self.sets.len() * 2 + self.multi.as_ref().map_or(0, |m| m.bytes())
     }
+}
+
+/// What a painting held by a step weighs: the maps (shared with the model while it has them) and the UVs and triangles they are laid on.
+fn skin_bytes(skin: &crate::skin::Skin) -> usize {
+    skin.bytes() + skin.tris.len() * 12
 }
 
 /// A mesh packed in chunks, so a chunk that's the same on both sides of a change is kept once.
@@ -589,6 +599,7 @@ pub struct PackedMesh {
     masked: bool,
     multi: Option<Arc<Multires>>,
     layers: Option<Arc<crate::layers::Layers>>,
+    skin: Option<Arc<crate::skin::Skin>>,
     pos: Vec<Arc<Blob>>,
     tri: Vec<Arc<Blob>>,
     mask: Vec<Arc<Blob>>,
@@ -614,7 +625,7 @@ impl PackedMesh {
         let mask = data.mask.chunks(CHUNK).enumerate().map(|(i, c)| share(Blob::pack(&floats(c)), like.and_then(|l| l.mask.get(i)))).collect();
         let hide = data.hidden.chunks(CHUNK / 2).enumerate().map(|(i, c)| share(Blob::pack(&u64_words(c)), like.and_then(|l| l.hide.get(i)))).collect();
         let sets = data.sets.chunks(CHUNK).enumerate().map(|(i, c)| share(Blob::pack(&c.iter().map(|&x| x as u32).collect::<Vec<u32>>()), like.and_then(|l| l.sets.get(i)))).collect();
-        PackedMesh { verts: data.pos.len(), tris: data.tris.len(), masked: !data.mask.is_empty(), multi: data.multi.clone(), layers: data.layers.clone(), pos, tri, mask, hide, sets }
+        PackedMesh { verts: data.pos.len(), tris: data.tris.len(), masked: !data.mask.is_empty(), multi: data.multi.clone(), layers: data.layers.clone(), skin: data.skin.clone(), pos, tri, mask, hide, sets }
     }
 
     pub fn unpack(&self) -> Option<MeshData> {
@@ -638,7 +649,7 @@ impl PackedMesh {
         for b in &self.sets {
             sets.extend(b.unpack()?.into_iter().map(|x| x as u16));
         }
-        (pos.len() == self.verts && tris.len() == self.tris && (mask.len() == self.verts || !self.masked)).then(|| MeshData { pos, tris: Arc::new(tris), mask, hidden: Arc::new(hidden), sets: Arc::new(sets), multi: self.multi.clone(), layers: self.layers.clone() })
+        (pos.len() == self.verts && tris.len() == self.tris && (mask.len() == self.verts || !self.masked)).then(|| MeshData { pos, tris: Arc::new(tris), mask, hidden: Arc::new(hidden), sets: Arc::new(sets), multi: self.multi.clone(), layers: self.layers.clone(), skin: self.skin.clone() })
     }
 
     fn chunks(&self) -> impl Iterator<Item = &Arc<Blob>> {
@@ -646,7 +657,7 @@ impl PackedMesh {
     }
 
     fn bytes(&self) -> usize {
-        self.chunks().map(|b| b.bytes()).sum::<usize>() + self.layers.as_ref().map_or(0, |l| l.bytes())
+        self.chunks().map(|b| b.bytes()).sum::<usize>() + self.layers.as_ref().map_or(0, |l| l.bytes()) + self.skin.as_ref().map_or(0, |s| skin_bytes(s))
     }
 }
 
@@ -664,7 +675,12 @@ impl TopoStep {
         let mut levels: Vec<(usize, usize)> = self.before.multi.iter().chain(&self.after.multi).flat_map(|m| m.parts()).collect();
         levels.sort_unstable_by_key(|p| p.0);
         levels.dedup_by_key(|p| p.0);
-        self.before.bytes() + self.after.bytes() - shared + levels.iter().map(|p| p.1).sum::<usize>()
+        // A painting both sides hold is one copy.
+        let twice = match (&self.before.skin, &self.after.skin) {
+            (Some(a), Some(b)) if a.id == b.id => skin_bytes(b),
+            _ => 0,
+        };
+        self.before.bytes() + self.after.bytes() - shared - twice + levels.iter().map(|p| p.1).sum::<usize>()
     }
 }
 
@@ -2164,7 +2180,7 @@ mod tests {
         let s1 = nudge(&mut mesh, &mut dirty, Tool::Draw, Vec3::Z, 0.5);
         h.push(s1, &mesh);
         let after_stroke = MeshData::of(&mesh);
-        h.push_topology(MeshData::of(&mesh), MeshData { pos: data_b.pos.clone(), tris: data_b.tris.clone(), mask: data_b.mask.clone(), hidden: Default::default(), sets: Default::default(), multi: None, layers: None });
+        h.push_topology(MeshData::of(&mesh), MeshData { pos: data_b.pos.clone(), tris: data_b.tris.clone(), mask: data_b.mask.clone(), hidden: Default::default(), sets: Default::default(), multi: None, layers: None, skin: None });
         mesh = data_b.into_mesh();
         dirty.begin(mesh.pos.len());
         let s2 = nudge(&mut mesh, &mut dirty, Tool::Draw, Vec3::X * 0.7, 0.3);
@@ -2294,7 +2310,7 @@ mod tests {
         let cut = mid.multi.as_ref().unwrap().without_above().map(Arc::new);
         assert!(cut.is_some());
         let before = MeshData::of(&mid);
-        let after = MeshData { pos: mid.pos.clone(), tris: mid.tris.clone(), mask: Vec::new(), hidden: mid.hide.bits().clone(), sets: Default::default(), multi: cut, layers: None };
+        let after = MeshData { pos: mid.pos.clone(), tris: mid.tris.clone(), mask: Vec::new(), hidden: mid.hide.bits().clone(), sets: Default::default(), multi: cut, layers: None, skin: None };
         let mut h = history(1 << 30);
         h.push_topology(before, after);
         let mut mesh = SculptMesh::from_shared(mid.pos.clone(), mid.tris.clone());

@@ -133,7 +133,7 @@ impl BarroApp {
 
     fn prim_spawn(&mut self, ctx: &Context, kind: Kind, intent: Intent) {
         let settings = self.prims.settings_in(kind, self.print.unit);
-        let replacing = (matches!(intent, Intent::Replace)).then(|| (self.snapshot_active(), self.mesh.multi.clone()));
+        let replacing = (matches!(intent, Intent::Replace)).then(|| (self.snapshot_active(), self.mesh.multi.clone(), self.mesh.skin().cloned()));
         let ctx2 = ctx.clone();
         let (tx, rx) = channel();
         std::thread::spawn(move || {
@@ -142,10 +142,10 @@ impl BarroApp {
                     let mesh = settings.build();
                     let pos_cache = PageCache::build(&mesh.pos);
                     let after = Some(MeshData::of(&mesh));
-                    let before = replacing.map(|(snap, multi)| {
+                    let before = replacing.map(|(snap, multi, skin)| {
                         let scene = snap.into_scene();
                         let mask: Vec<f32> = scene.layers.iter().find(|l| l.name == crate::mask::LAYER).map(|l| l.values.clone()).unwrap_or_default();
-                        MeshData { pos: scene.pos, tris: scene.tris, mask, hidden: scene.hidden, sets: scene.sets, multi, layers: None }
+                        MeshData { pos: scene.pos, tris: scene.tris, mask, hidden: scene.hidden, sets: scene.sets, multi, layers: None, skin }
                     });
                     Ok(Made { mesh, pos_cache, after, before })
                 })
@@ -171,7 +171,7 @@ impl BarroApp {
                 pool().install(|| {
                     let scene = snap.into_scene();
                     let mask: Vec<f32> = scene.layers.iter().find(|l| l.name == crate::mask::LAYER).map(|l| l.values.clone()).unwrap_or_default();
-                    let mesh = MeshData { pos: scene.pos, tris: scene.tris, mask, hidden: scene.hidden, sets: scene.sets, multi, layers: None }.into_mesh();
+                    let mesh = MeshData { pos: scene.pos, tris: scene.tris, mask, hidden: scene.hidden, sets: scene.sets, multi, layers: None, skin: None }.into_mesh();
                     let pos_cache = PageCache::build(&mesh.pos);
                     Ok(Made { mesh, pos_cache, after: None, before: None })
                 })

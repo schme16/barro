@@ -160,6 +160,10 @@ impl BarroApp {
         if before.layers.is_none() && !self.mesh.layers.is_empty() {
             before.layers = Some(Arc::new(std::mem::take(&mut self.mesh.layers)));
         }
+        // The painting stays with the old triangles, and the step's undo has it (`after` is the new mesh's own, which has none unless the step laid one).
+        if before.skin.is_none() {
+            before.skin = self.mesh.skin().cloned();
+        }
         self.install_mesh(mesh, pos_cache, true, false);
         self.history.push_topology(before, after);
         self.files.changed();
@@ -232,12 +236,12 @@ impl BarroApp {
                     let mask: Vec<f32> = scene.layers.iter().find(|l| l.name == crate::mask::LAYER).map(|l| l.values.clone()).unwrap_or_default();
                     // The sculpt layers come across as the save has them (the window copied none of them).
                     let layers = crate::sculptlayers::layers_from_files(&scene.layers, scene.pos.len()).map(Arc::new);
-                    let before = MeshData { pos: scene.pos.clone(), tris: scene.tris.clone(), mask: mask.clone(), hidden: scene.hidden.clone(), sets: scene.sets.clone(), multi: multi.clone(), layers: layers.clone() };
+                    let before = MeshData { pos: scene.pos.clone(), tris: scene.tris.clone(), mask: mask.clone(), hidden: scene.hidden.clone(), sets: scene.sets.clone(), multi: multi.clone(), layers: layers.clone(), skin: None };
                     if op.deletes() {
                         // Not a point moves: the same mesh, with the levels it remembers cut down.
                         let m = multi.as_ref().ok_or("this model has no levels")?;
                         let cut = if op == Op::DeleteAbove { m.without_above() } else { m.without_below() }.map(Arc::new);
-                        let after = MeshData { pos: scene.pos, tris: scene.tris.clone(), mask, hidden: scene.hidden.clone(), sets: scene.sets.clone(), multi: cut.clone(), layers: layers.clone() };
+                        let after = MeshData { pos: scene.pos, tris: scene.tris.clone(), mask, hidden: scene.hidden.clone(), sets: scene.sets.clone(), multi: cut.clone(), layers: layers.clone(), skin: None };
                         return Ok(Done { made: Made::Levels(cut), before, after, worker_ms: t.elapsed().as_secs_f32() * 1000.0 });
                     }
                     // Empty slots dynamic topology left are closed up first: a subdivision can't take a triangle with a corner twice.
@@ -303,6 +307,10 @@ impl BarroApp {
                                 self.history.label(job.op.step_name());
                             }
                             Made::Levels(multi) => {
+                                // The triangles are the ones it had, so the painting is on both sides.
+                                let (mut before, mut after) = (before, after);
+                                before.skin = self.mesh.skin().cloned();
+                                after.skin = before.skin.clone();
                                 self.mesh.multi = multi;
                                 self.history.push_topology(before, after);
                                 self.history.label(job.op.step_name());

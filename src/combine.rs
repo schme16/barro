@@ -15,7 +15,7 @@ pub fn mirror(data: &MeshData, axis: usize) -> MeshData {
     let pos = data.pos.iter().map(|p| reflect(*p, axis)).collect();
     let tris = data.tris.iter().map(|t| [t[0], t[2], t[1]]).collect();
     let multi = data.multi.as_ref().and_then(|m| crate::multires::mirror_levels(m, &data.pos, &data.tris, axis)).map(Arc::new);
-    MeshData { pos, tris: Arc::new(tris), mask: data.mask.clone(), hidden: data.hidden.clone(), sets: data.sets.clone(), multi, layers: None }
+    MeshData { pos, tris: Arc::new(tris), mask: data.mask.clone(), hidden: data.hidden.clone(), sets: data.sets.clone(), multi, layers: None, skin: None }
 }
 
 fn reflect(mut p: Vec3, axis: usize) -> Vec3 {
@@ -94,7 +94,7 @@ pub fn merge(pieces: Vec<Piece>) -> MeshData {
         }
     }
     let multi = merged_levels(&pieces).map(Arc::new);
-    MeshData { pos, tris: Arc::new(tris), mask, hidden: Arc::new(hidden), sets: Arc::new(sets), multi, layers: None }
+    MeshData { pos, tris: Arc::new(tris), mask, hidden: Arc::new(hidden), sets: Arc::new(sets), multi, layers: None, skin: None }
 }
 
 /// The one scale a move brings a piece in at, if it is a turn, a shift and one scale and doesn't mirror.

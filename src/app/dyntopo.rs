@@ -76,8 +76,22 @@ impl BarroApp {
         }
     }
 
+    /// A painted model can't have its triangles changed under it: the painting goes as a step of its own, so undo brings it back with the clay.
+    fn dyntopo_let_go_painting(&mut self) {
+        if self.mesh.skin().is_none() {
+            return;
+        }
+        let before = MeshData::of(&self.mesh);
+        self.mesh.skin = None;
+        let after = MeshData::of(&self.mesh);
+        self.history.push_topology(before, after);
+        self.history.label("Let go of the painting (for dynamic topology)");
+        self.files.changed();
+    }
+
     fn dyntopo_start(&mut self) {
         self.dyntopo.confirm = false;
+        self.dyntopo_let_go_painting();
         if self.dyntopo.settings.edge <= 0.0 {
             self.dyntopo.settings.edge = Settings::edge_start(self.mesh.bounds().radius());
         }
@@ -118,6 +132,7 @@ impl BarroApp {
         if !self.dyntopo.settings.on || matches!(tool, Tool::Mask | Tool::Grab | Tool::ElasticGrab | Tool::FaceSet) || self.mesh.multi.is_some() {
             return;
         }
+        self.dyntopo_let_go_painting();
         let topo = std::mem::take(&mut self.dyntopo.topo);
         stroke.dyntopo(self.dyntopo.settings, topo, &mut self.mesh);
     }

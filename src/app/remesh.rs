@@ -168,7 +168,7 @@ impl BarroApp {
                     let t = Instant::now();
                     let scene = snap.into_scene();
                     let mask: Vec<f32> = scene.layers.iter().find(|l| l.name == crate::mask::LAYER).map(|l| l.values.clone()).unwrap_or_default();
-                    let before = MeshData { pos: scene.pos.clone(), tris: scene.tris.clone(), mask: mask.clone(), hidden: scene.hidden.clone(), sets: scene.sets.clone(), multi, layers: None };
+                    let before = MeshData { pos: scene.pos.clone(), tris: scene.tris.clone(), mask: mask.clone(), hidden: scene.hidden.clone(), sets: scene.sets.clone(), multi, layers: None, skin: None };
                     let say = |f: f32| {
                         p.set(f * 0.95);
                         ctx2.request_repaint();
@@ -181,7 +181,7 @@ impl BarroApp {
                     let sets_after = crate::faceset::carry_remesh(&scene.sets, &out.tris, &out.source);
                     // What was hidden stays hidden, by the same old triangles (`hide::carry_remesh`).
                     let hidden_after = crate::hide::carry_remesh(&scene.hidden, &out.tris, &out.source);
-                    let mesh = MeshData { pos: out.pos, tris: Arc::new(out.tris), mask: mask_after, hidden: Arc::new(hidden_after), sets: Arc::new(sets_after), multi: None, layers: None }.into_mesh();
+                    let mesh = MeshData { pos: out.pos, tris: Arc::new(out.tris), mask: mask_after, hidden: Arc::new(hidden_after), sets: Arc::new(sets_after), multi: None, layers: None, skin: None }.into_mesh();
                     let after = MeshData::of(&mesh);
                     let pos_cache = PageCache::build(&mesh.pos);
                     p.set(1.0);

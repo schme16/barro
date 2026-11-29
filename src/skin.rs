@@ -89,7 +89,8 @@ pub struct Skin {
     pub layers: u32,
     pub levels: u32,
     /// Base colour (sRGB), occlusion-roughness-metal, normal; RGBA bytes each. Level by level, and in a level layer by layer.
-    pub maps: [Vec<u8>; 3],
+    /// Shared, so a skin laid on a rebuilt copy of the same triangles ([`Skin::on`]) doesn't hold the maps twice.
+    pub maps: Arc<[Vec<u8>; 3]>,
     pub uv: Arc<Vec<[f32; 2]>>,
     pub mat: Arc<Vec<u8>>,
     /// The triangles `uv` is for: the skin counts only while the mesh still holds this same list.
@@ -149,7 +150,16 @@ impl Skin {
                 }
             }
         }
-        Ok(Skin { id: fresh_id(), side, layers: src.materials.len() as u32, levels, maps, uv: painting.uv.clone(), mat: painting.mat.clone(), tris, source: src.clone() })
+        Ok(Skin { id: fresh_id(), side, layers: src.materials.len() as u32, levels, maps: Arc::new(maps), uv: painting.uv.clone(), mat: painting.mat.clone(), tris, source: src.clone() })
+    }
+
+    /// The same painting laid on `tris`, a copy of the triangles it was made for (what undo builds from its packed step): the maps are shared and
+    /// the id kept, so the card keeps what it already holds. `None` when `tris` isn't the same list after all.
+    pub fn on(self: &Arc<Skin>, tris: &Arc<Vec<[u32; 3]>>) -> Option<Arc<Skin>> {
+        if Arc::ptr_eq(&self.tris, tris) {
+            return Some(self.clone());
+        }
+        (*self.tris == **tris).then(|| Arc::new(Skin { id: self.id, side: self.side, layers: self.layers, levels: self.levels, maps: self.maps.clone(), uv: self.uv.clone(), mat: self.mat.clone(), tris: tris.clone(), source: self.source.clone() }))
     }
 
     /// What it was made from, for saving.
@@ -393,7 +403,7 @@ pub mod tests {
         assert_eq!((skin.side, skin.layers, skin.levels), (8, 2, 4));
         // Every map has 8x8, 4x4, 2x2 and 1x1 of two layers, four bytes a pixel.
         let per_layer: usize = (0..4).map(|l| (level_side(8, l) as usize).pow(2) * 4).sum();
-        for m in &skin.maps {
+        for m in skin.maps.iter() {
             assert_eq!(m.len(), per_layer * 2);
         }
         // Layer 0 of the top level is the 8x8 picture as it was; layer 1's is the 2x2 one scaled up.

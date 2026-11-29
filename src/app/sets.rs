@@ -378,15 +378,15 @@ impl BarroApp {
                 pool().install(|| {
                     let scene = snap.into_scene();
                     let mask: Vec<f32> = scene.layers.iter().find(|l| l.name == crate::mask::LAYER).map(|l| l.values.clone()).unwrap_or_default();
-                    let before = MeshData { pos: scene.pos.clone(), tris: scene.tris.clone(), mask: mask.clone(), hidden: scene.hidden.clone(), sets: scene.sets.clone(), multi, layers: None };
+                    let before = MeshData { pos: scene.pos.clone(), tris: scene.tris.clone(), mask: mask.clone(), hidden: scene.hidden.clone(), sets: scene.sets.clone(), multi, layers: None, skin: None };
                     p.set(0.1);
                     let Some((rest, cut)) = faceset::separate(&scene.pos, &scene.tris, &scene.sets, set) else {
                         return Err("it's all of the model, or none of it, so there's nothing to cut it from".to_string());
                     };
                     p.set(0.5);
                     // What's left keeps its own sets and hidden triangles; the piece starts plain, with its hidden ones and its mask.
-                    let mesh = MeshData { pos: rest.pos.clone(), tris: Arc::new(rest.tris.clone()), mask: rest.points(&mask), hidden: Arc::new(rest.bits(&scene.hidden)), sets: Arc::new(rest.numbers(&scene.sets)), multi: None, layers: None }.into_mesh();
-                    let piece = MeshData { pos: cut.pos.clone(), tris: Arc::new(cut.tris.clone()), mask: cut.points(&mask), hidden: Arc::new(cut.bits(&scene.hidden)), sets: Default::default(), multi: None, layers: None }.into_mesh();
+                    let mesh = MeshData { pos: rest.pos.clone(), tris: Arc::new(rest.tris.clone()), mask: rest.points(&mask), hidden: Arc::new(rest.bits(&scene.hidden)), sets: Arc::new(rest.numbers(&scene.sets)), multi: None, layers: None, skin: None }.into_mesh();
+                    let piece = MeshData { pos: cut.pos.clone(), tris: Arc::new(cut.tris.clone()), mask: cut.points(&mask), hidden: Arc::new(cut.bits(&scene.hidden)), sets: Default::default(), multi: None, layers: None, skin: None }.into_mesh();
                     let after = MeshData::of(&mesh);
                     let pos_cache = PageCache::build(&mesh.pos);
                     let piece_cache = PageCache::build(&piece.pos);

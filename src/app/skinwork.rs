@@ -40,6 +40,8 @@ impl Pending {
 #[derive(Default)]
 pub struct SkinWork {
     asking: Option<Pending>,
+    /// The answer was to let the painting go: the step goes on once, and its undo carries the painting (`history::MeshData::skin`).
+    let_go: bool,
     /// The painting the object in hand had when last looked at, to tell when it has gone.
     seen: Option<u64>,
 }
@@ -59,7 +61,7 @@ impl BarroApp {
     /// Before something that makes new triangles: with no painting on the object in hand it goes on (false); with one, the question is put and this
     /// says to stop (true). The answer carries it on.
     pub(super) fn painting_ask(&mut self, what: Pending) -> bool {
-        if self.mesh.skin().is_none() {
+        if self.mesh.skin().is_none() || std::mem::take(&mut self.skinwork.let_go) {
             return false;
         }
         self.skinwork.asking = Some(what);
@@ -74,7 +76,7 @@ impl BarroApp {
             && self.mesh.skin.as_ref().is_some_and(|s| s.id == was)
         {
             self.mesh.skin = None;
-            self.files.say("The painting was let go: that made new triangles, and the painting is laid on the ones the model had. The clay is as you left it; open the model's file again to get the painting back");
+            self.files.say("The painting was let go: that made new triangles, and the painting is laid on the ones the model had. Undo brings it back with the clay");
         }
         self.skinwork.seen = now;
         let Some(what) = self.skinwork.asking else { return };
@@ -82,7 +84,7 @@ impl BarroApp {
         egui::Window::new(format!("{} drops the painting", what.name())).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
             ui.set_max_width(380.0);
             ui.label(format!("This model came painted, and the painting is laid on the triangles it has now. {} {}, so there would be nothing left to lay it on, and the model goes on as plain clay.", what.name(), what.does()));
-            ui.label(RichText::new("Undo brings back the clay as it was, not the painting; to get that back, open the model's file again.").color(pal().text_2));
+            ui.label(RichText::new("Undo brings the painting back with the clay.").color(pal().text_2));
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 if ui.button(format!("{} and drop the painting", what.name())).clicked() {
@@ -96,8 +98,7 @@ impl BarroApp {
         let Some(go) = answer else { return };
         self.skinwork.asking = None;
         if go {
-            self.mesh.skin = None;
-            self.skinwork.seen = None;
+            self.skinwork.let_go = true;
             match what {
                 Pending::Remesh => self.remesh_ask(ctx),
                 Pending::Decimate => self.decimate_ask(ctx),

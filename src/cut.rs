@@ -1047,6 +1047,16 @@ mod tests {
     }
 
     #[test]
+    fn undoing_a_cut_brings_the_painting_back() {
+        let old = crate::skinundo_tests::painted(4);
+        let mut w = Work::new(&old.pos, &old.tris, &[]);
+        let poly = half_plane_polygon(DVec2::new(200.0, 0.0), DVec2::new(200.0, 400.0), 4000.0).unwrap();
+        w.cut(&volume(true, poly), false, &|_| false).unwrap();
+        let new = SculptMesh::from_shared(w.pos.clone(), std::sync::Arc::new(w.tris.clone()));
+        crate::skinundo_tests::undo_brings_the_painting_back(old, new);
+    }
+
+    #[test]
     fn a_view_straight_along_a_flat_face_still_cuts_it() {
         // A cube seen square on, so four of its faces are edge on to the camera.
         let (pos, tris) = cube(1.0, 1);
