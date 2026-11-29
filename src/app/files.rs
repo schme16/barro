@@ -531,9 +531,9 @@ impl BarroApp {
             snap.scene.name = snap.scene.props.name.clone();
         }
         let p = path.clone();
-        // STL, 3MF and OBJ are for printers and take what the export dialog asked (size, up, hidden, thinning); a glTF goes as it always did.
+        // Every format but .barro takes what the export dialog asked (size, up, hidden, thinning).
         let print = match Format::from_path(&path) {
-            Some(Format::Stl | Format::Obj | Format::Threemf) => self.export_choices(),
+            Some(Format::Stl | Format::Obj | Format::Threemf | Format::Gltf) => self.export_choices(),
             _ => None,
         };
         self.start_job(ctx, Kind::Export { path }, move |progress| {
@@ -991,17 +991,13 @@ impl BarroApp {
                 });
                 ui.menu_button("Export", |ui| {
                     for (f, label, tip) in [
-                        (Format::Gltf, "glTF (.glb)", "For game engines and viewers"),
+                        (Format::Gltf, "glTF (.glb)\u{2026}", "For game engines and viewers, in metres; asks about the unit, up, hidden parts, thinning and face sets first"),
                         (Format::Obj, "OBJ\u{2026}", "For other 3D programs; asks about size, up, hidden parts and face sets first"),
                         (Format::Stl, "STL\u{2026}", "For a slicer, at true size; asks about the unit, which way is up, hidden parts and thinning first"),
                         (Format::Threemf, "3MF\u{2026}", "For a slicer, at true size with its unit in the file, one part for each object, and face sets as materials"),
                     ] {
                         if ui.button(label).on_hover_text(tip).clicked() {
-                            if f == Format::Gltf {
-                                self.pick(&ctx, Purpose::Export(f));
-                            } else {
-                                self.export_options_open(f);
-                            }
+                            self.export_options_open(f);
                             ui.close();
                         }
                     }

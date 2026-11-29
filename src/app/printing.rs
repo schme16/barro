@@ -361,9 +361,14 @@ impl BarroApp {
         let m = self.print.memory;
         let opts = print::Options {
             from: self.print.unit,
-            // Slicers read an STL's numbers as millimetres, and a 3MF says its unit, so it keeps the scene's.
-            to: if format == Format::Threemf { self.print.unit } else { Unit::Mm },
-            z_up: format != Format::Obj && m.z_up,
+            // Slicers read an STL's numbers as millimetres, a 3MF says its unit so it keeps the scene's, and a glTF is metres by its spec.
+            to: match format {
+                Format::Threemf => self.print.unit,
+                Format::Gltf => Unit::M,
+                _ => Unit::Mm,
+            },
+            // An OBJ and a glTF are y up, as Barro is; a slicer's formats stand the model on its z.
+            z_up: !matches!(format, Format::Obj | Format::Gltf) && m.z_up,
             visible_only: hidden,
             decimate: None,
             merge: false,
@@ -378,12 +383,13 @@ impl BarroApp {
         let kind = match ask.format {
             Format::Stl => Kind::Stl,
             Format::Obj => Kind::Obj,
+            Format::Gltf => Kind::Gltf,
             _ => Kind::Threemf,
         };
         let mut opts = ask.opts;
         opts.from = self.print.unit;
         opts.decimate = ask.thin.then_some(ask.percent);
-        self.print.memory = Memory { thin: ask.thin, percent: ask.percent, z_up: if ask.format == Format::Obj { self.print.memory.z_up } else { opts.z_up } };
+        self.print.memory = Memory { thin: ask.thin, percent: ask.percent, z_up: if matches!(ask.format, Format::Obj | Format::Gltf) { self.print.memory.z_up } else { opts.z_up } };
         Some((kind, opts))
     }
 
@@ -405,6 +411,7 @@ impl BarroApp {
         let (title, what) = match ask.format {
             Format::Stl => ("Export as STL", "STL"),
             Format::Obj => ("Export as OBJ", "OBJ"),
+            Format::Gltf => ("Export as glTF", "glTF"),
             _ => ("Export as 3MF", "3MF"),
         };
         let picking = self.picking_a_file();
@@ -422,11 +429,13 @@ impl BarroApp {
             });
             let note = match ask.format {
                 Format::Threemf => "A 3MF says its unit inside, so a slicer reads the size right.",
+                Format::Gltf => "A glTF is in metres by its spec: leave it so for a game engine or a viewer.",
                 _ => "This format has no unit of its own: slicers read the numbers as millimetres.",
             };
             ui.label(RichText::new(note).font(theme::medium(11.5)).color(pal().text_3));
             ui.add_space(4.0);
-            ui.checkbox(&mut o.z_up, "Stand it up for the printer").on_hover_text("Barro has y up; a slicer has z up. This turns the model a quarter turn so it stands on the bed the way it stands here");
+            let up = if ask.format == Format::Gltf { "Barro has y up, and so has glTF, so leave this off unless the other program wants z up. It turns the model a quarter turn" } else { "Barro has y up; a slicer has z up. This turns the model a quarter turn so it stands on the bed the way it stands here" };
+            ui.checkbox(&mut o.z_up, if ask.format == Format::Gltf { "Turn it to z up" } else { "Stand it up for the printer" }).on_hover_text(up);
             if hidden {
                 ui.checkbox(&mut o.visible_only, "Leave out what's hidden").on_hover_text("Triangles you've hidden aren't written; the points only they used go too");
             }
@@ -434,12 +443,14 @@ impl BarroApp {
                 ui.checkbox(&mut ask.thin, "Thin it to").on_hover_text("Fewer triangles on the copy that's written, with sharp edges kept. The model in the window isn't touched");
                 ui.add_enabled(ask.thin, egui::Slider::new(&mut ask.percent, 5.0..=95.0).suffix("%").integer());
             });
-            if ask.format == Format::Threemf && objects > 1 {
-                ui.checkbox(&mut o.merge, "Join the objects into one").on_hover_text("Off, each object is its own part in the file and the slicer can move them apart");
+            if matches!(ask.format, Format::Threemf | Format::Gltf) && objects > 1 {
+                ui.checkbox(&mut o.merge, "Join the objects into one").on_hover_text("Off, each object is its own part in the file and the slicer or engine can move them apart");
             }
             if sets && ask.format != Format::Stl {
                 let (label, tip) = if ask.format == Format::Obj {
                     ("Keep face sets as groups", "Each face set is a group of its own in the OBJ")
+                } else if ask.format == Format::Gltf {
+                    ("Keep face sets as materials", "Each face set is a primitive of its own in the glTF, with a material of its colour")
                 } else {
                     ("Keep face sets as materials", "Each face set is a colour of its own in the 3MF, which a slicer can print apart or ignore")
                 };

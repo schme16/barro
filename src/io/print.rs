@@ -1,4 +1,4 @@
-//! Files for a printer: STL, 3MF and OBJ at true size. The model's points are in the scene's unit (millimetres unless you said
+//! Files for a printer: STL, 3MF and OBJ at true size (and a glTF, which takes the same options, with metres as its unit). The model's points are in the scene's unit (millimetres unless you said
 //! otherwise), and the file gets them in the unit you pick, so a 28 mm figure is 28 mm in the slicer. Printers stand a model on its z, so
 //! the points can be turned from Barro's y-up to z-up on the way out (STL and 3MF do it by default).
 //!
@@ -11,7 +11,8 @@
 //! Then the writer takes the parts. STL has one mesh, so the objects are joined into it. 3MF gives each visible object an `<object>` of its
 //! own (or one merged object), declares its unit in the model file, and carries face sets as a base material per set, so a slicer that
 //! paints by colour can print them apart and one that doesn't just prints the model. OBJ keeps each object under an `o` line and each face
-//! set under a `g` group.
+//! set under a `g` group. A glTF has a node and a mesh for each object (or one merged), a primitive for each face set with a material of
+//! its colour, and its numbers in whatever unit was picked (the spec says metres, and that is what the dialog starts at).
 //!
 //! The file goes through [`super::atomic::write`], so it's whole or it isn't there, and a 3MF is a zip, whose every entry carries a CRC32
 //! that a reader checks.
@@ -39,9 +40,9 @@ pub struct Options {
     pub visible_only: bool,
     /// Thin each object's copy to this share of its triangles, in per cent.
     pub decimate: Option<f32>,
-    /// 3MF: one object in the file rather than one for each object in the scene.
+    /// 3MF and glTF: one object in the file rather than one for each object in the scene.
     pub merge: bool,
-    /// Keep face sets: groups in an OBJ, a material for each in a 3MF.
+    /// Keep face sets: groups in an OBJ, a material for each in a 3MF, a primitive and a material for each in a glTF.
     pub sets: bool,
 }
 
@@ -302,12 +303,117 @@ pub fn write_3mf<W: Write + Seek>(w: W, parts: &[Part], unit: Unit, title: &str,
     Ok(())
 }
 
+/// A glTF binary of the parts: a node and a mesh each, and with `sets` a primitive for each face set a part has, each with a material
+/// of the set's colour. The points are written as they are, so the unit the parts were made in is the file's: the glTF spec says metres.
+pub fn write_glb(w: &mut impl Write, parts: &[Part], sets: bool, title: &str, progress: &Progress) -> Result<()> {
+    use std::borrow::Cow;
+    let grouped = |p: &Part| sets && p.sets.len() == p.tris.len() && p.sets.iter().any(|&s| s != 0);
+    let mut ids: Vec<u16> = parts.iter().filter(|p| grouped(p)).flat_map(|p| p.sets.iter().copied()).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    // For each part: its normals and the triangle lists to write, each with the material it wears.
+    let normals: Vec<Vec<Vec3>> = parts.iter().map(|p| super::vertex_normals(&p.pos, &p.tris)).collect();
+    let lists: Vec<Vec<(Option<usize>, Cow<[u32]>)>> = parts
+        .iter()
+        .map(|p| {
+            if grouped(p) {
+                ids.iter()
+                    .enumerate()
+                    .filter_map(|(m, &id)| {
+                        let list: Vec<u32> = p.tris.iter().zip(&p.sets).filter(|(_, s)| **s == id).flat_map(|(t, _)| *t).collect();
+                        (!list.is_empty()).then_some((Some(m), Cow::Owned(list)))
+                    })
+                    .collect()
+            } else {
+                vec![(None, Cow::Borrowed(bytemuck::cast_slice::<[u32; 3], u32>(&p.tris)))]
+            }
+        })
+        .collect();
+    let (mut views, mut accessors, mut meshes, mut nodes) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let mut at = 0usize;
+    for (k, p) in parts.iter().enumerate() {
+        let bounds = crate::mesh::Bounds::of(p.pos.iter().copied());
+        let pn = p.pos.len() * 12;
+        let first = accessors.len();
+        for (view, extra) in [(at, Some(bounds)), (at + pn, None)] {
+            views.push(serde_json::json!({ "buffer": 0, "byteOffset": view, "byteLength": pn, "target": 34962 }));
+            let mut a = serde_json::json!({ "bufferView": views.len() - 1, "componentType": 5126, "count": p.pos.len(), "type": "VEC3" });
+            if let Some(b) = extra {
+                a["min"] = serde_json::json!(b.min.to_array());
+                a["max"] = serde_json::json!(b.max.to_array());
+            }
+            accessors.push(a);
+        }
+        at += pn * 2;
+        let mut prims = Vec::new();
+        for (material, list) in &lists[k] {
+            views.push(serde_json::json!({ "buffer": 0, "byteOffset": at, "byteLength": list.len() * 4, "target": 34963 }));
+            accessors.push(serde_json::json!({ "bufferView": views.len() - 1, "componentType": 5125, "count": list.len(), "type": "SCALAR" }));
+            let mut prim = serde_json::json!({ "attributes": { "POSITION": first, "NORMAL": first + 1 }, "indices": accessors.len() - 1, "mode": 4 });
+            if let Some(m) = material {
+                prim["material"] = serde_json::json!(m);
+            }
+            prims.push(prim);
+            at += list.len() * 4;
+        }
+        meshes.push(serde_json::json!({ "name": p.name, "primitives": prims }));
+        nodes.push(serde_json::json!({ "mesh": k, "name": p.name }));
+    }
+    let materials: Vec<serde_json::Value> = ids
+        .iter()
+        .map(|&id| {
+            let [r, g, b] = faceset::colour_of(id);
+            let name = if id == 0 { "No set".to_string() } else { format!("Face set {id}") };
+            serde_json::json!({ "name": name, "pbrMetallicRoughness": { "baseColorFactor": [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0], "metallicFactor": 0.0, "roughnessFactor": 0.8 } })
+        })
+        .collect();
+    let mut doc = serde_json::json!({
+        "asset": { "version": "2.0", "generator": "Barro" },
+        "scene": 0,
+        "scenes": [{ "nodes": (0..parts.len()).collect::<Vec<_>>(), "name": title }],
+        "nodes": nodes, "meshes": meshes, "buffers": [{ "byteLength": at }], "bufferViews": views, "accessors": accessors,
+    });
+    if !materials.is_empty() {
+        doc["materials"] = serde_json::json!(materials);
+    }
+    let mut json = serde_json::to_vec(&doc)?;
+    while json.len() % 4 != 0 {
+        json.push(b' ');
+    }
+    let total = 12 + 8 + json.len() + 8 + at;
+    if total > u32::MAX as usize {
+        bail!("this is too big for one glTF file (4 GB); export it as OBJ or STL instead");
+    }
+    w.write_all(b"glTF")?;
+    w.write_all(&2u32.to_le_bytes())?;
+    w.write_all(&(total as u32).to_le_bytes())?;
+    w.write_all(&(json.len() as u32).to_le_bytes())?;
+    w.write_all(b"JSON")?;
+    w.write_all(&json)?;
+    w.write_all(&(at as u32).to_le_bytes())?;
+    w.write_all(b"BIN\0")?;
+    let all = at.max(1) as f32;
+    let mut written = 0usize;
+    for (k, p) in parts.iter().enumerate() {
+        w.write_all(bytemuck::cast_slice(&p.pos))?;
+        w.write_all(bytemuck::cast_slice(&normals[k]))?;
+        written += p.pos.len() * 24;
+        for (_, list) in &lists[k] {
+            w.write_all(bytemuck::cast_slice(list))?;
+            written += list.len() * 4;
+        }
+        progress.set(0.7 + 0.3 * written as f32 / all);
+    }
+    Ok(())
+}
+
 /// Which way a file is written.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
     Stl,
     Obj,
     Threemf,
+    Gltf,
 }
 
 /// Writes the scene to `path` as a file for a printer, whole or not at all.
@@ -332,6 +438,16 @@ pub fn export(path: &std::path::Path, kind: Kind, scene: &Scene, opts: &Options,
                 &parts
             };
             write_3mf(w, list, opts.to, &title, opts.sets, progress)
+        }
+        Kind::Gltf => {
+            let one;
+            let list: &[Part] = if opts.merge && parts.len() > 1 {
+                one = [merged(&parts, &title)];
+                &one
+            } else {
+                &parts
+            };
+            write_glb(w, list, opts.sets, &title, progress)
         }
     })
     .with_context(|| format!("couldn't write {}", path.display()))
@@ -552,6 +668,44 @@ mod tests {
         let mut left: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
         left.sort();
         assert_eq!(left, ["apart.3mf", "both.stl", "joined.3mf"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_glb_has_a_node_for_each_object_a_primitive_for_each_face_set_and_the_unit_asked_for() {
+        let mut a = sample();
+        a.name = "body".into();
+        a.sets = Arc::new((0..a.tris.len()).map(|t| (t % 3) as u16).collect());
+        let mut b = sample();
+        b.name = "head".into();
+        b.pos = b.pos.iter().map(|p| *p + Vec3::new(5.0, 0.0, 0.0)).collect();
+        a.more = vec![b];
+        let dir = std::env::temp_dir().join(format!("barro-glb-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let o = Options { from: Unit::Mm, to: Unit::M, sets: true, ..opts() };
+        let path = dir.join("two.glb");
+        export(&path, Kind::Gltf, &a, &o, &Progress::default()).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let g = gltf::Gltf::from_slice(&bytes).unwrap();
+        assert_eq!(g.nodes().count(), 2);
+        // The names are in the file's JSON.
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.contains("\"name\":\"body\"") && text.contains("\"name\":\"head\""));
+        // Three sets on the body make three primitives with a material each; the head has no sets, so it has the one.
+        let prims: Vec<usize> = g.meshes().map(|m| m.primitives().count()).collect();
+        assert_eq!(prims, [3, 1]);
+        assert_eq!(g.materials().count(), 3);
+        // The numbers are in metres: a millimetre model's points come out a thousandth the size, and every triangle is there once.
+        let (pos, tris) = crate::io::glb::parse(&bytes, None).unwrap();
+        assert_eq!(tris.len(), a.tris.len() * 2);
+        let (lo, hi) = box_of(&pos);
+        let (slo, shi) = box_of(&a.pos);
+        assert!(((hi - lo).x - (shi - slo).x * 1.0 / 1000.0 - 0.005).abs() < 1e-4, "{lo} {hi}");
+        // Joined, the two are one node; with no sets asked for, no materials.
+        let one = dir.join("one.glb");
+        export(&one, Kind::Gltf, &a, &Options { merge: true, sets: false, ..o.clone() }, &Progress::default()).unwrap();
+        let g = gltf::Gltf::from_slice(&std::fs::read(&one).unwrap()).unwrap();
+        assert_eq!((g.nodes().count(), g.materials().count()), (1, 0));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
