@@ -1,7 +1,7 @@
 //! `BARRO_BENCH=<level> BARRO_BENCH_DECIMATE=<per cent>,<per cent>,...`: before its strokes, the bench decimates the sphere
 //! to each share (in per cent of its triangles), undoing each so every one starts from the same model, and says what each cost: the
 //! worker's time, the triangles it made, what the window spent swapping the mesh in, and the window's own
-//! thread time per frame while the worker ran and while the card was sent the new mesh.
+//! thread time per frame while the worker ran and while the card was sent the new mesh. With `BARRO_BENCH_KEEP=1` the last one is left on and the Blender reply is written then.
 
 use egui::Context;
 
@@ -77,8 +77,16 @@ impl BarroApp {
                 if !self.renderer.as_ref().is_some_and(|r| r.streaming()) {
                     let mut s = b.sending.clone();
                     println!("decimate:   sent to the card over {} frames: median {:.1}, p95 {:.1}, worst {:.1} ms", s.len(), pct(&mut s, 0.5), pct(&mut s, 0.95), pct(&mut s, 1.0));
-                    self.history.request(false);
-                    b.phase = Phase::Undoing(10);
+                    // BARRO_BENCH_KEEP=1 leaves the last one on and writes the reply to Blender then (before the strokes move anything), for the Blender round
+                    // trip's check of what a thinned model sends back.
+                    if std::env::var_os("BARRO_BENCH_KEEP").is_some() && b.next + 1 >= b.shares.len() {
+                        self.blender_bench_finish();
+                        b.next += 1;
+                        b.phase = Phase::Warm(0);
+                    } else {
+                        self.history.request(false);
+                        b.phase = Phase::Undoing(10);
+                    }
                 }
             }
             Phase::Undoing(n) => {

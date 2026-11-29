@@ -148,6 +148,9 @@ pub(super) struct Loaded {
     pub(super) refs: (bool, Vec<crate::refpics::Opened>),
     /// Blender's number for each point of the mesh, when the file came from its add-on (`bridge.rs`).
     pub(super) numbers: Option<Vec<u32>>,
+    /// The UVs and materials of a model from Blender that had no pictures on them, in the mesh's triangle order, and what its materials are called.
+    pub(super) layout: Option<crate::skin::Painting>,
+    pub(super) material_names: Vec<String>,
 }
 
 enum Output {
@@ -355,7 +358,7 @@ fn paint_mesh(mesh: &mut SculptMesh, painting: Option<crate::skin::Painting>, na
 
 /// Reads a file on a worker: every object in it, built into sculpt meshes, the one in hand set apart from the rest.
 fn load(path: &Path, progress: &Progress) -> anyhow::Result<Loaded> {
-    let io::Opened { mut scene, format, mut notes, numbers } = io::open(path, progress)?;
+    let io::Opened { mut scene, format, mut notes, numbers, layout, material_names } = io::open(path, progress)?;
     // A file saved before it was put in order (a recovery copy, an older save) of a model worked with dynamic topology: closed up and sorted now.
     if format == Format::Barro {
         crate::tidy::tidy_scene(&mut scene);
@@ -366,8 +369,15 @@ fn load(path: &Path, progress: &Progress) -> anyhow::Result<Loaded> {
     // The mesh sorts its points into pages; Blender's numbers are carried through the same sort.
     let numbers = numbers.filter(|n| n.len() == pos.len() && more.is_empty()).map(|n| super::blender::numbers_in_mesh_order(&pos, &n));
     // Every object's mask is applied here, on the worker, in its mesh's vertex order: the window only swaps meshes in.
-    let (mut mesh, painting) = mesh_of(format, pos, tris, multires, &hidden, &sets, layers, painting);
-    paint_mesh(&mut mesh, painting, &first_name, &mut notes);
+    // A layout goes through the mesh's sort of its triangles as a painting does, so it is carried as one for that.
+    let (mut mesh, painting) = mesh_of(format, pos, tris, multires, &hidden, &sets, layers, painting.or(layout));
+    let layout = match painting {
+        Some(p) if p.source.materials.is_empty() => Some(p),
+        p => {
+            paint_mesh(&mut mesh, p, &first_name, &mut notes);
+            None
+        }
+    };
     let mut parts = vec![(first_name, props, mesh)];
     for s in more {
         let (mut mesh, painting) = mesh_of(format, s.pos, s.tris, s.multires, &s.hidden, &s.sets, s.layers, s.painting);
@@ -387,7 +397,7 @@ fn load(path: &Path, progress: &Progress) -> anyhow::Result<Loaded> {
     }
     let (object, props, mesh) = mine.expect("one of the objects is the one in hand");
     let pos_cache = PageCache::build(&mesh.pos);
-    Ok(Loaded { mesh, pos_cache, name, view, settings, origin, format, notes, object, props, at, others, folders, skeleton, refs, numbers })
+    Ok(Loaded { mesh, pos_cache, name, view, settings, origin, format, notes, object, props, at, others, folders, skeleton, refs, numbers, layout, material_names })
 }
 
 impl BarroApp {
@@ -626,7 +636,7 @@ impl BarroApp {
     }
 
     /// Writes the sculpt for Blender's add-on: `numbers` and `sent` are what the model was when Blender sent it (see `blender.rs`).
-    pub(super) fn start_send_back(&mut self, ctx: &Context, path: PathBuf, numbers: Option<Vec<u32>>, sent: Arc<Vec<[u32; 3]>>) {
+    pub(super) fn start_send_back(&mut self, ctx: &Context, path: PathBuf, numbers: Option<Vec<u32>>, sent: Arc<Vec<[u32; 3]>>, layout: Option<Arc<io::reply::Sent>>) {
         if self.history.busy() {
             self.files.say("Wait a moment: the undo is still going in");
             return;
@@ -635,7 +645,8 @@ impl BarroApp {
         let p = path.clone();
         self.start_job(ctx, Kind::SendBack { path }, move |progress| {
             let (scene, numbers) = io::reply::prepare(snap.into_scene(), numbers.as_deref(), &sent);
-            io::atomic::write(&p, false, |w| io::reply::write(w, &scene, numbers.as_deref(), progress)).map_err(|e| e.context(format!("couldn't write {}", p.display())))?;
+            let laid = io::reply::layout_for(&scene, numbers.as_deref(), layout.as_deref());
+            io::atomic::write(&p, false, |w| io::reply::write(w, &scene, numbers.as_deref(), laid.as_ref(), progress)).map_err(|e| e.context(format!("couldn't write {}", p.display())))?;
             Ok(Output::Wrote)
         });
     }
@@ -789,8 +800,9 @@ impl BarroApp {
                 // A model that came painted opens in the look that shows its painting.
                 let painted = l.mesh.skin.is_some() || l.others.iter().any(|p| p.mesh.skin.is_some());
                 let numbers = l.numbers.take();
+                let layout = (l.layout.take(), std::mem::take(&mut l.material_names));
                 self.apply_loaded(*l, project, recovered);
-                self.blender_opened(&path, numbers);
+                self.blender_opened(&path, numbers, layout);
                 if painted {
                     self.view.look = crate::view::Look::Painted;
                 }
@@ -1102,6 +1114,7 @@ impl BarroApp {
                         }
                     });
                 });
+                self.umber_menu(ui, idle);
                 ui.menu_button("Export", |ui| {
                     for (f, label, tip) in [
                         (Format::Gltf, "glTF (.glb)\u{2026}", "For game engines and viewers, in metres; asks about the unit, up, hidden parts, thinning and face sets first"),

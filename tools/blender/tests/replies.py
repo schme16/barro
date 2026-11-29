@@ -30,7 +30,7 @@ def check(ok, text):
         problems.append(text)
 
 
-def write_reply(path, pos_gltf, tris, numbers=None, mask=None, face_sets=None):
+def write_reply(path, pos_gltf, tris, numbers=None, mask=None, face_sets=None, corner_uv=None, tri_material=None, names=None):
     """A reply as Barro writes it: positions in glTF's axes, the triangles, and the extras that were asked for."""
     n, m = len(pos_gltf), len(tris)
     parts, views, accessors, attrs = [], [], [], {}
@@ -55,6 +55,8 @@ def write_reply(path, pos_gltf, tris, numbers=None, mask=None, face_sets=None):
     if mask is not None:
         add(np.asarray(mask, dtype="<f4"), "SCALAR", 5126, n, "_BARRO_MASK", 34962)
     sets = add(np.asarray(face_sets, dtype="<u2"), "SCALAR", 5123, m) if face_sets is not None else None
+    uv = add(np.asarray(corner_uv, dtype="<f4"), "VEC2", 5126, len(corner_uv)) if corner_uv is not None else None
+    mat = add(np.asarray(tri_material, dtype="u1"), "SCALAR", 5121, m) if tri_material is not None else None
     blob = b"".join(parts)
     doc = {
         "asset": {"version": "2.0"},
@@ -65,7 +67,7 @@ def write_reply(path, pos_gltf, tris, numbers=None, mask=None, face_sets=None):
         "buffers": [{"byteLength": len(blob)}],
         "bufferViews": views,
         "accessors": accessors,
-        "extras": {"barro": {"version": 1, "orderKept": numbers is not None, "points": n, "triangles": m, "mask": mask is not None, "faceSets": sets}},
+        "extras": {"barro": {"version": 1, "orderKept": numbers is not None, "points": n, "triangles": m, "mask": mask is not None, "faceSets": sets, "cornerUv": uv, "triMaterial": mat, "materials": names}},
     }
     js = json.dumps(doc).encode()
     js += b" " * (-len(js) % 4)
@@ -97,6 +99,16 @@ def world_points(obj):
 
 def triangles(obj):
     mesh = obj.data
+    mesh.calc_loop_triangles()
+    t = np.empty(len(mesh.loop_triangles) * 3, dtype=np.int64)
+    mesh.loop_triangles.foreach_get("vertices", t)
+    return t.reshape(-1, 3)
+
+
+def triangles_of_evaluated(obj):
+    """The triangles of the mesh as it looks with its modifiers (what was sent when the modifiers were applied)."""
+    graph = bpy.context.evaluated_depsgraph_get()
+    mesh = obj.evaluated_get(graph).data
     mesh.calc_loop_triangles()
     t = np.empty(len(mesh.loop_triangles) * 3, dtype=np.int64)
     mesh.loop_triangles.foreach_get("vertices", t)
@@ -211,6 +223,125 @@ def main():
     check(mesh.attributes.get("barro_mask") is not None and mesh.attributes.get("barro_face_set") is not None, "mask and face sets are there")
     check(abs(sum(d.value for d in mesh.attributes["barro_mask"].data) / len(pos_world) - 0.5) < 1e-6, "with the mask's values")
     check(all(mesh.attributes["barro_face_set"].data[i].value == i % 5 for i in range(len(tris))), "and each triangle's face set")
+
+    # --- the triangles changed and Barro carried the UVs and the materials over: they come back with the mesh
+    obj = new_object("Painted")
+    second = bpy.data.materials.new("Second")
+    obj.data.materials.append(second)
+    first_mat = obj.data.materials[0]
+    while len(obj.data.uv_layers):
+        obj.data.uv_layers.remove(obj.data.uv_layers[0])
+    obj.data.uv_layers.new(name="Skin")
+    bpy.ops.mesh.primitive_uv_sphere_add(segments=12, ring_count=6, radius=1.0)
+    donor = bpy.context.active_object
+    pos_world = world_points(donor)
+    tris = triangles(donor)
+    bpy.data.objects.remove(donor)
+    bpy.context.view_layer.objects.active = obj
+    obj.select_set(True)
+    reply = sent(obj)
+    rng = np.random.default_rng(7)
+    corner_uv = rng.random((len(tris) * 3, 2)).astype(np.float32)
+    # Barro numbered the materials as they came up in the file: here "Second" is its 0 and the first material its 1
+    tri_mat = (np.arange(len(tris)) % 2).astype(np.uint8)
+    write_reply(reply, to_gltf(pos_world), tris, corner_uv=corner_uv, tri_material=tri_mat, names=["Second", first_mat.name])
+    check(bring("REPLACE") == {"FINISHED"}, "a reply with UVs and materials replaces the mesh")
+    mesh = obj.data
+    check([u.name for u in mesh.uv_layers] == ["Skin"], "the UV map keeps its name")
+    got = np.empty(len(mesh.loops) * 2, dtype=np.float32)
+    mesh.uv_layers["Skin"].data.foreach_get("uv", got)
+    got = got.reshape(-1, 2)
+    check(len(got) == len(corner_uv) and np.allclose(got[:, 0], corner_uv[:, 0], atol=1e-6) and np.allclose(got[:, 1], 1.0 - corner_uv[:, 1], atol=1e-6), "each corner has its UV (v counted up from the bottom, as Blender does)")
+    index = np.empty(len(mesh.polygons), dtype=np.int32)
+    mesh.polygons.foreach_get("material_index", index)
+    check(np.array_equal(index, 1 - tri_mat), "each face has its material, by name: Barro's 0 is the second slot, its 1 the first")
+
+    # --- a reply with no UVs (Barro had none to give) says so and still replaces
+    obj = new_object("Bare")
+    reply = sent(obj)
+    write_reply(reply, to_gltf(pos_world), tris)
+    check(bring("REPLACE") == {"FINISHED"} and len(obj.data.uv_layers) == 0, "with no UVs in the reply the new mesh has none, and it still comes back")
+
+    # --- the sculpt of a Subdivision Surface mesh comes back as a Multires level, the base mesh as it was
+    obj = new_object("Multi")
+    for m in list(obj.modifiers):
+        obj.modifiers.remove(m)
+    base_count = len(obj.data.vertices)
+    base_co = np.array([v.co[:] for v in obj.data.vertices], dtype=np.float32)
+    sub = obj.modifiers.new("Subdivision", "SUBSURF")
+    sub.levels = 2
+    sub.render_levels = 2
+    bpy.context.view_layer.update()
+    graph = bpy.context.evaluated_depsgraph_get()
+    evaluated = obj.evaluated_get(graph).data
+    top = len(evaluated.vertices)
+    flat = np.empty(top * 3, dtype=np.float64)
+    evaluated.vertices.foreach_get("co", flat)
+    local = flat.reshape(-1, 3)
+    # the sculpt: a bump, in the object's own axes
+    centre = local.mean(axis=0)
+    bump = local + np.array([0.0, 0.0, 0.3]) * np.exp(-np.sum((local - centre - np.array([0.5, 0.0, 0.0])) ** 2, axis=1) * 4.0)[:, None]
+    mw = np.array(obj.matrix_world)
+    world = (np.concatenate([bump, np.ones((top, 1))], axis=1) @ mw.T)[:, :3]
+    reply = sent(obj, apply_modifiers=True)
+    write_reply(reply, to_gltf(world), triangles_of_evaluated(obj), numbers=np.arange(top))
+    check(top > base_count * 4, "the subdivided mesh has %d points, from a base of %d" % (top, base_count))
+    check(bring("MULTIRES") == {"FINISHED"}, "the sculpt comes back as a Multires level")
+    mods = {m.type: m for m in obj.modifiers}
+    check("MULTIRES" in mods and "SUBSURF" not in mods, "there is a Multires modifier and the Subdivision Surface is gone")
+    check("MULTIRES" in mods and mods["MULTIRES"].total_levels == 2, "with the two levels the subdivision had")
+    check(len(obj.data.vertices) == base_count and np.allclose(np.array([v.co[:] for v in obj.data.vertices], dtype=np.float32), base_co), "the base mesh is exactly as it was")
+    bpy.context.view_layer.update()
+    graph = bpy.context.evaluated_depsgraph_get()
+    after = obj.evaluated_get(graph).data
+    got = np.empty(len(after.vertices) * 3, dtype=np.float64)
+    after.vertices.foreach_get("co", got)
+    err = float(np.abs(got.reshape(-1, 3) - bump).max()) if len(after.vertices) == top else 99.0
+    check(len(after.vertices) == top and err < 2e-3, "and the Multires shows Barro's sculpt (furthest point off by %.5f)" % err)
+    check(obj.data.shape_keys is None, "with no shape key")
+
+    # --- a Multires the object already has takes the sculpt as its top level
+    obj = new_object("Multi2")
+    mod = obj.modifiers.new("Multires", "MULTIRES")
+    with bpy.context.temp_override(active_object=obj, object=obj):
+        bpy.ops.object.multires_subdivide(modifier=mod.name, mode="CATMULL_CLARK")
+    bpy.context.view_layer.update()
+    graph = bpy.context.evaluated_depsgraph_get()
+    evaluated = obj.evaluated_get(graph).data
+    top = len(evaluated.vertices)
+    flat = np.empty(top * 3, dtype=np.float64)
+    evaluated.vertices.foreach_get("co", flat)
+    local = flat.reshape(-1, 3)
+    raised = local + np.array([0.0, 0.0, 0.2]) * (local[:, 0:1] > local[:, 0].mean())
+    mw = np.array(obj.matrix_world)
+    reply = sent(obj, apply_modifiers=True)
+    write_reply(reply, to_gltf((np.concatenate([raised, np.ones((top, 1))], axis=1) @ mw.T)[:, :3]), triangles_of_evaluated(obj), numbers=np.arange(top))
+    check(bring("MULTIRES") == {"FINISHED"}, "a Multires the object already has takes the sculpt")
+    bpy.context.view_layer.update()
+    graph = bpy.context.evaluated_depsgraph_get()
+    after = obj.evaluated_get(graph).data
+    got = np.empty(len(after.vertices) * 3, dtype=np.float64)
+    after.vertices.foreach_get("co", got)
+    err = float(np.abs(got.reshape(-1, 3) - raised).max()) if len(after.vertices) == top else 99.0
+    check(len([m for m in obj.modifiers if m.type == "MULTIRES"]) == 1 and err < 2e-3, "as the level it has, with no second Multires (furthest point off by %.5f)" % err)
+
+    # --- a mesh sent without its modifiers can't come back that way
+    obj = new_object("Plain")
+    reply = sent(obj)
+    write_reply(reply, to_gltf(world_points(obj)), triangles(obj), numbers=np.arange(len(obj.data.vertices)))
+    check(bring("MULTIRES") == {"CANCELLED"}, "Into a Multires level is refused for a mesh sent as it was")
+    check(len(obj.modifiers) == 0, "and nothing was added to it")
+
+    # --- a reply written by Barro itself (cargo test writes one: target/blender-sample-reply.glb), read by this reader
+    sample = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(HERE))), "target", "blender-sample-reply.glb")
+    if os.path.isfile(sample):
+        got = barro_bridge.barro_reply.read(sample)
+        check(got.corner_uv is not None and len(got.corner_uv) == len(got.tris) * 3, "Barro's own reply: %d corner UVs for %d triangles" % (0 if got.corner_uv is None else len(got.corner_uv), len(got.tris)))
+        check(got.tri_material is not None and len(got.tri_material) == len(got.tris) and set(got.tri_material.tolist()) == {0, 1}, "and a material for each triangle, both of them used")
+        check(got.material_names == ["Lower", "Upper"], "and the names of the materials")
+        check(float(got.corner_uv.min()) >= -0.01 and float(got.corner_uv.max()) <= 1.01, "the UVs are in the picture")
+    else:
+        print("skip  no reply from Barro to read (run cargo test first)")
 
     # --- the mesh was edited after the send, so the numbers mean nothing any more
     obj = new_object("Edited")

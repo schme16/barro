@@ -35,7 +35,14 @@ mesh, the mask, the face sets, and refusing what it should), with no GPU and in 
 hidden display: Blender sends a sphere (moved, turned, stretched, with a modifier, UVs and a material), Barro opens it from `--from-blender` and sculpts it with the bench's
 scripted strokes, writes its reply when they end, and Blender brings it back and checks that the change landed (points moved, the rest exactly where they were), that the
 vertex count and order held, and that the object kept its name, place, modifiers, UVs and material. It takes about 90 seconds and the GPU, so run it under the shared lock with
-a timeout; it has a timeout of its own (`TIMEOUT`, 420 s). Neither runs on CI, which has no Blender.
+a timeout; it has a timeout of its own (`TIMEOUT`, 420 s). Neither runs on CI, which has no Blender. `replies.py` also covers task 50b (a replaced mesh keeps its UVs and the material
+of each face, matched by name; the sculpt of a Subdivision Surface mesh comes back as a Multires level, new or already there) and reads `target/blender-sample-reply.glb`, which
+`cargo test` writes, so what Rust writes and Python reads are checked against each other.
+
+**Umber** (task 109): `cargo test umber unwrap transfer painted` need no GPU and no Umber (the whole trip with a stand-in for Umber's painting: send a copy, write it painted with its
+triangles reordered and its points split, bring it back over the sculpt). The real thing: `scripts/captures/umber-look.sh` drives File > Send to Umber on a hidden display with
+`scripts/captures/umber/fake-umber.sh` as the program (it only logs what it was asked), and `scripts/captures/umber-trip.sh` runs the real Umber's own bench (`UMBER_BENCH`) on the
+sent file under a second Xvfb, drops its export into the hand-off folder, and clicks **Bring it back** (about three minutes, the GPU, under the lock with a timeout).
 
 GitHub runs two jobs on every push and pull request (`.github/workflows/test.yml`), on runners with
 no GPU. **test** runs `cargo test --release -- --skip gpu_`. **gpu** installs Mesa's lavapipe (a

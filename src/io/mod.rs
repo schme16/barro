@@ -12,6 +12,7 @@ pub mod barro;
 pub mod deskthumb;
 pub mod glb;
 pub mod obj;
+pub mod painted;
 pub mod png;
 pub mod print;
 pub mod reply;
@@ -205,6 +206,11 @@ pub struct Opened {
     pub notes: Vec<String>,
     /// Blender's own number for each point of `scene`, when the file came from its add-on (`glb::NUMBER_ATTRIBUTE`): what lets a reply say which point is which.
     pub numbers: Option<Vec<u32>>,
+    /// For a file from Blender's add-on with UVs or several materials but no pictures on them: the UVs by corner and the material of each triangle, in the order of
+    /// `scene.tris`, as a painting with nothing on its materials (what a reply needs to give them back when the triangles change).
+    pub layout: Option<crate::skin::Painting>,
+    /// What each material slot of the file is called (from Blender's add-on only), so the reply can say which material a triangle has in Blender's own terms.
+    pub material_names: Vec<String>,
 }
 
 /// Opens any file Barro reads. A `.barro` comes back as it was saved; the others are welded and
@@ -219,14 +225,16 @@ pub fn open(path: &Path, progress: &Progress) -> Result<Opened> {
     let name = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "Untitled".into());
     let mut notes = Vec::new();
     let mut numbers = None;
+    let mut layout = None;
+    let mut material_names = Vec::new();
     let scene = match format {
         Format::Barro => barro::read(path, progress).with_context(|| format!("couldn't open {}", path.display()))?,
         Format::Obj | Format::Stl | Format::Gltf | Format::Threemf => {
-            let (pos, tris, painting, numbered) = match format {
-                Format::Obj => obj::read(path, progress).map(|(p, t)| (p, t, None, false))?,
-                Format::Stl => stl::read(path, progress).map(|(p, t)| (p, t, None, false))?,
+            let (pos, tris, painting, numbered, laid): (_, _, _, _, (Option<crate::skin::Painting>, Vec<String>)) = match format {
+                Format::Obj => obj::read(path, progress).map(|(p, t)| (p, t, None, false, (None, Vec::new())))?,
+                Format::Stl => stl::read(path, progress).map(|(p, t)| (p, t, None, false, (None, Vec::new())))?,
                 Format::Threemf => unreachable!(),
-                _ => glb::read(path, progress).map(|g| (g.pos, g.tris, g.painting, g.numbered))?,
+                _ => glb::read(path, progress).map(|g| (g.pos, g.tris, g.painting, g.numbered, (g.layout, g.material_names)))?,
             };
             progress.set(0.7);
             let (pos, tris, report, from) = if numbered {
@@ -238,7 +246,13 @@ pub fn open(path: &Path, progress: &Progress) -> Result<Opened> {
             };
             notes.extend(report.notes());
             // A painting's UVs are by corner, so they follow the triangles the weld kept.
-            let painting = painting.map(|p| if from.len() * 3 == p.uv.len() { p } else { p.reordered(&from) });
+            let follow = |p: crate::skin::Painting| if from.len() * 3 == p.uv.len() { p } else { p.reordered(&from) };
+            let painting = painting.map(follow);
+            // Only a model from Blender goes back to it, so only that one keeps its UVs and materials beside the clay.
+            if numbered {
+                layout = laid.0.map(follow);
+                material_names = laid.1;
+            }
             if let Some(p) = &painting {
                 notes.push(format!("painted with {} {}, shown in the Painted look", p.source.materials.len(), if p.source.materials.len() == 1 { "material" } else { "materials" }));
             }
@@ -246,7 +260,7 @@ pub fn open(path: &Path, progress: &Progress) -> Result<Opened> {
         }
     };
     progress.set(1.0);
-    Ok(Opened { scene, format, notes, numbers })
+    Ok(Opened { scene, format, notes, numbers, layout, material_names })
 }
 
 /// Saves the project to a `.barro`, keeping the file it replaces as `name.barro~` when `backup`.

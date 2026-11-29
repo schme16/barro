@@ -16,7 +16,7 @@ winit = { version = "0.30", default-features = false }
 crc32fast = "1"
 env_logger = "0.11"
 # glTF in: the reader only (accessors, strides, node transforms); no images, so none of `image`.
-gltf = { version = "1.4", default-features = false, features = ["utils", "extras"] }
+gltf = { version = "1.4", default-features = false, features = ["utils", "extras", "names"] }
 half = "2"
 glam = { version = "0.30", features = ["bytemuck"] }
 log = "0.4"

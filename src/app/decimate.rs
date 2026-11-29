@@ -91,7 +91,7 @@ fn percent_text(p: f32) -> String {
 }
 
 /// A triangle count typed the way the menu says it: "328k", "1.2M", or plain "328000".
-fn count_from(text: &str) -> Option<f64> {
+pub(super) fn count_from(text: &str) -> Option<f64> {
     let t = text.trim().to_ascii_lowercase();
     let (digits, scale) = if let Some(d) = t.strip_suffix('k') { (d, 1e3) } else if let Some(d) = t.strip_suffix('m') { (d, 1e6) } else { (t.as_str(), 1.0) };
     digits.trim().parse::<f64>().ok().map(|v| v * scale)

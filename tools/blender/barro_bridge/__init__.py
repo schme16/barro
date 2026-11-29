@@ -11,6 +11,10 @@
 # over your mesh as a shape key (or moved onto it): its faces, UVs, materials and modifiers stay exactly as they were. When Barro has changed the
 # triangles (a remesh, a decimate, a cut), the mesh is replaced instead, keeping the object, its place, its name and its material slots.
 # The mask and the face sets come back as attributes on the mesh: barro_mask (a point attribute) and barro_face_set (a face attribute).
+#
+# A replaced mesh keeps its UVs and the material of each face: Barro lays Blender's own over the triangles it made, and the reply carries them by corner.
+# A sculpt of a mesh sent with its Subdivision Surface (or Multires) modifier applied can also come back as a Multires level: the base mesh stays as it was
+# and the sculpt becomes the modifier's displacement (see "Into a Multires level" below).
 
 bl_info = {
     "name": "Send to Barro",
@@ -404,8 +408,42 @@ def move_points(obj, reply, how):
     return key_name
 
 
+def lay_uvs_and_materials(new, old, reply):
+    """The reply's UVs by corner and materials by triangle on the new mesh. Returns what to tell about them."""
+    notes = []
+    loops = len(new.loops)
+    if reply.corner_uv is not None and len(reply.corner_uv) == loops:
+        uv = reply.corner_uv.astype(np.float32).copy()
+        # glTF counts v down from the top of the picture and Blender counts it up from the bottom.
+        uv[:, 1] = 1.0 - uv[:, 1]
+        active = old.uv_layers.active
+        layer = new.uv_layers.new(name=active.name if active else "UVMap")
+        layer.data.foreach_set("uv", uv.reshape(-1))
+        if len(old.uv_layers) > 1:
+            notes.append("only the first UV map came back (%d others stayed with the old mesh)" % (len(old.uv_layers) - 1))
+        else:
+            notes.append("its UVs kept")
+    elif len(old.uv_layers):
+        notes.append("its UVs were lost: Barro had none to send back")
+    if reply.tri_material is not None and len(reply.tri_material) == len(new.polygons) and len(old.materials):
+        # Barro numbers the materials as they come up in the file; the names say which of this mesh's slots each one is.
+        slots = {}
+        for k, material in enumerate(old.materials):
+            if material is not None:
+                slots.setdefault(material.name, k)
+        last = len(old.materials) - 1
+        mapped = np.zeros(len(reply.material_names) or int(reply.tri_material.max()) + 1, dtype=np.int32)
+        for k in range(len(mapped)):
+            name = reply.material_names[k] if k < len(reply.material_names) else None
+            mapped[k] = slots[name] if name in slots else min(k, last)
+        new.polygons.foreach_set("material_index", mapped[np.clip(reply.tri_material, 0, len(mapped) - 1)])
+        notes.append("and the material of each face")
+    return notes
+
+
 def replace_mesh(obj, reply, rec):
-    """The reply's mesh in place of the object's own. The object keeps its place, name and material slots; what the modifiers made is in the mesh now, so they go."""
+    """The reply's mesh in place of the object's own. The object keeps its place, name and material slots; what the modifiers made is in the mesh now, so they go.
+    Returns the modifiers that were taken off, and what is to be said about the UVs and materials."""
     old = obj.data
     local = world_to_local(obj, reply.pos)
     new = bpy.data.meshes.new(old.name)
@@ -421,6 +459,7 @@ def replace_mesh(obj, reply, rec):
         set_point_attribute(new, "barro_mask", reply.mask)
     if reply.face_sets is not None:
         set_face_attribute(new, "barro_face_set", reply.face_sets)
+    notes = lay_uvs_and_materials(new, old, reply)
     name = old.name
     old.name = name + ".before-barro"
     new.name = name
@@ -432,7 +471,102 @@ def replace_mesh(obj, reply, rec):
             if modifier is not None:
                 obj.modifiers.remove(modifier)
                 dropped.append(modifier_name)
-    return dropped
+    return dropped, notes
+
+
+# ---------------------------------------------------------------- into a Multires level
+
+
+def evaluated_count(context, obj):
+    graph = context.evaluated_depsgraph_get()
+    return len(obj.evaluated_get(graph).data.vertices)
+
+
+def multires_level_for(context, obj, reply, rec):
+    """Gets the object's Multires modifier to the level the reply's points are the shape of: the one it has when its top level has that many points, or one made by
+    subdividing from the base (Catmull-Clark, as a Subdivision Surface modifier does) until a level does. Returns (modifier, added) or raises ValueError."""
+    wanted = len(reply.pos)
+    context.view_layer.update()
+    existing = next((m for m in obj.modifiers if m.type == "MULTIRES"), None)
+    others = [m for m in obj.modifiers if m.type != "MULTIRES"]
+    shown = [(m, m.show_viewport) for m in others]
+    for m in others:
+        m.show_viewport = False
+    try:
+        if existing is not None:
+            existing.levels = existing.total_levels
+            context.view_layer.update()
+            if evaluated_count(context, obj) == wanted:
+                return existing, False
+            raise ValueError("the Multires modifier's top level has %d points and Barro sent back %d" % (evaluated_count(context, obj), wanted))
+        modifier = obj.modifiers.new("Multires", "MULTIRES")
+        try:
+            for _ in range(6):
+                with context.temp_override(active_object=obj, object=obj):
+                    bpy.ops.object.multires_subdivide(modifier=modifier.name, mode="CATMULL_CLARK")
+                context.view_layer.update()
+                count = evaluated_count(context, obj)
+                if count == wanted:
+                    return modifier, True
+                if count > wanted:
+                    break
+        except Exception:
+            obj.modifiers.remove(modifier)
+            raise
+        obj.modifiers.remove(modifier)
+        raise ValueError("no level of a Multires on this mesh has the %d points Barro sent back (it needs the mesh as it was sent, with its Subdivision Surface applied)" % wanted)
+    finally:
+        for m, was in shown:
+            m.show_viewport = was
+
+
+def into_multires(context, obj, reply, rec):
+    """The sculpt as the displacement of a Multires level. The reply's points are numbered as the mesh was sent (with its modifiers applied), so a copy of that mesh
+    is given the points' new places and the modifier is told to take its top level's shape from it. Returns a sentence about what was done."""
+    if not (reply.order_kept and rec.get("applied") and reply.numbers is not None):
+        raise ValueError("this needs a sculpt of the mesh as it was sent with its modifiers applied, with the points in their order")
+    modifier, added = multires_level_for(context, obj, reply, rec)
+    others = [m for m in obj.modifiers if m.type != "MULTIRES"]
+    shown = [(m, m.show_viewport) for m in others]
+    for m in others:
+        m.show_viewport = False
+    modifier.levels = modifier.sculpt_levels = modifier.render_levels = modifier.total_levels
+    context.view_layer.update()
+    graph = context.evaluated_depsgraph_get()
+    shape = bpy.data.meshes.new_from_object(obj.evaluated_get(graph), depsgraph=graph)
+    count = len(shape.vertices)
+    flat = np.empty(count * 3, dtype=np.float64)
+    shape.vertices.foreach_get("co", flat)
+    flat = flat.reshape(-1, 3)
+    flat[reply.numbers] = world_to_local(obj, reply.pos)
+    shape.vertices.foreach_set("co", flat.reshape(-1))
+    shape.update()
+    donor = bpy.data.objects.new(obj.name + ".barro-shape", shape)
+    donor.matrix_world = obj.matrix_world
+    context.scene.collection.objects.link(donor)
+    context.view_layer.update()
+    try:
+        with context.temp_override(active_object=obj, object=obj, selected_objects=[obj, donor], selected_editable_objects=[obj, donor]):
+            result = bpy.ops.object.multires_reshape(modifier=modifier.name)
+        if result != {"FINISHED"}:
+            raise ValueError("Blender's Multires Reshape didn't run (%s)" % result)
+    finally:
+        bpy.data.objects.remove(donor)
+        bpy.data.meshes.remove(shape)
+        for m, was in shown:
+            m.show_viewport = was
+    dropped = []
+    # What Barro was sent had these applied; the Multires level has the subdivision in it now, and the others stay on.
+    for name in rec.get("modifiers", []):
+        m = obj.modifiers.get(name)
+        if m is not None and m.type == "SUBSURF" and added:
+            obj.modifiers.remove(m)
+            dropped.append(name)
+    context.view_layer.update()
+    text = "%s Multires at level %d (%d points)" % ("Added a" if added else "Reshaped the", modifier.total_levels, count)
+    if dropped:
+        text += "; its Subdivision Surface %s was taken off, as the Multires has that level now" % ", ".join(dropped)
+    return text
 
 
 class BARRO_OT_bring_back(Operator):
@@ -449,7 +583,8 @@ class BARRO_OT_bring_back(Operator):
             ("AUTO", "Shape key if the points kept their order", "A shape key named Barro when the sculpt still has the points that were sent, in their order; otherwise the mesh is replaced"),
             ("SHAPE_KEY", "As a shape key", "Lay the points over the mesh as a shape key named Barro; refused when Barro has changed the triangles"),
             ("MOVE", "Move the points", "Move the mesh's own points to the sculpt, with no shape key; refused when Barro has changed the triangles"),
-            ("REPLACE", "Replace the mesh", "Use Barro's mesh in place of this one (its UVs aren't sent back, so they're lost)"),
+            ("REPLACE", "Replace the mesh", "Use Barro's mesh in place of this one; its UVs and the material of each face come with it when Barro had them"),
+            ("MULTIRES", "Into a Multires level", "For a mesh sent with its Subdivision Surface or Multires applied, sculpted with its points in their order: the base mesh stays as it was, and the sculpt becomes the displacement of a Multires level (made if there isn't one)"),
         ],
         default="AUTO",
     )
@@ -492,10 +627,19 @@ class BARRO_OT_bring_back(Operator):
         if how in ("SHAPE_KEY", "MOVE") and not same:
             self.report({"ERROR"}, "The points didn't keep their order (Barro changed the triangles, or the mesh was edited or sent with its modifiers applied): choose Replace the mesh")
             return {"CANCELLED"}
-        if how == "REPLACE":
+        if how == "MULTIRES":
+            try:
+                text = into_multires(context, obj, reply, rec)
+            except (ValueError, RuntimeError) as e:
+                self.report({"ERROR"}, "Couldn't bring it back as a Multires level: %s" % e)
+                return {"CANCELLED"}
+            self.report({"INFO"}, text)
+        elif how == "REPLACE":
             had_keys = mesh.shape_keys is not None
-            dropped = replace_mesh(obj, reply, rec)
+            dropped, kept = replace_mesh(obj, reply, rec)
             text = "Replaced the mesh of %s with Barro's (%d points)" % (obj.name, len(reply.pos))
+            if kept:
+                text += "; " + ", ".join(kept)
             if dropped:
                 text += "; its modifiers %s are in the mesh now, so they were taken off" % ", ".join(dropped)
             if had_keys:
@@ -580,7 +724,8 @@ def register():
             ("AUTO", "Shape key if the points kept their order", "A shape key named Barro when the sculpt still has the points that were sent, in their order; otherwise the mesh is replaced"),
             ("SHAPE_KEY", "As a shape key", "Lay the points over the mesh as a shape key named Barro; refused when Barro has changed the triangles"),
             ("MOVE", "Move the points", "Move the mesh's own points to the sculpt, with no shape key; refused when Barro has changed the triangles"),
-            ("REPLACE", "Replace the mesh", "Use Barro's mesh in place of this one (its UVs aren't sent back, so they're lost)"),
+            ("REPLACE", "Replace the mesh", "Use Barro's mesh in place of this one; its UVs and the material of each face come with it when Barro had them"),
+            ("MULTIRES", "Into a Multires level", "For a mesh sent with its Subdivision Surface or Multires applied, sculpted with its points in their order: the base mesh stays as it was, and the sculpt becomes the displacement of a Multires level (made if there isn't one)"),
         ],
         default="AUTO",
     )

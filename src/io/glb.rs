@@ -25,6 +25,10 @@ pub struct Parsed {
     pub tris: Vec<[u32; 3]>,
     /// In the order of `tris`.
     pub painting: Option<Painting>,
+    /// The UVs and materials of a file with no pictures on its materials (a mesh from Blender, say): a painting with nothing on its materials, in the order of `tris`.
+    pub layout: Option<Painting>,
+    /// What each material slot of `layout` (and of `painting`) is called in the file, so a program that has its own slots can tell which is which.
+    pub material_names: Vec<String>,
     /// The points carry the numbers Blender's add-on gave them (`_BARRO_VID`), and `pos` is in that numbering: point `k` here is Blender's point `k`
     /// (a number nothing used is a point at the origin, which the tidying drops).
     pub numbered: bool,
@@ -52,6 +56,8 @@ struct Gather<'a> {
     /// Our place for each glTF material (by its number, `None` for a primitive with no material), in the order they came up.
     slots: Vec<(Option<usize>, u8)>,
     materials: Vec<MaterialSpec>,
+    /// Each material's name in the file, by slot.
+    names: Vec<String>,
     /// The glTF's image numbers that have been read, and where each went.
     images: Vec<Arc<Vec<u8>>>,
     from: Vec<(usize, u32)>,
@@ -100,6 +106,7 @@ impl Gather<'_> {
             spec.normal = self.picture(t.texture(), t.tex_coord())?;
         }
         self.materials.push(spec);
+        self.names.push(m.name().unwrap_or("").to_string());
         let s = (self.materials.len() - 1) as u8;
         self.slots.push((m.index(), s));
         Ok(s)
@@ -138,10 +145,11 @@ pub fn parse_painted(bytes: &[u8], folder: Option<&Path>) -> Result<Parsed> {
     let mut point_uv: Vec<[f32; 2]> = Vec::new();
     let mut corner_uv: Vec<[f32; 2]> = Vec::new();
     let mut tri_mat: Vec<u8> = Vec::new();
+    let mut any_uv = false;
     // Blender's own number for each point, when every mesh in the file has them.
     let mut numbers: Vec<f32> = Vec::new();
     let mut all_numbered = true;
-    let mut gather = Gather { buffers: &buffers, folder, slots: Vec::new(), materials: Vec::new(), images: Vec::new(), from: Vec::new() };
+    let mut gather = Gather { buffers: &buffers, folder, slots: Vec::new(), materials: Vec::new(), names: Vec::new(), images: Vec::new(), from: Vec::new() };
     let mut stack: Vec<(gltf::Node, Mat4)> = scene.nodes().map(|n| (n, Mat4::IDENTITY)).collect();
     while let Some((node, parent)) = stack.pop() {
         let world = parent * Mat4::from_cols_array_2d(&node.transform().matrix());
@@ -160,7 +168,10 @@ pub fn parse_painted(bytes: &[u8], folder: Option<&Path>) -> Result<Parsed> {
                 None => all_numbered = false,
             }
             match reader.read_tex_coords(0) {
-                Some(uv) => point_uv.extend(uv.into_f32().chain(std::iter::repeat([0.0; 2])).take(count as usize)),
+                Some(uv) => {
+                    any_uv = true;
+                    point_uv.extend(uv.into_f32().chain(std::iter::repeat([0.0; 2])).take(count as usize))
+                }
                 None => point_uv.resize(pos.len(), [0.0; 2]),
             }
             let index: Vec<u32> = match reader.read_indices() {
@@ -213,11 +224,13 @@ pub fn parse_painted(bytes: &[u8], folder: Option<&Path>) -> Result<Parsed> {
     }
     // A model with no pictures on its materials has nothing to show but the clay.
     let painted = gather.materials.iter().any(|m| m.base.is_some() || m.rough_metal.is_some() || m.occlusion.is_some() || m.normal.is_some());
-    let painting = (painted && gather.materials.len() <= MAX_MATERIALS).then(|| {
-        let one = gather.materials.len() == 1;
-        Painting { uv: Arc::new(corner_uv), mat: Arc::new(if one { Vec::new() } else { tri_mat }), source: Arc::new(Source { materials: gather.materials, images: gather.images }) }
-    });
-    Ok(Parsed { pos, tris, painting, numbered })
+    let names = std::mem::take(&mut gather.names);
+    let one = gather.materials.len() <= 1;
+    let few = gather.materials.len() <= MAX_MATERIALS;
+    // With no pictures the UVs and materials are still kept, for a program that wants them back (`transfer.rs`).
+    let layout = (!painted && (any_uv || !one) && few).then(|| Painting { uv: Arc::new(corner_uv.clone()), mat: Arc::new(if one { Vec::new() } else { tri_mat.clone() }), source: Arc::default() });
+    let painting = (painted && few).then(|| Painting { uv: Arc::new(corner_uv), mat: Arc::new(if one { Vec::new() } else { tri_mat }), source: Arc::new(Source { materials: gather.materials, images: gather.images }) });
+    Ok(Parsed { pos, tris, painting, layout, material_names: names, numbered })
 }
 
 fn load_uri(uri: &str, folder: Option<&Path>) -> Result<Vec<u8>> {
@@ -410,6 +423,49 @@ mod tests {
             "accessors": [{ "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0, 0, 0], "max": [1, 1, 0] }],
         });
         assert!(parse_painted(flat.to_string().as_bytes(), None).unwrap().painting.is_none());
+    }
+
+    /// A mesh from Blender with UVs and two named materials but no pictures: no painting, but its UVs and the material of each triangle are kept, with the names.
+    #[test]
+    fn uvs_and_materials_without_pictures_are_kept_as_a_layout() {
+        let mut data = Vec::new();
+        for p in [[0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+            data.extend(p.iter().flat_map(|x| x.to_le_bytes()));
+        }
+        for uv in [[0.1f32, 0.2], [0.8, 0.2], [0.1, 0.9]] {
+            data.extend(uv.iter().flat_map(|x| x.to_le_bytes()));
+        }
+        let uri = format!("data:application/octet-stream;base64,{}", base64::engine::general_purpose::STANDARD.encode(&data));
+        let doc = serde_json::json!({
+            "asset": { "version": "2.0" }, "scene": 0, "scenes": [{ "nodes": [0] }], "nodes": [{ "mesh": 0 }],
+            "meshes": [{ "primitives": [
+                { "attributes": { "POSITION": 0, "TEXCOORD_0": 1 }, "material": 1 },
+                { "attributes": { "POSITION": 0, "TEXCOORD_0": 1 }, "material": 0 },
+            ] }],
+            "materials": [{ "name": "Skin" }, { "name": "Cloth", "pbrMetallicRoughness": { "baseColorFactor": [0.2, 0.4, 0.6, 1.0] } }],
+            "buffers": [{ "byteLength": 60, "uri": uri }],
+            "bufferViews": [{ "buffer": 0, "byteOffset": 0, "byteLength": 36 }, { "buffer": 0, "byteOffset": 36, "byteLength": 24 }],
+            "accessors": [
+                { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0, 0, 0], "max": [1, 1, 0] },
+                { "bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC2" },
+            ],
+        });
+        let got = parse_painted(doc.to_string().as_bytes(), None).unwrap();
+        assert!(got.painting.is_none(), "no pictures, so nothing to show painted");
+        let l = got.layout.expect("the UVs and materials are kept");
+        assert_eq!(l.uv.len(), 6);
+        assert_eq!(&l.uv[0..3], &[[0.1, 0.2], [0.8, 0.2], [0.1, 0.9]]);
+        // Slots are numbered as they come up in the file: Cloth is 0 (the first primitive uses it), Skin is 1.
+        assert_eq!(*l.mat, vec![0, 1]);
+        assert_eq!(got.material_names, ["Cloth", "Skin"]);
+        // One material and no UVs has nothing to keep.
+        let bare = serde_json::json!({
+            "asset": { "version": "2.0" }, "scene": 0, "scenes": [{ "nodes": [0] }], "nodes": [{ "mesh": 0 }],
+            "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0 } }] }],
+            "buffers": [{ "byteLength": 36, "uri": uri }], "bufferViews": [{ "buffer": 0, "byteLength": 36 }],
+            "accessors": [{ "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0, 0, 0], "max": [1, 1, 0] }],
+        });
+        assert!(parse_painted(bare.to_string().as_bytes(), None).unwrap().layout.is_none());
     }
 
     #[test]

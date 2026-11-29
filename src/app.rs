@@ -32,6 +32,7 @@ use crate::view::{Look, SILHOUETTE_GROUND, View};
 
 mod bench_step;
 mod blender;
+mod umber;
 mod brushshape;
 mod cameraview;
 mod dyntopo;
@@ -298,6 +299,8 @@ pub struct BarroApp {
     files: files::Files,
     /// The bridge to Blender's add-on (`bridge.rs`).
     blender: blender::Blender,
+    /// **Send to Umber** and **Bring back from Umber** (`umber.rs`, `app/umber.rs`).
+    umber: umber::Umber,
     /// The scene's unit, the size readout, the scale figures and the dialogs for Set size and printer exports.
     print: printing::Printing,
     check: printcheck::Check,
@@ -444,6 +447,7 @@ impl BarroApp {
             boolean_bench: None,
             open_bench: None,
             blender: Default::default(),
+            umber: Default::default(),
             cam,
             camui: Default::default(),
             corner: Default::default(),
@@ -2184,6 +2188,7 @@ impl eframe::App for BarroApp {
         let saving = Instant::now();
         self.files_frame(&ctx);
         self.blender_frame(&ctx);
+        self.umber_frame(&ctx);
         self.stats.save_ms = saving.elapsed().as_secs_f32() * 1000.0;
         self.update_frame(&ctx);
         self.refs_frame(&ctx);

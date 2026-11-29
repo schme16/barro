@@ -1,4 +1,5 @@
-# Reading what Barro sends back: a .glb with one mesh, and on top of it the point numbers (when the points kept their order), the mask and the face sets.
+# Reading what Barro sends back: a .glb with one mesh, and on top of it the point numbers (when the points kept their order), the mask, the face sets, and the UVs
+# by corner and the materials by triangle (when the model has them).
 # Plain Python and numpy, nothing from Blender, so it reads the same wherever it's run.
 #
 # MIT License. Copyright (c) 2026 Shane Gadsby. See LICENSE in this folder.
@@ -22,6 +23,9 @@ class Reply:
         self.mask = None  # a number from 0 to 1 for each point, or None when nothing is masked
         self.face_sets = None  # a number for each triangle, or None when there are none
         self.order_kept = False
+        self.corner_uv = None  # (3 * triangles, 2): the UV of each corner, three for each triangle in `tris`' order, as glTF holds them (v up from the top), or None
+        self.tri_material = None  # a material number for each triangle, or None when there is only the one
+        self.material_names = []  # what each material number is called in Blender, when Barro knew
 
 
 def read_accessor(doc, blob, index):
@@ -76,4 +80,13 @@ def read(path):
         out.mask = read_accessor(doc, blob, attrs["_BARRO_MASK"]).reshape(-1).astype(np.float32)
     if extras.get("faceSets") is not None:
         out.face_sets = read_accessor(doc, blob, extras["faceSets"]).reshape(-1).astype(np.int32)
+    if extras.get("cornerUv") is not None:
+        uv = read_accessor(doc, blob, extras["cornerUv"]).astype(np.float32)
+        if len(uv) == len(out.tris) * 3:
+            out.corner_uv = uv
+    if extras.get("triMaterial") is not None:
+        mat = read_accessor(doc, blob, extras["triMaterial"]).reshape(-1).astype(np.int32)
+        if len(mat) == len(out.tris):
+            out.tri_material = mat
+    out.material_names = list(extras.get("materials") or [])
     return out

@@ -21,6 +21,8 @@ pub struct Round {
     tris: Arc<Vec<[u32; 3]>>,
     /// Where **Send back to Blender** writes.
     reply: Option<PathBuf>,
+    /// What Blender sent as to UVs and materials, when it sent any: given back over the new triangles if a remesh, a decimate or a cut changes them (`io/reply.rs`).
+    sent: Option<Arc<crate::io::reply::Sent>>,
 }
 
 #[derive(Default)]
@@ -84,11 +86,14 @@ impl BarroApp {
     }
 
     /// A file has been opened: if Blender sent it, this is the model to send back.
-    pub(super) fn blender_opened(&mut self, path: &Path, numbers: Option<Vec<u32>>) {
+    pub(super) fn blender_opened(&mut self, path: &Path, numbers: Option<Vec<u32>>, (layout, names): (Option<crate::skin::Painting>, Vec<String>)) {
         let at = self.blender.expecting.iter().position(|(f, _)| f == path);
+        // A model that came with pictures keeps its UVs in its painting; one that didn't, in the layout the file gave.
+        let painting = self.mesh.skin().map(|s| s.painting()).or(layout);
         self.blender.round = at.map(|at| {
             let (_, reply) = self.blender.expecting.remove(at);
-            Round { numbers, tris: self.mesh.tris.clone(), reply }
+            let sent = painting.map(|painting| Arc::new(crate::io::reply::Sent { pos: Arc::new(self.mesh.pos.clone()), tris: self.mesh.tris.clone(), painting, names }));
+            Round { numbers, tris: self.mesh.tris.clone(), reply, sent }
         });
     }
 
@@ -96,8 +101,8 @@ impl BarroApp {
     pub(super) fn send_back(&mut self, ctx: &Context) {
         let Some(round) = &self.blender.round else { return };
         let Some(path) = round.reply.clone() else { return };
-        let (numbers, sent) = (round.numbers.clone(), round.tris.clone());
-        self.start_send_back(ctx, path, numbers, sent);
+        let (numbers, sent, layout) = (round.numbers.clone(), round.tris.clone(), round.sent.clone());
+        self.start_send_back(ctx, path, numbers, sent, layout);
     }
 
     /// The bench's end: writes the reply at once, on this thread, and says what it holds. Only with `--reply`, and only once.
@@ -107,8 +112,9 @@ impl BarroApp {
         let snap = self.snapshot_of(|o, i| o.exported(i));
         let (scene, numbers) = crate::io::reply::prepare(snap.into_scene(), round.numbers.as_deref(), &round.tris);
         let kept = numbers.is_some();
-        match crate::io::atomic::write(&path, false, |w| crate::io::reply::write(w, &scene, numbers.as_deref(), &crate::io::Progress::default())) {
-            Ok(()) => println!("blender: reply written to {}, {} points, {} triangles, order {}", path.display(), scene.pos.len(), scene.tris.len(), if kept { "kept" } else { "not kept" }),
+        let layout = crate::io::reply::layout_for(&scene, numbers.as_deref(), round.sent.as_deref());
+        match crate::io::atomic::write(&path, false, |w| crate::io::reply::write(w, &scene, numbers.as_deref(), layout.as_ref(), &crate::io::Progress::default())) {
+            Ok(()) => println!("blender: reply written to {}, {} points, {} triangles, order {}, {}", path.display(), scene.pos.len(), scene.tris.len(), if kept { "kept" } else { "not kept" }, if layout.is_some() { "with UVs" } else { "no UVs" }),
             Err(e) => {
                 println!("blender: couldn't write the reply: {e:#}");
                 std::process::exit(1);

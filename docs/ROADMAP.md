@@ -210,7 +210,13 @@ stack, its look and its lessons (`docs/LESSONS.md`).
   `<config folder>/bridge/inbox` opens a model from the add-on; `glb.rs` reads the add-on's `_BARRO_VID` (its own point numbers) and `weld::clean_numbered`
   then joins nothing by place, so Barro's point `k` is known to be Blender's point `n`; `Round` keeps those numbers and the triangles as opened, and the reply
   says the order held only while the triangles are still those. The add-on sends from a temporary copy (so your scene is never touched), reads the reply with
-  its own `reply.py`, and lays it over the mesh as a shape key (or moves the points, or replaces the mesh when the triangles changed)
+  its own `reply.py`, and lays it over the mesh as a shape key (or moves the points, or replaces the mesh when the triangles changed). Task 50b: a mesh that came
+  with UVs or several materials keeps them in `Round::sent` (`io::reply::Sent`, read by `glb.rs` as a `layout`: a painting with no pictures), and when the
+  triangles change the reply carries them over the new ones (`transfer.rs`) in two accessors named in `extras.barro` (`cornerUv`, `triMaterial`, with
+  `materials` for the names), so a replaced mesh keeps its UVs and each face's material slot. **Into a Multires level** (the add-on's fourth way back) takes the
+  sculpt of a mesh sent with its Subdivision Surface or Multires applied and makes it the displacement of the Multires level with that many points
+  (`multires_reshape` from a copy of the sent mesh moved to the reply's points), leaving the base mesh as it was
+- `src/umber.rs`, `src/app/umber.rs`, `src/io/painted.rs`, `src/unwrap.rs`, `src/transfer.rs`: Umber (task 109), see **Painted models**
 - `src/app/levels.rs`: the **Levels** menu, D, Shift+D, Ctrl+D and Ctrl+Shift+D, the worker, the swap into the window;
   `levels_bench.rs` is its bench (`BARRO_BENCH_LEVELS`); `open_bench.rs` benches opening a file and a new sphere
   (`BARRO_BENCH_OPEN`, `BARRO_BENCH_NEW`)
@@ -1100,7 +1106,18 @@ transforms, a second set of UVs, alpha cut-outs.
   reach both shaders as WGSL constants, so a picture saved as the view draws it and a ray-traced one are lit alike; the traced one adds shadows and bounces and
   leaves the occlusion map out (it finds its own). The painted look has no shadows.
 - **Limits**: 8 materials (layers) a model, and 8 over all the objects in a ray-traced picture, which holds the maps at up to 256 MB in all.
-- **Not built**: Send to Umber (the other way round), exporting the painting in a glTF, re-baking after a level step or a split.
+- **Send to Umber** (task 109, `umber.rs`, `app/umber.rs`): **File > Send to Umber...** writes the object in hand to `<config folder>/umber/<name>/sent/<name>.glb`
+  with UVs and opens it in Umber (`umber --send <file> --open`; an Umber Barro starts is told `UMBER_EXPORT_DIR=<folder>/painted`). The dialog asks for the whole
+  sculpt or a lighter copy to paint on (`decimate_copy`, default over 150k triangles), and unwraps a model that has no UVs (`unwrap.rs`: charts grown to within 60
+  degrees of their average, looked at straight on, turned to the tightest box, one scale for all, packed in rows); a painted model goes with its own UVs and maps
+  (laid over the copy by `transfer.rs`). Umber is found from `UMBER_EXECUTABLE`, the program chosen in the dialog (`umber.json`), its desktop entry, or the path.
+  While a hand-off is on, the folder is looked at once a second for a glTF with maps newer than the send that has stopped changing; the line at the bottom
+  offers it (**Bring it back**, or **File > Bring back from Umber...**, which also picks a file). Bringing back reads Umber's glTF (`glb::read`), lays its UVs
+  and materials over the sculpt's own triangles by where each sits (`transfer::lay_over`, against the surface as it was sent while the triangles are still
+  those), builds the skin on a worker and puts it on as one undo step (`push_topology`). It refuses a file whose box isn't the sculpt's. **Export > glTF**
+  of a painted model writes the maps, UVs and materials (`io/painted.rs`; not when thinned or joined into one object, and face sets give way to the painting).
+  `docs/UMBER.md` says what Umber could change to make this smoother.
+- **Not built**: re-baking after a level step or a split.
 
 ## Auto-smooth (`smooth.rs`, `app/smoothwork.rs`)
 

@@ -446,6 +446,10 @@ impl BarroApp {
             if matches!(ask.format, Format::Threemf | Format::Gltf) && objects > 1 {
                 ui.checkbox(&mut o.merge, "Join the objects into one").on_hover_text("Off, each object is its own part in the file and the slicer or engine can move them apart");
             }
+            if ask.format == Format::Gltf && self.export_any(|m| m.skin().is_some()) {
+                let why = if ask.thin { "Thinning makes new triangles, so the maps are left out of this one." } else if o.merge && objects > 1 { "Joined into one, the objects have nowhere to keep their own maps, so they are left out." } else { "It is painted: its maps, UVs and materials go in the glTF, and face sets don't (the materials are its painting's)." };
+                ui.label(RichText::new(why).font(theme::medium(11.5)).color(pal().text_3));
+            }
             if sets && ask.format != Format::Stl {
                 let (label, tip) = if ask.format == Format::Obj {
                     ("Keep face sets as groups", "Each face set is a group of its own in the OBJ")

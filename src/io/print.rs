@@ -59,6 +59,8 @@ pub struct Part {
     pub pos: Vec<Vec3>,
     pub tris: Vec<[u32; 3]>,
     pub sets: Vec<u16>,
+    /// The maps and UVs of a model painted somewhere else, for the triangles in `tris` (a glTF writes them; the other formats have nowhere to put them).
+    pub paint: Option<crate::skin::Painting>,
 }
 
 impl Part {
@@ -107,13 +109,19 @@ fn part_of(s: &Scene, name: String, opts: &Options, progress: &Progress, share: 
         pos = done.pos;
         tris = done.tris;
     }
+    // The painting goes only while the triangles are the model's own: thinning makes new ones, which have no maps laid on them.
+    let paint = s.painting.as_ref().filter(|p| opts.decimate.is_none_or(|d| d >= 99.5) && p.uv.len() == s.tris.len() * 3 && (p.mat.is_empty() || p.mat.len() == s.tris.len())).map(|p| {
+        let uv = keep.iter().flat_map(|&t| p.uv[t as usize * 3..t as usize * 3 + 3].iter().copied()).collect();
+        let mat = if p.mat.is_empty() { Vec::new() } else { keep.iter().map(|&t| p.mat[t as usize]).collect() };
+        crate::skin::Painting { uv: std::sync::Arc::new(uv), mat: std::sync::Arc::new(mat), source: p.source.clone() }
+    });
     let scale = opts.from.to(opts.to, 1.0);
     for p in &mut pos {
         let q = *p * scale;
         // y-up to z-up is a quarter turn about x: what was up is now back, and what was back is now down.
         *p = if opts.z_up { Vec3::new(q.x, -q.z, q.y) } else { q };
     }
-    Ok(Part { name, pos, tris, sets })
+    Ok(Part { name, pos, tris, sets, paint })
 }
 
 /// Drops the points no triangle uses and renumbers the rest, in order.
@@ -439,6 +447,12 @@ pub fn export(path: &std::path::Path, kind: Kind, scene: &Scene, opts: &Options,
             };
             write_3mf(w, list, opts.to, &title, opts.sets, progress)
         }
+        // A painted model goes out with its maps, UVs and materials (no face sets then: a primitive's material is its painting's). Merged into one, it has nowhere
+        // to keep each object's maps, so only the unmerged file carries them.
+        Kind::Gltf if parts.iter().any(|p| p.paint.is_some()) && !(opts.merge && parts.len() > 1) => {
+            let list: Vec<super::painted::Part> = parts.iter().map(|p| super::painted::Part { name: &p.name, pos: &p.pos, tris: &p.tris, paint: p.paint.as_ref() }).collect();
+            super::painted::write(w, &list, progress)
+        }
         Kind::Gltf => {
             let one;
             let list: &[Part] = if opts.merge && parts.len() > 1 {
@@ -755,5 +769,38 @@ mod tests {
             println!("{} triangles to {name}: {:.2} s, {} KB", s.tris.len(), t.elapsed().as_secs_f32(), std::fs::metadata(dir.join("big.out")).unwrap().len() / 1024);
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+    /// A painted model leaves in a glTF with its maps and UVs, over the triangles that are left (hidden ones go), and not when it is thinned.
+    #[test]
+    fn a_painted_model_exports_with_its_maps_unless_it_is_thinned_or_merged() {
+        use crate::skin::{MaterialSpec, Painting, Source};
+        let mut a = sample();
+        let n = a.tris.len();
+        let uv: Vec<[f32; 2]> = (0..n * 3).map(|k| [(k % 97) as f32 / 97.0, (k % 89) as f32 / 89.0]).collect();
+        let source = Source { materials: vec![MaterialSpec { base: Some(0), ..MaterialSpec::default() }], images: vec![Arc::new(crate::skin::tests::flat_png(4, 4, [9, 99, 199, 255]))] };
+        a.painting = Some(Painting { uv: Arc::new(uv.clone()), mat: Arc::new(Vec::new()), source: Arc::new(source) });
+        let dir = std::env::temp_dir().join(format!("barro-glb-painted-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let o = Options { from: Unit::Mm, to: Unit::M, ..opts() };
+        let path = dir.join("painted.glb");
+        export(&path, Kind::Gltf, &a, &o, &Progress::default()).unwrap();
+        let got = crate::io::glb::read(&path, &Progress::default()).unwrap();
+        let p = got.painting.expect("the maps went out with it");
+        assert_eq!((got.tris.len(), p.uv.len(), p.source.images.len()), (n, n * 3, 1));
+        assert_eq!(*p.uv, uv);
+        // Thinned: new triangles, so no maps. Hidden: only the triangles left keep their corners.
+        let thin = dir.join("thin.glb");
+        export(&thin, Kind::Gltf, &a, &Options { decimate: Some(50.0), ..o.clone() }, &Progress::default()).unwrap();
+        assert!(crate::io::glb::read(&thin, &Progress::default()).unwrap().painting.is_none());
+        let mut hid = a.clone();
+        let mut bits = vec![0u64; n.div_ceil(64)];
+        bits[0] = 0b111;
+        hid.hidden = Arc::new(bits);
+        let part = dir.join("part.glb");
+        export(&part, Kind::Gltf, &hid, &Options { visible_only: true, ..o.clone() }, &Progress::default()).unwrap();
+        let cut = crate::io::glb::read(&part, &Progress::default()).unwrap();
+        assert_eq!(cut.tris.len(), n - 3);
+        assert_eq!(*cut.painting.unwrap().uv, uv[9..].to_vec());
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

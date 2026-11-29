@@ -36,6 +36,80 @@ def coords(thing):
     return a.reshape(-1, 3)
 
 
+def render(obj, path):
+    """A picture of the object with a UV grid on it (Workbench, no GPU needed), when BARRO_TEST_SHOTS names a folder: what shows whether the UVs came through."""
+    scene = bpy.context.scene
+    scene.render.engine = "BLENDER_WORKBENCH"
+    scene.display.shading.light = "FLAT"
+    scene.display.shading.color_type = "TEXTURE"
+    scene.render.resolution_x = scene.render.resolution_y = 480
+    scene.render.film_transparent = False
+    world = bpy.data.worlds.new("Grey") if not scene.world else scene.world
+    scene.world = world
+    world.color = (0.12, 0.12, 0.13)
+    camera = bpy.data.objects.get("ShotCamera")
+    if camera is None:
+        camera = bpy.data.objects.new("ShotCamera", bpy.data.cameras.new("ShotCamera"))
+        scene.collection.objects.link(camera)
+        camera.location = obj.location + __import__("mathutils").Vector((0.0, -6.0, 1.5))
+        camera.rotation_euler = (math.radians(80), 0.0, 0.0)
+    scene.camera = camera
+    scene.render.filepath = path
+    bpy.ops.render.render(write_still=True)
+
+
+def grid_material(mat):
+    """The material shows a UV grid picture, so a render shows the UVs."""
+    mat.use_nodes = True
+    nodes = mat.node_tree.nodes
+    image = bpy.data.images.new("Grid", 512, 512)
+    image.generated_type = "UV_GRID"
+    tex = nodes.new("ShaderNodeTexImage")
+    tex.image = image
+    mat.node_tree.links.new(tex.outputs["Color"], nodes["Principled BSDF"].inputs["Base Color"])
+
+
+def check_replaced(obj, before):
+    """The mesh was replaced by Barro's thinned one: the object kept what it had, and the new triangles carry Blender's UVs over (by where they sit)."""
+    from mathutils import kdtree
+
+    old_uv = np.empty(len(obj.data.loops) * 2, dtype=np.float32)
+    obj.data.uv_layers[0].data.foreach_get("uv", old_uv)
+    old_uv = old_uv.reshape(-1, 2)
+    loop_vertex = np.empty(len(obj.data.loops), dtype=np.int64)
+    obj.data.loops.foreach_get("vertex_index", loop_vertex)
+    old_co = before["co"][loop_vertex]
+    tree = kdtree.KDTree(len(old_co))
+    for i, p in enumerate(old_co):
+        tree.insert(tuple(p), i)
+    tree.balance()
+    old_mesh = obj.data
+    result = bpy.ops.barro.bring_back(how="AUTO")
+    check(result == {"FINISHED"}, "Bring back from Barro finished (%s)" % result)
+    mesh = obj.data
+    check(mesh is not old_mesh and mesh.name == before["mesh_name"], "the object has a new mesh with the old one's name")
+    shots = os.environ.get("BARRO_TEST_SHOTS")
+    if shots:
+        render(obj, os.path.join(shots, "blender_uv_after.png"))
+    check(len(mesh.polygons) < before["polys"], "with fewer faces (%d, from %d)" % (len(mesh.polygons), before["polys"]))
+    check([u.name for u in mesh.uv_layers] == before["uv_layers"], "and the UV map is still there under its name")
+    check(len(mesh.materials) == 1 and mesh.materials[0].name == "Clay", "and its material")
+    check(bool(np.all([p.material_index == 0 for p in mesh.polygons])), "every face has the material")
+    check(np.allclose(np.array(obj.matrix_world), np.array(before["matrix"]), atol=1e-6), "and its place")
+    new_uv = np.empty(len(mesh.loops) * 2, dtype=np.float32)
+    mesh.uv_layers[0].data.foreach_get("uv", new_uv)
+    new_uv = new_uv.reshape(-1, 2)
+    loop_vertex = np.empty(len(mesh.loops), dtype=np.int64)
+    mesh.loops.foreach_get("vertex_index", loop_vertex)
+    co = coords(mesh)[loop_vertex]
+    near = np.array([tree.find(tuple(p))[1] for p in co])
+    off = np.abs(new_uv - old_uv[near]).max(axis=1)
+    # Across the seam of the sphere the nearest corner can be on the other side, a whole picture away: those don't count.
+    ok = off < 0.5
+    check(int(ok.sum()) > 0.9 * len(ok), "%d of %d corners have the UV of the original corner nearest them" % (int(ok.sum()), len(ok)))
+    check(float((off[ok] < 0.05).mean()) > 0.8, "most of those within 0.05 of it (%.0f%%)" % (100 * float((off[ok] < 0.05).mean())))
+
+
 def main():
     bpy.ops.wm.read_factory_settings(use_empty=True)
     barro_bridge.register()
@@ -46,6 +120,9 @@ def main():
     obj.scale = (1.0, 1.0, 1.4)
     material = bpy.data.materials.new("Clay")
     obj.data.materials.append(material)
+    shots = os.environ.get("BARRO_TEST_SHOTS")
+    if shots:
+        grid_material(material)
     obj.modifiers.new("Smooth", "SUBSURF").levels = 1
     obj.data.name = "StatueMesh"
     bpy.context.view_layer.update()
@@ -79,6 +156,14 @@ def main():
             return
 
         reply = barro_bridge.barro_reply.read(rec["reply"])
+        if shots:
+            render(obj, os.path.join(shots, "blender_uv_before.png"))
+        if os.environ.get("BARRO_BENCH_DECIMATE"):
+            # Barro thinned the model, so the triangles changed: the mesh is replaced, and keeps its UVs and its material.
+            check(not reply.order_kept, "the reply says the points did not keep their order (Barro thinned the model)")
+            check(reply.corner_uv is not None and len(reply.corner_uv) == len(reply.tris) * 3, "and carries a UV for each corner of its %d triangles" % len(reply.tris))
+            check_replaced(obj, before)
+            return
         check(reply.order_kept, "the reply says the points kept their order")
         check(len(reply.pos) == before["verts"], "the same number of points: %d came back for %d sent" % (len(reply.pos), before["verts"]))
         check(sorted(reply.numbers.tolist()) == list(range(before["verts"])), "every point number comes back once")
