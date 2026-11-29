@@ -257,11 +257,12 @@ pub enum Flyout {
     Objects,
     Layers,
     Pictures,
+    Tips,
     History,
 }
 
 impl Flyout {
-    pub const ALL: [Flyout; 6] = [Flyout::Brushes, Flyout::Shape, Flyout::Objects, Flyout::Layers, Flyout::Pictures, Flyout::History];
+    pub const ALL: [Flyout; 7] = [Flyout::Brushes, Flyout::Shape, Flyout::Objects, Flyout::Layers, Flyout::Pictures, Flyout::Tips, Flyout::History];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -270,6 +271,7 @@ impl Flyout {
             Flyout::Objects => "Objects",
             Flyout::Layers => "Layers",
             Flyout::Pictures => "Pictures",
+            Flyout::Tips => "Tips",
             Flyout::History => "History",
         }
     }
@@ -281,6 +283,7 @@ impl Flyout {
             Flyout::Objects => "The scene's objects",
             Flyout::Layers => "Sculpt layers: displacement you can turn up, down or off",
             Flyout::Pictures => "Reference pictures to model against",
+            Flyout::Tips => "Tips and stamps: pictures a brush stamps, and whole horns, ears and bosses",
             Flyout::History => "Scrub back through your steps",
         }
     }
@@ -487,6 +490,13 @@ fn icon(p: &egui::Painter, f: Flyout, c: Pos2, col: egui::Color32) {
             p.rect_stroke(Rect::from_center_size(c, Vec2::new(20.0, 16.0)), 2.0, s, egui::StrokeKind::Inside);
             p.add(egui::Shape::line(vec![at(-8.0, 5.0), at(-3.0, -1.0), at(1.0, 3.0), at(4.0, -2.0), at(8.0, 5.0)], Stroke::new(1.3, col)));
             p.circle_filled(at(4.0, -4.5), 1.8, col);
+        }
+        Flyout::Tips => {
+            // A stamp: a handle over a flat base with a bump pressed beside it.
+            p.rect_stroke(Rect::from_center_size(at(0.0, 6.0), Vec2::new(20.0, 5.0)), 1.5, s, egui::StrokeKind::Inside);
+            p.line_segment([at(-3.5, 1.0), at(-3.5, -3.0)], Stroke::new(3.0, col));
+            p.rect_filled(Rect::from_center_size(at(-3.5, -7.0), Vec2::new(11.0, 4.0)), 2.0, col);
+            p.circle_stroke(at(7.0, -2.0), 2.4, Stroke::new(1.3, col));
         }
         Flyout::History => {
             p.circle_stroke(c, 8.5, s);

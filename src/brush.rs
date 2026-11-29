@@ -14,6 +14,7 @@ use crate::automask::{Auto, Curve};
 use crate::geodesic::Reach;
 use crate::mesh::{DAB_PAR, PAGE, SculptMesh, par_collect};
 use crate::shape::{Shape, Spin, Stamp, TIP_REACH};
+use crate::vdm::Vdm;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Tool {
@@ -47,6 +48,8 @@ pub enum Tool {
     FaceSet,
     /// Paints the points pinned earlier back, with the brush's falloff and strength; masked clay resists (see `history.rs`).
     History,
+    /// Lays a vector displacement stamp whole: a horn, an ear, a boss, sideways as well as up (see `vdm.rs`). Press for one at the ring's size, or drag out from the middle to size and turn it.
+    Stamp,
     /// Pulls what's under the brush along with it as the stroke goes, drawing a tendril out (best with dynamic topology on).
     SnakeHook,
     /// Drags a broad, springy area the way a lump of rubber gives: the middle follows the pointer and the clay round it follows less and less, without pinching or losing volume.
@@ -60,7 +63,7 @@ pub enum Tool {
 }
 
 impl Tool {
-    pub const ALL: [Tool; 20] = [Tool::Draw, Tool::Clay, Tool::ClayBuildup, Tool::Inflate, Tool::Smooth, Tool::Flatten, Tool::Scrape, Tool::Polish, Tool::Pinch, Tool::DamStandard, Tool::Crease, Tool::Grab, Tool::ElasticGrab, Tool::SnakeHook, Tool::Mask, Tool::FaceSet, Tool::History, Tool::Cut, Tool::Tube, Tool::Lathe];
+    pub const ALL: [Tool; 21] = [Tool::Draw, Tool::Clay, Tool::ClayBuildup, Tool::Inflate, Tool::Smooth, Tool::Flatten, Tool::Scrape, Tool::Polish, Tool::Pinch, Tool::DamStandard, Tool::Crease, Tool::Stamp, Tool::Grab, Tool::ElasticGrab, Tool::SnakeHook, Tool::Mask, Tool::FaceSet, Tool::History, Tool::Cut, Tool::Tube, Tool::Lathe];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -79,6 +82,7 @@ impl Tool {
             Tool::Mask => "Mask",
             Tool::FaceSet => "Face set",
             Tool::History => "History",
+            Tool::Stamp => "Stamp",
             Tool::SnakeHook => "Snake hook",
             Tool::ElasticGrab => "Elastic grab",
             Tool::Cut => "Cut",
@@ -118,6 +122,8 @@ impl Tool {
             Tool::Cut => L,
             Tool::Tube => U,
             Tool::Lathe => J,
+            // No letter yet (the ones left are few); the library's stamps pick it, and the key editor can give it a key.
+            Tool::Stamp => return None,
         })
     }
 
@@ -133,7 +139,7 @@ impl Tool {
 
     /// Whether a falloff curve means anything to it (the line brushes cut their own section, Clay buildup has its square, Face set takes whole triangles, Elastic grab has its own spring).
     pub fn takes_falloff(self) -> bool {
-        !matches!(self, Tool::ClayBuildup | Tool::DamStandard | Tool::Crease | Tool::FaceSet | Tool::ElasticGrab)
+        !matches!(self, Tool::ClayBuildup | Tool::DamStandard | Tool::Crease | Tool::FaceSet | Tool::ElasticGrab | Tool::Stamp)
     }
 
     /// Whether it can stamp a tip: the brushes that lay or take away a dab's worth, the mask and the history brush, and Grab (the tip is the shape of what it takes hold of); not the ones that follow a line, hook or spring, or paint a set.
@@ -438,6 +444,9 @@ pub struct Stroke {
     view_way: Option<Vec3>,
     /// Snake hook: where the hook is, and the way it's been carried this dab (the dabs move the clay by it).
     hook: Option<Hook>,
+    /// Stamp: the stamp being laid, and which way it is turned (the stamp's "along", in the model's space; none until it is told).
+    vdm: Option<Arc<Vdm>>,
+    turn: Option<Vec3>,
 }
 
 /// Snake hook's hold on the clay: the point it drags, where it began, how big it is and how far it may go.
@@ -744,7 +753,7 @@ impl Stroke {
     pub fn begin(tool: Tool, mesh: &SculptMesh, before: Before) -> Stroke {
         let mut before = before;
         before.begin(mesh.pos.len(), matches!(tool, Tool::Clay | Tool::ClayBuildup | Tool::Scrape));
-        Stroke { tool, before, grabbed: Vec::new(), grab_origin: Vec3::ZERO, heading: Vec3::ZERO, last_centre: None, lean: None, lock_plane: false, set_id: 0, locked: None, auto: Auto::default(), held: Vec::new(), size: 1.0, copies: vec![Affine3A::IDENTITY], pin: None, topo: None, shape: Shape::default(), view_way: None, hook: None }
+        Stroke { tool, before, grabbed: Vec::new(), grab_origin: Vec3::ZERO, heading: Vec3::ZERO, last_centre: None, lean: None, lock_plane: false, set_id: 0, locked: None, auto: Auto::default(), held: Vec::new(), size: 1.0, copies: vec![Affine3A::IDENTITY], pin: None, topo: None, shape: Shape::default(), view_way: None, hook: None, vdm: None, turn: None }
     }
 
     /// Turns on dynamic topology for the stroke: under each dab (and each symmetry copy of it) edges are split or collapsed to the settings' detail. Set once, as the stroke begins.
@@ -792,7 +801,7 @@ impl Stroke {
     fn reach_of(&self) -> f32 {
         if self.tool == Tool::ClayBuildup {
             SQUARE_REACH
-        } else if self.stamping() {
+        } else if self.tool == Tool::Stamp || self.stamping() {
             TIP_REACH
         } else {
             1.0
@@ -1086,7 +1095,7 @@ impl Stroke {
         let landings = self.landings(dab.centre, dab.radius);
         // Detail first, so the brush works the finer clay it just made.
         if let Some((settings, topo)) = &mut self.topo
-            && !matches!(self.tool, Tool::Mask | Tool::Grab | Tool::ElasticGrab | Tool::FaceSet)
+            && !matches!(self.tool, Tool::Mask | Tool::Grab | Tool::ElasticGrab | Tool::FaceSet | Tool::Stamp)
         {
             let target = settings.target(dab.radius);
             self.before.grow(mesh.pos.len());
@@ -1110,6 +1119,8 @@ impl Stroke {
             Tool::ClayBuildup => self.lean.unwrap_or(self.heading),
             // The hook's dabs are moved along the step the hook takes.
             Tool::SnakeHook => self.hook.as_ref().map_or(Vec3::ZERO, |h| h.step),
+            // A stamp is turned the way it was told, else (or on a pen that leans) by the lean, else square to the view.
+            Tool::Stamp => self.turn.or(self.lean).or(self.view_way).unwrap_or(Vec3::ZERO),
             // A tip turns with the pen's lean, else the stroke, else (before there is a heading) sits square to the view.
             _ if self.stamping() => match self.shape.spin {
                 Spin::View => self.view_way.unwrap_or(self.heading),
@@ -1132,7 +1143,7 @@ impl Stroke {
                 }
             }
         }
-        let mut lists: Vec<Vec<Move>> = landings.iter().zip(ahead).map(|(&(k, centre), walked)| self.moves(mesh, Dab { centre, ..dab }, self.held.get(k).copied().flatten(), self.copies[k].transform_vector3(tip_way), self.lean.map(|l| self.copies[k].transform_vector3(l)), self.locked.filter(|_| self.lock_plane).map(|(n, p)| (self.copies[k].transform_vector3(n).normalize_or(n), self.copies[k].transform_point3(p))), walked)).collect();
+        let mut lists: Vec<Vec<Move>> = landings.iter().zip(ahead).map(|(&(k, centre), walked)| self.moves(mesh, Dab { centre, ..dab }, self.held.get(k).copied().flatten(), self.copies[k].transform_vector3(tip_way), self.copies[k].matrix3.determinant() < 0.0, self.lean.map(|l| self.copies[k].transform_vector3(l)), self.locked.filter(|_| self.lock_plane).map(|(n, p)| (self.copies[k].transform_vector3(n).normalize_or(n), self.copies[k].transform_point3(p))), walked)).collect();
         // Copies that reach one another (a dab near a plane) are merged, so the seam isn't done twice.
         let search = dab.radius * self.reach_of();
         let reaching = landings.iter().enumerate().any(|(i, a)| landings[i + 1..].iter().any(|b| a.1.distance(b.1) < search * 2.0));
@@ -1172,7 +1183,7 @@ impl Stroke {
     }
 
     /// What one copy of a dab asks of the mesh as it stands, in vertex order.
-    fn moves(&self, mesh: &SculptMesh, dab: Dab, held: Option<u16>, heading: Vec3, lean: Option<Vec3>, lock: Option<(Vec3, Vec3)>, walked: Option<Reach>) -> Vec<Move> {
+    fn moves(&self, mesh: &SculptMesh, dab: Dab, held: Option<u16>, heading: Vec3, mirrored: bool, lean: Option<Vec3>, lock: Option<(Vec3, Vec3)>, walked: Option<Reach>) -> Vec<Move> {
         // The square tip and the carving lines need to know which way the stroke goes, so they wait
         // for the first bit of travel (buildup's tip reaches back past it, so nothing is left bare).
         if self.tool.follows_heading() && heading == Vec3::ZERO {
@@ -1200,6 +1211,10 @@ impl Stroke {
                 None => None,
             };
             return if self.tool == Tool::Mask { self.mask_moves(mesh, &pages, dab, walk, aim.as_ref()) } else { self.history_moves(mesh, &pages, dab, walk, aim.as_ref()) };
+        }
+
+        if self.tool == Tool::Stamp {
+            return self.stamp_moves(mesh, &pages, dab, walk, heading, mirrored, held);
         }
 
         let Some((normal, measured)) = self.surface(mesh, &pages, dab, walk) else {
@@ -1326,9 +1341,97 @@ impl Stroke {
                     Tool::Smooth => smooth_target(mesh, v as u32, pos, w * dab.strength.max(0.05)),
                     // The hook carries what's under it along the step this dab makes, the middle all of it and the rim none.
                     Tool::SnakeHook => pos + heading * (w * dab.strength),
-                    Tool::Grab | Tool::ElasticGrab | Tool::Mask | Tool::FaceSet | Tool::History | Tool::Cut | Tool::Tube | Tool::Lathe => continue,
+                    Tool::Grab | Tool::ElasticGrab | Tool::Mask | Tool::FaceSet | Tool::History | Tool::Stamp | Tool::Cut | Tool::Tube | Tool::Lathe => continue,
                 };
                 out.push(Move { v: v as u32, d: new - pos, w_sum: w, w_max: w, fresh });
+            }
+            out
+        });
+        joined(moves)
+    }
+
+    /// Stamp: lays the stamp for the stroke's centre (and each copy's) `dab.radius` big, turned the way `tip_way` says (see `dab_with`). It is
+    /// laid from where the clay stood as the stroke began, so a dab laid again (the stamp being dragged out larger, or turned) replaces the last
+    /// and doesn't add to it.
+    pub fn restamp(&mut self, mesh: &mut SculptMesh, dab: Dab, dirty: &mut Dirty) {
+        for (&v, &p) in self.before.verts.iter().zip(&self.before.pos) {
+            mesh.pos[v as usize] = p;
+            dirty.note(v);
+        }
+        self.dab_with(mesh, dab, dirty, Vec::new());
+    }
+
+    /// Which stamp the stroke lays (none, and it lays nothing).
+    pub fn stamp_with(&mut self, vdm: Arc<Vdm>) {
+        self.vdm = Some(vdm);
+    }
+
+    /// Which way the stamp's "along" runs, in the model's space (it is flattened onto the surface under each copy).
+    pub fn stamp_turn(&mut self, along: Option<Vec3>) {
+        self.turn = along;
+    }
+
+    /// What one copy of a stamp asks of the mesh: each vertex under it moves by the stamp's offset where it falls, taken in the surface's own frame
+    /// (along the heading, across it, out of the surface), in half sides, so it is as big as the brush is. Strength is how much of it; inverted
+    /// turns the outward part inwards. A mirrored copy is the stamp's mirror image.
+    fn stamp_moves(&self, mesh: &SculptMesh, pages: &[usize], dab: Dab, walk: Option<&Reach>, heading: Vec3, mirrored: bool, held: Option<u16>) -> Vec<Move> {
+        let Some(vdm) = &self.vdm else { return Vec::new() };
+        let Some((normal, _)) = self.surface(mesh, pages, dab, walk) else { return Vec::new() };
+        let r = dab.radius;
+        let tip = Tip::new(normal, heading, r);
+        let (along, across) = (tip.along, if mirrored { -tip.across } else { tip.across });
+        let sign = if dab.invert { -1.0 } else { 1.0 };
+        let scale = r * dab.strength;
+        let (auto, size, cache) = (self.auto, self.size, &self.before.curve);
+        let search = r * TIP_REACH;
+        let moves = par_collect(pages, DAB_PAR, |&p| {
+            let mut out: Vec<Move> = Vec::new();
+            for v in mesh.page_range(p) {
+                let pos = mesh.pos[v];
+                let off = pos - dab.centre;
+                let d = off.length();
+                let d = match walk {
+                    Some(walk) if d < search => match walk.reach_of(v, d) {
+                        Some(d) => d,
+                        None => continue,
+                    },
+                    _ => d,
+                };
+                if d >= search {
+                    continue;
+                }
+                let free = mesh.free(v);
+                if free <= 0.0 || !mesh.alive(v) {
+                    continue;
+                }
+                let mut fresh = f32::NAN;
+                let free = if auto.is_on() {
+                    let mut curve = 1.0;
+                    if auto.curve != Curve::Off {
+                        curve = cache[v];
+                        if curve.is_nan() {
+                            curve = auto.curve_value(mesh, v, size);
+                            fresh = curve;
+                        }
+                    }
+                    free * auto.facing_weight(mesh, v, normal) * auto.set_weight(mesh, v, held) * curve
+                } else {
+                    free
+                };
+                if free <= 0.0 {
+                    if !fresh.is_nan() {
+                        out.push(Move { v: v as u32, d: Vec3::ZERO, w_sum: 0.0, w_max: 0.0, fresh });
+                    }
+                    continue;
+                }
+                let o = vdm.sample(off.dot(along) / r, -off.dot(across) / r);
+                if o == Vec3::ZERO {
+                    if !fresh.is_nan() {
+                        out.push(Move { v: v as u32, d: Vec3::ZERO, w_sum: 0.0, w_max: 0.0, fresh });
+                    }
+                    continue;
+                }
+                out.push(Move { v: v as u32, d: (along * o.x + across * o.y + normal * (o.z * sign)) * (scale * free), w_sum: free, w_max: free, fresh });
             }
             out
         });
@@ -2649,8 +2752,181 @@ mod tests {
             eprintln!("{:>8}: dab median {:.2} ms, worst {:.2} ms, {moved} vertices moved", tool.name(), times[times.len() / 2], times[times.len() - 1]);
         }
     }
-}
 
-#[cfg(test)]
-#[path = "brush_shape_tests.rs"]
-mod shape_tests;
+    /// One stamp on a flat sheet: where the dab goes, how big it is, which way it is turned, and what it lays.
+    fn stamped(m: &mut SculptMesh, kind: crate::vdm::MadeStamp, centre: Vec3, radius: f32, along: Vec3, invert: bool, mirror: bool, strength: f32) -> Step {
+        let mut s = Stroke::begin(Tool::Stamp, m, Before::default());
+        s.symmetry(Symmetry { mirror: [mirror, false, false], ..Symmetry::default() }.copies(Affine3A::IDENTITY));
+        s.stamp_with(Arc::new(Vdm::made(kind)));
+        s.stamp_turn(Some(along));
+        let mut dirty = Dirty::default();
+        dirty.begin(m.pos.len());
+        s.dab(m, Dab { centre, radius, strength, invert }, &mut dirty);
+        dirty.finish(m);
+        Step { verts: s.before.verts, pos: s.before.pos, mask: s.before.mask, ..Step::default() }
+    }
+
+    fn highest(m: &SculptMesh) -> f32 {
+        m.pos.iter().map(|p| p.z).fold(f32::MIN, f32::max)
+    }
+
+    #[test]
+    fn a_stamp_lifts_the_clay_under_it_by_its_height_in_the_brushs_size_and_leaves_the_rest() {
+        use crate::vdm::MadeStamp;
+        let mut m = sheet(80, |_, _| 0.0);
+        let before = m.pos.clone();
+        let step = stamped(&mut m, MadeStamp::Dome, Vec3::ZERO, 0.5, Vec3::X, false, false, 1.0);
+        // The dome is 0.7 half sides high at its middle, and half a side is the radius.
+        let top = highest(&m);
+        assert!((top - 0.7 * 0.5).abs() < 0.02, "the dome stands {top}");
+        for (p, b) in m.pos.iter().zip(&before) {
+            if b.truncate().length() > 0.5 * 1.45 {
+                assert_eq!(p, b, "clay outside the stamp's square moved");
+            }
+        }
+        // Half the strength, half the height; smaller brush, smaller stamp.
+        let mut half = sheet(80, |_, _| 0.0);
+        stamped(&mut half, MadeStamp::Dome, Vec3::ZERO, 0.5, Vec3::X, false, false, 0.5);
+        assert!((highest(&half) - 0.7 * 0.25).abs() < 0.02);
+        let mut small = sheet(80, |_, _| 0.0);
+        stamped(&mut small, MadeStamp::Dome, Vec3::ZERO, 0.25, Vec3::X, false, false, 1.0);
+        assert!((highest(&small) - 0.7 * 0.25).abs() < 0.02);
+        // And it undoes.
+        let mut undo = step;
+        let mut d = Dirty::default();
+        d.begin(m.pos.len());
+        undo.swap(&mut m, &mut d);
+        assert_eq!(m.pos, before);
+    }
+
+    #[test]
+    fn inverted_a_stamp_presses_in() {
+        use crate::vdm::MadeStamp;
+        let mut m = sheet(80, |_, _| 0.0);
+        stamped(&mut m, MadeStamp::Dome, Vec3::ZERO, 0.5, Vec3::X, true, false, 1.0);
+        let low = m.pos.iter().map(|p| p.z).fold(f32::MAX, f32::min);
+        assert!((low + 0.35).abs() < 0.02 && highest(&m) < 0.01, "{low} {}", highest(&m));
+    }
+
+    #[test]
+    fn a_horn_leans_the_way_the_stamp_is_turned_and_goes_sideways_as_well_as_up() {
+        use crate::vdm::MadeStamp;
+        let lean = |along: Vec3| {
+            let mut m = sheet(80, |_, _| 0.0);
+            stamped(&mut m, MadeStamp::Horn, Vec3::ZERO, 0.5, along, false, false, 1.0);
+            let tip = (0..m.pos.len()).max_by(|&a, &b| m.pos[a].z.total_cmp(&m.pos[b].z)).unwrap();
+            m.pos[tip]
+        };
+        let (east, north) = (lean(Vec3::X), lean(Vec3::Y));
+        assert!(east.x > 0.1 && east.y.abs() < 0.05, "the horn's tip is at {east}");
+        assert!(north.y > 0.1 && north.x.abs() < 0.05, "turned to the north it is at {north}");
+        assert!(east.z > 0.3 && north.z > 0.3);
+    }
+
+    #[test]
+    fn a_mirrored_copy_of_a_stamp_is_its_mirror_image() {
+        use crate::vdm::MadeStamp;
+        let mut m = sheet(120, |_, _| 0.0);
+        stamped(&mut m, MadeStamp::Horn, Vec3::new(0.5, 0.0, 0.0), 0.3, Vec3::Y.lerp(Vec3::X, 0.5).normalize(), false, true, 1.0);
+        let near = |sign: f32| {
+            let top = (0..m.pos.len()).filter(|&v| (m.pos[v].x * sign) > 0.0).max_by(|&a, &b| m.pos[a].z.total_cmp(&m.pos[b].z)).unwrap();
+            m.pos[top]
+        };
+        let (right, left) = (near(1.0), near(-1.0));
+        assert!((right.x + left.x).abs() < 0.02 && (right.y - left.y).abs() < 0.02 && (right.z - left.z).abs() < 0.02, "{right} against {left}");
+        assert!(right.x > 0.5 + 0.02, "the right horn leans away from the middle, to {right}");
+    }
+
+    #[test]
+    fn masked_clay_stays_under_a_stamp_and_half_masked_moves_half() {
+        use crate::vdm::MadeStamp;
+        let mut m = sheet(80, |_, _| 0.0);
+        m.mask.ensure(m.pos.len());
+        for v in 0..m.pos.len() {
+            if m.pos[v].x < 0.0 {
+                m.mask.set(v, 1.0);
+            } else if m.pos[v].y < 0.0 {
+                m.mask.set(v, 0.5);
+            }
+        }
+        let before = m.pos.clone();
+        stamped(&mut m, MadeStamp::Dome, Vec3::ZERO, 0.5, Vec3::X, false, false, 1.0);
+        for v in 0..m.pos.len() {
+            if before[v].x < 0.0 {
+                assert_eq!(m.pos[v], before[v], "masked clay moved");
+            }
+        }
+        let rise = |x: f32, y: f32| m.pos.iter().filter(|p| (p.x - x).abs() < 0.03 && (p.y - y).abs() < 0.03).map(|p| p.z).fold(0.0, f32::max);
+        let (whole, half) = (rise(0.0, 0.1), rise(0.0, -0.1));
+        assert!((half / whole - 0.5).abs() < 0.12, "{half} against {whole}");
+    }
+
+    #[test]
+    fn a_stamp_laid_again_replaces_the_last_and_doesnt_stack_on_it() {
+        use crate::vdm::MadeStamp;
+        let mut m = sheet(80, |_, _| 0.0);
+        let before = m.pos.clone();
+        let mut s = Stroke::begin(Tool::Stamp, &m, Before::default());
+        s.stamp_with(Arc::new(Vdm::made(MadeStamp::Dome)));
+        s.stamp_turn(Some(Vec3::X));
+        let mut dirty = Dirty::default();
+        for radius in [0.6, 0.3, 0.45] {
+            dirty.begin(m.pos.len());
+            s.restamp(&mut m, Dab { centre: Vec3::ZERO, radius, strength: 1.0, invert: false }, &mut dirty);
+            dirty.finish(&mut m);
+        }
+        assert!((highest(&m) - 0.7 * 0.45).abs() < 0.02, "the stamp is {} high", highest(&m));
+        // Nothing the bigger stamps reached is left moved where the last one doesn't reach.
+        let reach = 0.45 * TIP_REACH;
+        for (p, b) in m.pos.iter().zip(&before) {
+            if b.truncate().length() > reach {
+                assert_eq!(p, b);
+            }
+        }
+        // One undo takes it all back.
+        let mut step = Step { verts: s.before.verts, pos: s.before.pos, mask: s.before.mask, ..Step::default() };
+        let mut d = Dirty::default();
+        d.begin(m.pos.len());
+        step.swap(&mut m, &mut d);
+        assert_eq!(m.pos, before);
+    }
+
+    #[test]
+    fn a_stroke_with_no_stamp_lays_nothing() {
+        let mut m = sheet(40, |_, _| 0.0);
+        let before = m.pos.clone();
+        let mut s = Stroke::begin(Tool::Stamp, &m, Before::default());
+        let mut dirty = Dirty::default();
+        dirty.begin(m.pos.len());
+        s.dab(&mut m, Dab { centre: Vec3::ZERO, radius: 0.5, strength: 1.0, invert: false }, &mut dirty);
+        assert_eq!(m.pos, before);
+    }
+
+    #[test]
+    fn a_horn_cut_from_the_model_stamps_back_the_same_shape_elsewhere() {
+        use crate::vdm::{Patch, Vdm};
+        // A leaning bump on a sheet: its tip is carried along x by its height, as a horn's is.
+        let mut sculpted = sheet(160, |_, _| 0.0);
+        for p in sculpted.pos.iter_mut() {
+            let (dx, dy) = (p.x - 0.3, p.y + 0.2);
+            let d = (dx * dx + dy * dy).sqrt();
+            let z = 0.3 * (1.0 - (d / 0.25).min(1.0)).powf(1.4);
+            p.z = z;
+            p.x += 0.5 * z;
+        }
+        let patch = Patch::new(Vec3::new(0.3, -0.2, 0.0), Vec3::Z, Vec3::X, 0.4);
+        let cut = Vdm::from_surface(&sculpted, &patch, 96, 2000.0).expect("a horn is something");
+        let mut fresh = sheet(160, |_, _| 0.0);
+        let mut s = Stroke::begin(Tool::Stamp, &fresh, Before::default());
+        s.stamp_with(Arc::new(cut));
+        s.stamp_turn(Some(Vec3::X));
+        let mut dirty = Dirty::default();
+        dirty.begin(fresh.pos.len());
+        s.dab(&mut fresh, Dab { centre: Vec3::new(-0.4, 0.3, 0.0), radius: 0.4, strength: 1.0, invert: false }, &mut dirty);
+        let tip = |m: &SculptMesh, c: Vec3| m.pos.iter().filter(|p| (p.truncate() - c.truncate()).length() < 0.8).copied().max_by(|a, b| a.z.total_cmp(&b.z)).unwrap();
+        let (was, now) = (tip(&sculpted, Vec3::new(0.3, -0.2, 0.0)), tip(&fresh, Vec3::new(-0.4, 0.3, 0.0)));
+        // About as tall, and leaning by about as much (the tip is past its foot by the same amount).
+        assert!((was.z - now.z).abs() < 0.04, "was {} tall, now {}", was.z, now.z);
+        assert!(((was.x - 0.3) - (now.x + 0.4)).abs() < 0.04, "leaned {} then {}", was.x - 0.3, now.x + 0.4);
+    }
+}

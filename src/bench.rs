@@ -105,6 +105,9 @@ pub struct Bench {
     strokes: u32,
     /// Frames a leg of the zigzag takes (`BARRO_BENCH_LEG_FRAMES`, 1 unless a capture wants it slower).
     leg_frames: u32,
+    /// The wavy strokes stay within this many points of where they press (`BARRO_BENCH_REACH`; 0 is a press and no more), for a brush that
+    /// is laid whole at a press, as the Stamp brush is, and so isn't a line.
+    reach: Option<f32>,
     /// Frames each stroke's pointer rests over its first point before pressing (`BARRO_BENCH_HOVER`), as a hand does.
     hover: u32,
     runs: u32,
@@ -174,11 +177,12 @@ impl Bench {
         b.fast_strokes = std::env::var("BARRO_BENCH_FAST_STROKES").ok().and_then(|v| v.parse().ok()).unwrap_or(FAST_STROKES);
         b.hover = std::env::var("BARRO_BENCH_HOVER").ok().and_then(|v| v.parse().ok()).filter(|v| *v < STROKE_FRAMES - 2).unwrap_or(0);
         b.leg_frames = std::env::var("BARRO_BENCH_LEG_FRAMES").ok().and_then(|v| v.parse().ok()).filter(|v| *v > 0).unwrap_or(1);
+        b.reach = std::env::var("BARRO_BENCH_REACH").ok().and_then(|v| v.parse().ok()).filter(|v: &f32| *v >= 0.0);
         Some(b)
     }
 
     fn new(level: u32, runs: u32, save: bool) -> Bench {
-        Bench { level, events: Vec::new(), pen: Vec::new(), save, keep: false, warm_up: WARM_UP, fast_strokes: FAST_STROKES, strokes: STROKES, leg_frames: 1, hover: 0, runs, run: 0, frame: 0, over: false, last: None, last_undo: None, now: Samples::default(), all: Samples::default(), summaries: Vec::new(), saves: 0, problems: Vec::new() }
+        Bench { level, events: Vec::new(), pen: Vec::new(), save, keep: false, warm_up: WARM_UP, fast_strokes: FAST_STROKES, strokes: STROKES, leg_frames: 1, reach: None, hover: 0, runs, run: 0, frame: 0, over: false, last: None, last_undo: None, now: Samples::default(), all: Samples::default(), summaries: Vec::new(), saves: 0, problems: Vec::new() }
     }
 
     /// Called once a frame with the view's rectangle.
@@ -241,7 +245,14 @@ impl Bench {
         let c = rect.center();
         // Inside the sphere as the starting view frames it (about a quarter of the height across).
         let w = rect.height() * 0.17;
-        let p = Pos2::new(c.x - w + 2.0 * w * t, c.y - w * 0.5 + stroke as f32 * w * 0.25 + (t * 12.0).sin() * 12.0);
+        let mut p = Pos2::new(c.x - w + 2.0 * w * t, c.y - w * 0.5 + stroke as f32 * w * 0.25 + (t * 12.0).sin() * 12.0);
+        if let Some(reach) = self.reach {
+            let start = Pos2::new(c.x - w, c.y - w * 0.5 + stroke as f32 * w * 0.25);
+            let away = p - start;
+            if away.length() > reach {
+                p = start + away.normalized() * reach;
+            }
+        }
         let mods = Modifiers::NONE;
         self.events.push(Event::PointerMoved(p));
         if k % STROKE_FRAMES == self.hover {

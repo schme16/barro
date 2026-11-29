@@ -80,6 +80,7 @@ mod picture;
 mod trace;
 mod sets;
 mod timeline;
+mod tipwork;
 mod undo;
 mod updater;
 
@@ -233,6 +234,8 @@ pub struct BarroApp {
     brushes: crate::toolpanel::Panel,
     /// How each brush fades and what it stamps (`brushshape.rs`).
     shapes: brushshape::Shapes,
+    /// The library of tips and stamps, and the Stamp brush's stroke (`tipwork.rs`).
+    tips: tipwork::TipsState,
     /// The brush size (the ring's radius): in points on the screen, or in model units when `world_size` is on
     /// (`sizemode.rs`), so it's the same number of points across at any zoom, or the same size on the clay.
     radius: f32,
@@ -450,6 +453,7 @@ impl BarroApp {
             // BARRO_TOOL=clay opens with that brush picked (the bench and the captures use it).
             brushes: Default::default(),
             shapes: brushshape::Shapes::from_env(bench.is_some()),
+            tips: tipwork::TipsState::new(bench.is_some()),
             tool: std::env::var("BARRO_TOOL").ok().and_then(|n| Tool::parse(&n)).unwrap_or(Tool::Draw),
             // BARRO_LOCK_PLANE=1 opens with Scrape's plane locked.
             lock_plane: std::env::var("BARRO_LOCK_PLANE").is_ok(),
@@ -465,6 +469,8 @@ impl BarroApp {
                 s[Tool::Mask as usize] = 1.0;
                 // The hook's middle should go with it; less lets the clay slip behind.
                 s[Tool::SnakeHook as usize] = 1.0;
+                // A stamp is laid whole; less shrinks it.
+                s[Tool::Stamp as usize] = 1.0;
                 s
             },
             sym: Symmetry::from_env().unwrap_or_else(Symmetry::start),
@@ -821,6 +827,10 @@ impl BarroApp {
         } else {
             None
         };
+        // The Stamp brush with no stamp picked says so, and opens the library on them.
+        if tool == Tool::Stamp && !self.stamp_ready() {
+            return;
+        }
         let before = std::mem::take(&mut self.spare);
         let mut stroke = Stroke::begin(tool, &self.mesh, before);
         stroke.auto_mask(self.auto, &self.mesh);
@@ -837,7 +847,9 @@ impl BarroApp {
             }
             stroke.set_id = self.sets.current;
         }
-        self.dyntopo_begin(&mut stroke, tool);
+        if tool != Tool::Stamp {
+            self.dyntopo_begin(&mut stroke, tool);
+        }
         let mut grab_depth = 0.0;
         if tool.drags()
             && let Some(centre) = self.hit(rect, p)
@@ -856,7 +868,9 @@ impl BarroApp {
         let spot = Spot { at: p, pressure: first.strength, size: first.size, tilt: first.tilt };
         let eraser = self.pen.status().sample.eraser && self.pen.status().active;
         self.active = Some(Active { stroke, walker: Walker::new(spot), grab_depth, lazy: Some(Lazy::new(p)), pen_spot: spot, eraser });
-        if !tool.drags() {
+        if tool == Tool::Stamp {
+            self.stamp_begin(ctx, rect, p, &spot);
+        } else if !tool.drags() {
             let invert = self.inverting(ctx);
             self.dab_at(rect, p, invert, &spot, 1.0, Vec::new());
         }
@@ -878,6 +892,12 @@ impl BarroApp {
         });
         let invert = self.inverting(ctx);
         let Some(a) = &self.active else { return };
+        if a.stroke.tool == Tool::Stamp {
+            if let Some(&p) = points.last() {
+                self.stamp_follow(ctx, p);
+            }
+            return;
+        }
         if a.stroke.tool.drags() {
             let Some(&p) = points.last() else { return };
             let (o, d) = self.ray(rect, p);
@@ -977,6 +997,7 @@ impl BarroApp {
         // The last dabs are made the layer's own before the stroke's before picture is closed.
         self.layers_sync_stroke();
         let Some(a) = self.active.take() else { return };
+        self.tips.drag = None;
         let tool = a.stroke.tool;
         let mut stroke = a.stroke;
         let topo = stroke.take_topo();
@@ -1371,9 +1392,12 @@ impl BarroApp {
         let lean = if pen.active { self.lean(pen.sample.tilt) } else { None };
         let heading = self.active.as_ref().and_then(|a| a.stroke.heading());
         // A tip turns the way a stroke would turn it: with the pen's lean, else the heading, else square to the view.
-        let stamping = self.shapes.tip_of(tool).is_some();
+        let stamping = self.shapes.tip_of(tool).is_some() || (tool == Tool::Stamp && self.tips.stamp.is_some());
         let way = if tool == Tool::ClayBuildup {
             lean.or(heading)
+        } else if tool == Tool::Stamp {
+            // A stamp dragged out is turned the way it was dragged; otherwise it is square to the view (or leans with the pen).
+            self.stamp_dragging().and_then(|(_, _, along)| along).or(lean).or(Some(self.ocam().view().row(0).truncate()))
         } else if stamping {
             match self.shapes.of(tool).spin {
                 crate::shape::Spin::View => Some(self.ocam().view().row(0).truncate()),
@@ -1401,7 +1425,7 @@ impl BarroApp {
         let shape = self.shapes.of(tool);
         // The ring's soft inside follows the falloff (the usual one's layers are the ones it always had).
         let rings = if tool.takes_falloff() && shape.falloff.profile() != Some(crate::shape::Profile::Smooth) { [shape.falloff.reach(0.2), shape.falloff.reach(0.5), shape.falloff.reach(0.83)] } else { surfring::USUAL_RINGS };
-        surfring::Look { mode: self.ring_mode(tool, invert), square: tool == Tool::ClayBuildup, pressed, rings, tip: self.shapes.tip_of(tool).map(|t| t.stamp.preview()) }
+        surfring::Look { mode: self.ring_mode(tool, invert), square: tool == Tool::ClayBuildup, pressed, rings, tip: self.shapes.tip_of(tool).map(|t| t.stamp.preview()).or_else(|| (tool == Tool::Stamp).then(|| self.stamp_preview()).flatten()) }
     }
 
     fn viewport(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) {
@@ -1505,6 +1529,9 @@ impl BarroApp {
                 if self.editable() {
                     self.curve_press(rect, p, mods.ctrl, mods.alt);
                 }
+            } else if self.tips.cutting && !space && !self.gizmo.on {
+                // Picking a square of the model to keep as a stamp: the press takes it, and nothing sculpts.
+                self.tips_cut_press(&ctx, rect, p);
             } else if !space && (!self.gizmo.on || masking) && self.hit(rect, p).is_some() {
                 if self.editable() {
                     self.begin_stroke(&ctx, rect, p);
@@ -1834,7 +1861,7 @@ impl BarroApp {
         // The brush ring, lying on the clay where it would land, and a fainter one at each symmetry copy.
         let proj = surfring::Projector::new(&self.ocam(), rect);
         let toward = self.ocam().view().row(0).truncate();
-        let shown = hover.is_some() && !self.quick.active() && (!self.gizmo.on || mods.ctrl || self.tool == Tool::Mask) && !self.gizmo.posing() && !(self.brushes.over || (self.objpanel.over || self.layers.panel.over)) && !self.camui.gizmo.over && !self.corner.over && self.nav.is_none() && !self.mask_tools.dragging() && !self.adjust.live() && self.tool != Tool::Cut && self.curve_kind().is_none();
+        let shown = hover.is_some() && !self.quick.active() && (!self.gizmo.on || mods.ctrl || self.tool == Tool::Mask) && !self.gizmo.posing() && !(self.brushes.over || (self.objpanel.over || self.layers.panel.over)) && !self.camui.gizmo.over && !self.corner.over && self.nav.is_none() && !self.mask_tools.dragging() && !self.adjust.live() && self.tool != Tool::Cut && self.curve_kind().is_none() && !self.tips.cutting;
         if self.tool == Tool::Cut && hover.is_some() && !(self.brushes.over || (self.objpanel.over || self.layers.panel.over)) && self.nav.is_none() {
             ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
         }
@@ -1848,9 +1875,15 @@ impl BarroApp {
             let look = self.ring_look(tool, self.inverting(&ctx));
             let at = self.brush_place(ui, p);
             let under = if at == p { hover_hit } else { self.hit(rect, at) };
+            // A stamp being dragged out stays where it was pressed, as big as the drag has made it.
+            let dragging = self.stamp_dragging();
+            let under = dragging.map_or(under, |(centre, _, _)| Some(centre));
             match under {
                 Some(h) => {
-                    let spot = self.landing(rect, h, tool);
+                    let mut spot = self.landing(rect, h, tool);
+                    if let Some((_, radius, _)) = dragging {
+                        spot.radius = radius;
+                    }
                     self.rest_walk(&ctx, tool, at, h, spot.radius);
                     surfring::paint(&ui.painter().with_clip_rect(rect), &proj, &look, &spot, false, toward);
                     landed = Some((spot, look));
@@ -1885,6 +1918,7 @@ impl BarroApp {
         self.gizmo_paint(ui, rect, hover);
         self.cut.tool.paint(ui.painter(), rect, mods.alt);
         self.curve_paint(ui, rect, hover);
+        self.tips_cut_paint(ui, rect, hover);
         self.boolean_paint(ui.painter(), rect);
         self.check_paint(&ui.painter().with_clip_rect(rect), rect);
         self.printcut_paint(&ui.painter().with_clip_rect(rect), rect);
@@ -1938,6 +1972,13 @@ impl BarroApp {
             self.shape_panel(&ctx, rect);
             self.brushes.over |= self.shapes.over;
         }
+        // "Browse the library..." in the tip list opens the Tips and stamps panel (in compact, its flyout).
+        if std::mem::take(&mut self.shapes.browse) {
+            self.tips.panel.show_tips();
+            if dock.compact {
+                self.screen.flyout = Some(Flyout::Tips);
+            }
+        }
         if self.screen.shows(Flyout::History) {
             if dock.compact {
                 self.timeline.folded = false;
@@ -1980,6 +2021,15 @@ impl BarroApp {
         } else {
             self.refs.panel.over = false;
             self.refs.panel.height = 0.0;
+        }
+        if self.screen.shows(Flyout::Tips) {
+            if dock.compact {
+                self.tips.panel.folded = false;
+            }
+            self.tips_panel(&ctx, rect);
+        } else {
+            self.tips.panel.over = false;
+            self.tips.panel.height = 0.0;
         }
         self.brushes.over |= self.screen.over;
         self.quick_frame(&ctx, rect, ask_quick);

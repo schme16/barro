@@ -35,11 +35,13 @@ pub struct Shapes {
     pending: Option<(Tool, Receiver<anyhow::Result<Option<Tip>>>)>,
     /// What went wrong with the last picture, in plain words.
     note: Option<String>,
+    /// The tip list's "Browse the library" was pressed (the window opens the Tips and stamps panel).
+    pub browse: bool,
 }
 
 impl Default for Shapes {
     fn default() -> Self {
-        Shapes { per: vec![Shape::default(); Tool::ALL.len()], open: false, over: false, pending: None, note: None }
+        Shapes { per: vec![Shape::default(); Tool::ALL.len()], open: false, over: false, pending: None, note: None, browse: false }
     }
 }
 
@@ -126,6 +128,16 @@ impl Shapes {
         }
     }
 
+    /// Puts `tip` (or the round dab, with none) on `tool`, or on every brush that takes a tip when `all` is set or `tool` takes none. Saved at once.
+    pub fn put_tip(&mut self, tool: Tool, tip: Option<Tip>, all: bool) {
+        for t in Tool::ALL.into_iter().filter(|t| t.takes_tip()) {
+            if t == tool || all || !tool.takes_tip() {
+                self.per[t as usize].tip = tip.clone();
+            }
+        }
+        self.save();
+    }
+
     /// How `tool` weighs a dab.
     pub fn of(&self, tool: Tool) -> &Shape {
         &self.per[tool as usize]
@@ -183,6 +195,7 @@ impl BarroApp {
         let stamps = self.shapes.tip_of(tool).is_some();
         let mut changed = false;
         let mut choose = false;
+        let mut browse = false;
         let (open, summary) = (self.shapes.open, shape_summary(self.shapes.of(tool), tool));
         let tall = 34.0 + if open { 40.0 + if tool.takes_falloff() { 215.0 } else { 24.0 } + if tool.takes_tip() { 100.0 } else { 0.0 } } else { 0.0 };
         let dock = crate::layout::dock(ctx);
@@ -237,7 +250,7 @@ impl BarroApp {
                     let words = if stamps { "The tip sets the shape, so this is for when it's off." } else { "Drag a point to bend the curve. Click the line to add one, double-click a point to take it out." };
                     ui.label(RichText::new(words).font(theme::medium(11.0)).color(pal().text_3));
                 } else {
-                    ui.label(RichText::new(if tool == Tool::ElasticGrab { "Elastic grab has its own spring, so no falloff to set." } else { "This brush cuts its own shape, so no falloff to set." }).font(theme::medium(11.0)).color(pal().text_3));
+                    ui.label(RichText::new(if tool == Tool::ElasticGrab { "Elastic grab has its own spring, so no falloff to set." } else if tool == Tool::Stamp { "A stamp is its own shape, so no falloff to set. Pick one in Tips and stamps." } else { "This brush cuts its own shape, so no falloff to set." }).font(theme::medium(11.0)).color(pal().text_3));
                 }
                 if tool.takes_tip() {
                     ui.add_space(4.0);
@@ -256,6 +269,9 @@ impl BarroApp {
                             }
                         }
                         ui.separator();
+                        if ui.button("Browse the library...").on_hover_text("Sixty more tips with thumbnails, groups, search and favourites, in the Tips and stamps panel").clicked() {
+                            browse = true;
+                        }
                         if ui.add_enabled(!busy, egui::Button::new("Open a picture...")).on_hover_text("A greyscale PNG: white lays or takes the full amount, black leaves the clay alone").clicked() {
                             choose = true;
                         }
@@ -282,6 +298,7 @@ impl BarroApp {
         if choose {
             self.shapes.choose_picture(tool);
         }
+        self.shapes.browse |= browse;
         if changed {
             self.shapes.save();
         }

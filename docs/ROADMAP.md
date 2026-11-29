@@ -167,6 +167,8 @@ stack, its look and its lessons (`docs/LESSONS.md`).
   in the config folder; the **Pen** button in the top bar and its popover, with the pen check (live
   pressure, hardest press, lean, readings a second, the last four seconds as a line)
 - `src/stabiliser.rs`: the lazy string the brush trails the pen on
+- `src/vdm.rs`: vector displacement stamps (`Vdm`: a square of 3D offsets in the tip's frame, in half sides; read from an EXR or Barro's `.bvdm`, written as either; four made in code; `from_surface` cuts one from the model)
+- `src/tips.rs`: the tip library (36 tips made in code with their groups and search words, the groups, favourites and your own files in the config folder's `tips/` and `stamps/`, kept in `tips.json`); `src/tipspanel.rs` draws it (the Tips and stamps panel in the stack); `src/app/tipwork.rs` is its window side and the Stamp brush's stroke (drag out, cut from the model)
 - `src/sizemode.rs`: the brush size on the screen or in the world (the ranges, converting between them, how it's written)
 - `src/units.rs`: what one unit in the scene is (mm, cm, m, in), how lengths are written, the maths behind **Set size** (the scale that gives a typed side, scaling about a pivot) and parsing "2.8 cm"
 - `src/figures.rs`: the scale figures (28 mm and 32 mm miniatures, a coin, a hand): flat silhouettes with thickness, built in millimetres by ear clipping and an extrusion, and where each stands beside the model
@@ -1235,6 +1237,38 @@ spread): Draw 1.9 and 9.6 before, 1.9 and 6.0 after (no cost for the falloff or 
 - **Connectors, fit and magnets** (tasks 95 to 97): the **Cut and key** panel has a **Shape** list (round, keyed, square, hex, triangle, frustum, snap-fit, dovetail, puzzle key), **Size**, **Depth**, **Turn** and **Clearance**, a **Dowel** tick for the shapes that can be one (a socket in each part and the dowel a new object beside the model, one undo step with the split), **Fit to the printer** (FDM with a nozzle, or resin with a layer height: the clearance follows, half the nozzle or 0.1 mm and the layer; **Make a test coupon** is a new object of six holes and six pegs at 0.05 mm steps from 0.05 below the clearance, each labelled in hundredths) and **Magnet pockets** (3 x 2, 5 x 2, 6 x 3, 8 x 3 mm or your own, a glue room that widens and deepens the pocket, placed clear of the connectors, by hand if wanted; **Sink into the underside** does a base's flat underside without a cut). A slide is a rail along the face as far as it can run from the place, its groove grown by the clearance and open through the rim. The shapes, turn and size are tested closed and the right volume (`cargo test --release connectors printkey printfit`).
 - `BARRO_PRINTCUT` also takes `round|keyed|square|hex|triangle|frustum|snap|dovetail|puzzle`, `size9`, `depth6`, `count2`, `turn30`, `dowel`, `magnets` (magnets alone) or `magnet2` (with the connectors; 0 to 3 the presets), `pairs2`, `fdm`, `coupon` and `under` (a coupon, or magnets in the underside, by themselves).
 - `BARRO_PRINTDEMO=check|egg|ball`, `BARRO_CHECK=thin1+only=holes+fix=close`, `BARRO_PRINTCUT=y50+keyed+go+apart` and `BARRO_HOLLOW=2+drains+go` open the panels on demo models and do the work by themselves, for captures (`scripts/captures/print-*.sh`).
+
+## The tip library and vector displacement stamps (`tips.rs`, `tipspanel.rs`, `vdm.rs`, `app/tipwork.rs`)
+
+**The library.** The **Tips and stamps** panel (the stack beside the brushes, folded to its title; in compact its own **Tips** icon on the rail) shows every tip as a thumbnail: click one to put it
+on the brush in hand (Shift+click, or any brush that takes none, puts it on every brush that does), **Round (no tip)** takes it off. Groups: Shapes (the first seven), Skin, Stone, Fabric, Scales, Wood,
+Ornament and Mine (yours). The search box finds by name, group and words a person would use (`lizard`, `denim`, `timber`, `rivets` finding Rivet). Hover a tile and click its star to favourite it; a right click on
+one of yours moves it to another group, renames it or deletes it. **Bring in a picture...** reads a greyscale PNG (8 or 16 bit), EXR or TIFF (8, 16 bit or float; a colour one by its brightness) on a worker and keeps it
+in Mine as a 16-bit PNG no bigger than 256 across (`tips/` in the config folder), so a huge picture is read once. The falloff and tip panel's tip list has **Browse the library...**. Thirty-six tips are made in code
+(`tips::GENERATED`, each a function of x and y that is nothing at its edge; `cargo test --release tips` checks that each has something in it and is nothing at the rim, and
+`BARRO_SHEET=<png> cargo test --release contact_sheet -- --ignored` draws them all on one sheet to look at), so nothing needs a licence. A tip's weight is how much the brush does: Pores, Cracks and Craters are dots and lines that Draw raises and Alt digs in.
+
+**Stamps.** A stamp (`Vdm`) is `side` by `side` offsets (three f32 a texel, the biggest side 256) in the tip's tangent frame: along the stroke, across it, and out of the surface, in units of half the stamp's side, so it
+is as big as the brush. The picture's top is the stroke's left, as a tip's is. The **Stamp** brush (Carve group; no key until you give it one in the key editor) lays one whole through the shared dab path
+(`Stroke::restamp` then `dab_with`, `stamp_moves` in `brush.rs`): a vertex moves by the offset where it falls, sideways as well as up, scaled by the brush's size and the strength (pen pressure counts, Alt turns the outward part
+inwards), by the mask and by the auto-masks, once per symmetry copy (a mirrored copy is the stamp's mirror image: its across axis is flipped). A press lays it at the ring's size, turned square to the view (or by the pen's lean).
+**DragRect**: drag from the press and the distance is the size and the way you drag is the way it turns (past 6 points; back inside it, it goes back to the ring's size). Each re-lay takes back what the last laid (the stroke keeps the clay as it began, `before`), so it is one undo step and a
+drag costs about what one stamp of that size does. No dynamic topology under a stamp (it would change the points the re-lay takes back). Four are made in code (Dome, Spike, Curled horn, Fin).
+Stamps come in as an EXR (red along, green towards the picture's top, blue out of the surface, the way ZBrush and Blender bake them; any size, any shape, averaged down to 256) or Barro's `.bvdm` (`BVDM`, a version, the side, lz4 of the f32s), and any can be saved as an EXR (right click, **Save as EXR...**).
+
+**Cut from the model.** The button, then a click on the clay: the square under the pointer (as big as the ring, square to the view) is kept as a stamp, 128 across. The window copies out the points in the
+square and a fifth round it (`vdm::Gathered::of`, quick), and a worker does the rest (`Gathered::cut`, up to 3 seconds), so a fine patch never holds a frame. Those points are relaxed with their rim (outside 0.92 of the half side) held:
+along the ground each goes to the average of its neighbours (a harmonic solve, so the points are spread evenly and never fold over), and its height above the ground is a thin plate's (`L h = y`, `L y = 0` with the held points' own Laplacian at its edge), so a ball's face keeps
+its curve and only the bump goes. Both are sparse systems solved by conjugate gradients on all cores (about as many rounds as the square is edges across: 60 ms for 80 thousand triangles, 0.5 s for 1.3 million). Each smoothed triangle is laid on the stamp's grid by where its smoothed points
+stand, carrying what each point stands proud of its smoothed self (sideways too, in the frame) across it; gaps are filled from their neighbours, the offsets are blurred twice (a tall horn's tip is a few texels, and a stamp laid from the bare values folds over there) and eased to nothing at the edge so it lays down with
+no step. Put the ring over the whole horn with a little ground round it: what lies outside the square is held, and part of a horn there is part of the ground. A square with nothing standing out of it says so and keeps nothing. The test cuts a leaning bump from one sheet and stamps it on
+another: the same height and the same lean to 0.04, and another cuts a bump from a ball and finds none of the ball's own curve in it.
+
+Stamp dab at level 9 (5.2 million triangles, a 60 point ring, `BARRO_BENCH=9 BARRO_BENCH_REACH=0`, the press frame with its normals): 15.3 then 7.6, 5.0, 3.8 and 3.8 ms for the Stamp brush, 13.4 then 5.2, 4.4, 4.7 and 4.4 for Draw in the same session. Dragging one out
+to the ring's size (`BARRO_BENCH_REACH=60`): 1.6 ms of brush and 2.4 ms of normals a frame, median. A stamp dragged out to the size of the whole ball is another matter (26 ms of brush and 170 ms of normals a frame at 5.2 million triangles: a million points are moving).
+
+`BARRO_STAMP=<name>` picks a stamp (not saved), `BARRO_BENCH_REACH=<points>` keeps the bench's strokes within that far of where they press (0 is a press and no more: a stamp dab), and `scripts/captures/tips-textures.sh`,
+`stamps.sh` and `dragrect.sh` are the captures.
 
 ## Pen displays: the layout and the quick menu (`layout.rs`, `radial.rs`, `app/quick.rs`)
 

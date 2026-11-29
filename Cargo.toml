@@ -22,6 +22,9 @@ glam = { version = "0.30", features = ["bytemuck"] }
 log = "0.4"
 # Brush tips are read from greyscale PNG pictures (already built for the app icon's renderer, so no new weight).
 png = "0.18"
+# Tips and stamps also come in as EXR (a height, or the three channels of a vector displacement stamp) and TIFF; no other picture formats are wanted.
+exr = "1.74"
+tiff = { version = "0.11", default-features = false, features = ["deflate", "lzw"] }
 # Meshes in .barro files are packed with lz4 (fast to write on the autosave worker).
 lz4_flex = { version = "0.11", default-features = false, features = ["safe-encode", "safe-decode", "std"] }
 # Reference pictures (`refpics.rs`): JPEGs are read with this (the PNG reader is the png crate above), (a picture pasted from the clipboard comes from egui as pixels).

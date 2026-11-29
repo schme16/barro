@@ -242,7 +242,7 @@ impl Made {
 const MADE_SIDE: usize = 64;
 
 /// A hash of a lattice point, 0..1, the same on every machine.
-fn lattice(i: i32, j: i32, seed: u32) -> f32 {
+pub(crate) fn lattice(i: i32, j: i32, seed: u32) -> f32 {
     let mut h = (i as u32).wrapping_mul(0x9E37_79B1) ^ (j as u32).wrapping_mul(0x85EB_CA6B) ^ seed.wrapping_mul(0xC2B2_AE35);
     h ^= h >> 15;
     h = h.wrapping_mul(0x2C1B_3C6D);
@@ -253,7 +253,7 @@ fn lattice(i: i32, j: i32, seed: u32) -> f32 {
 }
 
 /// Smooth value noise.
-fn noise(x: f32, y: f32, seed: u32) -> f32 {
+pub(crate) fn noise(x: f32, y: f32, seed: u32) -> f32 {
     let (i, j) = (x.floor(), y.floor());
     let (fx, fy) = (x - i, y - j);
     let (sx, sy) = (fx * fx * (3.0 - 2.0 * fx), fy * fy * (3.0 - 2.0 * fy));
@@ -306,13 +306,19 @@ impl Stamp {
     }
 
     /// A picture of 8-bit grey values, `w` by `h` (any shape; it's centred in a square), as a tip.
+    #[cfg(test)]
     pub(crate) fn from_grey(w: usize, h: usize, grey: &[u8]) -> Stamp {
+        Stamp::from_unit(w, h, &grey.iter().map(|&g| g as f32 / 255.0).collect::<Vec<f32>>())
+    }
+
+    /// A picture of grey values 0 to 1, `w` by `h` (any shape; it's centred in a square, and cut down to `MAX_SIDE`), as a tip.
+    pub(crate) fn from_unit(w: usize, h: usize, grey: &[f32]) -> Stamp {
         let side = w.max(h);
         let mut square = vec![0.0f32; side * side];
         let (ox, oy) = ((side - w) / 2, (side - h) / 2);
         for y in 0..h {
             for x in 0..w {
-                square[(y + oy) * side + x + ox] = grey[y * w + x] as f32 / 255.0;
+                square[(y + oy) * side + x + ox] = grey[y * w + x].clamp(0.0, 1.0);
             }
         }
         if side <= MAX_SIDE {
@@ -337,32 +343,121 @@ impl Stamp {
         Stamp { side: to, data }
     }
 
-    /// Reads a PNG as a tip: grey values (a colour picture by its brightness, one with transparency by its brightness times its opacity).
+    /// Reads a picture as a tip: a PNG, an EXR or a TIFF (by its ending). Grey values (a colour picture by its brightness, one with
+    /// transparency by its brightness times its opacity); 16-bit and float pictures keep their steps until they are cut down to size.
     pub fn load(path: &Path) -> anyhow::Result<Stamp> {
-        use anyhow::Context;
-        let file = std::fs::File::open(path).with_context(|| format!("couldn't open {}", path.display()))?;
-        let mut decoder = png::Decoder::new(std::io::BufReader::new(file));
-        decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
-        let mut reader = decoder.read_info().context("that isn't a PNG picture")?;
-        let info = reader.info();
-        let (w, h) = (info.width as usize, info.height as usize);
+        let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+        let (w, h, grey) = match ext.as_str() {
+            "exr" => crate::vdm::read_exr_grey(path)?,
+            "tif" | "tiff" => read_tiff(path)?,
+            _ => read_png(path)?,
+        };
         anyhow::ensure!(w > 0 && h > 0 && w <= 8192 && h <= 8192, "the picture is {w} by {h}; a tip can be at most 8192 across");
-        let mut buf = vec![0u8; reader.output_buffer_size().context("the picture is too big")?];
-        let frame = reader.next_frame(&mut buf).context("couldn't read the picture")?;
-        let (colour, bytes) = (frame.color_type, &buf[..frame.buffer_size()]);
-        let channels = colour.samples();
-        let grey: Vec<u8> = bytes
-            .chunks_exact(channels)
-            .map(|p| match colour {
-                png::ColorType::Grayscale => p[0],
-                png::ColorType::GrayscaleAlpha => (p[0] as u32 * p[1] as u32 / 255) as u8,
-                png::ColorType::Rgb | png::ColorType::Indexed => ((p[0] as u32 * 54 + p[1] as u32 * 183 + p[2] as u32 * 19) >> 8) as u8,
-                png::ColorType::Rgba => (((p[0] as u32 * 54 + p[1] as u32 * 183 + p[2] as u32 * 19) >> 8) * p[3] as u32 / 255) as u8,
-            })
-            .collect();
         anyhow::ensure!(grey.len() == w * h, "the picture's size doesn't add up");
-        Ok(Stamp::from_grey(w, h, &grey))
+        Ok(Stamp::from_unit(w, h, &grey))
     }
+
+    /// A grey picture of the tip for the library's thumbnails, `n` by `n`, 0 to 255.
+    pub fn thumb(&self, n: usize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(n * n);
+        for j in 0..n {
+            for i in 0..n {
+                let (u, v) = ((i as f32 + 0.5) / n as f32 * 2.0 - 1.0, (j as f32 + 0.5) / n as f32 * 2.0 - 1.0);
+                out.push((self.sample(u, v) * 255.0).round() as u8);
+            }
+        }
+        out
+    }
+
+    /// Writes the tip as a 16-bit greyscale PNG, so the library keeps its steps.
+    pub fn save_png(&self, path: &Path) -> anyhow::Result<()> {
+        let side = self.side as u32;
+        let mut bytes = Vec::with_capacity(self.data.len() * 2);
+        for &g in &self.data {
+            bytes.extend_from_slice(&((g.clamp(0.0, 1.0) * 65535.0).round() as u16).to_be_bytes());
+        }
+        crate::io::atomic::write(path, false, |w| {
+            let mut enc = png::Encoder::new(w, side, side);
+            enc.set_color(png::ColorType::Grayscale);
+            enc.set_depth(png::BitDepth::Sixteen);
+            let mut writer = enc.write_header()?;
+            writer.write_image_data(&bytes)?;
+            writer.finish()?;
+            Ok(())
+        })
+    }
+}
+
+/// A PNG as grey values 0 to 1.
+fn read_png(path: &Path) -> anyhow::Result<(usize, usize, Vec<f32>)> {
+    use anyhow::Context;
+    let file = std::fs::File::open(path).with_context(|| format!("couldn't open {}", path.display()))?;
+    let mut decoder = png::Decoder::new(std::io::BufReader::new(file));
+    decoder.set_transformations(png::Transformations::EXPAND);
+    let mut reader = decoder.read_info().context("that isn't a PNG picture")?;
+    let info = reader.info();
+    let (w, h) = (info.width as usize, info.height as usize);
+    anyhow::ensure!(w > 0 && h > 0 && w <= 8192 && h <= 8192, "the picture is {w} by {h}; a tip can be at most 8192 across");
+    let mut buf = vec![0u8; reader.output_buffer_size().context("the picture is too big")?];
+    let frame = reader.next_frame(&mut buf).context("couldn't read the picture")?;
+    let (colour, bytes) = (frame.color_type, &buf[..frame.buffer_size()]);
+    let wide = frame.bit_depth == png::BitDepth::Sixteen;
+    let channels = colour.samples();
+    let step = if wide { 2 } else { 1 };
+    let sample = |p: &[u8], c: usize| if wide { u16::from_be_bytes([p[c * 2], p[c * 2 + 1]]) as f32 / 65535.0 } else { p[c] as f32 / 255.0 };
+    let grey: Vec<f32> = bytes
+        .chunks_exact(channels * step)
+        .map(|p| match colour {
+            png::ColorType::Grayscale => sample(p, 0),
+            png::ColorType::GrayscaleAlpha => sample(p, 0) * sample(p, 1),
+            png::ColorType::Rgb | png::ColorType::Indexed => brightness(sample(p, 0), sample(p, 1), sample(p, 2)),
+            png::ColorType::Rgba => brightness(sample(p, 0), sample(p, 1), sample(p, 2)) * sample(p, 3),
+        })
+        .collect();
+    Ok((w, h, grey))
+}
+
+/// How bright a colour is: green counts most.
+fn brightness(r: f32, g: f32, b: f32) -> f32 {
+    r * (54.0 / 256.0) + g * (183.0 / 256.0) + b * (19.0 / 256.0)
+}
+
+/// A TIFF as grey values 0 to 1 (8 or 16 bits, or float; a colour picture by its brightness, one with transparency times its opacity).
+fn read_tiff(path: &Path) -> anyhow::Result<(usize, usize, Vec<f32>)> {
+    use anyhow::Context;
+    use tiff::decoder::{Decoder, DecodingResult};
+    use tiff::ColorType;
+    let file = std::fs::File::open(path).with_context(|| format!("couldn't open {}", path.display()))?;
+    let mut decoder = Decoder::new(std::io::BufReader::new(file)).context("that isn't a TIFF picture")?;
+    let (w, h) = decoder.dimensions().context("couldn't read the picture's size")?;
+    let (w, h) = (w as usize, h as usize);
+    anyhow::ensure!(w > 0 && h > 0 && w <= 8192 && h <= 8192, "the picture is {w} by {h}; a tip can be at most 8192 across");
+    let channels = match decoder.colortype().context("couldn't read the picture's kind")? {
+        ColorType::Gray(_) => 1,
+        ColorType::GrayA(_) => 2,
+        ColorType::RGB(_) => 3,
+        ColorType::RGBA(_) => 4,
+        _ => anyhow::bail!("that TIFF's colours aren't greyscale or RGB"),
+    };
+    let samples: Vec<f32> = match decoder.read_image().context("couldn't read the picture")? {
+        DecodingResult::U8(v) => v.into_iter().map(|b| b as f32 / 255.0).collect(),
+        DecodingResult::U16(v) => v.into_iter().map(|b| b as f32 / 65535.0).collect(),
+        DecodingResult::F32(v) => v,
+        DecodingResult::F64(v) => v.into_iter().map(|b| b as f32).collect(),
+        _ => anyhow::bail!("that TIFF's numbers aren't 8 or 16 bits or floats"),
+    };
+    anyhow::ensure!(samples.len() >= w * h * channels, "the picture's size doesn't add up");
+    let grey = samples
+        .chunks_exact(channels)
+        .take(w * h)
+        .map(|p| match channels {
+            1 => p[0],
+            2 => p[0] * p[1],
+            3 => brightness(p[0], p[1], p[2]),
+            _ => brightness(p[0], p[1], p[2]) * p[3],
+        })
+        .collect();
+    Ok((w, h, grey))
 }
 
 /// How many points across the ring's preview of a tip is.
@@ -387,10 +482,11 @@ impl Spin {
     }
 }
 
-/// Which tip a brush stamps: one made in code, or a picture from a file.
+/// Which tip a brush stamps: one of the first seven made in code, one of the library's made in code (`tips::GENERATED`, by its short name), or a picture from a file.
 #[derive(Clone, PartialEq, Debug)]
 pub enum TipId {
     Made(Made),
+    Gen(&'static str),
     File(PathBuf),
 }
 
@@ -398,6 +494,7 @@ impl TipId {
     pub fn name(&self) -> String {
         match self {
             TipId::Made(m) => m.name().to_string(),
+            TipId::Gen(slug) => crate::tips::generated(slug).map_or_else(|| slug.to_string(), |g| g.name.to_string()),
             TipId::File(p) => p.file_stem().map_or_else(|| "Picture".to_string(), |s| s.to_string_lossy().into_owned()),
         }
     }
@@ -406,6 +503,7 @@ impl TipId {
     pub fn text(&self) -> String {
         match self {
             TipId::Made(m) => m.name().to_lowercase().replace(' ', "-"),
+            TipId::Gen(slug) => slug.to_string(),
             TipId::File(p) => p.to_string_lossy().into_owned(),
         }
     }
@@ -415,6 +513,9 @@ impl TipId {
         let squash = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase();
         if let Some(m) = Made::ALL.into_iter().find(|m| squash(m.name()) == squash(text)) {
             return Some(TipId::Made(m));
+        }
+        if let Some(g) = crate::tips::GENERATED.iter().find(|g| g.slug == squash(text) || squash(g.name) == squash(text)) {
+            return Some(TipId::Gen(g.slug));
         }
         (!text.is_empty() && Path::new(text).extension().is_some()).then(|| TipId::File(PathBuf::from(text)))
     }
@@ -435,6 +536,7 @@ impl Tip {
     pub fn load(id: TipId) -> anyhow::Result<Tip> {
         let stamp = match &id {
             TipId::Made(m) => m.stamp(),
+            TipId::Gen(slug) => crate::tips::generated(slug).ok_or_else(|| anyhow::anyhow!("there's no tip called {slug}"))?.stamp(),
             TipId::File(p) => Stamp::load(p)?,
         };
         Ok(Tip { id, stamp: Arc::new(stamp) })
