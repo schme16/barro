@@ -767,6 +767,21 @@ mod tests {
     }
 
     #[test]
+    fn a_cut_of_only_what_shows_across_the_silhouette_leaves_one_clean_ring() {
+        // A line and a lasso over the edge of a sphere: the camera's answer flips triangle by triangle where the surface turns edge on, which
+        // used to leave a ring round every patch of it (85 and 102 of them at five million triangles, and the result wasn't always closed).
+        let m = SculptMesh::icosphere(8, 1.0);
+        let line = crate::cut::half_plane_polygon(DVec2::new(200.0, 0.0), DVec2::new(200.0, 400.0), 4000.0).unwrap();
+        let over: [(f64, f64); 5] = [(40.0, 120.0), (230.0, 40.0), (360.0, 200.0), (220.0, 370.0), (60.0, 300.0)];
+        for (name, poly) in [("line", line), ("lasso", lasso(&over))] {
+            let out = go(&m, poly, Options { visible_only: true, ..opts(What::Trim, Fill::Flat) }).unwrap();
+            closed(&out.main).unwrap_or_else(|e| panic!("{name}: {e}"));
+            manifold(&out.main).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(out.report.caps, 1, "the {name}'s ring");
+        }
+    }
+
+    #[test]
     fn a_cut_of_only_what_shows_stops_at_a_fold_in_front() {
         // A bowl turned to face the camera, with a second skin in front of its middle: only the skin nearest is cut.
         let m = SculptMesh::icosphere(4, 1.0);
@@ -883,6 +898,24 @@ mod tests {
             done += 1;
         }
         assert!(done > 90, "{done} of 150 cut");
+    }
+
+    /// `BARRO_BENCH=9 cargo test --release silhouette_rings -- --ignored --nocapture`: a line and a lasso that cross the silhouette, cutting only what shows: how many rings were capped, and how long it took.
+    #[test]
+    #[ignore]
+    fn silhouette_rings() {
+        let level: u32 = std::env::var("BARRO_BENCH").ok().and_then(|v| v.parse().ok()).unwrap_or(8);
+        let m = SculptMesh::icosphere(level, 1.0);
+        println!("level {level}: {} triangles", m.tris.len());
+        let pool = rayon::ThreadPoolBuilder::new().num_threads((std::thread::available_parallelism().map_or(4, |n| n.get()) / 2).max(2)).build().unwrap();
+        let line = crate::cut::half_plane_polygon(DVec2::new(200.0, 0.0), DVec2::new(200.0, 400.0), 4000.0).unwrap();
+        let over: [(f64, f64); 5] = [(40.0, 120.0), (230.0, 40.0), (360.0, 200.0), (220.0, 370.0), (60.0, 300.0)];
+        for (name, poly) in [("line across the silhouette", line), ("lasso over the silhouette", lasso(&over))] {
+            let t = std::time::Instant::now();
+            let out = pool.install(|| go(&m, poly, Options { visible_only: true, ..opts(What::Trim, Fill::Flat) })).unwrap();
+            println!("{name}: {:.0} ms, {} cut, {} caps of {} triangles, {} triangles left", t.elapsed().as_secs_f32() * 1000.0, out.report.cut, out.report.caps, out.report.cap_tris, out.main.tris.len());
+            println!("  closed {:?}, manifold {:?}", closed(&out.main), manifold(&out.main));
+        }
     }
 
     /// `BARRO_BENCH=9 cargo test --release cut_timing -- --ignored --nocapture`: a lasso trim, a line trim and a split of a sphere, with its caps.

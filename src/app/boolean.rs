@@ -90,9 +90,9 @@ pub struct Boolean {
     second: Option<u64>,
     smooth: bool,
     /// The blend's width, in the first object's units. Starts at a twentieth of its width until you move it.
-    radius: f32,
+    pub(super) radius: f32,
     /// The blend's voxel size.
-    size: f32,
+    pub(super) size: f32,
     chosen: (bool, bool),
     keep: bool,
     /// The surface area of each, and what they were worked out for.
@@ -360,7 +360,7 @@ impl BarroApp {
                     let top_a = scene.sets.iter().copied().max().unwrap_or(0);
                     let top_b = b_data.sets.iter().copied().max().unwrap_or(0);
                     let (mesh, report) = if smooth {
-                        let out = blend::blend(&Model { pos: &scene.pos, tris: &scene.tris, adj: &a_adj }, &Model { pos: &b_pos, tris: &b_tris, adj: &b_adj }, op, radius, size, &ctl)?;
+                        let blend::Blended { mesh: out, fillet } = blend::blend(&Model { pos: &scene.pos, tris: &scene.tris, adj: &a_adj }, &Model { pos: &b_pos, tris: &b_tris, adj: &b_adj }, op, radius, size, &ctl)?;
                         let (_, all_tris) = blend::combined(&Model { pos: &scene.pos, tris: &scene.tris, adj: &a_adj }, &Model { pos: &b_pos, tris: &b_tris, adj: &b_adj });
                         // What each new point took from the two models, laid end to end (the second's after the first's).
                         let mask_all: Vec<f32> = if mask.is_empty() && b_data.mask.is_empty() {
@@ -397,7 +397,19 @@ impl BarroApp {
                             h
                         };
                         let mask_after = if mask_all.is_empty() { Vec::new() } else { remesh::carry(&mask_all, &all_tris, &out.source) };
-                        let sets_after = crate::faceset::carry_remesh(&sets_all, &out.tris, &out.source);
+                        let mut sets_after = crate::faceset::carry_remesh(&sets_all, &out.tris, &out.source);
+                        // The fillet (every triangle whose three points are within the blend's width of both surfaces) is a face set of its own, as the exact seam is.
+                        let seam_set = if (top_a as u32 + top_b as u32) < u16::MAX as u32 { top_a + top_b + 1 } else { 0 };
+                        if seam_set != 0 {
+                            for (ti, t) in out.tris.iter().enumerate() {
+                                if t.iter().all(|&v| fillet[v as usize]) {
+                                    if sets_after.is_empty() {
+                                        sets_after = vec![0; out.tris.len()];
+                                    }
+                                    sets_after[ti] = seam_set;
+                                }
+                            }
+                        }
                         let hidden_after = crate::hide::carry_remesh(&hidden_all, &out.tris, &out.source);
                         (MeshData { pos: out.pos, tris: Arc::new(out.tris), mask: mask_after, hidden: Arc::new(hidden_after), sets: Arc::new(sets_after), multi: None, layers: None }.into_mesh(), None)
                     } else {

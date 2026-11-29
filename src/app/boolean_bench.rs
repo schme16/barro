@@ -110,8 +110,8 @@ impl BarroApp {
                     b.sending.push(dt);
                     b.phase = Phase::Sending;
                     println!(
-                        "boolean {}: {} -> {} triangles ({} crossing pairs, {} triangles split, {} on the seam, {} tries): worker {:.0} ms ({:.0} ms from the click), swap on the window {:.2} ms, {} frames while it worked (median {:.1}, p95 {:.1}, worst {:.1} ms)",
-                        b.variants[b.next], t.from, t.tris, t.pairs, t.split, t.seam_tris, t.tries, t.worker_ms, t.wall_ms, t.swap_ms, b.working.len(), pct(&mut b.working.clone(), 0.5), pct(&mut b.working.clone(), 0.95), pct(&mut b.working.clone(), 1.0)
+                        "boolean {} (voxel {:.4}, blend {:.1} voxels): {} -> {} triangles ({} crossing pairs, {} triangles split, {} on the seam, {} tries): worker {:.0} ms ({:.0} ms from the click), swap on the window {:.2} ms, {} frames while it worked (median {:.1}, p95 {:.1}, worst {:.1} ms)",
+                        b.variants[b.next], self.boolean.size, self.boolean.radius / self.boolean.size, t.from, t.tris, t.pairs, t.split, t.seam_tris, t.tries, t.worker_ms, t.wall_ms, t.swap_ms, b.working.len(), pct(&mut b.working.clone(), 0.5), pct(&mut b.working.clone(), 0.95), pct(&mut b.working.clone(), 1.0)
                     );
                 } else if !self.boolean.busy() || b.working.len() > 9000 {
                     println!("boolean {}: no result ({})", b.variants[b.next], if self.boolean.busy() { "gave up waiting" } else { "it was refused or failed" });

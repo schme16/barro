@@ -34,6 +34,7 @@ mod cut;
 mod curve;
 mod curvetool;
 mod cutparts;
+mod cutspecks;
 mod cuttool;
 mod decimate;
 mod history;

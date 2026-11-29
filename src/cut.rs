@@ -358,6 +358,8 @@ pub struct Stats {
     pub cut: usize,
     pub made: usize,
     pub points: usize,
+    /// Triangles the silhouette tidying gave back (see `cutspecks.rs`).
+    pub specks: usize,
 }
 
 impl Work {
@@ -580,6 +582,7 @@ impl Work {
             let seen = Seen::over(&self.pos, &tris, Vec2::new(poly.lo.x as f32, poly.lo.y as f32), Vec2::new(poly.hi.x as f32, poly.hi.y as f32), &sight, edge, &|_| false, &|_| false);
             if let Some(seen) = seen {
                 let pos = &self.pos;
+                let raw = taken.clone();
                 let keep: Vec<bool> = (0..tris.len())
                     .into_par_iter()
                     .map(|t| {
@@ -592,6 +595,13 @@ impl Work {
                     })
                     .collect();
                 taken = keep;
+                // The silhouette flips the camera's answer triangle by triangle; the patches it picks out that are smaller than a speck go back.
+                let screen = |v: u32| {
+                    let p = vol.project(pos[v as usize]);
+                    [p[0] as f32, p[1] as f32]
+                };
+                let tidied = crate::cutspecks::tidy(&tris, &raw, &before, &mut taken, pos.len(), &screen);
+                stats.specks = tidied.dropped + tidied.filled;
             } else {
                 taken.iter_mut().for_each(|t| *t = false);
             }

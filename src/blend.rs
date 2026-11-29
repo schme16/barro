@@ -26,6 +26,7 @@ use rayon::prelude::*;
 use crate::boolean::Op;
 use crate::mesh::{Adjacency, paged_order, renumbered};
 use crate::remesh::{B, B3, BAND, Carry, Ctl, EDGES, Grid, MAX_TABLE, Remeshed, SNAP, Stop, angle_normals, closest, side, signed_volume};
+use crate::bvh::Bvh;
 use crate::winding::Winding;
 
 const NONE: u16 = u16::MAX;
@@ -34,7 +35,18 @@ const SECOND: u32 = 1 << 31;
 const ZONE: u32 = 1 << 30;
 const NO_TRI: u32 = u32::MAX;
 /// The widest blend, in voxels. Every point within reach of the seam looks at every triangle within the blend's width, so the work grows with its square.
-pub const MAX_BLEND: f32 = 8.0;
+pub const MAX_BLEND: f32 = 32.0;
+/// How far out (in blend widths) the second distance is asked for: the surface sits within a quarter of the width of one of the two, and the other is
+/// within the width of that.
+const REACH: f32 = 1.25;
+/// The most lattice points a blend holds (a width of a few dozen voxels on big models wants more than this; it says so and asks for bigger voxels).
+const MAX_POINTS: u64 = 100_000_000;
+
+/// What a blend makes: the mesh, and for each of its points whether it is in the fillet (within the blend's width of both surfaces), which is what the seam's face set is made of.
+pub struct Blended {
+    pub mesh: Remeshed,
+    pub fillet: Vec<bool>,
+}
 
 pub struct Model<'a> {
     pub pos: &'a [Vec3],
@@ -70,7 +82,7 @@ fn combine(op: Op, a: f32, b: f32, k: f32) -> f32 {
 }
 
 /// What one model gives a block: its triangles listed against the blocks they reach, sorted by block.
-fn list(m: &Model, grid: &Grid, dims: IVec3, bands: &[f32], ctl: &Ctl) -> Vec<u64> {
+fn list(m: &Model, grid: &Grid, dims: IVec3, ctl: &Ctl) -> Vec<u64> {
     let lat = |i: u32| grid.to_lattice(m.pos[i as usize]);
     let lists: Vec<Vec<u64>> = m
         .tris
@@ -86,7 +98,7 @@ fn list(m: &Model, grid: &Grid, dims: IVec3, bands: &[f32], ctl: &Ctl) -> Vec<u6
                 if t[0] == t[1] || t[1] == t[2] || t[0] == t[2] {
                     continue;
                 }
-                let band = bands[ti as usize];
+                let band = BAND;
                 let [a, b, c] = t.map(lat);
                 let (mn, mx) = (a.min(b).min(c) - Vec3::splat(band), a.max(b).max(c) + Vec3::splat(band));
                 let i0 = IVec3::new(mn.x.ceil() as i32, mn.y.ceil() as i32, mn.z.ceil() as i32).max(IVec3::ZERO);
@@ -129,7 +141,7 @@ struct Field {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn field(m: &Model, grid: &Grid, bands: &[f32], keys: &[u64], ranges: &[(usize, usize)], groups: &[u32], flip: bool, ctl: &Ctl, done: &AtomicUsize, total: usize, from: f32, span: f32) -> Field {
+fn field(m: &Model, grid: &Grid, vn: &[Vec3], keys: &[u64], ranges: &[(usize, usize)], groups: &[u32], flip: bool, ctl: &Ctl, done: &AtomicUsize, total: usize, from: f32, span: f32) -> Field {
     let nb = groups.len();
     let mut dist = vec![f32::INFINITY; nb * B3];
     let mut which = vec![u32::MAX; nb * B3];
@@ -141,7 +153,7 @@ fn field(m: &Model, grid: &Grid, bands: &[f32], keys: &[u64], ranges: &[(usize, 
         let o = grid.block_coords(*g as usize) * B as i32;
         for &key in &keys[r.0..r.1] {
             let ti = (key & 0xffff_ffff) as u32;
-            let band = bands[ti as usize];
+            let band = BAND;
             let [a, b, c] = m.tris[ti as usize].map(lat);
             let (mn, mx) = (a.min(b).min(c) - Vec3::splat(band), a.max(b).max(c) + Vec3::splat(band));
             let s = IVec3::new(mn.x.ceil() as i32, mn.y.ceil() as i32, mn.z.ceil() as i32).max(o);
@@ -165,7 +177,6 @@ fn field(m: &Model, grid: &Grid, bands: &[f32], keys: &[u64], ranges: &[(usize, 
         }
     });
     // The sign, from the nearest feature's own normal.
-    let vn = angle_normals(m.pos, m.tris, m.adj);
     dist.par_chunks_mut(B3).zip(which.par_chunks(B3)).zip(groups.par_iter()).for_each(|((d, w), g)| {
         let o = grid.block_coords(*g as usize) * B as i32;
         for i in 0..B3 {
@@ -182,75 +193,36 @@ fn field(m: &Model, grid: &Grid, bands: &[f32], keys: &[u64], ranges: &[(usize, 
 }
 
 
-/// How far (in voxels) each triangle's own distances are worked out. A triangle well away from the other model has the remesh's band;
-/// one near the other (within the width of the blend, doubled and some) has the blend's width as well, since only there are the two
-/// fields both needed out to it. Where a point is out of every triangle's reach it is told its sign by the winding number instead.
-fn bands(a: &Model, b: &Model, grid: &Grid, dims: IVec3, blocks: IVec3, k: f32, ctl: &Ctl) -> (Vec<f32>, Vec<f32>) {
-    let uniform = |m: &Model| vec![BAND; m.tris.len()];
-    if k < 0.5 {
-        return (uniform(a), uniform(b));
-    }
-    let table_len = blocks.x as usize * blocks.y as usize * blocks.z as usize;
-    // The blocks each model's own narrow band reaches.
-    let reach = |m: &Model| -> Vec<bool> {
-        let narrow = vec![BAND; m.tris.len()];
-        let keys = list(m, grid, dims, &narrow, ctl);
-        let mut near = vec![false; table_len];
-        for key in keys {
-            near[(key >> 32) as usize] = true;
-        }
-        near
-    };
-    let (na, nb) = (reach(a), reach(b));
-    // The blocks within this of the other's: the width of the blend twice and the bands either side, rounded up to whole blocks.
-    let r = ((2.5 * k + 2.0 * BAND + B as f32) / B as f32).ceil() as i32;
-    let dilated = |near: &[bool]| -> Vec<bool> {
-        let (bx, by, bz) = (blocks.x as usize, blocks.y as usize, blocks.z as usize);
-        let mut cur = near.to_vec();
-        for axis in 0..3 {
-            let (len, stride) = match axis {
-                0 => (bx, 1),
-                1 => (by, bx),
-                _ => (bz, bx * by),
-            };
-            let mut next = vec![false; table_len];
-            for i in 0..table_len {
-                if !cur[i] {
-                    continue;
-                }
-                let at = (i / stride) % len;
-                for d in -r..=r {
-                    let to = at as i32 + d;
-                    if to >= 0 && (to as usize) < len {
-                        next[(i as isize + d as isize * stride as isize) as usize] = true;
-                    }
+/// The blocks within `r` blocks (a box, not a ball: it only ever errs wide) of any block `near` marks.
+fn dilated(near: &[bool], blocks: IVec3, r: i32) -> Vec<bool> {
+    let (bx, by, bz) = (blocks.x as usize, blocks.y as usize, blocks.z as usize);
+    let mut cur = near.to_vec();
+    for axis in 0..3 {
+        let (len, stride) = match axis {
+            0 => (bx, 1),
+            1 => (by, bx),
+            _ => (bz, bx * by),
+        };
+        let mut next = vec![false; cur.len()];
+        for i in 0..cur.len() {
+            if !cur[i] {
+                continue;
+            }
+            let at = (i / stride) % len;
+            for d in -r..=r {
+                let to = at as i32 + d;
+                if to >= 0 && (to as usize) < len {
+                    next[(i as isize + d as isize * stride as isize) as usize] = true;
                 }
             }
-            cur = next;
         }
-        cur
-    };
-    let (da, db) = (dilated(&nb), dilated(&na));
-    let wide = |m: &Model, near_other: &[bool]| -> Vec<f32> {
-        let lat = |i: u32| grid.to_lattice(m.pos[i as usize]);
-        m.tris
-            .par_iter()
-            .map(|t| {
-                let [p, q, c] = t.map(lat);
-                let mid = (p + q + c) / 3.0;
-                let block = |v: Vec3| {
-                    let i = IVec3::new(v.x.floor() as i32, v.y.floor() as i32, v.z.floor() as i32).clamp(IVec3::ZERO, dims - IVec3::ONE) / B as i32;
-                    near_other[grid.block_index(i)]
-                };
-                if block(mid) || block(p) || block(q) || block(c) { BAND + k } else { BAND }
-            })
-            .collect()
-    };
-    (wide(a, &da), wide(b, &db))
+        cur = next;
+    }
+    cur
 }
 
 /// Blends two models at a voxel size, with the blend `radius` wide (in the same units as the points; nothing for a plain voxel boolean).
-pub fn blend(a: &Model, b: &Model, op: Op, radius: f32, size: f32, ctl: &Ctl) -> Result<Remeshed, Stop> {
+pub fn blend(a: &Model, b: &Model, op: Op, radius: f32, size: f32, ctl: &Ctl) -> Result<Blended, Stop> {
     let fail = |s: &str| Err(Stop::Failed(s.to_string()));
     if !(size > 0.0) || !size.is_finite() {
         return fail("the voxel size has to be above zero");
@@ -285,26 +257,55 @@ pub fn blend(a: &Model, b: &Model, op: Op, radius: f32, size: f32, ctl: &Ctl) ->
     (ctl.say)(0.02);
     let flips = [signed_volume(a.pos, a.tris) < 0.0, signed_volume(b.pos, b.tris) < 0.0];
 
-    // The triangles of each against the blocks they reach, and the blocks either reaches.
-    let (bands_a, bands_b) = bands(a, b, &grid, dims, blocks, k, ctl);
-    let keys = [list(a, &grid, dims, &bands_a, ctl), list(b, &grid, dims, &bands_b, ctl)];
-    let bands = [bands_a, bands_b];
+    // The triangles of each against the blocks they reach.
+    let keys = [list(a, &grid, dims, ctl), list(b, &grid, dims, ctl)];
     if ctl.cancel.load(Ordering::Relaxed) {
         return Err(Stop::Cancelled);
     }
-    (ctl.say)(0.12);
+    (ctl.say)(0.1);
     lap("lists");
+    // A wide blend needs both distances out where the two melt, well past the narrow band either triangle list reaches. Those points (the blocks
+    // within reach of both surfaces) are asked of a tree of boxes one at a time, so the work follows the seam's length and not the number of
+    // triangles in the width of the blend (the list's own way of doing it grew with the square of the width).
+    let mut zoned = vec![false; table_len as usize];
+    let mut zone_blocks = 0usize;
+    if k >= 0.5 {
+        let near = |keys: &[u64]| {
+            let mut n = vec![false; table_len as usize];
+            for key in keys {
+                n[(key >> 32) as usize] = true;
+            }
+            n
+        };
+        // The surface of the blend is within a quarter of the width of one of the two, and the other is within the width of that.
+        let blocks_within = |d: f32| ((d + BAND + 1.5 + B as f32) / B as f32).ceil() as i32;
+        let (rs, rl) = (blocks_within(0.25 * k), blocks_within(REACH * k));
+        let (na, nb) = (near(&keys[0]), near(&keys[1]));
+        let (sa, sb) = (dilated(&na, blocks, rs), dilated(&nb, blocks, rs));
+        let (la, lb) = (dilated(&na, blocks, rl), dilated(&nb, blocks, rl));
+        for i in 0..zoned.len() {
+            zoned[i] = (sa[i] && lb[i]) || (sb[i] && la[i]);
+            zone_blocks += zoned[i] as usize;
+        }
+    }
     let mut groups: Vec<u32> = keys.iter().flat_map(|k| k.iter().map(|&x| (x >> 32) as u32)).collect();
+    if zone_blocks > 0 {
+        groups.extend(zoned.iter().enumerate().filter(|(_, z)| **z).map(|(i, _)| i as u32));
+    }
     groups.par_sort_unstable();
     groups.dedup();
     let nb = groups.len();
     if nb == 0 {
         return fail("the voxels are bigger than the models");
     }
+    if nb as u64 * B3 as u64 > MAX_POINTS {
+        return fail("the voxels are too small for a blend this wide");
+    }
     let mut table = vec![u32::MAX; table_len as usize];
     for (gi, g) in groups.iter().enumerate() {
         table[*g as usize] = gi as u32;
     }
+    let zoned: Vec<bool> = groups.iter().map(|g| zoned[*g as usize]).collect();
     // Each model's run of its list for each block.
     let ranges: Vec<Vec<(usize, usize)>> = keys
         .iter()
@@ -321,22 +322,31 @@ pub fn blend(a: &Model, b: &Model, op: Op, radius: f32, size: f32, ctl: &Ctl) ->
         })
         .collect();
     let done = AtomicUsize::new(0);
-    let fa = field(a, &grid, &bands[0], &keys[0], &ranges[0], &groups, flips[0], ctl, &done, nb * 2, 0.12, 0.4);
-    let fb = field(b, &grid, &bands[1], &keys[1], &ranges[1], &groups, flips[1], ctl, &done, nb * 2, 0.32, 0.4);
+    let (vn_a, vn_b) = rayon::join(|| angle_normals(a.pos, a.tris, a.adj), || angle_normals(b.pos, b.tris, b.adj));
+    let fa = field(a, &grid, &vn_a, &keys[0], &ranges[0], &groups, flips[0], ctl, &done, nb * 2, 0.1, 0.35);
+    let fb = field(b, &grid, &vn_b, &keys[1], &ranges[1], &groups, flips[1], ctl, &done, nb * 2, 0.275, 0.35);
     if ctl.cancel.load(Ordering::Relaxed) {
         return Err(Stop::Cancelled);
     }
-    (ctl.say)(0.5);
+    (ctl.say)(0.45);
     lap("fields");
     drop(keys);
 
-    // Put the two together: a point only one reaches gets the other's sign from the winding number.
+    // Put the two together. In a block both surfaces reach, a distance the narrow band missed is asked of the tree of boxes; a point still
+    // out of reach (or in any other block) gets its side from the winding number.
     // (Built before the loop and not inside it: a tree built by whichever core asks first would hold the others up while it uses them.)
     lap("fields done, trees next");
     let (wa_tree, wb_tree) = rayon::join(|| Winding::new(a.pos, a.tris), || Winding::new(b.pos, b.tris));
     let wind = [wa_tree, wb_tree];
+    let boxes = (zone_blocks > 0).then(|| {
+        let (ta, tb) = rayon::join(|| Bvh::build(a.pos, a.tris), || Bvh::build(b.pos, b.tris));
+        [ta, tb]
+    });
+    lap("trees");
     let inside = |s: usize, p: Vec3| -> bool { wind[s].at((p + grid.lo.as_vec3()) * size).abs() > 0.5 };
-    let far = band + 1.0;
+    let models = [a, b];
+    let vns = [&vn_a, &vn_b];
+    let close = 0.25 * k + BAND + 1.5;
     let mut val = vec![f32::INFINITY; nb * B3];
     let mut tid = vec![NO_TRI; nb * B3];
     let Field { dist: da, which: wa } = fa;
@@ -351,12 +361,43 @@ pub fn blend(a: &Model, b: &Model, op: Op, radius: f32, size: f32, ctl: &Ctl) ->
         // The sign of a model across a block it has no triangle in, from the middle of the block.
         let block_sign: [std::cell::OnceCell<f32>; 2] = [std::cell::OnceCell::new(), std::cell::OnceCell::new()];
         for i in 0..B3 {
-            let (x, y) = (da[base + i], db[base + i]);
-            if !x.is_finite() && !y.is_finite() {
+            let mut d = [da[base + i], db[base + i]];
+            let mut near = [wa[base + i], wb[base + i]];
+            let p = (o + IVec3::new((i % B) as i32, ((i / B) % B) as i32, (i / (B * B)) as i32)).as_vec3();
+            // A distance the narrow band missed is asked of the tree of boxes: first within what the surface can be of one of the two, and then,
+            // for the other, within the width of the blend of that one. Where neither is near there's no surface to make, and the point is left.
+            let trees = if zoned[gi] { boxes.as_ref() } else { None };
+            let ask = |s: usize, reach: f32, d: &mut [f32; 2], near: &mut [u32; 2]| {
+                let Some(trees) = trees else { return };
+                let Some(hit) = trees[s].nearest((p + grid.lo.as_vec3()) * size, reach * size, |_| false) else { return };
+                // The distance and side the way the narrow band gives them, from the triangle the tree found.
+                let tri = models[s].tris[hit.tri as usize].map(|v| grid.to_lattice(models[s].pos[v as usize]));
+                let vn = models[s].tris[hit.tri as usize].map(|v| vns[s][v as usize]);
+                d[s] = closest(p, tri[0], tri[1], tri[2]).2.sqrt() * side(p, tri, vn, flips[s]);
+                near[s] = hit.tri;
+            };
+            if trees.is_some() {
+                for s in 0..2 {
+                    if !d[s].is_finite() {
+                        ask(s, close, &mut d, &mut near);
+                    }
+                }
+            }
+            if !d[0].is_finite() && !d[1].is_finite() {
                 continue;
             }
-            let p = (o + IVec3::new((i % B) as i32, ((i / B) % B) as i32, (i / (B * B)) as i32)).as_vec3();
-            let mut d = [x, y];
+            let nearest = d[0].abs().min(d[1].abs());
+            if trees.is_some() && nearest + k + 1.0 > close {
+                for s in 0..2 {
+                    if !d[s].is_finite() {
+                        ask(s, nearest + k + 1.0, &mut d, &mut near);
+                    }
+                }
+            }
+            let first = d[0].is_finite() && (!d[1].is_finite() || d[0].abs() <= d[1].abs());
+            let both = d[0].is_finite() && d[1].is_finite();
+            // Out of reach, a model is as far as the blend can tell (it melts nothing from there), on the side the winding number says.
+            let nearest = d[0].abs().min(d[1].abs());
             for s in 0..2 {
                 if d[s].is_finite() {
                     continue;
@@ -366,13 +407,13 @@ pub fn blend(a: &Model, b: &Model, op: Op, radius: f32, size: f32, ctl: &Ctl) ->
                 } else {
                     *block_sign[s].get_or_init(|| if inside(s, (o + IVec3::splat(B as i32 / 2)).as_vec3()) { -1.0 } else { 1.0 })
                 };
-                d[s] = sign * far;
+                d[s] = sign * (nearest + k + 1.0);
             }
             v[i] = combine(op, d[0], d[1], k);
-            let first = x.is_finite() && (!y.is_finite() || x.abs() <= y.abs());
-            let near = if first { wa[base + i] } else { wb[base + i] };
-            let zone = if (d[0] - d[1]).abs() < k + 1.0 { ZONE } else { 0 };
-            t[i] = near | if first { 0 } else { SECOND } | zone;
+            // Where the two are within the blend's width of each other (the subtract's second is the other way in), the point is in the fillet.
+            let apart = if op == Op::Subtract { d[0] + d[1] } else { d[0] - d[1] };
+            let zone = both && apart.abs() < k + 1.0;
+            t[i] = near[if first { 0 } else { 1 }] | if first { 0 } else { SECOND } | if zone { ZONE } else { 0 };
         }
     });
     drop((da, db, wa, wb));
@@ -419,6 +460,7 @@ pub fn blend(a: &Model, b: &Model, op: Op, radius: f32, size: f32, ctl: &Ctl) ->
         at: Vec<u16>,
         pos: Vec<Vec3>,
         carry: Vec<Carry>,
+        fillet: Vec<bool>,
     }
     let off = a.tris.len() as u32;
     let lat_of = |side: bool, v: u32| grid.to_lattice(if side { b.pos[v as usize] } else { a.pos[v as usize] });
@@ -427,7 +469,7 @@ pub fn blend(a: &Model, b: &Model, op: Op, radius: f32, size: f32, ctl: &Ctl) ->
     let cells: Vec<Cells> = (0..nb)
         .into_par_iter()
         .map(|bi| {
-            let mut out = Cells { at: vec![NONE; B3], pos: Vec::new(), carry: Vec::new() };
+            let mut out = Cells { at: vec![NONE; B3], pos: Vec::new(), carry: Vec::new(), fillet: Vec::new() };
             if ctl.cancel.load(Ordering::Relaxed) {
                 return out;
             }
@@ -490,6 +532,7 @@ pub fn blend(a: &Model, b: &Model, op: Op, radius: f32, size: f32, ctl: &Ctl) ->
                         out.at[(cz * B + cy) * B + cx] = out.pos.len() as u16;
                         out.pos.push((lat_p + step + grid.lo.as_vec3()) * size);
                         out.carry.push(Carry { tri: (key & !SECOND) + if second { off } else { 0 }, bary: w });
+                        out.fillet.push(zone);
                     }
                 }
             }
@@ -513,9 +556,11 @@ pub fn blend(a: &Model, b: &Model, op: Op, radius: f32, size: f32, ctl: &Ctl) ->
     }
     let mut new_pos: Vec<Vec3> = Vec::with_capacity(count);
     let mut source: Vec<Carry> = Vec::with_capacity(count);
+    let mut fillet: Vec<bool> = Vec::with_capacity(count);
     for c in &cells {
         new_pos.extend_from_slice(&c.pos);
         source.extend_from_slice(&c.carry);
+        fillet.extend_from_slice(&c.fillet);
     }
     (ctl.say)(0.82);
 
@@ -602,10 +647,11 @@ pub fn blend(a: &Model, b: &Model, op: Op, radius: f32, size: f32, ctl: &Ctl) ->
     }
     let pos_sorted: Vec<Vec3> = order.par_iter().map(|&o| new_pos[o as usize]).collect();
     let source_sorted: Vec<Carry> = order.par_iter().map(|&o| source[o as usize]).collect();
+    let fillet_sorted: Vec<bool> = order.par_iter().map(|&o| fillet[o as usize]).collect();
     let tris_sorted = renumbered(new_tris, &remap);
     (ctl.say)(1.0);
     lap("done");
-    Ok(Remeshed { pos: pos_sorted, tris: tris_sorted, source: source_sorted })
+    Ok(Blended { mesh: Remeshed { pos: pos_sorted, tris: tris_sorted, source: source_sorted }, fillet: fillet_sorted })
 }
 
 #[cfg(test)]
@@ -637,7 +683,7 @@ mod tests {
         let (a, b) = two(Vec3::new(1.2, 0.0, 0.0));
         let cancel = AtomicBool::new(false);
         let say = |_: f32| {};
-        blend(&Model { pos: &a.pos, tris: &a.tris, adj: &a.adj }, &Model { pos: &b.pos, tris: &b.tris, adj: &b.adj }, op, radius, size, &Ctl { say: &say, cancel: &cancel }).expect("blends")
+        blend(&Model { pos: &a.pos, tris: &a.tris, adj: &a.adj }, &Model { pos: &b.pos, tris: &b.tris, adj: &b.adj }, op, radius, size, &Ctl { say: &say, cancel: &cancel }).expect("blends").mesh
     }
 
     fn closed(tris: &[[u32; 3]]) -> bool {
@@ -664,6 +710,32 @@ mod tests {
     }
 
     #[test]
+    fn a_blend_wider_than_eight_voxels_is_still_one_closed_surface_and_marks_its_fillet() {
+        let (a, b) = two(Vec3::new(1.2, 0.0, 0.0));
+        let cancel = AtomicBool::new(false);
+        let say = |_: f32| {};
+        let go = |op: Op, radius: f32| blend(&Model { pos: &a.pos, tris: &a.tris, adj: &a.adj }, &Model { pos: &b.pos, tris: &b.tris, adj: &b.adj }, op, radius, 0.05, &Ctl { say: &say, cancel: &cancel }).expect("blends");
+        // 4, 16 and 24 voxels: each fills the crease more than the last.
+        let vols: Vec<f64> = [0.2f32, 0.8, 1.2].iter().map(|&r| {
+            let out = go(Op::Join, r);
+            assert!(closed(&out.mesh.tris), "radius {r}");
+            signed_volume(&out.mesh.pos, &out.mesh.tris)
+        }).collect();
+        assert!(vols[0] < vols[1] && vols[1] < vols[2], "{vols:?}");
+        for op in [Op::Subtract, Op::Intersect] {
+            assert!(closed(&go(op, 0.8).mesh.tris), "{op:?}");
+        }
+        // The fillet is the part about the crease between them (the two balls meet at x = 0.6): some of the points, and none far from it.
+        let out = go(Op::Join, 0.3);
+        let marked: Vec<usize> = (0..out.fillet.len()).filter(|&i| out.fillet[i]).collect();
+        assert!(!marked.is_empty() && marked.len() * 2 < out.fillet.len(), "{} of {}", marked.len(), out.fillet.len());
+        let far = marked.iter().map(|&i| (out.mesh.pos[i].x - 0.6).abs()).fold(0.0f32, f32::max);
+        assert!(far < 0.5, "a marked point {far} from the crease");
+        let seam = out.mesh.tris.iter().filter(|t| t.iter().all(|&v| out.fillet[v as usize])).count();
+        assert!(seam > 100, "{seam} seam triangles");
+    }
+
+    #[test]
     fn subtract_and_intersect_blend_to_closed_surfaces_of_the_right_size() {
         let ball = 4.0 / 3.0 * std::f64::consts::PI;
         let sub = run(Op::Subtract, 0.2, 0.05);
@@ -684,7 +756,7 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let say = |_: f32| {};
         for op in Op::ALL {
-            let out = blend(&Model { pos: &a.pos, tris: &a.tris, adj: &a.adj }, &Model { pos: &b.pos, tris: &b.tris, adj: &b.adj }, op, 0.15, 0.025, &Ctl { say: &say, cancel: &cancel }).expect("blends");
+            let out = blend(&Model { pos: &a.pos, tris: &a.tris, adj: &a.adj }, &Model { pos: &b.pos, tris: &b.tris, adj: &b.adj }, op, 0.15, 0.025, &Ctl { say: &say, cancel: &cancel }).expect("blends").mesh;
             assert!(closed(&out.tris), "{op:?}");
             assert!(out.tris.len() > 20_000);
         }
@@ -701,12 +773,12 @@ mod tests {
             b.set_positions(b.pos.iter().map(|p| *p + Vec3::new(1.0, 0.15, 0.1)).collect());
             let area = crate::remesh::area_estimate(&a.pos, &a.tris) * 2.0;
             let size = crate::remesh::size_for(area, a.tris.len().clamp(50_000, 1_000_000));
-            for radius in [0.0f32, 0.5, 2.0] {
+            for radius in [0.0f32, 0.5, 2.0, 8.0, 16.0, 32.0] {
                 let radius = radius * size;
                 let cancel = AtomicBool::new(false);
                 let say = |_: f32| {};
                 let t = std::time::Instant::now();
-                let out = blend(&Model { pos: &a.pos, tris: &a.tris, adj: &a.adj }, &Model { pos: &b.pos, tris: &b.tris, adj: &b.adj }, Op::Subtract, radius, size, &Ctl { say: &say, cancel: &cancel }).expect("blends");
+                let out = blend(&Model { pos: &a.pos, tris: &a.tris, adj: &a.adj }, &Model { pos: &b.pos, tris: &b.tris, adj: &b.adj }, Op::Subtract, radius, size, &Ctl { say: &say, cancel: &cancel }).expect("blends").mesh;
                 println!("level {level} ({} tris each), voxel {size:.4}, radius {radius}: {:.0} ms, {} triangles", a.tris.len(), t.elapsed().as_secs_f32() * 1000.0, out.tris.len());
             }
         }

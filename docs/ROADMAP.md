@@ -57,7 +57,8 @@ stack, its look and its lessons (`docs/LESSONS.md`).
   polygon; self-crossings made into corners), every triangle it passes through split exactly, each crossing of a mesh edge
   one shared point so the pieces stay watertight, and each piece told inside from outside; GPU-free, a pass per symmetry copy
 - `src/cap.rs`: capping a hole: the ring laid flat on its best-fit plane, ear clipping, Delaunay flips, and for the even option
-  points inside it, relaxed; `src/cutparts.rs`: a whole trim, slice or split without a window (the parts, the rings, the caps)
+  points inside it, relaxed; `src/cutparts.rs`: a whole trim, slice or split without a window (the parts, the rings, the caps);
+  `src/cutspecks.rs`: for a cut of only what shows, the patches the silhouette's flipping picks out that are smaller than a speck on the screen, given back
 - `src/boolean.rs`: join, subtract and intersect between two models, exactly (a tree of boxes finds the crossing pairs, whole-number
   tests tell how they cross, each triangle the seam goes through is split, regions are told inside or outside by the winding number);
   `src/boolcdt.rs`: one triangle split along its segments (points cut into the sides, constraints forced by turning edges, then
@@ -891,6 +892,11 @@ exact cuts against triangles, holes capped, and a result that remesh, multires a
   through it is cut all the same, since a crack between a cut triangle and one not cut would be worse). The hole is bounded by cut
   points and by triangles of the model's own (where the visible part ends), so it takes the open-surface ring path; a point where the
   hole touches itself (a strip of front no wider than a triangle) is given a copy for each fan (`unpinch`), so the result stays manifold.
+  Where the surface turns edge on at the silhouette the camera's answer flips triangle by triangle, so the taken set is tidied before the
+  rings are made (`cutspecks::tidy`): a patch of triangles sharing edges and one answer, with no more than 4000 triangles and no more than
+  2 points across on the screen, is given back (a seen patch among the unseen is left out, an unseen one among the seen is taken in), unless
+  it touches what an earlier pass took (seen) or the outside of the outline (unseen). A line and a lasso over the silhouette of a 5.2M
+  sphere went from 85 and 102 rings to one each, for about 60 to 160 ms more.
 - **Where it runs.** `app/cut.rs` works like decimate's: a snapshot, `cutparts::run` on the levels pool, `adopt_mesh`, a pill with
   Cancel. A split takes its piece as a new object linked to the step (`splitlink.rs`). The bench is `BARRO_BENCH_CUT`.
 
@@ -911,18 +917,22 @@ paths, as the task asked.
   (a seam point takes what is between the ends of its edge), face sets and hidden bits by the triangle a piece came from, the second's
   face sets numbered after the first's. The result is checked closed (when both were) and made again nudged another way if it isn't.
 - **Smooth blend.** The remesh's grid and surface nets with two distance fields: `smin(a, b, k)` for join, `smax(a, -b, k)` for
-  subtract, `smax(a, b, k)` for intersect, `k` the radius. Each model's field reaches `k` further than the remesh's band, so the other
-  is exact wherever the two meet; a point only one reaches gets the other's sign from the winding number (once a block when the block
-  holds none of its triangles). Points are drawn back to the old surface only outside the blend's width, so the fillet isn't flattened.
-  The wide reach is only given to triangles near the other model (the blocks each narrow band reaches, grown by the width two and a half times
-  over), and the width is held to eight voxels: every point in reach looks at every triangle within the width, so the work grows with its
-  square (a width of 26 voxels took 8 s on two 330k balls, 8 voxels 0.7 s). A wider fillet takes bigger voxels.
+  subtract, `smax(a, b, k)` for intersect, `k` the radius. A point the other's distance can't be found for within the width gets its sign
+  from the winding number (once a block when the block holds none of its triangles). Points are drawn back to the old surface only outside the blend's width, so the fillet isn't flattened.
+  The narrow band is made as the remesh makes it, with no wide reach for the triangles. The blocks within a quarter of the width of one
+  surface and the width and a quarter of the other (the surface of the blend is within a quarter of the width of one of the two, and the
+  other is within the width of that) are asked point by point of a tree of boxes (`bvh.rs`): first for what is near either, and a point
+  with neither near is left, then for the other within the width of the nearer. So the work follows the length of the seam and the square
+  of the width, not a triangle list's reach (two 1.3M balls, 16 voxels wide: 53 s before, 1.7 s now; 8 voxels 11.6 s before, 1 s now; 32
+  voxels 5.2 s). The width is held to 32 voxels (`MAX_BLEND`) and the points to a hundred million.
+  A point is in the fillet when both distances are known and within the width of each other (for subtract, of each other's opposite);
+  the triangles whose three points are all in it get a face set of their own, as the exact seam does.
   The radius is drawn live: the seam (the exact path's first half, on a worker, redone when anything it depends on changes) as a
   line with a band as wide as the radius round it.
 - **The second object** is used up (unless **Keep the second object**): it leaves the list with the step, and undo brings it back with
   its own history (`splitlink.rs`, the other way round from a split's piece). The levels of the first are dropped, after asking.
-- **Not yet.** A seam through a triangle with no area is refused after four tries (it says so); open meshes are joined, not closed;
-  no seam face set for the blend.
+- **Not yet.** A seam through a triangle with no area is refused after four tries (it says so); open meshes are joined, not closed.
+
 
 ## Pictures (`picture.rs`, `renderer/piece.rs`, `raytrace.rs`, `tracer.rs`, `app/picture.rs`, `app/trace.rs`)
 
