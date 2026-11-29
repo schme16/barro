@@ -58,6 +58,10 @@ stack, its look and its lessons (`docs/LESSONS.md`).
   one shared point so the pieces stay watertight, and each piece told inside from outside; GPU-free, a pass per symmetry copy
 - `src/cap.rs`: capping a hole: the ring laid flat on its best-fit plane, ear clipping, Delaunay flips, and for the even option
   points inside it, relaxed; `src/cutparts.rs`: a whole trim, slice or split without a window (the parts, the rings, the caps)
+- `src/boolean.rs`: join, subtract and intersect between two models, exactly (a tree of boxes finds the crossing pairs, whole-number
+  tests tell how they cross, each triangle the seam goes through is split, regions are told inside or outside by the winding number);
+  `src/boolcdt.rs`: one triangle split along its segments (points cut into the sides, constraints forced by turning edges, then
+  Delaunay turns); `src/blend.rs`: the same three with a smooth minimum of the two signed distances, through the remesh's grid
 - `src/cuttool.rs`: the Cut tool's choices, the outline while it's dragged and its rows in the panel and menu
 - `src/extract.rs`: mask extract: the triangles masked from a level on, copied, pushed along smoothed normals by the thickness (out,
   in or half each way) and joined by a band of side triangles, as one closed shell with a face set each for the outside, inside and
@@ -136,6 +140,9 @@ stack, its look and its lessons (`docs/LESSONS.md`).
   the question about dropping levels; `remesh_bench.rs` is its bench (`BARRO_BENCH_REMESH`)
 - `src/app/decimate.rs`: the **Decimate** section of the **Remesh** menu (how much to keep, sharp edges, the mask), the worker, the
   progress pill with Cancel and the question about dropping levels; `decimate_bench.rs` is its bench (`BARRO_BENCH_DECIMATE`)
+- `src/app/boolean.rs`: the **Boolean** menu and panel (the first is the object in hand, the second is picked), the worker, the pill with
+  Cancel, the seam and the blend's band drawn on the surface, and the second object's going and coming with the step (`splitlink.rs`);
+  `boolean_bench.rs` is its bench (`BARRO_BENCH_BOOL`)
 - `src/app/cut.rs`: the **Cut** menu, what a drag does with the Cut tool in hand, the worker, the pill with Cancel and the question
   about dropping levels, and the swap (one undo step named "Trim with a lasso"; a split adds its object the way a face set's does);
   `cut_bench.rs` is its bench (`BARRO_BENCH_CUT`)
@@ -727,6 +734,36 @@ exact cuts against triangles, holes capped, and a result that remesh, multires a
   open surfaces (a cloth) are cut but their open chains aren't capped.
 - **Where it runs.** `app/cut.rs` works like decimate's: a snapshot, `cutparts::run` on the levels pool, `adopt_mesh`, a pill with
   Cancel. A split takes its piece as a new object linked to the step (`splitlink.rs`). The bench is `BARRO_BENCH_CUT`.
+
+## Booleans
+
+**Boolean** (the menu, or **Boolean...** in the Objects panel) joins, subtracts or intersects the object in hand with a second. Two
+paths, as the task asked.
+
+- **Exact.** The second is nudged first: grown by 3e-5 and shifted a third of that (a different way each of four tries), so no face
+  of one lies flat on a face of the other and no point sits on the other's surface. Growing is what keeps a cut that is flush with a
+  side open (a shift alone leaves a hair-thick skin half the time). Both go on a grid of 2^26 steps across their joint box and every
+  test is an `i128` determinant, so nothing is a matter of rounding. Where an edge of one goes through a triangle of the other is a
+  **point**, named by the edge (its ends in number order) and the triangle, so both triangles on the edge, and every pair the point is
+  in, find the same one. A crossing pair has exactly two, the ends of a segment of the **seam**. Each triangle with segments in it is
+  split by `boolcdt.rs`; the pieces are joined into regions across every edge that isn't the seam, each region is asked of the winding
+  number once, at its biggest piece (so a sliver is never asked), and join keeps the outsides, subtract the first's outside and the
+  second's inside turned over, intersect the insides. The seam's triangles get a face set of their own; the mask goes by the point
+  (a seam point takes what is between the ends of its edge), face sets and hidden bits by the triangle a piece came from, the second's
+  face sets numbered after the first's. The result is checked closed (when both were) and made again nudged another way if it isn't.
+- **Smooth blend.** The remesh's grid and surface nets with two distance fields: `smin(a, b, k)` for join, `smax(a, -b, k)` for
+  subtract, `smax(a, b, k)` for intersect, `k` the radius. Each model's field reaches `k` further than the remesh's band, so the other
+  is exact wherever the two meet; a point only one reaches gets the other's sign from the winding number (once a block when the block
+  holds none of its triangles). Points are drawn back to the old surface only outside the blend's width, so the fillet isn't flattened.
+  The wide reach is only given to triangles near the other model (the blocks each narrow band reaches, grown by the width two and a half times
+  over), and the width is held to eight voxels: every point in reach looks at every triangle within the width, so the work grows with its
+  square (a width of 26 voxels took 8 s on two 330k balls, 8 voxels 0.7 s). A wider fillet takes bigger voxels.
+  The radius is drawn live: the seam (the exact path's first half, on a worker, redone when anything it depends on changes) as a
+  line with a band as wide as the radius round it.
+- **The second object** is used up (unless **Keep the second object**): it leaves the list with the step, and undo brings it back with
+  its own history (`splitlink.rs`, the other way round from a split's piece). The levels of the first are dropped, after asking.
+- **Not yet.** A seam through a triangle with no area is refused after four tries (it says so); open meshes are joined, not closed;
+  no seam face set for the blend.
 
 ## Research
 

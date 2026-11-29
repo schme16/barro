@@ -353,6 +353,13 @@ impl BarroApp {
                 Action::Restore => self.restore_object(),
                 Action::Import => self.import_pick(ctx),
                 Action::Shape(kind, replace) => self.prim_chosen(ctx, kind, replace, None),
+                Action::Boolean => self.boolean.open = true,
+                Action::Second(i) => {
+                    if let Some(o) = self.objs.list.get(i) {
+                        self.boolean.pick(o.id);
+                        self.boolean.open = true;
+                    }
+                }
                 Action::Changed => {
                     self.drawn = None;
                     self.files.changed();

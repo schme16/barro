@@ -17,6 +17,9 @@ struct Link {
     /// The object that is the piece. While the step is undone it sits in `held`, with the place it had in the list.
     piece: u64,
     held: Option<(usize, Object)>,
+    /// The other way round: the object is one a step used up (the second of a boolean), so it is held away while the step is done
+    /// and in the list while it is undone.
+    consumed: bool,
 }
 
 #[derive(Default)]
@@ -40,7 +43,14 @@ impl Moved {
 impl Splits {
     /// A piece (`piece`) was just cut off object `parent`, and `step` is the step on the parent's history that did it.
     pub fn add(&mut self, parent: u64, step: u64, piece: u64) {
-        self.links.push(Link { parent, step, piece, held: None });
+        self.links.push(Link { parent, step, piece, held: None, consumed: false });
+    }
+
+    /// An object (`object`, which stood at `at` in the list and has been taken out of it) was used up by `step` on the history of
+    /// `parent`: undoing the step brings it back, redoing takes it away again.
+    pub fn add_consumed(&mut self, parent: u64, step: u64, at: usize, object: Object) {
+        let piece = object.id;
+        self.links.push(Link { parent, step, piece, held: Some((at, object)), consumed: true });
     }
 
     /// The histories of the pieces that are held away (they weigh in the undo memory like any other).
@@ -62,9 +72,15 @@ impl Splits {
             let Some(parent) = objs.index_of(l.parent) else { return false };
             let history = if parent == objs.active { Some(active) } else { objs.list[parent].parked.as_ref().map(|s| &s.history) };
             let Some(place) = history.map(|h| h.place(l.step)) else { return true };
-            match (place, l.held.is_some()) {
-                (Place::Gone, _) => return false,
-                (Place::Undone, false) => match objs.index_of(l.piece) {
+            match place {
+                Place::Gone => return false,
+                Place::Done | Place::Undone => {}
+                _ => return true,
+            }
+            // Whether the object belongs in the list now: a split's piece while its step is done, a used-up object while it is undone.
+            let want = (place == Place::Done) != l.consumed;
+            match (want, l.held.is_some()) {
+                (false, false) => match objs.index_of(l.piece) {
                     None => return false,
                     // The piece is in hand; the history it would have to come out of isn't, so this can wait.
                     Some(at) if at == objs.active => {}
@@ -77,7 +93,7 @@ impl Splits {
                         l.held = Some((at, object));
                     }
                 },
-                (Place::Done, true) => {
+                (true, true) => {
                     let (at, object) = l.held.take().expect("checked");
                     let at = at.min(objs.list.len());
                     objs.list.insert(at, object);
@@ -212,5 +228,28 @@ mod tests {
         let idle = History::new(1 << 30, || {});
         assert!(!splits.sync(&mut objs, &idle).any());
         assert_eq!(objs.len(), 2);
+    }
+
+    #[test]
+    fn an_object_a_step_used_up_goes_with_the_step_and_comes_back_with_its_undo() {
+        let (mut objs, mut hist, parent, step, second) = split_scene();
+        // The second object, as the step took it out of the list.
+        let at = objs.list.iter().position(|o| o.id == second).unwrap();
+        let object = objs.list.remove(at);
+        let mut splits = Splits::default();
+        splits.add_consumed(parent, step, at, object);
+        assert_eq!(objs.len(), 1);
+        assert!(!splits.sync(&mut objs, &hist).any(), "nothing moves while the step is done");
+        assert_eq!(splits.histories().count(), 1, "the used-up object is held, history and all");
+
+        go(&mut hist, false);
+        let moved = splits.sync(&mut objs, &hist);
+        assert_eq!(moved, Moved { taken: vec![], returned: vec![second] });
+        assert_eq!(objs.list.iter().map(|o| o.id).collect::<Vec<_>>(), [parent, second]);
+
+        go(&mut hist, true);
+        let moved = splits.sync(&mut objs, &hist);
+        assert_eq!(moved, Moved { taken: vec![second], returned: vec![] });
+        assert_eq!(objs.len(), 1);
     }
 }

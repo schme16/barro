@@ -41,6 +41,8 @@ mod levels_bench;
 mod open_bench;
 mod curve;
 mod curve_bench;
+mod boolean;
+mod boolean_bench;
 mod cut;
 mod cut_bench;
 mod decimate;
@@ -154,6 +156,9 @@ pub struct BarroApp {
     cut_bench: Option<cut_bench::CutBench>,
     extract_bench: Option<extract_bench::ExtractBench>,
     curve_bench: Option<curve_bench::CurveBench>,
+    /// Join, subtract and intersect between two objects (`app/boolean.rs`).
+    boolean: boolean::Boolean,
+    boolean_bench: Option<boolean_bench::BooleanBench>,
     open_bench: Option<open_bench::OpenBench>,
     cam: OrbitCamera,
     /// The axis gizmo, the saved views and the snap-while-turning aim (`app/cameraview.rs`).
@@ -337,6 +342,8 @@ impl BarroApp {
             cut_bench: None,
             extract_bench: None,
             curve_bench: None,
+            boolean: Default::default(),
+            boolean_bench: None,
             open_bench: None,
             cam,
             camui: Default::default(),
@@ -427,6 +434,7 @@ impl BarroApp {
         app.cut_bench = app.bench.as_ref().and_then(|_| cut_bench::CutBench::from_env());
         app.extract_bench = app.bench.as_ref().and_then(|_| extract_bench::ExtractBench::from_env());
         app.curve_bench = app.bench.as_ref().and_then(|_| curve_bench::CurveBench::from_env());
+        app.boolean_bench = app.bench.as_ref().and_then(|_| boolean_bench::BooleanBench::from_env());
         app.open_bench = app.bench.as_ref().and_then(|_| open_bench::OpenBench::from_env());
         app.files_start(&cc.egui_ctx);
         app.update_start(&cc.egui_ctx);
@@ -452,6 +460,7 @@ impl BarroApp {
         self.cut.cancel();
         self.extract.close();
         self.prims.cancel();
+        self.boolean.cancel();
         self.dirty.begin(self.mesh.pos.len());
         self.history.clear();
         self.active = None;
@@ -1001,6 +1010,7 @@ impl BarroApp {
             self.remesh_menu(ui);
             self.cut_menu(ui);
             self.curve_menu(ui);
+            self.boolean_menu(ui);
             self.view_menu(ui);
             ui.add_space(16.0);
             let size_label = ui.add(egui::Label::new("Size").sense(Sense::click()));
@@ -1572,6 +1582,7 @@ impl BarroApp {
         self.gizmo_paint(ui, rect, hover);
         self.cut.tool.paint(ui.painter(), rect, mods.alt);
         self.curve_paint(ui, rect, hover);
+        self.boolean_paint(ui.painter(), rect);
         self.camera_gizmo(ui, rect);
 
         // The pills, over everything else in the view. A click on one lands on it and not on the model beneath, which egui settles from the last frame's layout.
@@ -1700,6 +1711,7 @@ impl eframe::App for BarroApp {
         self.cut_frame(&ctx);
         self.curve_frame(&ctx);
         self.extract_frame(&ctx);
+        self.boolean_frame(&ctx);
         self.sets_frame(&ctx);
         self.prim_frame(&ctx);
         self.dyntopo_frame(&ctx);

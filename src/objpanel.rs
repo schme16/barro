@@ -28,6 +28,10 @@ pub enum Action {
     Import,
     /// Make a shape: as a new object, or (true) in the place of the one in hand.
     Shape(crate::primitives::Kind, bool),
+    /// Ctrl+click on a row: that object is the second of a boolean with the one in hand.
+    Second(usize),
+    /// Open the Boolean panel, to join, subtract or intersect the object in hand with another.
+    Boolean,
     /// Something the file keeps changed (an eye, a lock, a name), so it is saved again.
     Changed,
 }
@@ -194,6 +198,9 @@ impl Panel {
                         out.push(Action::Shape(kind, replace));
                     }
                     let a = objs.active;
+                    if n > 1 && ui.small_button("Boolean...").on_hover_text("Join, subtract or intersect the object in hand with another one (Ctrl+click a row picks the other)").clicked() {
+                        out.push(Action::Boolean);
+                    }
                     if ui.add_enabled(busy.is_none(), egui::Button::new("Duplicate").small()).on_hover_text(busy.unwrap_or("A copy of the object in hand, as a new object")).clicked() {
                         out.push(Action::Duplicate(a));
                     }
@@ -279,6 +286,8 @@ impl Panel {
                 self.editing = objs.list[i].name.clone();
                 self.fresh = true;
                 objs.renaming = Some(id);
+            } else if r.clicked() && !on && ui.input(|i| i.modifiers.ctrl) {
+                out.push(Action::Second(i));
             } else if r.clicked() && !on {
                 out.push(Action::Activate(i));
             }

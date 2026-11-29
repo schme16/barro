@@ -9,6 +9,9 @@ mod automask;
 mod geodesic;
 mod gizmo;
 mod bench;
+mod boolcdt;
+mod blend;
+mod boolean;
 mod brush;
 mod io;
 #[allow(dead_code)]

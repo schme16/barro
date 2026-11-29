@@ -30,18 +30,18 @@ use crate::mesh::{Adjacency, paged_order, renumbered};
 use crate::winding::Winding;
 
 /// Lattice points along each side of a block.
-const B: usize = 8;
-const B3: usize = B * B * B;
+pub(crate) const B: usize = 8;
+pub(crate) const B3: usize = B * B * B;
 /// How far from the surface (in voxels) a point is worked out: every corner of a cell the surface goes through
 /// is within the cell's diagonal of it, which is 1.73.
-const BAND: f32 = 1.8;
+pub(crate) const BAND: f32 = 1.8;
 /// The same for a mesh with holes, where the field has to reach across them to close them: a cell the hole's cap passes
 /// through has all its corners within this of the rim, so a hole closes up to about seven voxels across.
 const BAND_OPEN: f32 = 4.0;
 /// How far (in voxels) a new point may move towards the old surface after it's placed.
-const SNAP: f32 = 0.5;
+pub(crate) const SNAP: f32 = 0.5;
 /// The most blocks the dense table may hold (4 bytes each).
-const MAX_TABLE: u64 = 24_000_000;
+pub(crate) const MAX_TABLE: u64 = 24_000_000;
 /// Triangles made for each square of surface one voxel across, measured on spheres and bumpy blobs (see the tests).
 pub const TRIS_PER_VOXEL_FACE: f32 = 3.0;
 
@@ -63,7 +63,7 @@ impl Ctl<'_> {
         self.cancel.load(Ordering::Relaxed)
     }
 
-    fn check(&self) -> Result<(), Stop> {
+    pub(crate) fn check(&self) -> Result<(), Stop> {
         if self.stopped() { Err(Stop::Cancelled) } else { Ok(()) }
     }
 }
@@ -144,7 +144,7 @@ pub fn area_estimate(pos: &[Vec3], tris: &[[u32; 3]]) -> f32 {
 
 /// The closest point of a triangle to `p`: the point, the weights of the corners there, how far the point is
 /// (squared) and whether it landed in the face (0), on an edge (1) or on a corner (2). Ericson's.
-fn closest(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> (Vec3, [f32; 3], f32, u8) {
+pub(crate) fn closest(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> (Vec3, [f32; 3], f32, u8) {
     let ab = b - a;
     let ac = c - a;
     let ap = p - a;
@@ -192,7 +192,7 @@ fn closest(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> (Vec3, [f32; 3], f32, u8) {
 
 /// Each vertex's normal with every triangle weighted by the angle it makes there: the right one for telling inside from
 /// outside when the nearest thing is a corner or an edge.
-fn angle_normals(pos: &[Vec3], tris: &[[u32; 3]], adj: &Adjacency) -> Vec<Vec3> {
+pub(crate) fn angle_normals(pos: &[Vec3], tris: &[[u32; 3]], adj: &Adjacency) -> Vec<Vec3> {
     (0..pos.len() as u32)
         .into_par_iter()
         .map(|v| {
@@ -214,7 +214,7 @@ fn angle_normals(pos: &[Vec3], tris: &[[u32; 3]], adj: &Adjacency) -> Vec<Vec3> 
 }
 
 /// How much of the volume the triangles hold, signed: negative means the mesh faces inwards.
-fn signed_volume(pos: &[Vec3], tris: &[[u32; 3]]) -> f64 {
+pub(crate) fn signed_volume(pos: &[Vec3], tris: &[[u32; 3]]) -> f64 {
     tris.par_chunks(8192)
         .map(|chunk| {
             chunk
@@ -229,31 +229,31 @@ fn signed_volume(pos: &[Vec3], tris: &[[u32; 3]]) -> f64 {
 }
 
 /// A lattice of blocks over the model's box.
-struct Grid {
+pub(crate) struct Grid {
     /// The lattice point the box starts at (so the lattice is `lo + i`, in voxels).
-    lo: IVec3,
-    blocks: IVec3,
-    size: f32,
+    pub(crate) lo: IVec3,
+    pub(crate) blocks: IVec3,
+    pub(crate) size: f32,
 }
 
 impl Grid {
-    fn block_index(&self, b: IVec3) -> usize {
+    pub(crate) fn block_index(&self, b: IVec3) -> usize {
         ((b.z as usize * self.blocks.y as usize) + b.y as usize) * self.blocks.x as usize + b.x as usize
     }
 
-    fn block_coords(&self, i: usize) -> IVec3 {
+    pub(crate) fn block_coords(&self, i: usize) -> IVec3 {
         let (bx, by) = (self.blocks.x as usize, self.blocks.y as usize);
         IVec3::new((i % bx) as i32, ((i / bx) % by) as i32, (i / (bx * by)) as i32)
     }
 
     /// A point of the model in lattice units, counted from the box's start.
-    fn to_lattice(&self, p: Vec3) -> Vec3 {
+    pub(crate) fn to_lattice(&self, p: Vec3) -> Vec3 {
         p / self.size - self.lo.as_vec3()
     }
 }
 
 /// The nearest triangle's side, as a sign for the distance (negative inside).
-fn side(p: Vec3, tri: [Vec3; 3], vn: [Vec3; 3], flip: bool) -> f32 {
+pub(crate) fn side(p: Vec3, tri: [Vec3; 3], vn: [Vec3; 3], flip: bool) -> f32 {
     let (q, w, _, kind) = closest(p, tri[0], tri[1], tri[2]);
     let face = (tri[1] - tri[0]).cross(tri[2] - tri[0]).try_normalize();
     let n = match (kind, face) {
@@ -265,7 +265,7 @@ fn side(p: Vec3, tri: [Vec3; 3], vn: [Vec3; 3], flip: bool) -> f32 {
 }
 
 /// The 12 edges of a cell as pairs of its corners (a corner is `x + 2y + 4z` of 0 or 1 each).
-const EDGES: [(usize, usize); 12] = [(0, 1), (2, 3), (4, 5), (6, 7), (0, 2), (1, 3), (4, 6), (5, 7), (0, 4), (1, 5), (2, 6), (3, 7)];
+pub(crate) const EDGES: [(usize, usize); 12] = [(0, 1), (2, 3), (4, 5), (6, 7), (0, 2), (1, 3), (4, 6), (5, 7), (0, 4), (1, 5), (2, 6), (3, 7)];
 
 /// What a block's cells made.
 struct Cells {
