@@ -52,6 +52,8 @@ impl BarroApp {
                 b.working.clear();
                 b.sending.clear();
                 self.remesh.set_size(b.sizes[b.next]);
+                self.painting_keep_for_bench();
+                println!("remesh: the model is {}", if self.mesh.skin().is_some() { "painted" } else { "plain clay" });
                 if self.remesh_start(ctx) {
                     b.phase = Phase::Working;
                 } else {
@@ -64,10 +66,14 @@ impl BarroApp {
                 if let Some(t) = timing {
                     b.sending.push(dt);
                     b.phase = Phase::Sending;
+                    println!("remesh: afterwards it is {}", if self.mesh.skin().is_some() { "painted" } else { "plain clay" });
                     println!(
                         "remesh: voxel {} -> {} triangles: worker {:.0} ms ({:.0} ms from the click), swap on the window {:.2} ms, {} frames while it worked (median {:.1}, p95 {:.1}, worst {:.1} ms)",
                         t.size, t.tris, t.worker_ms, t.wall_ms, t.swap_ms, b.working.len(), pct(&mut b.working.clone(), 0.5), pct(&mut b.working.clone(), 0.95), pct(&mut b.working.clone(), 1.0)
                     );
+                } else if let Some(why) = self.files.problem.take() {
+                    println!("remesh: it stopped: {why}");
+                    return false;
                 } else {
                     b.working.push(dt);
                 }

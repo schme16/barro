@@ -172,6 +172,9 @@ impl BarroApp {
         }
         let snap = self.snapshot_active();
         let multi = self.mesh.multi.clone();
+        // A cut keeps the painting of a painted model, on the part left and on the piece (baked onto the new triangles, as a remesh does).
+        let keep = self.mesh.skin().cloned();
+        let share = if keep.is_some() { 0.5 } else { 0.95 };
         let progress = Progress::default();
         let cancel = Arc::new(AtomicBool::new(false));
         let (p, c, ctx2) = (progress.clone(), cancel.clone(), ctx.clone());
@@ -185,7 +188,7 @@ impl BarroApp {
                     let mask: Vec<f32> = scene.layers.iter().find(|l| l.name == crate::mask::LAYER).map(|l| l.values.clone()).unwrap_or_default();
                     let before = MeshData { pos: scene.pos.clone(), tris: scene.tris.clone(), mask: mask.clone(), hidden: scene.hidden.clone(), sets: scene.sets.clone(), multi, layers: None, skin: None };
                     let say = |f: f32| {
-                        p.set(f * 0.95);
+                        p.set(f * share);
                         ctx2.request_repaint();
                     };
                     let reach = (req.size.x.max(req.size.y) * 12.0) as f64;
@@ -220,10 +223,27 @@ impl BarroApp {
                         },
                         _ => out,
                     };
-                    let mesh = into_mesh(out.main);
+                    let mut mesh = into_mesh(out.main);
+                    let mut piece = out.piece.map(into_mesh);
+                    if let Some(old) = &keep {
+                        let baker = crate::rebake::Rebaker::new(old, &scene.pos, &scene.tris)?;
+                        let paint = |m: &mut SculptMesh, from: f32, to: f32| -> Result<(), Stop> {
+                            let scaled = |f: f32| {
+                                p.set(from + (to - from) * f);
+                                ctx2.request_repaint();
+                            };
+                            m.skin = Some(Arc::new(baker.bake(&m.pos, &m.tris, &Ctl { say: &scaled, cancel: &c })?));
+                            Ok(())
+                        };
+                        let parts = 1 + piece.is_some() as usize;
+                        paint(&mut mesh, 0.5, 0.5 + 0.48 / parts as f32)?;
+                        if let Some(m) = &mut piece {
+                            paint(m, 0.5 + 0.48 / parts as f32, 0.98)?;
+                        }
+                    }
                     let after = MeshData::of(&mesh);
                     let pos_cache = PageCache::build(&mesh.pos);
-                    let piece = out.piece.map(into_mesh).map(|m| {
+                    let piece = piece.map(|m| {
                         let cache = PageCache::build(&m.pos);
                         (m, cache)
                     });

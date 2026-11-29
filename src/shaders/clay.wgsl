@@ -391,9 +391,22 @@ fn voxel_grid(col: vec3<f32>, p_world: vec3<f32>) -> vec3<f32> {
     return mix(tinted, ink, line * fade * 0.8 * g.grid.y);
 }
 
+// Auto-smooth (see `smooth.rs`): where a triangle's own face and the normal it was given by its points part by more than the smooth angle (`g.look.w`,
+// in radians, 0 when off), the face wins, fading in over the last stretch (from a quarter of the angle to six tenths of it) so there is no seam. Smooth surfaces never get that far apart.
+// Derivatives, so it is called where every pixel of a quad does.
+fn autosmooth(n: vec3<f32>, p_view: vec3<f32>) -> vec3<f32> {
+    let t = g.look.w;
+    var nf = cross(dpdx(p_view), dpdy(p_view));
+    if t <= 0.0 || dot(nf, nf) < 1e-24 { return n; }
+    nf = normalize(nf);
+    if dot(nf, n) < 0.0 { nf = -nf; }
+    let k = smoothstep(cos(0.6 * t), cos(0.25 * t), dot(normalize(n), nf));
+    return normalize(mix(nf, n, k));
+}
+
 @fragment
 fn fs_main(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
-    var n_view = in.n_view;
+    var n_view = autosmooth(in.n_view, in.p_view);
     if g.layer_a.w > 0.5 && g.layer_a.x != 0.0 && front {
         // A layer's strength is being dragged: the points moved on the card but their normals didn't, so the surface is shaded from where it now is
         // (the slope of the view positions across the pixel), which is smooth enough where the triangles are a pixel or two. Worked out for good on release.
@@ -452,7 +465,7 @@ fn vs_wire(@builtin(vertex_index) vi: u32) -> WireOut {
 
 @fragment
 fn fs_wire(in: WireOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
-    let lit = shade(in.n_view, in.p_view, in.mask, in.tinted, front);
+    let lit = shade(autosmooth(in.n_view, in.p_view), in.p_view, in.mask, in.tinted, front);
     // How many pixels across the triangle is at its narrowest. Edges are one pixel wide, so as
     // triangles shrink towards that the lines would cover the model: they fade out instead.
     let d = fwidth(in.bary);
@@ -527,7 +540,7 @@ fn shoulder(c: vec3<f32>) -> vec3<f32> {
 
 @fragment
 fn fs_paint(in: PaintOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
-    var n = normalize(in.n_view);
+    var n = normalize(autosmooth(in.n_view, in.p_view));
     if !front { n = -n; }
     let layer = i32(in.layer);
     let albedo_t = textureSample(skin_albedo, skin_sampler, in.uv, layer);

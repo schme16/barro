@@ -153,6 +153,22 @@ impl Skin {
         Ok(Skin { id: fresh_id(), side, layers: src.materials.len() as u32, levels, maps: Arc::new(maps), uv: painting.uv.clone(), mat: painting.mat.clone(), tris, source: src.clone() })
     }
 
+    /// A painting made by baking (`rebake.rs`): one material, its three maps at `side` by `side` as they are (colour, occlusion-roughness-metal, normal), with the
+    /// UVs they are laid on. The pictures are kept as PNGs too, so saving writes them like any painting's, and opening the file again gives back these maps.
+    pub fn baked(maps: [Vec<u8>; 3], side: u32, uv: Vec<[f32; 2]>, tris: Arc<Vec<[u32; 3]>>) -> Result<Skin> {
+        ensure!(uv.len() == tris.len() * 3, "the baked UVs don't match the model's triangles");
+        ensure!(maps.iter().all(|m| m.len() == (side as usize) * (side as usize) * 4), "a baked map isn't {side} by {side}");
+        let pngs: Vec<Vec<u8>> = maps.par_iter().map(|m| crate::io::png::encode(side, side, m)).collect::<Result<_>>()?;
+        let levels = level_count(side);
+        let [base, orm, normal] = maps;
+        let per = [mips(base, side, levels, true), mips(orm, side, levels, false), mips(normal, side, levels, false)];
+        // One material, so the levels follow one another: a map is its levels end to end.
+        let maps = per.map(|m| m.concat());
+        let spec = MaterialSpec { base: Some(0), rough_metal: Some(1), occlusion: Some(1), normal: Some(2), colour: [1.0; 4], rough: 1.0, metal: 1.0 };
+        let source = Source { materials: vec![spec], images: pngs.into_iter().map(Arc::new).collect() };
+        Ok(Skin { id: fresh_id(), side, layers: 1, levels, maps: Arc::new(maps), uv: Arc::new(uv), mat: Arc::new(Vec::new()), tris, source: Arc::new(source) })
+    }
+
     /// The same painting laid on `tris`, a copy of the triangles it was made for (what undo builds from its packed step): the maps are shared and
     /// the id kept, so the card keeps what it already holds. `None` when `tris` isn't the same list after all.
     pub fn on(self: &Arc<Skin>, tris: &Arc<Vec<[u32; 3]>>) -> Option<Arc<Skin>> {

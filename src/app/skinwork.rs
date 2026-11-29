@@ -28,6 +28,11 @@ impl Pending {
         }
     }
 
+    /// Whether the painting can be laid on what it makes (dynamic topology changes the triangles stroke by stroke, so it can't).
+    fn can_keep(self) -> bool {
+        self != Pending::Dyntopo
+    }
+
     fn does(self) -> &'static str {
         match self {
             Pending::Remesh => "builds the whole model again from new triangles",
@@ -37,11 +42,22 @@ impl Pending {
     }
 }
 
+/// What the answer was.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Choice {
+    /// Lay the painting on the new triangles (`rebake.rs`).
+    Keep,
+    /// Let it go; undo brings it back (`history::MeshData::skin`).
+    Drop,
+}
+
 #[derive(Default)]
 pub struct SkinWork {
     asking: Option<Pending>,
-    /// The answer was to let the painting go: the step goes on once, and its undo carries the painting (`history::MeshData::skin`).
-    let_go: bool,
+    /// The answer, until the step it was for asks for it.
+    choice: Option<Choice>,
+    /// What the step now starting was told.
+    told: Option<Choice>,
     /// The painting the object in hand had when last looked at, to tell when it has gone.
     seen: Option<u64>,
 }
@@ -61,11 +77,29 @@ impl BarroApp {
     /// Before something that makes new triangles: with no painting on the object in hand it goes on (false); with one, the question is put and this
     /// says to stop (true). The answer carries it on.
     pub(super) fn painting_ask(&mut self, what: Pending) -> bool {
-        if self.mesh.skin().is_none() || std::mem::take(&mut self.skinwork.let_go) {
+        self.skinwork.told = None;
+        if self.mesh.skin().is_none() {
+            return false;
+        }
+        if let Some(c) = self.skinwork.choice.take() {
+            self.skinwork.told = Some(c);
             return false;
         }
         self.skinwork.asking = Some(what);
         true
+    }
+
+    /// For the bench, which starts a step without the question: `BARRO_BENCH_REBAKE=1` has it keep the painting, as the answer would.
+    pub(super) fn painting_keep_for_bench(&mut self) {
+        if std::env::var_os("BARRO_BENCH_REBAKE").is_some() && self.mesh.skin().is_some() {
+            self.skinwork.told = Some(Choice::Keep);
+        }
+    }
+
+    /// The painting to lay on the new triangles, when the answer was to keep it (a step that makes new ones asks for it as it starts).
+    pub(super) fn painting_kept(&mut self) -> Option<std::sync::Arc<crate::skin::Skin>> {
+        let keep = self.skinwork.told.take() == Some(Choice::Keep);
+        keep.then(|| self.mesh.skin().cloned()).flatten()
     }
 
     /// Every frame: the question, if it is asked, and the note when the object in hand has lost its painting some other way.
@@ -80,25 +114,33 @@ impl BarroApp {
         }
         self.skinwork.seen = now;
         let Some(what) = self.skinwork.asking else { return };
-        let mut answer = None;
-        egui::Window::new(format!("{} drops the painting", what.name())).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
-            ui.set_max_width(380.0);
-            ui.label(format!("This model came painted, and the painting is laid on the triangles it has now. {} {}, so there would be nothing left to lay it on, and the model goes on as plain clay.", what.name(), what.does()));
-            ui.label(RichText::new("Undo brings the painting back with the clay.").color(pal().text_2));
+        let mut answer: Option<Option<Choice>> = None;
+        egui::Window::new(format!("{} and the painting", what.name())).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+            ui.set_max_width(400.0);
+            ui.label(format!("This model came painted, and the painting is laid on the triangles it has now. {} {}.", what.name(), what.does()));
+            if !what.can_keep() {
+                ui.label("Triangles change under every stroke, so there is nothing to lay the painting on, and the model goes on as plain clay.");
+            } else {
+                ui.label("Keep the painting gives the new triangles their own UVs and paints them from the old ones, so the model looks as it did. It takes a moment on a big model, and the maps come out about as sharp as they went in.");
+            }
+            ui.label(RichText::new("Either way, undo brings the painting back with the clay.").color(pal().text_2));
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                if ui.button(format!("{} and drop the painting", what.name())).clicked() {
-                    answer = Some(true);
+                if what.can_keep() && ui.button("Keep the painting").clicked() {
+                    answer = Some(Some(Choice::Keep));
                 }
-                if ui.button("Keep the painting").clicked() {
-                    answer = Some(false);
+                if ui.button("Drop the painting").clicked() {
+                    answer = Some(Some(Choice::Drop));
+                }
+                if ui.button("Cancel").clicked() {
+                    answer = Some(None);
                 }
             });
         });
-        let Some(go) = answer else { return };
+        let Some(chosen) = answer else { return };
         self.skinwork.asking = None;
-        if go {
-            self.skinwork.let_go = true;
+        if let Some(choice) = chosen {
+            self.skinwork.choice = Some(choice);
             match what {
                 Pending::Remesh => self.remesh_ask(ctx),
                 Pending::Decimate => self.decimate_ask(ctx),

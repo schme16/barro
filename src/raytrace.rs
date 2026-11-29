@@ -57,7 +57,8 @@ impl Part {
         let from = self.pos.len();
         let to = (from + count).min(mesh.pos.len());
         self.pos.extend_from_slice(&mesh.pos[from..to]);
-        self.nrm.extend_from_slice(&mesh.nrm[from..to]);
+        let lim = crate::smooth::Limits::now();
+        self.nrm.extend((from..to).map(|v| mesh.shading_normal(v, lim)));
         if let Some(p) = &mut self.paint {
             let ch = |name: &str| (0..mesh.layers.len()).map(|i| mesh.layers.channel(i)).find(|c| c.name == name);
             let (colour, rough, metal) = (ch("colour"), ch("roughness"), ch("metal"));

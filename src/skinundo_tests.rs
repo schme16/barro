@@ -26,12 +26,23 @@ fn gradient_png(side: u32) -> Vec<u8> {
 
 /// An icosphere with a painting: UVs from where each corner sits, one material, a gradient for the base colour.
 pub fn painted(level: u32) -> SculptMesh {
+    painted_with(level, None)
+}
+
+/// The same with a normal map of one flat tilt (`[r, g, b]` as the map holds it) over the whole of it.
+pub fn painted_with(level: u32, normal: Option<[u8; 3]>) -> SculptMesh {
     let mut m = SculptMesh::icosphere(level, 1.0);
     let uv: Vec<[f32; 2]> = m.tris.iter().flatten().map(|&v| {
         let p = m.pos[v as usize];
         [p.x * 0.5 + 0.5, p.y * 0.5 + 0.5]
     }).collect();
-    let source = Source { materials: vec![MaterialSpec { base: Some(0), ..Default::default() }], images: vec![Arc::new(gradient_png(32))] };
+    let mut images = vec![Arc::new(gradient_png(32))];
+    let mut spec = MaterialSpec { base: Some(0), ..Default::default() };
+    if let Some(n) = normal {
+        images.push(Arc::new(crate::io::png::encode(8, 8, &[n[0], n[1], n[2], 255].repeat(64)).unwrap()));
+        spec.normal = Some(1);
+    }
+    let source = Source { materials: vec![spec], images };
     let painting = Painting { uv: Arc::new(uv), mat: Arc::new(Vec::new()), source: Arc::new(source) };
     m.skin = Some(Arc::new(Skin::build(&painting, m.tris.clone()).unwrap()));
     m

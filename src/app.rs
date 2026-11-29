@@ -50,6 +50,7 @@ mod history_bench;
 mod pose_bench;
 mod skeleton;
 mod skinwork;
+mod smoothwork;
 mod skeleton_bench;
 mod skinpaint;
 mod pose_demo;
@@ -355,6 +356,7 @@ fn view_ray(cam: &OrbitCamera, rect: Rect, p: Pos2) -> (Vec3, Vec3) {
 impl BarroApp {
     pub fn new(cc: &eframe::CreationContext<'_>, numpad: crate::numpad::Numpad) -> BarroApp {
         theme::install(&cc.egui_ctx, false);
+        crate::smooth::load();
         let bench = crate::bench::Bench::from_env();
         // BARRO_LEVEL picks the detail a window opens at (the captures use it).
         let level = bench.as_ref().map_or_else(|| std::env::var("BARRO_LEVEL").ok().and_then(|l| l.parse().ok()).unwrap_or(7), |b| b.level);
@@ -1334,6 +1336,7 @@ impl BarroApp {
             }
             ui.separator();
             ui.add(egui::Checkbox::new(&mut self.view.silhouette, "Silhouette")).on_hover_text(crate::keymap::with_key("The model pure black against a light ground", Action::Silhouette));
+            self.smooth_ui(ui);
             ui.add(egui::Checkbox::new(&mut self.view.wire, "Wireframe")).on_hover_text(crate::keymap::with_key("Triangle edges over the model; they fade out where triangles get tiny", Action::Wire));
             let mut tinted = !self.sets.off;
             if ui.add(egui::Checkbox::new(&mut tinted, "Face sets")).on_hover_text("Tint each face set a colour of its own, softly, in every lit look (the Face set brush shows them whatever this says)").changed() {

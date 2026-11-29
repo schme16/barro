@@ -91,7 +91,7 @@ pub fn bone_floats(m: &[glam::Affine3A], blend: crate::pose::Blend) -> Vec<f32> 
 
 impl Globals {
     pub fn new(view_proj: Mat4, view: Mat4, clay: [f32; 3], cavity: f32, shown: &View) -> Globals {
-        Globals { view_proj: view_proj.to_cols_array_2d(), view: view.to_cols_array_2d(), clay: [clay[0], clay[1], clay[2], 1.0], look: [cavity, 0.6, 0.0, 0.0], show: shown.shader_numbers(), grid: [0.0; 4], sets: [0.0; 4], ghost: [0.0; 4], pose_a: [0.0; 4], pose_b: [0.0; 4], pose_c: [0.0; 4], pose_d: [[0.0; 4]; 3], pose_e: [0.0; 4], pose_n: [0; 4] , layer_a: [0.0; 4], layer_n: [0; 4] }
+        Globals { view_proj: view_proj.to_cols_array_2d(), view: view.to_cols_array_2d(), clay: [clay[0], clay[1], clay[2], 1.0], look: [cavity, 0.6, 0.0, crate::smooth::shader_angle()], show: shown.shader_numbers(), grid: [0.0; 4], sets: [0.0; 4], ghost: [0.0; 4], pose_a: [0.0; 4], pose_b: [0.0; 4], pose_c: [0.0; 4], pose_d: [[0.0; 4]; 3], pose_e: [0.0; 4], pose_n: [0; 4] , layer_a: [0.0; 4], layer_n: [0; 4] }
     }
 
     /// The same, with this pose in hand on the active object: the first `done` points are in the mesh already, the rest are drawn posed.
@@ -871,7 +871,8 @@ impl Renderer {
                 let pages = ((limit - self.last_upload).min(self.uploads.room()) / page_bytes).clamp(1, 256).min(mesh.pages.len() - s.pages_done);
                 let start = s.pages_done * PAGE;
                 let end = ((s.pages_done + pages) * PAGE).min(mesh.pos.len());
-                let make = |v: usize| gpu_vertex(mesh.pos[v], mesh.nrm[v], mesh.mask.get(v), mesh.tint_slot(v));
+                let lim = crate::smooth::Limits::now();
+                let make = |v: usize| gpu_vertex(mesh.pos[v], mesh.shading_normal(v, lim), mesh.mask.get(v), mesh.tint_slot(v));
                 if end - start >= 32 * PAGE {
                     // A big piece is made up on every core, a page a piece.
                     use rayon::prelude::*;
@@ -1010,7 +1011,8 @@ impl Renderer {
             let start = pages[i] * PAGE;
             let end = ((pages[j - 1] + 1) * PAGE).min(mesh.pos.len());
             self.scratch.clear();
-            self.scratch.extend((start..end).map(|v| gpu_vertex(mesh.pos[v], mesh.nrm[v], mesh.mask.get(v), mesh.tint_slot(v))));
+            let lim = crate::smooth::Limits::now();
+            self.scratch.extend((start..end).map(|v| gpu_vertex(mesh.pos[v], mesh.shading_normal(v, lim), mesh.mask.get(v), mesh.tint_slot(v))));
             let bytes: &[u8] = bytemuck::cast_slice(&self.scratch);
             queue.write_buffer(vbuf, (start * std::mem::size_of::<GpuVertex>()) as u64, bytes);
             self.last_upload += bytes.len();

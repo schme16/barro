@@ -1076,8 +1076,18 @@ transforms, a second set of UVs, alpha cut-outs.
   a stroke only moves points so it stays, and a remesh, decimate, dynamic topology (even padding the last page), a cut or a level step makes new triangles and
   leaves it nothing to lay on. The source pictures stay as they came (`Source`), so a save writes them back as they were.
 - **In a project** (`io/barro.rs`, version 12): `skin` (JSON materials), `suvs`, `smat`, and a `simg` for each picture, after the object's other chunks.
-- **Asking first** (`app/skinwork.rs`): Remesh, Decimate and turning on Dynamic topology ask before dropping the painting (it says undo brings the clay back
-  and not the painting); a cut, a split or a level step drops it without asking and the status line says so. A re-bake onto the new triangles is not built.
+- **Asking first** (`app/skinwork.rs`): Remesh and Decimate ask **Keep the painting** (re-bake it onto the new triangles), **Drop the painting** or Cancel; turning
+  on Dynamic topology can only drop it (its triangles change under every stroke), and does so as a step of its own. A cut keeps the painting without asking (on the
+  part left and on the piece); a split or a level step drops it and the status line says so.
+- **Undo brings the painting back** (`history::MeshData::skin`): every whole-mesh step carries the skin it began with, so one undo gives back the clay and the
+  painting exactly, and a redo and another undo again. The maps are shared by `Arc` (never copied; `Skin::on` lays the same skin on the copy of the triangles undo builds,
+  keeping its id so the card keeps what it holds). Tests in `src/skinundo_tests.rs` (and one in `cut.rs`): remesh, decimate, cut, level step, dynamic topology and its stroke.
+- **Re-bake** (`rebake.rs`, on the same worker as the step): new UVs by normal clustering (charts grown across shared edges while the triangles stay within about 45
+  degrees of the chart's direction, flattened along it, shelf-packed into one square at one texel size), every texel claimed by a triangle (the gutter of a few texels
+  too), then each texel finds the nearest point of the old surface (`bvh.rs`), reads the old maps there at the matching mip level and writes the new ones; a tangent space
+  normal goes through the world, out of the old triangle's frame and into the new one's. The result is one material at the old side (512 to 4096), whatever the old one had
+  (each texel takes its material from the old triangle it landed on). Bench (`BARRO_BENCH_REBAKE=1 BARRO_BENCH_REMESH=0.004`, a 1.3 million triangle painted sphere remeshed to 2.36 million):
+  worker 681 ms without the painting, 1286 ms with it (the re-bake is the other 600 ms), the window's worst frame meanwhile 10.1 ms against 3.9.
 - **On the card** (`renderer/painted.rs`, `vs_paint` and `fs_paint`): the maps go over a slice a frame (2 MB and 2 ms at most) and the model is clay until
   they are all there. The painted look reads the clay's own vertex buffer (so a stroke shows) through the wireframe's route: a list of the skin's triangles,
   a UV for each corner, the material bytes and the hidden bits, one draw of 3 vertices a triangle. The tangent frame comes from the screen derivatives of the UVs.
@@ -1085,7 +1095,22 @@ transforms, a second set of UVs, alpha cut-outs.
   reach both shaders as WGSL constants, so a picture saved as the view draws it and a ray-traced one are lit alike; the traced one adds shadows and bounces and
   leaves the occlusion map out (it finds its own). The painted look has no shadows.
 - **Limits**: 8 materials (layers) a model, and 8 over all the objects in a ray-traced picture, which holds the maps at up to 256 MB in all.
-- **Not built**: Send to Umber (the other way round), exporting the painting in a glTF, re-baking the painting after a remesh.
+- **Not built**: Send to Umber (the other way round), exporting the painting in a glTF, re-baking after a level step or a split.
+
+## Auto-smooth (`smooth.rs`, `app/smoothwork.rs`)
+
+A point's normal is the average of the faces round it, which across a crease points halfway between the sides: a welded cube looks like a pillow, a
+printed digit's walls bloom, a coupon's edges glow. **View > Smooth angle** (40 degrees to begin with, Off at 180, kept in `shading.json`, `BARRO_SMOOTH=<degrees>`
+for the captures) keeps a crease sharp where faces meet at more than that. Two halves, so a frame pays almost nothing:
+
+- **At the points, when they are sent** (`SculptMesh::shading_normal`, used by the card's page upload and the ray tracer's scene read; `SculptMesh::nrm` is untouched, so
+  the brushes work from what they always did). A point whose faces all lie within half the angle of their average is as it was. Otherwise its faces are grouped across
+  edges that pass the angle and it keeps the normal of one group, the one with a curve in it (the side of a round digit), then the biggest.
+- **At the pixels** (`autosmooth` in `clay.wgsl`, the same in `trace.wgsl`; the angle is `g.look.w` and the tracer's `crease.x`): where a triangle's own face and the normal its points
+  gave it part by more than a quarter of the angle, the face takes over, fully at six tenths of it.
+
+It reads the same in the clay looks, the Painted look and the ray-traced picture. Changing the slider makes every model's normals again (the one in hand by the usual dirty
+points, the parked ones by being sent again).
 
 ## Research
 

@@ -66,6 +66,8 @@ mod primitives;
 mod recent;
 mod pose;
 mod skeleton;
+mod rebake;
+mod smooth;
 mod remesh;
 mod rings;
 mod strokepath;

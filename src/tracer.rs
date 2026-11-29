@@ -129,6 +129,8 @@ struct Params {
     light: [f32; 4],
     sky_up: [f32; 4],
     prev: [u32; 4],
+    /// x: the smooth angle in radians, 0 when off (`smooth.rs`).
+    crease: [f32; 4],
 }
 
 use crate::studio::{KEY_COS, KEY_RADIANCE};
@@ -280,6 +282,7 @@ fn trace(device: &wgpu::Device, queue: &wgpu::Queue, parts: Vec<Part>, setup: &S
         light: [KEY_RADIANCE[0], KEY_RADIANCE[1], KEY_RADIANCE[2], 0.0],
         sky_up: [setup.up.x, setup.up.y, setup.up.z, 0.0],
         prev: [preview_size[0], preview_size[1], 0, 0],
+        crease: [crate::smooth::shader_angle(), 0.0, 0.0, 0.0],
     };
     let dispatch = |pipeline: &wgpu::ComputePipeline, p: &Params, groups: [u32; 2]| -> wgpu::SubmissionIndex {
         queue.write_buffer(&params, 0, bytemuck::bytes_of(p));

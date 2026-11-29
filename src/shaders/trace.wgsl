@@ -30,6 +30,8 @@ struct Params {
     sky_up: vec4<f32>,
     // The size of the preview.
     prev: vec4<u32>,
+    // x: the smooth angle in radians (0 is off): see `smooth.rs`.
+    crease: vec4<f32>,
 }
 
 struct Node {
@@ -281,6 +283,12 @@ fn surface_of(h: Hit, d: vec3<f32>) -> Surface {
     let w = 1.0 - h.u - h.v;
     var n = normalize(vnrm(i0) * w + vnrm(i1) * h.u + vnrm(i2) * h.v);
     let ng = cross(vpos(i1) - vpos(i0), vpos(i2) - vpos(i0));
+    // Auto-smooth: the triangle's own face wins where it and the points' normal part by more than the smooth angle (`autosmooth` in `clay.wgsl`).
+    if P.crease.x > 0.0 && dot(ng, ng) > 1e-24 {
+        var nf = normalize(ng);
+        if dot(nf, n) < 0.0 { nf = -nf; }
+        n = normalize(mix(nf, n, smoothstep(cos(0.6 * P.crease.x), cos(0.25 * P.crease.x), dot(n, nf))));
+    }
     // Both faces show: the normal faces the ray.
     if dot(n, d) > 0.0 { n = -n; }
     s.n = n;

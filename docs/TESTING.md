@@ -131,6 +131,8 @@ would show as (the bench waits for the card after each draw, so a level 9 frame 
 BARRO_BENCH_DECIMATE=10 BARRO_BENCH_FAST_ONLY=1 BARRO_BENCH_FAST_STROKES=1` is the quick form (the strokes after it are cut to one), and
 `BARRO_BENCH_REMESH=0.004` the same for a remesh to about 1.4 million triangles.
 
+`BARRO_BENCH_REBAKE=1` (with `BARRO_BENCH_REMESH` and a painted model, `BARRO_SKIN=<a painted .glb> BARRO_LOOK=painted`) answers the painting question with **Keep the painting**, so the remesh bakes the old maps onto the new triangles (`rebake.rs`) and the worker's time and the frames meanwhile are the re-bake's too; it says whether the model is painted before and after. Without it the painting is dropped. `BARRO_SMOOTH=<degrees>` opens with that smooth angle (180 is off), for before and after captures of what auto-smooth does to a hard edge (`smooth.rs`).
+
 `BARRO_FIGURE=<name>` (`male`, `female`, `malestylised`, `femalestylised`, `child`, `head`, `hand`, `dog`, `cat`, `bird`) opens on that starter figure at its real size (millimetres, so a man is 1800 across), for the captures; `scripts/captures/starters.sh` takes its front and three-quarter shots. The starters' files are checked by `cargo test --release starter` (closed, facing out, the same on both sides, real heights, the print check, a level and a remesh on one); `scripts/starters/make.sh` rebuilds them from Blender's bundle.
 
 `BARRO_SHAPE=<name>` (`sphere`, `rounded cube`, `capsule`, `cylinder`, `torus`, `plane`) opens with that shape live, popover and all, for

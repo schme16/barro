@@ -567,6 +567,18 @@ impl SculptMesh {
         }
     }
 
+    /// The normal the card and the ray tracer shade point `v` with: [`SculptMesh::nrm`] (the average of its faces, which the brushes work from), unless the
+    /// point sits on a crease the smooth angle keeps sharp, when it is the normal of one side of it (`smooth.rs`). `lim` is `Limits::now()`.
+    pub fn shading_normal(&self, v: usize, lim: Option<crate::smooth::Limits>) -> Vec3 {
+        let Some(lim) = lim else { return self.nrm[v] };
+        let faces = self.tris_of(v as u32).iter().map(|&ti| {
+            let t = self.tris[ti as usize];
+            let [a, b, c] = t.map(|i| self.pos[i as usize]);
+            ((b - a).cross(c - a), t)
+        });
+        crate::smooth::point_normal(v as u32, faces, lim)
+    }
+
     /// Refits the bounds of the pages whose vertices moved, and the picking pages of their
     /// triangles.
     pub fn refit(&mut self, pages: &[usize], moved: &[u32]) {
@@ -759,6 +771,27 @@ mod tests {
         let mut other = SculptMesh::icosphere(3, 1.0);
         other.skin = m.skin.clone();
         assert!(other.skin().is_none(), "a skin from another mesh's triangles");
+    }
+
+    /// A welded box: the point at each corner averages three faces 90 degrees apart, which shades the whole box like a pillow. With a smooth angle the
+    /// card is given the normal of one of the faces there instead, and a smooth sphere is given exactly what it always was.
+    #[test]
+    fn a_crease_keeps_one_side_and_a_smooth_surface_is_left_alone() {
+        use crate::smooth::Limits;
+        let pos: Vec<Vec3> = (0..8).map(|i| Vec3::new((i & 1) as f32 * 2.0 - 1.0, (i >> 1 & 1) as f32 * 2.0 - 1.0, (i >> 2 & 1) as f32 * 2.0 - 1.0)).collect();
+        // Each face as two triangles, wound outwards.
+        let quads = [[0, 4, 6, 2], [1, 3, 7, 5], [0, 1, 5, 4], [2, 6, 7, 3], [0, 2, 3, 1], [4, 5, 7, 6]];
+        let tris: Vec<[u32; 3]> = quads.iter().flat_map(|q| [[q[0], q[1], q[2]], [q[0], q[2], q[3]]]).collect();
+        let m = SculptMesh::new(pos, tris);
+        let lim = Limits::at(40.0);
+        for v in 0..8 {
+            let plain = m.shading_normal(v, None);
+            assert!(plain.abs().max_element() < 0.9, "the average leans between the faces: {plain}");
+            let n = m.shading_normal(v, lim);
+            assert!((n.length() - 1.0).abs() < 1e-5 && (n.abs().max_element() - 1.0).abs() < 1e-5, "a corner has one face's normal: {n}");
+        }
+        let s = SculptMesh::icosphere(3, 1.0);
+        assert!((0..s.pos.len()).all(|v| s.shading_normal(v, lim) == s.nrm[v] || (s.shading_normal(v, lim) - s.nrm[v]).length() < 1e-5));
     }
 
     #[test]
