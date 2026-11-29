@@ -415,7 +415,7 @@ impl Before {
         if self.seen[v] == self.stamp { self.pos[self.slot[v] as usize] } else { now }
     }
 
-    fn keep_mask(&mut self, v: u32, m: f32) {
+    pub(crate) fn keep_mask(&mut self, v: u32, m: f32) {
         if self.seen[v as usize] != self.stamp {
             self.seen[v as usize] = self.stamp;
             self.verts.push(v);
@@ -1041,6 +1041,75 @@ impl Stroke {
         self.lean = lean;
     }
 
+    /// Which way the stroke is going, a little smoothed so the square tip doesn't twitch.
+    fn track_heading(&mut self, dab: Dab) {
+        if let Some(last) = self.last_centre {
+            let step = dab.centre - last;
+            // Measured over a third of a radius at least, so a shaky hand doesn't turn the tip.
+            if step.length() > dab.radius * 0.3 {
+                self.heading = (self.heading + step.normalize() * 0.5).normalize_or(step.normalize());
+                self.last_centre = Some(dab.centre);
+            }
+        } else {
+            self.last_centre = Some(dab.centre);
+        }
+    }
+
+    /// Which way the tip of the dab about to be laid points.
+    fn tip_way(&self) -> Vec3 {
+        // A leaning pen turns the square tip by where it leans, where the stroke's own heading
+        // would; the carving lines still cut along the stroke.
+        match self.tool {
+            Tool::ClayBuildup => self.lean.unwrap_or(self.heading),
+            // The hook's dabs are moved along the step the hook takes.
+            Tool::SnakeHook => self.hook.as_ref().map_or(Vec3::ZERO, |h| h.step),
+            // A stamp is turned the way it was told, else (or on a pen that leans) by the lean, else square to the view.
+            Tool::Stamp => self.turn.or(self.lean).or(self.view_way).unwrap_or(Vec3::ZERO),
+            // A tip turns with the pen's lean, else the stroke, else (before there is a heading) sits square to the view.
+            _ if self.stamping() => match self.shape.spin {
+                Spin::View => self.view_way.unwrap_or(self.heading),
+                Spin::Stroke => self.lean.or((self.heading != Vec3::ZERO).then_some(self.heading)).or(self.view_way).unwrap_or(Vec3::ZERO),
+            },
+            _ => self.heading,
+        }
+    }
+
+    /// Whether this stroke can run on the card (`gpubrush.rs`): a brush it has a pass for, nothing that works from the points' neighbours' own
+    /// notes (auto-masks, dynamic topology), a tip at most, and no more copies than a pass holds.
+    pub fn gpu_ok(&self) -> bool {
+        crate::gpubrush::supports(self.tool)
+            && !self.auto.is_on()
+            && self.topo.is_none()
+            && self.copies.len() <= crate::gpubrush::MAXC
+            && self.pin.is_none()
+            && (self.tool != Tool::Grab || self.shape.stamp().is_none())
+    }
+
+    /// What the card is told of a copy of a dab at `c`: where it lands and which way things turn there.
+    fn gpu_copies(&self, c: Vec3, radius: f32, way: Vec3) -> Vec<crate::gpubrush::CopyJob> {
+        self.landings(c, radius)
+            .into_iter()
+            .map(|(k, centre)| crate::gpubrush::CopyJob { centre, turn: self.copies[k].matrix3, way: self.copies[k].transform_vector3(way), lean: self.lean.map(|l| self.copies[k].transform_vector3(l)) })
+            .collect()
+    }
+
+    /// One dab for the card: the same reading of where the stroke is heading and which way a tip points that `dab_with` makes, but the points aren't touched.
+    pub fn gpu_dab(&mut self, dab: Dab) -> crate::gpubrush::Job {
+        self.track_heading(dab);
+        let way = self.tip_way();
+        crate::gpubrush::Job::Dab(crate::gpubrush::DabJob { tool: self.tool, dab, copies: self.gpu_copies(dab.centre, dab.radius, way), stamped: self.stamping() })
+    }
+
+    /// Grab for the card: it takes hold of the pages under each copy of its first dab, and holds them as they stand. None when it would hold more pages than a pass lists.
+    pub fn gpu_grab(&mut self, mesh: &SculptMesh, dab: Dab) -> Option<crate::gpubrush::Job> {
+        self.grab_origin = dab.centre;
+        let copies = self.gpu_copies(dab.centre, dab.radius, Vec3::ZERO);
+        let mut pages: Vec<u32> = copies.iter().flat_map(|c| mesh.pages_near(c.centre, dab.radius)).map(|p| p as u32).collect();
+        pages.sort_unstable();
+        pages.dedup();
+        (pages.len() <= 2048).then_some(crate::gpubrush::Job::Grab { copies, radius: dab.radius, pages })
+    }
+
     /// One dab, and a copy of it for each symmetry the stroke has.
     pub fn dab(&mut self, mesh: &mut SculptMesh, dab: Dab, dirty: &mut Dirty) {
         self.dab_with(mesh, dab, dirty, Vec::new());
@@ -1104,17 +1173,7 @@ impl Stroke {
 
     /// The same, with the reach of each copy walked ahead (see `walks_ahead`; none to walk as it goes).
     pub fn dab_with(&mut self, mesh: &mut SculptMesh, dab: Dab, dirty: &mut Dirty, mut ahead: Vec<Option<Reach>>) {
-        // Which way the stroke is going, a little smoothed so the square tip doesn't twitch.
-        if let Some(last) = self.last_centre {
-            let step = dab.centre - last;
-            // Measured over a third of a radius at least, so a shaky hand doesn't turn the tip.
-            if step.length() > dab.radius * 0.3 {
-                self.heading = (self.heading + step.normalize() * 0.5).normalize_or(step.normalize());
-                self.last_centre = Some(dab.centre);
-            }
-        } else {
-            self.last_centre = Some(dab.centre);
-        }
+        self.track_heading(dab);
         if self.tool == Tool::FaceSet {
             self.set_dab(mesh, dab, dirty);
             return;
@@ -1143,21 +1202,7 @@ impl Stroke {
             self.locked = self.surface(mesh, &pages, dab, reach.as_ref());
         }
         // Every copy reads the mesh as the dab found it, so none of them works on another's result.
-        // A leaning pen turns the square tip by where it leans, where the stroke's own heading
-        // would; the carving lines still cut along the stroke.
-        let tip_way = match self.tool {
-            Tool::ClayBuildup => self.lean.unwrap_or(self.heading),
-            // The hook's dabs are moved along the step the hook takes.
-            Tool::SnakeHook => self.hook.as_ref().map_or(Vec3::ZERO, |h| h.step),
-            // A stamp is turned the way it was told, else (or on a pen that leans) by the lean, else square to the view.
-            Tool::Stamp => self.turn.or(self.lean).or(self.view_way).unwrap_or(Vec3::ZERO),
-            // A tip turns with the pen's lean, else the stroke, else (before there is a heading) sits square to the view.
-            _ if self.stamping() => match self.shape.spin {
-                Spin::View => self.view_way.unwrap_or(self.heading),
-                Spin::Stroke => self.lean.or((self.heading != Vec3::ZERO).then_some(self.heading)).or(self.view_way).unwrap_or(Vec3::ZERO),
-            },
-            _ => self.heading,
-        };
+        let tip_way = self.tip_way();
         // Walked ahead only when it was walked for each of the copies there are now.
         if ahead.len() != landings.len() {
             ahead = landings.iter().map(|_| None).collect();

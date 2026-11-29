@@ -15,16 +15,26 @@ use eframe::egui_wgpu::{RenderState, RendererOptions, WgpuConfiguration};
 use std::sync::Mutex;
 
 /// Held for the length of a test: two draws at once on a busy card fail in dozens.
-static GPU: Mutex<()> = Mutex::new(());
+pub(crate) static GPU: Mutex<()> = Mutex::new(());
 
 const SIZE: [u32; 2] = [256, 256];
 /// The colour the view is cleared to, as the 0 to 1 numbers the pass takes; it reads back as the same sRGB bytes below.
 const GROUND: [f64; 3] = [0.1, 0.2, 0.3];
 
 /// A card to draw on, or None (and a note why) when there isn't one and that is allowed.
-fn card() -> Option<RenderState> {
+pub(crate) fn card() -> Option<RenderState> {
     let instance = eframe::wgpu::Instance::new(eframe::wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-    match pollster::block_on(RenderState::create(&WgpuConfiguration::default(), &instance, None, RendererOptions::default())) {
+    let mut config = WgpuConfiguration::default();
+    // The brushes on the card bind more buffers to a pass than a device gives by default (`gpubrush.rs`).
+    if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut config.wgpu_setup {
+        let base = setup.device_descriptor.clone();
+        setup.device_descriptor = std::sync::Arc::new(move |adapter| {
+            let mut desc = base(adapter);
+            crate::gpubrush::want_limits(&adapter.limits(), &mut desc.required_limits);
+            desc
+        });
+    }
+    match pollster::block_on(RenderState::create(&config, &instance, None, RendererOptions::default())) {
         Ok(rs) => {
             eprintln!("GPU test card: {:?}", rs.adapter.get_info());
             Some(rs)

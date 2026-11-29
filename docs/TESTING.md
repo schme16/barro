@@ -16,6 +16,8 @@ tarball, a zip and a Mac app, and a whole check, download and install against a 
 machine, including a wrong checksum, a wrong size and a cancel). None
 of these need a GPU, so they run anywhere.
 
+`src/gpubrush.rs` has the brushes on the card checked against the processor: Draw, Clay (its height cap), Inflate, Smooth, Flatten, Mask and Grab, with symmetry copies at and away from the plane and with a tip, each run both ways on the same bumpy sphere with a masked patch and compared (points within 2e-4, normals within 2e-3, the card's page bounds against the points; the mask to a few 255ths, since the card keeps it in a byte). `BARRO_GPU_BRUSH=on` (or `off`, or a triangle count) decides which models sculpt on the card, so the bench can run either way: `BARRO_GPU_BRUSH=on BARRO_BENCH_WARM_UP=900 BARRO_BENCH=10 ...` (the model goes over a slice a frame before strokes can use it, so give it warm up frames; the log says `brushes on the card` when it is whole). With it on the bench's **brush ms** is the input, the hand over and the card's own time, waited for.
+
 The tests that draw are in `src/gputests.rs` and are named `gpu_...`: a level 5 sphere is drawn
 offscreen and the picture read back (not empty, ground in the corners, shaded, the same twice), and a
 Draw dab changes the pixels where it landed and none further out. They run on whatever card there is,

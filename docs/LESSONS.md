@@ -215,3 +215,19 @@ error.
 Umber's audit: "built wide and fast with almost no outside use". Four overlapping ways to make a
 material. For Barro, finish the sculpting loop (sculpt, subdivide, save, export) to a standard
 someone would use before adding a second way to do anything.
+
+## 16. Brushes on the card: what it bought and what it didn't (task 14)
+
+Barro's brushes can run in compute (`src/gpubrush.rs`) for models over 16 million triangles. The card holds the model's rows (855 MB at 21 million
+triangles, 254 MB at 5.2 million), a dab runs seven passes over the pages it reaches, and the window reads the changed pages back a few frames later
+with no waiting. What the numbers said, on a 24 core processor and an RTX 4080 Super, five strokes at 21 million triangles, the card's time waited for:
+
+- Ordinary strokes: brush 1.1 ms median (p95 2.2) against 5.1 (p95 7.3) on the processor. Frames that cost more than the draw: worst 168 ms against 645, and an undo frame 283 against 897.
+- Fast zigzags (36 dabs a frame): the processor still wins on the median, 10.5 ms against 15, since each dab is seven dependent passes that cost about 0.3 to 0.5 ms
+  however few pages they touch (neither fewer passes, 13 to 7, nor fewer workgroups, 2048 to 128, moved it by more than a tenth; the surface passes are a third of it). The card's p95 is better, 28 ms against 38, and its worst far better, 99 against 209.
+- At 5.2 million the processor is quicker (1.9 against 1.3 ms for ordinary strokes, 5.8 against 22 for zigzags), so the card only takes over from 16 million (View > Brushes on the card from).
+- The window's own memory at 21 million triangles went from 3.1 GB to 2.5 GB, and the card's from nothing extra to 855 MB for the rows.
+- A page read back costs the window what it takes to compare the page with its own copy, not the card's wait, so landing runs a page to a core and keeps only the points that moved.
+  Finding which picking pages a moved point touches was a sort of hundreds of thousands of numbers (the biggest cost on the window's side); a flag for each picking page does it in a few hundred microseconds.
+- WGSL gave two surprises: a buffer written as storage can't be an indirect dispatch's arguments in the same compute pass (so the passes dispatch a fixed grid and the unused workgroups leave at once),
+  and a barrier after an early return on a value read from storage is refused as non-uniform (so every workgroup reaches its barriers and only skips its work).

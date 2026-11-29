@@ -177,6 +177,9 @@ impl BarroApp {
         self.stream_blank = self.stream_new && blank;
         self.dirty.begin(self.mesh.pos.len());
         self.active = None;
+        if let Some(g) = &mut self.gpu {
+            g.cancel();
+        }
         self.mask_tools.reset();
     }
 

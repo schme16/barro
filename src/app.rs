@@ -132,6 +132,8 @@ struct Active {
     pen_spot: Spot,
     /// The pen's eraser end began this stroke.
     eraser: bool,
+    /// The stroke runs on the card (`gpubrush.rs`): its dabs are sent there, and the points here are brought up to date a few frames behind.
+    gpu: bool,
 }
 
 /// What the last frames cost, for the overlay and the bench.
@@ -162,6 +164,8 @@ pub struct BarroApp {
     mesh: SculptMesh,
     level: u32,
     renderer: Option<Renderer>,
+    /// Brushes that work on the card, for models too dense to sculpt on the processor (`gpubrush.rs`).
+    gpu: Option<crate::gpubrush::GpuBrush>,
     mesh_new: bool,
     /// The new mesh replaces one on the card, so it's sent a slice a frame instead of at once.
     stream_new: bool,
@@ -374,6 +378,7 @@ impl BarroApp {
     pub fn new(cc: &eframe::CreationContext<'_>, numpad: crate::numpad::Numpad) -> BarroApp {
         theme::install(&cc.egui_ctx, false);
         crate::smooth::load();
+        crate::gpubrush::load();
         let bench = crate::bench::Bench::from_env();
         // BARRO_LEVEL picks the detail a window opens at (the captures use it).
         let level = bench.as_ref().map_or_else(|| std::env::var("BARRO_LEVEL").ok().and_then(|l| l.parse().ok()).unwrap_or(7), |b| b.level);
@@ -420,6 +425,7 @@ impl BarroApp {
         if let Some(r) = &mut renderer {
             r.time_draws = bench.is_some();
         }
+        let gpu = cc.wgpu_render_state.as_ref().and_then(|rs| crate::gpubrush::GpuBrush::new(rs.device.clone(), rs.queue.clone()));
         let mut dirty = Dirty::default();
         dirty.begin(mesh.pos.len());
         let on = bench.is_none();
@@ -480,6 +486,7 @@ impl BarroApp {
             pen_button: Rect::from_min_size(Pos2::new(640.0, 8.0), Vec2::new(40.0, 32.0)),
             prefs_dirty: false,
             pen_demo: std::env::var_os("BARRO_PEN_DEMO").is_some(),
+            gpu,
             dab_ms: 0.05,
             // BARRO_TOOL=clay opens with that brush picked (the bench and the captures use it).
             brushes: Default::default(),
@@ -643,6 +650,9 @@ impl BarroApp {
         self.dirty.begin(self.mesh.pos.len());
         self.history.clear();
         self.active = None;
+        if let Some(g) = &mut self.gpu {
+            g.cancel();
+        }
         self.mask_tools.reset();
         self.sets.reset();
         self.objs.reset("Sphere");
@@ -841,8 +851,27 @@ impl BarroApp {
             // Dabs merged to keep the frame in budget press harder, so the stroke lays what it would have.
             let dab = Dab { centre, radius, strength: (strength * boost).min(1.0).max(strength), invert };
             a.stroke.set_lean(lean);
-            a.stroke.dab_with(&mut self.mesh, dab, &mut self.dirty, ahead);
+            if a.gpu {
+                let job = a.stroke.gpu_dab(dab);
+                if let Some(g) = &mut self.gpu {
+                    g.push(job);
+                }
+            } else {
+                a.stroke.dab_with(&mut self.mesh, dab, &mut self.dirty, ahead);
+            }
         }
+    }
+
+    /// Whether a stroke of `tool` can run on the card: the model is big enough and whole there, and nothing about it or the stroke needs the processor.
+    fn gpu_stroke_ok(&self, stroke: &Stroke, tool: Tool) -> bool {
+        let (Some(g), Some(r)) = (&self.gpu, &self.renderer) else { return false };
+        let Some(verts) = r.vertex_buffer() else { return false };
+        stroke.gpu_ok()
+            && self.mesh.tris.len() >= crate::gpubrush::threshold()
+            && (!self.dyntopo.settings.on || matches!(tool, Tool::Mask | Tool::Grab))
+            && !self.mesh.hide.any()
+            && !crate::sculptlayers::has(&self.mesh)
+            && g.ready(&self.mesh, verts)
     }
 
     /// Whether dabs dig: Alt is held, or the pen's eraser end is on the clay and that is turned on.
@@ -883,7 +912,20 @@ impl BarroApp {
             }
             stroke.set_id = self.sets.current;
         }
-        self.dyntopo_begin(&mut stroke, tool);
+        // Big enough models sculpt on the card where they can (`gpubrush.rs`), and take no dynamic topology there.
+        let mut on_card = self.gpu_stroke_ok(&stroke, tool);
+        if on_card {
+            let shape = self.shapes.of(tool).clone();
+            if tool == Tool::Mask {
+                self.mesh.mask.ensure(self.mesh.pos.len());
+            }
+            if let Some(g) = &mut self.gpu {
+                g.begin_stroke(&mut self.mesh, None, tool, &shape.falloff, shape.stamp());
+            }
+            self.dab_ms = 0.05;
+        } else {
+            self.dyntopo_begin(&mut stroke, tool);
+        }
         let mut grab_depth = 0.0;
         if tool.drags()
             && let Some(centre) = self.hit(rect, p)
@@ -893,7 +935,12 @@ impl BarroApp {
             if tool == Tool::SnakeHook {
                 stroke.hook_begin(centre, radius);
                 stroke.grab_origin = centre;
+            } else if on_card && let Some(job) = stroke.gpu_grab(&self.mesh, Dab { centre, radius, strength: 1.0, invert: false }) {
+                if let Some(g) = &mut self.gpu {
+                    g.push(job);
+                }
             } else {
+                on_card = false;
                 let ahead = self.rest.take(self.rev, self.objs.active);
                 stroke.grab_with(&self.mesh, Dab { centre, radius, strength: 1.0, invert: false }, ahead.as_ref());
             }
@@ -901,7 +948,7 @@ impl BarroApp {
         let first = self.current();
         let spot = Spot { at: p, pressure: first.strength, size: first.size, tilt: first.tilt };
         let eraser = self.pen.status().sample.eraser && self.pen.status().active;
-        self.active = Some(Active { stroke, walker: Walker::new(spot), grab_depth, lazy: Some(Lazy::new(p)), pen_spot: spot, eraser });
+        self.active = Some(Active { stroke, walker: Walker::new(spot), grab_depth, lazy: Some(Lazy::new(p)), pen_spot: spot, eraser, gpu: on_card });
         if tool == Tool::Stamp {
             self.stamp_begin(ctx, rect, p, &spot);
         } else if !tool.drags() {
@@ -941,6 +988,12 @@ impl BarroApp {
             let hook = a.stroke.tool == Tool::SnakeHook;
             let strength = self.strengths[a.stroke.tool as usize] * self.current().strength;
             let at = o + d * along;
+            if a.gpu {
+                if let Some(g) = &mut self.gpu {
+                    g.push(crate::gpubrush::Job::Drag(offset));
+                }
+                return;
+            }
             // A hook can take fewer, longer steps than the brushes that lay a line: the clay at its middle goes with it however far the step.
             let dabs = if hook { ((DAB_BUDGET_MS / self.dab_ms.max(1e-3)) as usize).clamp(3, strokepath::MAX_DABS_PER_FRAME) } else { 0 };
             let a = self.active.as_mut().unwrap();
@@ -1030,6 +1083,18 @@ impl BarroApp {
     fn end_stroke(&mut self) {
         // The last dabs are made the layer's own before the stroke's before picture is closed.
         self.layers_sync_stroke();
+        // A stroke on the card is over once the card has sent back every page it changed (a few frames; the frames go on meanwhile).
+        if self.active.as_ref().is_some_and(|a| a.gpu) {
+            let Some(g) = &mut self.gpu else { return };
+            if !g.clean() {
+                return;
+            }
+            let mut pages = std::mem::take(&mut self.dirty.pages);
+            pages.extend(g.touched());
+            pages.sort_unstable();
+            pages.dedup();
+            self.dirty.pages = pages;
+        }
         let Some(a) = self.active.take() else { return };
         self.tips.drag = None;
         let tool = a.stroke.tool;
@@ -1375,6 +1440,7 @@ impl BarroApp {
             ui.separator();
             ui.add(egui::Checkbox::new(&mut self.view.silhouette, "Silhouette")).on_hover_text(crate::keymap::with_key("The model pure black against a light ground", Action::Silhouette));
             self.smooth_ui(ui);
+            self.gpu_brush_ui(ui);
             ui.add(egui::Checkbox::new(&mut self.view.wire, "Wireframe")).on_hover_text(crate::keymap::with_key("Triangle edges over the model; they fade out where triangles get tiny", Action::Wire));
             let mut tinted = !self.sets.off;
             if ui.add(egui::Checkbox::new(&mut tinted, "Face sets")).on_hover_text("Tint each face set a colour of its own, softly, in every lit look (the Face set brush shows them whatever this says)").changed() {
@@ -1785,6 +1851,38 @@ impl BarroApp {
                     std::thread::spawn(move || drop(old));
                 } else {
                     ctx.request_repaint_after(Duration::from_millis(250));
+                }
+            }
+            // Brushes on the card: the model is sent over a slice a frame while no stroke is on it, the stroke's dabs go, and the pages the card
+            // changed come back and are put into this copy (picking, undo and saving work from it).
+            if let Some(g) = self.gpu.as_mut() {
+                let big = self.mesh.tris.len() >= crate::gpubrush::threshold();
+                match r.vertex_buffer().cloned() {
+                    Some(vb) if big => {
+                        if self.active.is_none() && !r.streaming() && !g.prepare(&self.mesh, &vb) {
+                            ctx.request_repaint();
+                        }
+                    }
+                    None => {}
+                    _ => g.release(),
+                }
+                g.time = r.time_draws;
+                let on_card = self.active.as_ref().is_some_and(|a| a.gpu);
+                let timed = Instant::now();
+                let before = self.active.as_mut().filter(|a| a.gpu).map(|a| &mut a.stroke.before);
+                let landed = g.frame(&mut self.mesh, before);
+                if on_card || !landed.is_empty() {
+                    self.stats.finish_ms += (timed.elapsed().as_secs_f32() * 1000.0 - g.last_ms).max(0.0);
+                    self.stats.brush_ms += g.last_ms;
+                    self.drawn = None;
+                }
+                if !landed.is_empty() {
+                    let f = &mut self.files;
+                    crate::io::snapshot::note_moved(&mut f.pos_cache, &mut f.mask_cache, &mut f.layer_cache, &self.mesh.layers, &landed, 0);
+                    self.rev += 1;
+                }
+                if !g.clean() {
+                    ctx.request_repaint();
                 }
             }
             self.dirty.begin(self.mesh.pos.len());

@@ -49,3 +49,34 @@ impl BarroApp {
         self.drawn = None;
     }
 }
+
+impl BarroApp {
+    /// The slider for how many triangles a model needs before its brushes run on the card (`gpubrush.rs`), in millions. At the right end it reads Never.
+    pub(super) fn gpu_brush_ui(&mut self, ui: &mut egui::Ui) {
+        const TOP: f64 = 50.0;
+        if self.gpu.is_none() {
+            return;
+        }
+        let now = crate::gpubrush::threshold();
+        let mut millions = if now == usize::MAX { TOP } else { now as f64 / 1e6 };
+        let slider = egui::Slider::new(&mut millions, 0.0..=TOP)
+            .step_by(1.0)
+            .custom_formatter(|v, _| if v >= TOP { "Never".to_string() } else if v < 0.5 { "Always".to_string() } else { format!("{v:.0} million") })
+            .custom_parser(|s| {
+                let s = s.trim().to_lowercase();
+                match s.as_str() {
+                    "never" | "off" => Some(TOP),
+                    "always" | "on" => Some(0.0),
+                    _ => s.trim_end_matches("million").trim_end_matches('m').trim().parse().ok(),
+                }
+            })
+            .text("Brushes on the card from");
+        let r = ui.add(slider).on_hover_text("Models with at least this many triangles are sculpted on the graphics card, which keeps up where the processor can't (Draw, Clay, Inflate, Smooth, Flatten, Grab and Mask; the others, and strokes with auto-masks or dynamic topology, stay on the processor). Smaller models are quicker on the processor");
+        if r.changed() || r.drag_stopped() {
+            crate::gpubrush::set_threshold(if millions >= TOP { usize::MAX } else { (millions * 1e6) as usize });
+            if !r.dragged() {
+                crate::gpubrush::save();
+            }
+        }
+    }
+}

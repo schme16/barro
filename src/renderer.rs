@@ -782,6 +782,11 @@ impl Renderer {
         done
     }
 
+    /// The points as the card holds them, for the brushes that work there (`gpubrush.rs`); none while a new mesh is on its way.
+    pub fn vertex_buffer(&self) -> Option<&wgpu::Buffer> {
+        if self.cur.stream.is_some() { None } else { self.cur.vbuf.as_ref() }
+    }
+
     /// Whether there's a model on the card to keep showing while a new one comes over.
     pub fn has_mesh(&self) -> bool {
         self.cur.vbuf.is_some()

@@ -28,6 +28,7 @@ mod hide;
 mod layerpanel;
 mod layers;
 mod sculptlayers;
+mod gpubrush;
 #[cfg(test)]
 mod gputests;
 mod camviews;
@@ -152,6 +153,8 @@ fn wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
             // A 5-million-triangle mesh needs a vertex buffer past the 256 MB default.
             desc.required_limits.max_buffer_size = adapter.limits().max_buffer_size;
             desc.required_limits.max_storage_buffer_binding_size = adapter.limits().max_storage_buffer_binding_size;
+            // The brushes on the card bind a dozen buffers to a pass (`gpubrush.rs`).
+            gpubrush::want_limits(&adapter.limits(), &mut desc.required_limits);
             desc
         });
     }

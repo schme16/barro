@@ -39,6 +39,7 @@ stack, its look and its lessons (`docs/LESSONS.md`).
   hidden bits, face sets) carried through the permutation; runs on the worker at a save and on an open of an unordered file
 - `src/layout.rs`: the screen's layout for pen displays: the scale, which side the panels dock on (opposite the pen hand), compact (a rail of icons), large targets, and the `Dock` every panel asks for its place; `src/radial.rs`: the quick menu's ring (state machine, flick by direction, twelve places kept in `radial.json`); `src/app/quick.rs`: what a pick does and **View > Screen and pen** (see **Pen displays**)
 - `src/brush.rs`: the brushes, strokes, the dirty set and the plain before picture of a stroke
+- `src/gpubrush.rs` + `src/shaders/brush.wgsl`: the same brushes in compute for models of 16 million triangles and up (Draw, Clay, Inflate, Smooth, Flatten, Grab, Mask; tips, the mask, symmetry copies, Clay's height cap). The card holds the triangles and neighbour rows (sent a slice a frame) and works the pages a dab reaches a workgroup each, finds the reach from bounds it keeps itself, and makes the normals of the changed pages and of the points past them; the window reads changed pages back a few frames later without waiting (`Stroke::gpu_dab` sends a dab, `GpuBrush::frame` lands what came back into the plain copy and the stroke's before picture, so picking, undo and saving are unchanged). A stroke that can't run there runs on the processor, which is the reference: the `gpu_brush_` tests run both and compare
 - `src/frameclock.rs`: the interval between the window's frames and the share of it a slice of work may take.
 - `src/history.rs`: undo and redo (see **Undo** below): packed steps on a worker, a memory budget, and
   whole-mesh steps for topology changes, the timeline you scrub and the pin the History brush paints from
@@ -1190,7 +1191,7 @@ Start a ball, sculpt it with a pen, add detail, save, open again, export to Blen
 ## Later
 
 - Layers of sculpting (like Nomad's), vertex paint and PBR paint (share Umber's painter?).
-- Brushes on the GPU in compute, for 20 million triangles and up.
+- Brushes on the GPU for the rest of the list (Scrape, Polish, Pinch, the carving lines, Stamp, Snake hook, Elastic grab, the auto-masks) and the dispatch chain made shorter (see `gpubrush.rs`).
 - Retopology helpers, baking normal maps to a low-poly (Umber's
   baker could do this).
 - Send to Umber: sculpt, then paint, in one trip.

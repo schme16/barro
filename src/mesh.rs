@@ -154,6 +154,12 @@ impl Adjacency {
         Adjacency { vt_start, vt, vn_start, vn, n, patch: None }
     }
 
+    /// The rows as they were made, for the card to hold a copy of (`gpubrush.rs`): where each vertex's triangles begin, the triangles, where
+    /// each vertex's neighbours begin, and the neighbours. None once dynamic topology has patched a row.
+    pub fn rows(&self) -> Option<[&[u32]; 4]> {
+        self.patch.is_none().then(|| [&self.vt_start[..], &self.vt[..], &self.vn_start[..], &self.vn[..]])
+    }
+
     /// Where `v`'s changed row is kept, if it has one.
     #[inline]
     fn patched(&self, v: u32) -> Option<&Row> {
@@ -585,9 +591,23 @@ impl SculptMesh {
         for &p in pages {
             self.pages[p] = self.page_bounds(p);
         }
-        let mut tri_pages: Vec<usize> = moved.iter().flat_map(|&v| self.tris_of(v).iter().map(|&t| t as usize / TRI_PAGE)).collect();
-        tri_pages.sort_unstable();
-        tri_pages.dedup();
+        // Which picking pages the moved points' triangles are in: a flag for each (a sort of hundreds of thousands of numbers took longer than the rest of the refit).
+        let n = self.tri_pages.len();
+        let marks = {
+            let this = &*self;
+            par_collect(&moved.chunks(16384).collect::<Vec<_>>(), 1, |chunk| {
+                let mut mark = vec![false; n];
+                for &v in chunk.iter() {
+                    for &t in this.tris_of(v) {
+                        if let Some(m) = mark.get_mut(t as usize / TRI_PAGE) {
+                            *m = true;
+                        }
+                    }
+                }
+                mark
+            })
+        };
+        let tri_pages: Vec<usize> = (0..n).filter(|&p| marks.iter().any(|m| m[p])).collect();
         let fresh = par_collect(&tri_pages, REFIT_PAR, |&p| (p, self.tri_page_bounds(p)));
         for (p, b) in fresh {
             self.tri_pages[p] = b;

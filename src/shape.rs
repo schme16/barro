@@ -274,6 +274,11 @@ pub struct Stamp {
 }
 
 impl Stamp {
+    /// The weights, a row after another (for the card, which samples the same picture: see `gpubrush.rs`).
+    pub fn weights(&self) -> &[f32] {
+        &self.data
+    }
+
     /// The weight at `(u, v)`, each -1 to 1 across the tip (0 outside it). Bilinear, so a small picture doesn't show its pixels.
     #[inline]
     pub fn sample(&self, u: f32, v: f32) -> f32 {
