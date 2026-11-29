@@ -58,6 +58,8 @@ Task 103 is in the same panel, under **Joints that move**: a ball joint or a hin
 
 Tasks 91, 101 and 102 are in too: **Hollow** finds each cavity nothing reaches and suggests a drain at its lowest place and a vent at its highest, to accept, move and drill; the **Print check** panel has **How it stands**, with overhangs painted and a better way up for FDM, and islands and suction cups for resin; and **Print > Plate** is the plate layout above.
 
+A cavity that has one hole already (hollowed with a drain, or drilled once) still gets what it lacks: **Find cavities** finds it by a ray along each triangle's normal (inside a cavity it hits the far wall, on the skin it goes free), counts its mouths, and suggests a vent when it has only a drain (or a drain when it has only a vent), so every cavity ends with at least two openings. The islands and cups are looked at in the layers of the printer chosen under **Fit to the printer** (a resin printer's own layer height) on a grid a quarter as fine as a layer is thick (0.1 to 0.4 mm); a model too big for that many cells is looked at in coarser layers and grid in the same proportion, and the panel says which it used. A joint cut at a shoulder with the arm against the body says so: the cut face is wide and hardly turns, so pose the arm out first.
+
 ## Order
 
 The connector library, fit and coupon, and magnet pockets are small and build straight on task 44,

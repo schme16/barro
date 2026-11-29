@@ -95,6 +95,8 @@ pub struct JointReport {
     pub socket_on_piece: bool,
     /// Said when a printer needs something done that the shapes can't do themselves.
     pub note: &'static str,
+    /// The cut face is wide for the joint on it and the joint turns less than 15 degrees: usually a limb held against the body, cut with it into one cap.
+    pub wide_cap: bool,
 }
 
 /// What `cut_joint` gives back.
@@ -559,7 +561,8 @@ pub fn cut_joint(input: &Input, point: Vec3, normal: Vec3, reach: f32, o: &Joint
     let (jp, jt) = joiner;
     let ball_done = boolean::run(&input_of(&ball_part), &Input { pos: &jp, tris: &jt, mask: &[], hidden: &[], sets: &[] }, &boolean::Options { op: Op::Join, seam_set: 0 }, &Ctl { say: &say3, cancel: ctl.cancel })?.part;
     let (main_out, piece_out) = if socket_on_piece { (ball_done, socket_done) } else { (socket_done, ball_done) };
-    let report = JointReport { kind: o.kind, radius, shrunk, gap: o.gap, swing_deg, socket_on_piece, note };
+    let wide_cap = swing_deg < 15.0 && rim > 3.0 * radius;
+    let report = JointReport { kind: o.kind, radius, shrunk, gap: o.gap, swing_deg, socket_on_piece, note, wide_cap };
     Ok(Jointed { out: Output { main: main_out, piece: Some(piece_out), report: out.report }, report })
 }
 
@@ -696,6 +699,19 @@ mod tests {
         let ctl = Ctl { say: &|_| {}, cancel: &cancel };
         let input = Input { pos: &m.pos, tris: &m.tris, mask: &[], hidden: &[], sets: &[] };
         (cut_joint(&input, Vec3::ZERO, Vec3::Y, 8.0, o, &ctl).expect("a joint"), whole)
+    }
+
+    #[test]
+    fn a_cut_face_much_wider_than_the_joint_is_flagged_as_a_limb_held_against_the_body() {
+        let base = crate::mesh::SculptMesh::icosphere(5, 1.0);
+        let slab = |wide: f32| crate::mesh::SculptMesh::new(base.pos.iter().map(|p| Vec3::new(p.x * wide, p.y * 3.0, p.z)).collect(), (*base.tris).clone());
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let ctl = Ctl { say: &|_| {}, cancel: &cancel };
+        let o = JointOptions { radius: 0.3, gap: 0.02, min_radius: 0.1, socket_on_piece: Some(false), ..JointOptions::default() };
+        let run = |m: &crate::mesh::SculptMesh| cut_joint(&Input { pos: &m.pos, tris: &m.tris, mask: &[], hidden: &[], sets: &[] }, Vec3::ZERO, Vec3::Y, 30.0, &o, &ctl).expect("a joint").report;
+        let (lone, merged) = (run(&slab(1.0)), run(&slab(12.0)));
+        assert!(!lone.wide_cap, "a limb on its own: {lone:?}");
+        assert!(merged.wide_cap && merged.swing_deg < 15.0, "a cap twelve times as wide turns hardly at all: {merged:?}");
     }
 
     #[test]

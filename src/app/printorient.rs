@@ -18,6 +18,7 @@ use super::BarroApp;
 use super::levels::pool;
 use crate::io::Progress;
 use crate::printcheck::Place;
+use crate::printfit::Printer;
 use crate::printorient::{self, LayerOptions, Layers, Overhang, Search};
 use crate::remesh::{Ctl, Stop};
 use crate::theme::{self, pal};
@@ -269,6 +270,17 @@ impl BarroApp {
         Ok(())
     }
 
+    /// The layer height of the printer chosen under Fit to the printer (a resin printer's own; half the nozzle for FDM), and the grid the layers are looked at on.
+    fn orient_grain(&self) -> (f32, f32) {
+        let fit = &self.printcut.fit;
+        let layer = if self.orient.resin {
+            if fit.printer == Printer::Resin { fit.layer } else { 0.05 }
+        } else {
+            fit.nozzle * 0.5
+        };
+        (layer, (layer * 4.0).clamp(0.1, 0.4))
+    }
+
     fn orient_start(&mut self, ctx: &Context, work: Work) {
         if self.orient.job.is_some() {
             return;
@@ -281,7 +293,7 @@ impl BarroApp {
         let to_mm = self.mm_per_unit();
         let up = self.up_in_model();
         let angle = self.orient.angle;
-        let resin = self.orient.resin;
+        let (layer_mm, pitch_mm) = self.orient_grain();
         let progress = Progress::default();
         let cancel = Arc::new(AtomicBool::new(false));
         let (p, c, ctx2) = (progress.clone(), cancel.clone(), ctx.clone());
@@ -301,9 +313,9 @@ impl BarroApp {
                         Work::Over => Out::Over(Made { what: printorient::overhang(&scene.pos, &scene.tris, up, angle, bed, to_mm), tris, up, to_mm }),
                         Work::Search => Out::Search(Made { what: printorient::search_orientation(&scene.pos, &scene.tris, up, angle, bed, &ctl)?, tris, up, to_mm }),
                         Work::Layers => {
-                            // Resin layers are a few hundredths of a millimetre; the model is looked at in layers no thinner than a ten-thousandth of the grid allows.
-                            let layer = if resin { 0.1 } else { 0.2 } / to_mm;
-                            let o = LayerOptions { up, pitch: 0.4 / to_mm, layer, max_columns: 400_000, max_layers: 1500, to_mm };
+                            // The layers are the printer's own (the Fit to the printer panel's layer height for resin, half the nozzle for FDM), and the grid
+                            // across them a quarter as fine as a layer is thick, so a feature a layer or two thick isn't lost between cells.
+                            let o = LayerOptions { up, pitch: pitch_mm / to_mm, layer: layer_mm / to_mm, max_columns: 1_000_000, max_layers: 6000, max_cells: 1_200_000_000, to_mm };
                             Out::Layers(Made { what: printorient::layers(&scene.pos, &scene.tris, &o, &ctl)?, tris, up, to_mm })
                         }
                     })

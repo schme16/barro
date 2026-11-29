@@ -295,9 +295,10 @@ impl Walk<'_> {
                     let mut heap = Queue::new(self.limit);
                     for v in first..(first + PAGE).min(n) {
                         let c = s * PAGE + (v - first);
-                        let g = f32::from_bits(self.field.dist[c].load(Relaxed));
-                        if g < horizon && changed[c].swap(false, Relaxed) {
-                            heap.push(g, v as u32);
+                        if f32::from_bits(self.field.dist[c].load(Relaxed)) < horizon && changed[c].swap(false, Relaxed) {
+                            // The distance is read after the mark is taken: a neighbouring page that lowers it lowers it first and marks it after, so
+                            // reading it before would queue an old distance that the walk then drops as stale, and the lowering would never go on.
+                            heap.push(f32::from_bits(self.field.dist[c].load(Relaxed)), v as u32);
                         }
                     }
                     self.settle(&mut heap, horizon, |a| a as usize / PAGE == page, |a, next| {

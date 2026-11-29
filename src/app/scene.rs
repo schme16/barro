@@ -247,10 +247,18 @@ impl BarroApp {
         let Some(r) = self.renderer.as_mut() else { return };
         let mut more = false;
         let parked: Vec<usize> = (0..self.objs.len()).filter(|&i| i != self.objs.active).collect();
+        // A job that brings several objects at once (nine joints cut in one go) must not put them all on the card in one frame: one object is
+        // begun a frame, and the slices sent a frame are shared between those under way, so the window's frame costs what one object does.
+        let (mut begun, mut budget) = (false, crate::renderer::STREAM_BYTES);
         for i in parked {
             let id = self.objs.list[i].id;
             let Some(slot) = &self.objs.list[i].parked else { continue };
             if !r.knows(id) {
+                if begun {
+                    more = true;
+                    continue;
+                }
+                begun = true;
                 // Big ones come a slice a frame, so the view keeps turning while they do.
                 if slot.mesh.tris.len() > 50_000 {
                     r.park_stream(&rs.device, id, &slot.mesh);
@@ -260,9 +268,14 @@ impl BarroApp {
                 self.drawn = None;
             }
             if r.parked_streaming(id) {
-                if !r.pump_parked(&rs.device, &rs.queue, id, &slot.mesh, crate::renderer::STREAM_BYTES) {
+                if budget == 0 {
+                    more = true;
+                    continue;
+                }
+                if !r.pump_parked(&rs.device, &rs.queue, id, &slot.mesh, budget) {
                     more = true;
                 }
+                budget = budget.saturating_sub(r.last_upload.max(1));
                 self.drawn = None;
             }
         }

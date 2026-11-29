@@ -370,7 +370,7 @@ impl Delta {
     }
 
     pub fn bytes(&self) -> usize {
-        self.verts.len() * 4 + self.pos.len() * 12 + self.mask.len() * 4 + self.layers.len() * 4 + self.edit.as_ref().map_or(0, |e| e.bytes()) + self.hide.bytes() + self.sets.bytes() + self.tris.len() * 16 + self.weights.as_ref().map_or(0, |w| w.words.len() * 12) + self.rig.as_ref().map_or(0, |r| r.bytes())
+        self.verts.len() * 4 + self.pos.len() * 12 + self.mask.len() * 4 + self.layers.len() * 4 + self.edit.as_ref().map_or(0, |e| e.bytes()) + self.hide.bytes() + self.sets.bytes() + self.tris.len() * 16 + self.weights.as_ref().map_or(0, |w| w.words.len() * 12 + w.swap.as_ref().map_or(0, |s| s.a.bytes() + s.b.bytes())) + self.rig.as_ref().map_or(0, |r| r.bytes())
     }
 }
 
@@ -1151,7 +1151,7 @@ impl History {
 
     /// A stroke of the skin's weight brush (already on the skin): one step, undone by the points' words going back.
     pub fn push_weights(&mut self, change: crate::skeleton::WeightXor, name: &str) {
-        if change.words.is_empty() {
+        if change.words.is_empty() && change.swap.is_none() {
             return;
         }
         self.new_work();
@@ -2856,7 +2856,7 @@ mod tests {
         let mut dirty = Dirty::default();
         dirty.begin(mesh.pos.len());
         let mut h = history(1 << 30);
-        h.push_weights(crate::skeleton::WeightXor { epoch: 7, words: vec![(3, [0xff, 0x10]), (9, [0, 1])] }, "Weight stroke");
+        h.push_weights(crate::skeleton::WeightXor { epoch: 7, words: vec![(3, [0xff, 0x10]), (9, [0, 1])], swap: None }, "Weight stroke");
         h.push_weights(crate::skeleton::WeightXor::default(), "Weight stroke");
         assert_eq!((h.len(), h.name_at(0)), (1, "Weight stroke"), "an empty stroke is no step");
         let mut walk = |h: &mut History, redo: bool| {

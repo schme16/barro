@@ -34,7 +34,7 @@ pub struct DrainUi {
     job: Option<(Receiver<Made>, Progress)>,
     marks: Vec<Mark>,
     /// What was said of each cavity, and how many there are.
-    cavities: Vec<(f32, Option<String>)>,
+    cavities: Vec<(f32, Option<String>, usize)>,
     looked: bool,
     tris: Option<Arc<Vec<[u32; 3]>>>,
     /// The marker a click on the surface moves.
@@ -139,7 +139,7 @@ impl BarroApp {
                             self.drains.clear();
                             self.drains.last_ms = Some(found.ms);
                             for (i, c) in found.cavities.iter().enumerate() {
-                                self.drains.cavities.push((c.volume, c.warning.clone()));
+                                self.drains.cavities.push((c.volume, c.warning.clone(), c.openings));
                                 for h in &c.holes {
                                     self.drains.marks.push(Mark { cavity: i, vent: h.vent, drain: h.drain, depth: h.depth, on: true });
                                 }
@@ -217,12 +217,18 @@ impl BarroApp {
             ui.label(RichText::new("No sealed cavity. Either the model is solid or every cavity already has a hole.").color(p.text_2));
             return;
         }
-        let sealed = self.drains.cavities.len();
-        ui.label(RichText::new(format!("{sealed} sealed {} with no hole: resin would be trapped inside.", if sealed == 1 { "cavity" } else { "cavities" })).color(p.warn));
+        let sealed = self.drains.cavities.iter().filter(|c| c.2 == 0).count();
+        let have = self.drains.cavities.len() - sealed;
+        if sealed > 0 {
+            ui.label(RichText::new(format!("{sealed} sealed {} with no hole: resin would be trapped inside.", if sealed == 1 { "cavity" } else { "cavities" })).color(p.warn));
+        }
+        if have > 0 {
+            ui.label(RichText::new(format!("{have} {} with a hole already but not a second: one more is suggested, so air can come in as the resin goes out.", if have == 1 { "cavity" } else { "cavities" })).color(p.text_2));
+        }
         let mut move_to = None;
         let mut drill = false;
         for ci in 0..self.drains.cavities.len() {
-            let (volume, warning) = self.drains.cavities[ci].clone();
+            let (volume, warning, _) = self.drains.cavities[ci].clone();
             let cm3 = volume * mm * mm * mm / 1000.0;
             ui.label(RichText::new(format!("Cavity {} holds {:.1} cm\u{b3}", ci + 1, cm3)).font(theme::medium(12.0)).color(p.text));
             if let Some(w) = warning {

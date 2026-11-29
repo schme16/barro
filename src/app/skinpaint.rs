@@ -195,10 +195,16 @@ impl BarroApp {
             && !s.before.is_empty()
         {
             // The step keeps each point's words old xor new, so undo and redo are the same walk.
-            if let Some(b) = self.gizmo.skel.bound.as_ref() {
+            if let Some(b) = self.gizmo.skel.bound.as_mut() {
+                let bits = Arc::make_mut(&mut b.painted);
+                bits.resize(self.mesh.pos.len().div_ceil(64), 0);
+                for v in s.before.keys() {
+                    bits[*v as usize / 64] |= 1 << (v % 64);
+                }
+                let b = &*b;
                 let mut words: Vec<(u32, [u32; 2])> = s.before.into_iter().map(|(v, old)| (v, [old[0] ^ b.skin.words[v as usize * 2], old[1] ^ b.skin.words[v as usize * 2 + 1]])).collect();
                 words.sort_unstable_by_key(|e| e.0);
-                self.history.push_weights(crate::skeleton::WeightXor { epoch: b.epoch, words }, "Weight stroke");
+                self.history.push_weights(crate::skeleton::WeightXor { epoch: b.epoch, words, swap: None }, "Weight stroke");
             }
             self.files.changed();
         }

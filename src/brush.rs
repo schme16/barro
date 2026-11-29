@@ -2994,7 +2994,7 @@ mod tests {
 
     #[test]
     fn a_horn_cut_from_the_model_stamps_back_the_same_shape_elsewhere() {
-        use crate::vdm::{Patch, Vdm};
+        use crate::vdm::{Gathered, Patch};
         // A leaning bump on a sheet: its tip is carried along x by its height, as a horn's is.
         let mut sculpted = sheet(160, |_, _| 0.0);
         for p in sculpted.pos.iter_mut() {
@@ -3005,7 +3005,8 @@ mod tests {
             p.x += 0.5 * z;
         }
         let patch = Patch::new(Vec3::new(0.3, -0.2, 0.0), Vec3::Z, Vec3::X, 0.4);
-        let cut = Vdm::from_surface(&sculpted, &patch, 96, 2000.0).expect("a horn is something");
+        // No time limit on the smoothing: with one (the app's, three seconds) a machine busy with other tests stopped it half done and the stamp came out flat.
+        let cut = Gathered::of(&sculpted, &patch).and_then(|g| g.cut(96, f32::INFINITY)).expect("a horn is something");
         let mut fresh = sheet(160, |_, _| 0.0);
         let mut s = Stroke::begin(Tool::Stamp, &fresh, Before::default());
         s.stamp_with(Arc::new(cut));

@@ -250,6 +250,19 @@ pub fn write(w: &mut impl Write, scene: &Scene, progress: &Progress) -> Result<(
             raw.extend_from_slice(bytemuck::cast_slice(&store.rest));
             put(w, b"skrs", &raw, true)?;
         }
+        if !store.painted.is_empty() {
+            let mut raw = Vec::with_capacity(4 + store.painted.len() * 8);
+            raw.extend_from_slice(&(store.painted.len() as u32).to_le_bytes());
+            raw.extend_from_slice(bytemuck::cast_slice(&store.painted));
+            put(w, b"skpt", &raw, true)?;
+        }
+        // Which points were sculpted since the skin was made (only worth keeping while the joints are posed, which is when the rest is saved).
+        if !store.rest.is_empty() && !store.sculpted.is_empty() {
+            let mut raw = Vec::with_capacity(4 + store.sculpted.len() * 8);
+            raw.extend_from_slice(&(store.sculpted.len() as u32).to_le_bytes());
+            raw.extend_from_slice(bytemuck::cast_slice(&store.sculpted));
+            put(w, b"sksc", &raw, true)?;
+        }
     }
     put(w, b"FEND", &[], false)?;
     Ok(())
@@ -648,6 +661,7 @@ pub fn read(path: &Path, progress: &Progress) -> Result<Scene> {
     let mut done: Vec<Scene> = Vec::new();
     let mut pictures: Vec<(u32, Arc<Vec<u8>>)> = Vec::new();
     let (mut skin_words, mut skin_rest): (Vec<u32>, Vec<Vec3>) = (Vec::new(), Vec::new());
+    let (mut skin_sculpted, mut skin_painted): (Vec<u64>, Vec<u64>) = (Vec::new(), Vec::new());
     let mut finished = false;
     let mut read_bytes = 0f32;
     let total = limit.max(1) as f32;
@@ -682,6 +696,18 @@ pub fn read(path: &Path, progress: &Progress) -> Result<Scene> {
                     skin_rest = vec_from_bytes::<Vec3>(&c.data[4..]);
                 }
             }
+            b"sksc" if c.data.len() >= 4 => {
+                let n = u32::from_le_bytes(c.data[..4].try_into()?) as usize;
+                if c.data.len() == 4 + n * 8 {
+                    skin_sculpted = vec_from_bytes::<u64>(&c.data[4..]);
+                }
+            }
+            b"skpt" if c.data.len() >= 4 => {
+                let n = u32::from_le_bytes(c.data[..4].try_into()?) as usize;
+                if c.data.len() == 4 + n * 8 {
+                    skin_painted = vec_from_bytes::<u64>(&c.data[4..]);
+                }
+            }
             b"FEND" => finished = true,
             tag if tag[0].is_ascii_lowercase() => {}
             tag => bail!("this project has a part ({}) from a newer Barro, and opening it here could lose work; update Barro to open it", String::from_utf8_lossy(tag)),
@@ -698,7 +724,7 @@ pub fn read(path: &Path, progress: &Progress) -> Result<Scene> {
     first.skeleton = head.skeleton;
     // The skin only goes with joints, and the points it has must be the owner's (checked again where it is taken up).
     if let Some(k) = first.skeleton.as_mut().filter(|_| !skin_words.is_empty()) {
-        k.skin = Some(Arc::new(crate::skeleton::SkinStore { skin: Arc::new(crate::pose::Skin { words: skin_words }), rest: Arc::new(skin_rest) }));
+        k.skin = Some(Arc::new(crate::skeleton::SkinStore { skin: Arc::new(crate::pose::Skin { words: skin_words }), rest: Arc::new(skin_rest), sculpted: Arc::new(skin_sculpted), painted: Arc::new(skin_painted) }));
     }
     first.more = done;
     first.pictures = pictures;
@@ -888,13 +914,15 @@ mod tests {
         let words: Vec<u32> = (0..n * 2).map(|i| (i as u32).wrapping_mul(2654435761)).collect();
         let rest: Vec<Vec3> = (0..n).map(|i| Vec3::new(i as f32, 1.0, 2.0)).collect();
         let mut props = k.props(0);
-        props.skin = Some(Arc::new(SkinStore { skin: Arc::new(crate::pose::Skin { words: words.clone() }), rest: Arc::new(rest.clone()) }));
+        props.skin = Some(Arc::new(SkinStore { skin: Arc::new(crate::pose::Skin { words: words.clone() }), rest: Arc::new(rest.clone()), sculpted: Arc::new(vec![0b101, 7]), painted: Arc::new(vec![6]) }));
         scene.skeleton = Some(props);
         let back = round_trip(&scene);
         let got = back.skeleton.as_ref().unwrap();
         let store = got.skin.as_ref().expect("the skin came back");
         assert_eq!(store.skin.words, words);
         assert_eq!(*store.rest, rest);
+        assert_eq!(*store.sculpted, vec![0b101, 7], "which points were sculpted since comes back");
+        assert_eq!(*store.painted, vec![6], "and which were painted");
         let again = Skeleton::from_props(got);
         assert_eq!(again.auto_name(a), "upper arm.L");
         assert_eq!(again.auto_name(k.joints[a].twin.unwrap()), "upper arm.R");

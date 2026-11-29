@@ -100,7 +100,7 @@ pub struct PrintCut {
     /// A dowel: a part of its own, with a hole for it in both sides.
     dowel: bool,
     /// The printer, and so the clearance to start from.
-    fit: Fit,
+    pub(super) fit: Fit,
     magnets: bool,
     /// Which of `MAGNETS`, or `MAGNETS.len()` for the custom size.
     magnet: usize,

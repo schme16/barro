@@ -408,6 +408,8 @@ pub struct LayerOptions {
     pub layer: f32,
     pub max_columns: usize,
     pub max_layers: usize,
+    /// The most columns times layers: a model too big for the layer and the grid asked for is looked at in coarser ones in the same proportion (the memory and the time follow this).
+    pub max_cells: usize,
     pub to_mm: f32,
 }
 
@@ -521,6 +523,16 @@ pub fn layers(pos: &[Vec3], tris: &[[u32; 3]], o: &LayerOptions, ctl: &Ctl) -> R
     if ext.z / layer > o.max_layers as f32 {
         layer = ext.z / o.max_layers as f32;
     }
+    // Too many cells for the budget: the grid and the layer both grow by the same share, so a thin feature isn't lost sooner in one than the other.
+    let cells_at = |pitch: f32, layer: f32| ((ext.x / pitch).ceil() as f64 + 3.0) * ((ext.y / pitch).ceil() as f64 + 3.0) * (ext.z / layer).ceil().max(1.0) as f64;
+    let want = cells_at(pitch, layer);
+    if want > o.max_cells as f64 {
+        let grow = (want / o.max_cells as f64).cbrt() as f32;
+        (pitch, layer) = (pitch * grow, layer * grow);
+        while cells_at(pitch, layer) > o.max_cells as f64 {
+            (pitch, layer) = (pitch * 1.01, layer * 1.01);
+        }
+    }
     let (w, h) = ((ext.x / pitch).ceil() as usize + 3, (ext.y / pitch).ceil() as usize + 3);
     let nz = ((ext.z / layer).ceil() as usize).max(1);
     let cells = w * h;
@@ -532,6 +544,9 @@ pub fn layers(pos: &[Vec3], tris: &[[u32; 3]], o: &LayerOptions, ctl: &Ctl) -> R
     // A ray up each column, from under the model, and the heights of the surface it crosses.
     let base = lo.z - pitch;
     let far = ext.z + pitch * 4.0;
+    // How far past a surface the next ray starts: more than the least a point at this height can move (a float's step is a ten-millionth of the number), or on a fine grid
+    // the ray found the same surface again, counted it twice, and a closed model read as open.
+    let past = (1e-4 * pitch).max((lo.z.abs() + hi.z.abs() + pitch * 4.0) * 6e-7);
     let hits: Vec<Vec<f32>> = (0..cells)
         .into_par_iter()
         .map(|c| {
@@ -543,7 +558,7 @@ pub fn layers(pos: &[Vec3], tris: &[[u32; 3]], o: &LayerOptions, ctl: &Ctl) -> R
             while let Some(hit) = tree.ray(origin, up, far, |_| false) {
                 let z = base + (origin.dot(up) - base) + hit.t;
                 out.push(z);
-                origin += up * (hit.t + 1e-4 * pitch);
+                origin += up * (hit.t + past);
                 if out.len() > 10_000 {
                     break;
                 }
@@ -564,7 +579,7 @@ pub fn layers(pos: &[Vec3], tris: &[[u32; 3]], o: &LayerOptions, ctl: &Ctl) -> R
     (ctl.say)(0.35);
     // For each layer, which cells are solid and which are void open to the outside of the layer.
     let z_of = |k: usize| lo.z + (k as f32 + 0.5) * layer;
-    let planes: Vec<(Vec<u64>, Vec<u64>)> = (0..nz)
+    let solids: Vec<Vec<u64>> = (0..nz)
         .into_par_iter()
         .map(|k| {
             let z = z_of(k);
@@ -574,12 +589,28 @@ pub fn layers(pos: &[Vec3], tris: &[[u32; 3]], o: &LayerOptions, ctl: &Ctl) -> R
                     solid[c >> 6] |= 1 << (c & 63);
                 }
             }
+            solid
+        })
+        .collect();
+    // A layer that is the one below it (a wall going straight up) has the same void open to the outside, so that is worked out once for the run of them.
+    let same: Vec<bool> = (0..nz).map(|k| k > 0 && solids[k] == solids[k - 1]).collect();
+    let mut rep: Vec<usize> = (0..nz).collect();
+    for k in 1..nz {
+        if same[k] {
+            rep[k] = rep[k - 1];
+        }
+    }
+    let firsts: Vec<usize> = (0..nz).filter(|&k| rep[k] == k).collect();
+    let opened: Vec<Vec<u64>> = firsts
+        .par_iter()
+        .map(|&k| {
+            let solid = &solids[k];
             // The void joined to the edge of the grid.
             let mut open = vec![0u64; words];
             let mut seen = vec![false; cells];
             let mut stack: Vec<u32> = Vec::new();
             for c in (0..w).chain((cells - w)..cells).chain((0..h).map(|j| j * w)).chain((0..h).map(|j| j * w + w - 1)) {
-                if !seen[c] && !is_set(&solid, c) {
+                if !seen[c] && !is_set(solid, c) {
                     seen[c] = true;
                     stack.push(c as u32);
                 }
@@ -588,7 +619,7 @@ pub fn layers(pos: &[Vec3], tris: &[[u32; 3]], o: &LayerOptions, ctl: &Ctl) -> R
                 open[(c >> 6) as usize] |= 1 << (c & 63);
                 let (x, y) = (c as usize % w, c as usize / w);
                 let mut push = |n: usize| {
-                    if !seen[n] && !is_set(&solid, n) {
+                    if !seen[n] && !is_set(solid, n) {
                         seen[n] = true;
                         stack.push(n as u32);
                     }
@@ -606,9 +637,14 @@ pub fn layers(pos: &[Vec3], tris: &[[u32; 3]], o: &LayerOptions, ctl: &Ctl) -> R
                     push(c as usize + w);
                 }
             }
-            (solid, open)
+            open
         })
         .collect();
+    let mut slot_of = vec![0usize; nz];
+    for (i, &k) in firsts.iter().enumerate() {
+        slot_of[k] = i;
+    }
+    let open_at = |k: usize| -> &Vec<u64> { &opened[slot_of[rep[k]]] };
     if ctl.cancel.load(Ordering::Relaxed) {
         return Err(Stop::Cancelled);
     }
@@ -625,13 +661,18 @@ pub fn layers(pos: &[Vec3], tris: &[[u32; 3]], o: &LayerOptions, ctl: &Ctl) -> R
     let found: Vec<Found> = (0..nz)
         .into_par_iter()
         .map(|k| {
-            let (solid, open) = (&planes[k].0, &planes[k].1);
+            let (solid, open) = (&solids[k], open_at(k));
             let mut islands = Vec::new();
             let mut cups = Vec::new();
+            // Nothing new stands in a layer that is the one below it, and nothing opens above a void whose layer above is the same as it.
+            let (look_islands, look_cups) = (!same[k], k + 1 >= nz || !same[k + 1]);
+            if !look_islands && !look_cups {
+                return Found { islands, cups };
+            }
             let mut seen = vec![false; cells];
-            let below: &[u64] = if k > 0 { &planes[k - 1].0 } else { &none };
+            let below: &[u64] = if k > 0 { &solids[k - 1] } else { &none };
             let mut comp: Vec<u32> = Vec::new();
-            for c in 0..cells {
+            for c in 0..if look_islands { cells } else { 0 } {
                 if seen[c] || !is_set(solid, c) {
                     continue;
                 }
@@ -642,9 +683,9 @@ pub fn layers(pos: &[Vec3], tris: &[[u32; 3]], o: &LayerOptions, ctl: &Ctl) -> R
                     islands.push((k, comp.clone()));
                 }
             }
-            let above: &[u64] = if k + 1 < nz { &planes[k + 1].1 } else { &all_open };
+            let above: &[u64] = if k + 1 < nz { open_at(k + 1) } else { &all_open };
             let mut seen = vec![false; cells];
-            for c in 0..cells {
+            for c in 0..if look_cups { cells } else { 0 } {
                 if seen[c] || is_set(solid, c) || is_set(open, c) {
                     continue;
                 }
@@ -657,11 +698,11 @@ pub fn layers(pos: &[Vec3], tris: &[[u32; 3]], o: &LayerOptions, ctl: &Ctl) -> R
                 let mut floor = None;
                 for j in (0..k).rev() {
                     let n = comp.len();
-                    if count_set(&comp, &planes[j].0) * 2 > n {
+                    if count_set(&comp, &solids[j]) * 2 > n {
                         floor = Some(j);
                         break;
                     }
-                    if count_set(&comp, &planes[j].1) * 2 > n {
+                    if count_set(&comp, open_at(j)) * 2 > n {
                         break;
                     }
                 }
@@ -850,7 +891,7 @@ pub(crate) mod tests {
     fn a_floating_block_is_an_island_and_a_block_on_the_bed_is_not() {
         // A tall post, and a block hanging in mid-air beside it (not touching).
         let (pos, tris) = join(cuboid(Vec3::ZERO, Vec3::new(10.0, 30.0, 10.0)), cuboid(Vec3::new(20.0, 15.0, 0.0), Vec3::new(30.0, 25.0, 10.0)));
-        let o = LayerOptions { up: Vec3::Y, pitch: 0.5, layer: 0.5, max_columns: 40_000, max_layers: 400, to_mm: 1.0 };
+        let o = LayerOptions { up: Vec3::Y, pitch: 0.5, layer: 0.5, max_columns: 40_000, max_layers: 400, max_cells: usize::MAX, to_mm: 1.0 };
         let l = ctl_run(|c| layers(&pos, &tris, &o, c)).unwrap();
         assert_eq!(l.islands.len(), 1, "{:?}", l.islands.iter().map(|i| &i.place.what).collect::<Vec<_>>());
         assert!((l.islands[0].height - 15.0).abs() < 1.0, "{}", l.islands[0].height);
@@ -860,6 +901,20 @@ pub(crate) mod tests {
         // Joined by a bridge it stands on nothing still at its first layer, so it is the same island; on the bed it isn't one.
         let (p2, t2) = cuboid(Vec3::ZERO, Vec3::new(10.0, 30.0, 10.0));
         assert!(ctl_run(|c| layers(&p2, &t2, &o, c)).unwrap().islands.is_empty());
+    }
+
+    #[test]
+    fn a_thin_floating_slab_is_found_in_layers_as_thin_as_it_and_a_big_model_gets_coarser_ones_in_proportion() {
+        // A post and a slab 0.3 thick hanging beside it: thinner than a 0.5 layer can be sure of, plain to a 0.1 one.
+        let (pos, tris) = join(cuboid(Vec3::ZERO, Vec3::new(10.0, 30.0, 10.0)), cuboid(Vec3::new(20.0, 15.0, 0.0), Vec3::new(30.0, 15.3, 10.0)));
+        let fine = LayerOptions { up: Vec3::Y, pitch: 0.4, layer: 0.1, max_columns: 400_000, max_layers: 4000, max_cells: usize::MAX, to_mm: 1.0 };
+        let l = ctl_run(|c| layers(&pos, &tris, &fine, c)).unwrap();
+        assert_eq!(l.islands.len(), 1, "the slab is an island: {:?}", l.islands.iter().map(|i| &i.place.what).collect::<Vec<_>>());
+        assert!((l.layer - 0.1).abs() < 1e-4 && (l.pitch - 0.4).abs() < 1e-4, "{} {}", l.layer, l.pitch);
+        let capped = LayerOptions { max_cells: 200_000, ..fine };
+        let c = ctl_run(|c| layers(&pos, &tris, &capped, c)).unwrap();
+        assert!(c.columns * c.layers <= 200_000, "{} x {}", c.columns, c.layers);
+        assert!(c.layer > 0.1 && c.pitch > 0.4 && (c.layer / 0.1 - c.pitch / 0.4).abs() < 0.05, "both grow by the same share: {} {}", c.layer, c.pitch);
     }
 
     /// A box with a round-sided pocket cut in the top: a cup open towards the screen. Made as a box and an inner box with its faces turned in.
@@ -875,7 +930,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_pocket_open_towards_the_screen_is_a_cup_and_a_shut_one_is_not() {
-        let o = LayerOptions { up: Vec3::Y, pitch: 0.5, layer: 0.5, max_columns: 40_000, max_layers: 400, to_mm: 1.0 };
+        let o = LayerOptions { up: Vec3::Y, pitch: 0.5, layer: 0.5, max_columns: 40_000, max_layers: 400, max_cells: usize::MAX, to_mm: 1.0 };
         // The outer box's top is a face; an open pocket needs its top cut away, which this shape does by the inner box reaching it (a thin lid of zero thickness).
         let (pos, tris) = pocket(false);
         let l = ctl_run(|c| layers(&pos, &tris, &o, c)).unwrap();
@@ -958,11 +1013,14 @@ pub(crate) mod tests {
         for c in &s.best {
             println!("  {}: {:.1}% over, {:.1}% on the model, {:.0} tall", c.how, c.over * 100.0, c.contact * 100.0, c.height);
         }
-        let o = LayerOptions { up: Vec3::Y, pitch: 0.5, layer: 0.25, max_columns: 400_000, max_layers: 1200, to_mm: 1.0 };
-        let t = std::time::Instant::now();
-        match ctl_run(|c| layers(&f.pos, &f.tris, &o, c)) {
-            Ok(l) => println!("islands and cups: {:.0} ms (rays {:.0}, layers {:.0}) on {} x {} columns and layers at {:.2} pitch: {} islands, {} cups", t.elapsed().as_secs_f32() * 1000.0, l.rays_ms, l.layers_ms, crate::io::group_digits(l.columns), l.layers, l.pitch, l.islands.len(), l.cups.len()),
-            Err(e) => println!("layers: {e:?}"),
+        // The old grain (0.5 mm grid, 0.25 mm layers), then a resin printer's: 0.05 mm layers on a grid a quarter as fine as a layer is thick, as far as the budget allows.
+        for (pitch, layer) in [(0.5, 0.25), (0.2, 0.05)] {
+            let o = LayerOptions { up: Vec3::Y, pitch, layer, max_columns: 1_000_000, max_layers: 6000, max_cells: 1_200_000_000, to_mm: 1.0 };
+            let t = std::time::Instant::now();
+            match ctl_run(|c| layers(&f.pos, &f.tris, &o, c)) {
+                Ok(l) => println!("islands and cups, asked for {layer} mm layers on a {pitch} mm grid: {:.0} ms (rays {:.0}, layers {:.0}) on {} x {} columns and layers at {:.2} pitch and {:.3} layer: {} islands, {} cups", t.elapsed().as_secs_f32() * 1000.0, l.rays_ms, l.layers_ms, crate::io::group_digits(l.columns), l.layers, l.pitch, l.layer, l.islands.len(), l.cups.len()),
+                Err(e) => println!("layers: {e:?}"),
+            }
         }
     }
 }

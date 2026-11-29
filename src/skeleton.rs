@@ -37,6 +37,11 @@ pub struct Props {
 pub struct SkinStore {
     pub skin: Arc<Skin>,
     pub rest: Arc<Vec<Vec3>>,
+    /// One bit a point, set where something but a pose by bones has moved it since the skin was made, so Rest pose is as exact after reopening
+    /// as before. Empty when unknown (a file from before it, or joints at rest): every point then counts as sculpted if the joints are posed.
+    pub sculpted: Arc<Vec<u64>>,
+    /// One bit a point, set where the weight brush has been (empty: nowhere), so Remake skin can keep that painting and a reopened project knows it has some.
+    pub painted: Arc<Vec<u64>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -94,6 +99,21 @@ pub struct Skeleton {
     pub kind: crate::rig::Kind,
 }
 
+impl Skeleton {
+    /// A number that differs when a joint has been put elsewhere, added, or taken out (where they stood at rest, and who they hang from).
+    pub fn shape_hash(&self) -> u64 {
+        let mut h = 0xcbf29ce484222325u64;
+        let mut eat = |x: u32| h = (h ^ x as u64).wrapping_mul(0x100000001b3);
+        for j in &self.joints {
+            for c in j.rest.to_array() {
+                eat(c.to_bits());
+            }
+            eat(j.parent.map_or(u32::MAX, |p| p as u32));
+        }
+        h
+    }
+}
+
 impl Default for Skeleton {
     fn default() -> Skeleton {
         Skeleton { joints: Vec::new(), selected: None, mirror: true, next_uid: 1, shape_rev: 0, kind: crate::rig::Kind::None }
@@ -109,6 +129,34 @@ pub struct WeightXor {
     /// Which skin it was painted on (the window's `Bound::epoch`).
     pub epoch: u64,
     pub words: Vec<(u32, [u32; 2])>,
+    /// Set for Remake skin over painting: the skin before and the skin after, which undo and redo swap (`words` is empty then).
+    pub swap: Option<Arc<SkinSwap>>,
+}
+
+/// A skin as the window holds it, kept by the history so Remake skin can be taken back.
+#[derive(Clone, Debug)]
+pub struct SkinState {
+    pub epoch: u64,
+    pub skin: Arc<Skin>,
+    pub rest: Arc<Vec<Vec3>>,
+    pub sculpted: Arc<Vec<u64>>,
+    pub painted: Arc<Vec<u64>>,
+    pub params: SkinParams,
+    /// Where the joints stood (`Skeleton::shape_hash`), to tell whether the skin still fits them when it comes back.
+    pub joints: u64,
+}
+
+/// The skin Remake skin replaced (`a`) and the one it made (`b`).
+#[derive(Clone, Debug)]
+pub struct SkinSwap {
+    pub a: SkinState,
+    pub b: SkinState,
+}
+
+impl SkinState {
+    pub fn bytes(&self) -> usize {
+        self.skin.words.len() * 4 + self.rest.len() * 12 + (self.sculpted.len() + self.painted.len()) * 8
+    }
 }
 
 /// The turn the twin of a joint makes when the joint turns by `q`: the mirror image (across X) of a turn is a turn about the mirrored axis the other way.

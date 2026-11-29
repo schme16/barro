@@ -267,6 +267,8 @@ impl BarroApp {
 pub(super) fn cut_all(whole: Part, places: &[Place], o: &JointOptions, reach: f32, mm: f32, ctl: &Ctl) -> Result<FixOut, Stop> {
     let mut parts = vec![whole];
     let (mut done, mut skipped, mut last): (usize, Vec<String>, Option<JointReport>) = (0, Vec::new(), None);
+    // The joints whose cut face is wide and turns hardly at all, with how far it does turn.
+    let mut wide: Vec<String> = Vec::new();
     for (i, pl) in places.iter().enumerate() {
         // The part nearest the place.
         let near = |p: &Part| p.pos.iter().map(|q| q.distance_squared(pl.point)).fold(f32::MAX, f32::min);
@@ -278,6 +280,9 @@ pub(super) fn cut_all(whole: Part, places: &[Place], o: &JointOptions, reach: f3
         match joints::cut_joint(&Input { pos: &p.pos, tris: &p.tris, mask: &p.mask, hidden: &p.hidden, sets: &p.sets }, pl.point, pl.normal, reach, &opts, &sub) {
             Ok(j) => {
                 done += 1;
+                if j.report.wide_cap {
+                    wide.push(format!("{} ({:.0}\u{b0})", if pl.name.is_empty() { "a joint" } else { &pl.name }, j.report.swing_deg));
+                }
                 last = Some(j.report);
                 parts[at] = j.out.main;
                 parts.extend(j.out.piece);
@@ -299,5 +304,6 @@ pub(super) fn cut_all(whole: Part, places: &[Place], o: &JointOptions, reach: f3
     };
     let note = last.as_ref().map_or("", |r| r.note);
     let skip = if skipped.is_empty() { String::new() } else { format!("; left out: {}", skipped.join(", ")) };
+    let skip = if wide.is_empty() { skip } else { format!("{skip}. The cut face is wide at {}, so it hardly turns: a limb held against the body is cut with it. Undo, pose it out from the body (or cut the joint a little further down the limb), and cut again", wide.join(", ")) };
     Ok(FixOut { main, piece, extras, say: format!("{how}{skip}{}{note}", if note.is_empty() { "" } else { ". " }) })
 }
