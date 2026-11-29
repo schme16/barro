@@ -469,6 +469,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "block2 0.6.2",
  "bytemuck",
  "crc32fast",
  "eframe",
@@ -482,6 +483,7 @@ dependencies = [
  "log",
  "lz4_flex",
  "notify",
+ "objc2-app-kit 0.3.2",
  "octotablet",
  "png",
  "pollster",
@@ -495,6 +497,7 @@ dependencies = [
  "tar",
  "tiff",
  "ureq",
+ "windows-sys 0.61.2",
  "winit",
  "winresource",
  "x11rb",

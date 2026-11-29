@@ -55,7 +55,7 @@ pub type Readings = Arc<Mutex<Vec<PenSample>>>;
 /// them); the oldest go.
 const QUEUE_MAX: usize = 4096;
 
-fn queue_push(queue: &Mutex<Vec<PenSample>>, mut sample: PenSample) {
+pub(crate) fn queue_push(queue: &Mutex<Vec<PenSample>>, mut sample: PenSample) {
     if sample.t == 0.0 {
         sample.t = clock();
     }
@@ -163,7 +163,27 @@ impl PenInput {
                 Err(e) => log::warn!("pen input on Wayland: {e}"),
             }
         }
-        #[cfg(not(target_os = "linux"))]
+        // Windows and macOS: listen to the window system's own pen events, now there's a window to listen on.
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            let sink = crate::pennative::Sink { shared: self.shared.clone(), queue: self.queue.clone(), buttons: self.buttons.clone(), name: "Pen" };
+            #[cfg(windows)]
+            let ok = match window.window_handle().map(|h| h.as_raw()) {
+                Ok(raw_window_handle::RawWindowHandle::Win32(h)) => crate::penwin::attach(h.hwnd.get(), sink),
+                _ => false,
+            };
+            #[cfg(target_os = "macos")]
+            let ok = {
+                let _ = window;
+                crate::penmac::attach(sink)
+            };
+            if ok {
+                log::info!("pen input: the window system's pen events");
+            } else {
+                log::warn!("pen input: could not listen for the window system's pen events");
+            }
+        }
+        #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
         let _ = window;
     }
 

@@ -58,6 +58,13 @@ mod multires;
 mod pen;
 mod pencurve;
 mod penbuttons;
+// Used by the Windows and macOS listeners, and each platform builds the other's mapping for the tests.
+#[allow(dead_code)]
+mod pennative;
+#[cfg(windows)]
+mod penwin;
+#[cfg(target_os = "macos")]
+mod penmac;
 mod penprefs;
 mod keymap;
 mod credits;
