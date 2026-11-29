@@ -139,6 +139,8 @@ pub(super) struct Loaded {
     pub(super) folders: Vec<io::FolderProps>,
     /// The skeleton the project was saved with, and the object (by its place in the file) it belongs to.
     pub(super) skeleton: Option<crate::skeleton::Props>,
+    /// The reference pictures of the project, read (see `refpics::open`): whether they are kept inside it, and each picture.
+    pub(super) refs: (bool, Vec<crate::refpics::Opened>),
 }
 
 enum Output {
@@ -315,7 +317,8 @@ fn load(path: &Path, progress: &Progress) -> anyhow::Result<Loaded> {
     if format == Format::Barro {
         crate::tidy::tidy_scene(&mut scene);
     }
-    let Scene { name, pos, tris, layers, view, settings, origin, multires, hidden, sets, props, more, active, folders, skeleton, thumb: _ } = scene;
+    let refs = crate::refpics::open(&scene.settings, &scene.pictures, path.parent());
+    let Scene { name, pos, tris, layers, view, settings, origin, multires, hidden, sets, props, more, active, folders, skeleton, thumb: _, pictures: _ } = scene;
     let first_name = if props.name.is_empty() { name.clone() } else { props.name.clone() };
     // Every object's mask is applied here, on the worker, in its mesh's vertex order: the window only swaps meshes in.
     let mut parts = vec![(first_name, props, mesh_of(format, pos, tris, multires, &hidden, &sets, layers))];
@@ -336,7 +339,7 @@ fn load(path: &Path, progress: &Progress) -> anyhow::Result<Loaded> {
     }
     let (object, props, mesh) = mine.expect("one of the objects is the one in hand");
     let pos_cache = PageCache::build(&mesh.pos);
-    Ok(Loaded { mesh, pos_cache, name, view, settings, origin, format, notes, object, props, at, others, folders, skeleton })
+    Ok(Loaded { mesh, pos_cache, name, view, settings, origin, format, notes, object, props, at, others, folders, skeleton, refs })
 }
 
 impl BarroApp {
@@ -402,7 +405,9 @@ impl BarroApp {
             "auto": serde_json::json!({ "backface": self.auto.backface, "curve": self.auto.curve_name() }),
             "views": self.camui.views.to_json(),
             "print": self.print.to_json(),
+            "refs": self.refs.book.to_json(),
         });
+        first.scene.pictures = self.refs.book.blobs();
         first.scene.origin = self.files.path.as_ref().map(|p| p.to_string_lossy().into_owned());
         first.scene.folders = self.objs.folder_props();
         first.scene.skeleton = self.skeleton_props(&order);
@@ -426,6 +431,11 @@ impl BarroApp {
         self.pending = None;
         self.assemble_scene(l.object.clone(), &l.props, l.at, std::mem::take(&mut l.others), &l.folders);
         self.skeleton_loaded(l.skeleton.take());
+        // The project's reference pictures replace the last project's, already read on the worker.
+        self.refs_clear();
+        let (inside, opened) = std::mem::take(&mut l.refs);
+        self.refs.book.install(inside, opened);
+        self.refs.panel.folded = self.refs.book.is_empty();
         let b = self.scene_bounds();
         match &l.view {
             Some(v) => {

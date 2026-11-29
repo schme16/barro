@@ -63,6 +63,7 @@ mod extract_bench;
 mod remesh;
 mod prewalk;
 mod recent;
+mod refwork;
 mod remesh_bench;
 mod scene;
 mod border;
@@ -102,6 +103,8 @@ enum Switch {
     HideArm,
     WorldSize,
     Dyntopo,
+    /// Puts the move of a reference picture away.
+    RefMove,
 }
 
 struct Active {
@@ -274,6 +277,8 @@ pub struct BarroApp {
     /// Pieces split off an object, which go and come with the undo step that cut them (`splitlink.rs`).
     splits: crate::splitlink::Splits,
     objpanel: crate::objpanel::Panel,
+    /// The reference pictures: the pinboard, and those laid on the front, side and top views (`app/refwork.rs`).
+    refs: refwork::Refs,
     /// The sculpt layers' panel, and the points following a strength (`app/layerwork.rs`).
     layers: layerwork::LayerWork,
     /// The move, turn and scale gizmo, and the pose it makes through the mask (`app/transform.rs`).
@@ -451,6 +456,7 @@ impl BarroApp {
             objs: Objects::new("Sphere"),
             splits: Default::default(),
             objpanel: Default::default(),
+            refs: refwork::Refs::from_env(),
             layers: Default::default(),
             gizmo: transform::State::from_env(),
             pending: None,
@@ -1185,6 +1191,10 @@ impl BarroApp {
             pills.push(Pill { label, tip: "Triangles are added under the brush where you work, and taken away where they're smaller than they need to be. Click to turn it off" });
             which.push(Switch::Dyntopo);
         }
+        if self.refs.moving.is_some() {
+            pills.push(Pill { label: "Moving a picture".into(), tip: "Drag in the view to slide the reference picture, Ctrl+drag to resize it. Click to stop (Esc)" });
+            which.push(Switch::RefMove);
+        }
         (pills, which)
     }
 
@@ -1336,7 +1346,9 @@ impl BarroApp {
         if pressed && resp.hovered()
             && let Some(p) = hover
         {
-            if (masking && self.mask_tools.busy()) || self.history.busy() || self.swapping() || self.remesh_holding() {
+            if self.refs.moving.is_some() && self.refs_press(space) {
+                // A picture is being moved: the drag slides it (the drag itself is below).
+            } else if (masking && self.mask_tools.busy()) || self.history.busy() || self.swapping() || self.remesh_holding() {
                 // The mask is being worked on, or undo is rebuilding the model; wait for it.
             } else if hiding && !space {
                 if self.editable() {
@@ -1376,6 +1388,7 @@ impl BarroApp {
         } else if down && self.active.is_some() {
             self.continue_stroke(&ctx, rect);
         }
+        self.refs_drag(&ctx, rect);
         if self.mask_tools.dragging() {
             if let Some(p) = ctx.input(|i| i.pointer.latest_pos()) {
                 self.mask_tools.drag_to(p);
@@ -1562,15 +1575,24 @@ impl BarroApp {
             if let Some(size) = self.remesh.grid() {
                 globals = globals.with_grid(size);
             }
+            // The reference pictures laid on the planes the camera is looking along (their card textures go over the first time each shows).
+            let (quads, placed) = self.refs.quads(&self.cam);
+            r.pictures.set(&rs.device, &rs.queue, glam::Mat4::from_cols_array_2d(&globals.view_proj), &quads, &placed);
+            self.stats.upload_bytes += r.pictures.last_upload;
+            let ref_key: Vec<_> = quads.iter().map(crate::refpics::QuadDraw::key).collect();
+            if quads.len() != self.refs.drawn.len() {
+                log::info!("reference pictures on the card: {} (of {} laid)", quads.len(), placed.len());
+            }
             let bg = egui::Rgba::from(if self.view.silhouette { Color32::from_gray(SILHOUETTE_GROUND) } else { pal().viewport });
             // Anything that put the model in a new state left `drawn` empty; the corner silhouette needs to know.
             let model_changed = self.drawn.is_none();
-            let same = self.drawn.as_ref().is_some_and(|(s, g)| *s == size && g.as_slice() == bytemuck::bytes_of(&globals)) && self.drawn_draws == draws;
+            let same = self.drawn.as_ref().is_some_and(|(s, g)| *s == size && g.as_slice() == bytemuck::bytes_of(&globals)) && self.drawn_draws == draws && self.refs.drawn == ref_key;
             let id = if same {
                 r.texture_id()
             } else {
                 self.drawn = Some((size, bytemuck::bytes_of(&globals).to_vec()));
                 self.drawn_draws.clone_from(&draws);
+                self.refs.drawn = ref_key;
                 let id = r.render(rs, size, &globals, [bg.r() as f64, bg.g() as f64, bg.b() as f64], self.view.wire, &draws);
                 self.stats.draw_ms = r.last_draw_ms;
                 if r.timing_draws() {
@@ -1709,6 +1731,7 @@ impl BarroApp {
             Some(Switch::HideArm) => self.mask_tools.hide_arm = None,
             Some(Switch::WorldSize) => self.set_world_size(false),
             Some(Switch::Dyntopo) => self.dyntopo_set(false),
+            Some(Switch::RefMove) => self.refs.moving = None,
             None => {}
         }
 
@@ -1731,6 +1754,8 @@ impl BarroApp {
         let actions = self.objpanel.show(&ctx, rect, 30.0, &mut self.objs, gates, &|i| counts[i]);
         self.objects_actions(&ctx, actions);
         self.layers_panel(&ctx, rect);
+        self.refs_panel(&ctx, rect);
+        self.refs_drop_hint(ui, rect);
 
         self.gizmo_panel(&ctx, rect);
 
@@ -1835,6 +1860,7 @@ impl eframe::App for BarroApp {
         self.files_frame(&ctx);
         self.stats.save_ms = saving.elapsed().as_secs_f32() * 1000.0;
         self.update_frame(&ctx);
+        self.refs_frame(&ctx);
 
         egui::Panel::top("top_bar")
             .exact_size(52.0)

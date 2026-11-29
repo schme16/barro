@@ -24,6 +24,9 @@ log = "0.4"
 png = "0.18"
 # Meshes in .barro files are packed with lz4 (fast to write on the autosave worker).
 lz4_flex = { version = "0.11", default-features = false, features = ["safe-encode", "safe-decode", "std"] }
+# Reference pictures (`refpics.rs`): JPEGs are read with this (the PNG reader is the png crate above), (a picture pasted from the clipboard comes from egui as pixels).
+zune-jpeg = "0.5"
+zune-core = "0.5"
 raw-window-handle = "0.6"
 rfd = "0.18"
 # Brush dabs, normals and picking run a page of the mesh per core.

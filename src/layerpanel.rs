@@ -45,6 +45,8 @@ pub struct Panel {
     pub folded: bool,
     /// Whether the pointer was over it, so the brush ring and a stroke stay off it.
     pub over: bool,
+    /// Its height last frame, for the pinboard that sits above it.
+    pub height: f32,
     renaming: Option<usize>,
     editing: String,
     fresh: bool,
@@ -52,7 +54,7 @@ pub struct Panel {
 
 impl Default for Panel {
     fn default() -> Panel {
-        Panel { folded: true, over: false, renaming: None, editing: String::new(), fresh: false }
+        Panel { folded: true, over: false, height: 0.0, renaming: None, editing: String::new(), fresh: false }
     }
 }
 
@@ -152,6 +154,7 @@ impl Panel {
             });
         });
         let rect = resp.response.rect;
+        self.height = rect.height();
         self.over = ctx.input(|i| i.pointer.hover_pos()).is_some_and(|p| rect.contains(p));
         out
     }

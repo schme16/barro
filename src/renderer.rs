@@ -376,6 +376,8 @@ struct Buffers {
 }
 
 pub struct Renderer {
+    /// The reference pictures laid on the axis planes (`refquad.rs`), drawn inside the view's pass: those behind the model first, those in front last.
+    pub pictures: crate::refquad::RefQuads,
     pipeline: wgpu::RenderPipeline,
     /// The same look blended over what's behind, for ghosted objects (they don't write depth, so ghosts show through each other).
     ghost_pipeline: wgpu::RenderPipeline,
@@ -627,7 +629,7 @@ impl Renderer {
             multiview_mask: None,
             cache: None,
         });
-        Renderer { pipeline, ghost_pipeline, preview_pipeline, preview: None, wire_pipeline, wire_layout, globals, bind_group, layout, matcaps, sampler, no_weights, pose_weights: None, layer_offsets: None, cur: Buffers::default(), parked: Vec::new(), targets: None, scratch: Vec::new(), uploads: Uploads::new(device), gathered: Vec::new(), last_upload: 0, last_index_upload: 0, time_draws: false, last_draw_ms: 0.0, last_gpu_ms: None, timer: device.features().contains(wgpu::Features::TIMESTAMP_QUERY).then(|| GpuTimer::new(device, queue)), corner: None, corner_globals, corner_bind, corner_timer: device.features().contains(wgpu::Features::TIMESTAMP_QUERY).then(|| GpuTimer::new(device, queue)), last_corner_ms: None, thumb: None }
+        Renderer { pictures: crate::refquad::RefQuads::new(device, SAMPLES), pipeline, ghost_pipeline, preview_pipeline, preview: None, wire_pipeline, wire_layout, globals, bind_group, layout, matcaps, sampler, no_weights, pose_weights: None, layer_offsets: None, cur: Buffers::default(), parked: Vec::new(), targets: None, scratch: Vec::new(), uploads: Uploads::new(device), gathered: Vec::new(), last_upload: 0, last_index_upload: 0, time_draws: false, last_draw_ms: 0.0, last_gpu_ms: None, timer: device.features().contains(wgpu::Features::TIMESTAMP_QUERY).then(|| GpuTimer::new(device, queue)), corner: None, corner_globals, corner_bind, corner_timer: device.features().contains(wgpu::Features::TIMESTAMP_QUERY).then(|| GpuTimer::new(device, queue)), last_corner_ms: None, thumb: None }
     }
 
     /// Fresh buffers for a mesh, and the bind group the wireframe reads them through. Nothing is sent yet.
@@ -1137,6 +1139,7 @@ impl Renderer {
                 }),
                 ..Default::default()
             });
+            self.pictures.draw(&mut pass, false);
             for (k, d) in draws.iter().take(MAX_DRAWS).enumerate() {
                 let Some(b) = self.buffers(d.id) else { continue };
                 let (Some(v), Some(i)) = (&b.vbuf, &b.ibuf) else { continue };
@@ -1170,6 +1173,7 @@ impl Renderer {
                     pass.draw_indexed(0..b.index_count, 0, 0..1);
                 }
             }
+            self.pictures.draw(&mut pass, true);
         }
         if let Some(t) = timer {
             enc.resolve_query_set(&t.set, 0..2, &t.resolve, 0);

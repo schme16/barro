@@ -299,6 +299,7 @@ impl BarroApp {
                     r.clear_parked();
                 }
                 self.files.untitled();
+                self.refs_clear();
                 self.prims.live = (live && kind.figure().is_none()).then(|| Live { kind, replaced: false, object: Some(self.objs.current().id), before: None, after, steps: self.history.len() });
                 let b = self.mesh.bounds();
                 self.cam.frame(b.centre(), b.radius());

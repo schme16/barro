@@ -42,6 +42,10 @@
 //! - `thmb` (a save from the window): a small PNG of the view as it was at the time (`png.rs`, 256 pixels wide), straight after
 //!   `HEAD` so the recent-files list can show it by reading only the start of the file ([`glance`]). A small-letter tag, so a
 //!   Barro from before it skips it and the file stays at the version its mesh needs.
+//! - `rpic` (reference pictures saved inside the project, see `refpics.rs`): a `u32` picture number, then the picture's PNG or JPEG file as it came,
+//!   one chunk each, just before `FEND`. Their settings (where each is laid, how it looks, whether pictures are kept inside or linked by path) are in
+//!   `HEAD`'s `settings.refs`. A small-letter tag, so a Barro from before it skips it, but a project with pictures is version 10 all the same: an
+//!   older Barro would open it and lose the pictures on its next save.
 //! - `FEND`: empty. A file without it was cut short.
 //!
 //! **Compatibility.** The version is 1 and changes only when an old chunk changes meaning or a file
@@ -50,7 +54,7 @@
 //! mesh in it would open in version 1, but the levels would be lost on the next save, so the version
 //! says so); a file with hidden triangles is version 3 (an older Barro would show them all and lose
 //! what was hidden on the next save); one with a level made the simple way is version 4 (an older Barro would step
-//! through it with Loop and bend the model); a file with face sets is version 5 (an older Barro would drop them); a file with sculpt layers is version 7; a file with a skeleton to pose by is version 9 (an older Barro would drop its joints on the next save); a file with folders in the Objects panel is version 8 (an older Barro would show the objects and drop the folders on the next save); a file with more than one object is version 6 (an older Barro would show the first and lose the rest on the next save); a file with none of these is still written as version 1. New kinds of data arrive as new chunks. A tag that starts with a capital letter is one the work
+//! through it with Loop and bend the model); a file with face sets is version 5 (an older Barro would drop them); a file with sculpt layers is version 7; a file with a skeleton to pose by is version 9 (an older Barro would drop its joints on the next save); a file with folders in the Objects panel is version 8 (an older Barro would show the objects and drop the folders on the next save); a file with reference pictures is version 10 (an older Barro would open it and lose the pictures on the next save); a file with more than one object is version 6 (an older Barro would show the first and lose the rest on the next save); a file with none of these is still written as version 1. New kinds of data arrive as new chunks. A tag that starts with a capital letter is one the work
 //! depends on, so a Barro that doesn't know it refuses the file rather than quietly lose it; a
 //! tag that starts with a small letter (a thumbnail, say) is skipped. New fields in `HEAD` are
 //! ignored by older Barros.
@@ -73,7 +77,7 @@ const _: () = assert!(cfg!(target_endian = "little"), "the .barro format is litt
 pub const EXTENSION: &str = "barro";
 pub const MAGIC: [u8; 8] = *b"\x89BARRO\r\n";
 /// The newest version this Barro writes and the newest it reads.
-pub const VERSION: u32 = 9;
+pub const VERSION: u32 = 10;
 
 const RAW: u8 = 0;
 const LZ4: u8 = 1;
@@ -166,6 +170,11 @@ fn needed_version(scene: &Scene) -> u32 {
     if sculpt { 7 } else if sets { 5 } else if simple { 4 } else if hidden { 3 } else if scene.multires.is_some() { 2 } else { 1 }
 }
 
+/// Whether the project keeps reference pictures (`refpics.rs`): their settings are in `settings["refs"]`, and the ones saved inside have `rpic` chunks.
+fn has_pictures(scene: &Scene) -> bool {
+    scene.settings["refs"]["pictures"].as_array().is_some_and(|a| !a.is_empty())
+}
+
 /// What starts each object after the first: its name, its size and how it sits in the scene.
 #[derive(Serialize, Deserialize)]
 struct ObjectHead {
@@ -185,8 +194,8 @@ pub fn write(w: &mut impl Write, scene: &Scene, progress: &Progress) -> Result<(
         }
     }
     w.write_all(&MAGIC)?;
-    // Only a file that needs a version says so, so a plain one still opens in an older Barro. Several objects are version 6, sculpt layers 7, folders 8 and a skeleton 9.
-    let version = all.iter().map(|s| needed_version(s)).max().unwrap_or(1).max(if scene.more.is_empty() { 1 } else { 6 }).max(if scene.folders.is_empty() { 1 } else { 8 }).max(if scene.skeleton.as_ref().is_none_or(|k| k.joints.is_empty()) { 1 } else { 9 });
+    // Only a file that needs a version says so, so a plain one still opens in an older Barro. Several objects are version 6, sculpt layers 7, folders 8, a skeleton 9 and reference pictures 10.
+    let version = all.iter().map(|s| needed_version(s)).max().unwrap_or(1).max(if scene.more.is_empty() { 1 } else { 6 }).max(if scene.folders.is_empty() { 1 } else { 8 }).max(if scene.skeleton.as_ref().is_none_or(|k| k.joints.is_empty()) { 1 } else { 9 }).max(if has_pictures(scene) { 10 } else { 1 });
     w.write_all(&version.to_le_bytes())?;
     let head = Head {
         app: format!("Barro {}", env!("CARGO_PKG_VERSION")),
@@ -217,6 +226,13 @@ pub fn write(w: &mut impl Write, scene: &Scene, progress: &Progress) -> Result<(
             put(w, b"OBJT", &serde_json::to_vec(&ObjectHead { name: s.name.clone(), verts: s.pos.len() as u64, tris: s.tris.len() as u64, props: s.props.clone() })?, false)?;
         }
         write_object(w, s, &mut step)?;
+    }
+    // The reference pictures' files as they came (PNG and JPEG are packed already, so they go in as they are).
+    for (id, bytes) in &scene.pictures {
+        let mut raw = Vec::with_capacity(4 + bytes.len());
+        raw.extend_from_slice(&id.to_le_bytes());
+        raw.extend_from_slice(bytes);
+        put(w, b"rpic", &raw, false)?;
     }
     put(w, b"FEND", &[], false)?;
     Ok(())
@@ -564,6 +580,7 @@ pub fn read(path: &Path, progress: &Progress) -> Result<Scene> {
     let mut current = ObjectRead::new(head.name.clone(), head.props.clone(), head.verts, head.tris)?;
     // The objects after the first, each finished when the next begins.
     let mut done: Vec<Scene> = Vec::new();
+    let mut pictures: Vec<(u32, Arc<Vec<u8>>)> = Vec::new();
     let mut finished = false;
     let mut read_bytes = 0f32;
     let total = limit.max(1) as f32;
@@ -580,6 +597,12 @@ pub fn read(path: &Path, progress: &Progress) -> Result<Scene> {
                 let next = ObjectRead::new(oh.name, oh.props, oh.verts, oh.tris)?;
                 done.push(std::mem::replace(&mut current, next).finish()?);
             }
+            b"rpic" => {
+                // A reference picture saved inside the project: its number, then its file's bytes.
+                if c.data.len() > 4 && pictures.len() < crate::refpics::MAX_PICTURES {
+                    pictures.push((u32::from_le_bytes(c.data[..4].try_into()?), Arc::new(c.data[4..].to_vec())));
+                }
+            }
             b"FEND" => finished = true,
             tag if tag[0].is_ascii_lowercase() => {}
             tag => bail!("this project has a part ({}) from a newer Barro, and opening it here could lose work; update Barro to open it", String::from_utf8_lossy(tag)),
@@ -595,6 +618,7 @@ pub fn read(path: &Path, progress: &Progress) -> Result<Scene> {
     first.folders = head.folders;
     first.skeleton = head.skeleton;
     first.more = done;
+    first.pictures = pictures;
     Ok(first)
 }
 
@@ -760,6 +784,31 @@ mod tests {
             s
         });
         assert!(plain.folders.is_empty() && plain.more[0].props.folder.is_none());
+    }
+
+    #[test]
+    fn reference_pictures_come_back_with_the_file_and_say_version_ten() {
+        let mut scene = sample();
+        let png = crate::io::png::encode(2, 2, &[255; 16]).unwrap();
+        assert_eq!(read_bytes(&written_scene(&scene)).unwrap().pictures.len(), 0);
+        scene.settings = serde_json::json!({ "refs": { "inside": true, "pictures": [{ "id": 4, "name": "front", "inside": true, "place": null }] } });
+        scene.pictures = vec![(4, Arc::new(png.clone()))];
+        let bytes = written_scene(&scene);
+        assert_eq!(u32::from_le_bytes(bytes[8..12].try_into().unwrap()), 10, "a project with pictures is version 10");
+        let back = read_bytes(&bytes).unwrap();
+        assert_eq!(back.pictures.len(), 1);
+        assert_eq!((back.pictures[0].0, &*back.pictures[0].1), (4, &png));
+        assert_eq!(back.settings["refs"]["pictures"][0]["name"], "front");
+        // Without them it stays at the version its mesh needs, and a reader that doesn't know the chunk skips it (its tag is lower case).
+        let plain = written_scene(&sample());
+        assert!(u32::from_le_bytes(plain[8..12].try_into().unwrap()) < 10);
+        assert!(bytes.windows(4).any(|w| w == b"rpic") && !plain.windows(4).any(|w| w == b"rpic"));
+    }
+
+    fn written_scene(scene: &Scene) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        write(&mut bytes, scene, &Progress::default()).unwrap();
+        bytes
     }
 
     #[test]

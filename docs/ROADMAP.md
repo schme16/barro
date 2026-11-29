@@ -112,6 +112,15 @@ stack, its look and its lessons (`docs/LESSONS.md`).
 - `src/layerpanel.rs`, `src/app/layerwork.rs`: the Layers panel (above the Objects panel) and the window's side of it; while a slider is dragged the
   card adds `strength - s_buf` of the layer's offsets (a packed word a point, sent a few pages a frame) to the points as it draws
   (`layer_a` in `clay.wgsl`, shaded from the screen slope meanwhile), and on release the points go into the mesh in order, 40 pages a frame
+- `src/refpics.rs`, `src/refquad.rs`, `src/shaders/refpic.wgsl`, `src/refpanel.rs`, `src/app/refwork.rs`: reference pictures (task 41). `refpics.rs` is the
+  model, with no window or card in it: reading PNG and JPEG (JPEG by `zune-jpeg`, EXIF turn honoured, shrunk to 2048 a side, mips made on the worker),
+  where a picture is laid (a face: front, side or top; opacity, size, offset along the plane and its axis, flip, over or behind the model, both ends,
+  lock, the eye), how it fades as the camera turns off its axis (full within 8 degrees, gone at 34) and the settings it saves (`settings.refs`).
+  `refquad.rs` draws each shown picture as a blended textured square inside the view's own pass (behind the clay before it, in front after it;
+  no depth test, so it is never pickable and `render_corner` and the thumbnail don't draw it). `refpanel.rs` is the pinboard (bottom right above
+  Layers: tiles, the picked one's controls, a large view with wheel zoom and drag pan); `app/refwork.rs` reads pictures on workers (dropped files,
+  the file picker, a paste, `BARRO_REFS`), takes the panel's actions and runs the drag that slides a laid picture. The files go in the project as
+  `rpic` chunks (the project is version 10 once it has a picture) or are linked by path, per project
 - `src/app/transform.rs`: the gizmo in the window (drawing, the press, the drag, the panel with the pivot and the numbers, the pivots)
 - `src/objpanel.rs`: the Objects panel, floating at the bottom right, folding like the brush panel; its folders, Ctrl and Shift picks and drags
   (`drop_at` works out where a drag lands, GPU-free)

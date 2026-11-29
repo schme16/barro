@@ -5,7 +5,7 @@
 //! worker calls [`save`], [`export`] or [`open`]. Every file written goes through
 //! [`atomic::write`], so a crash or a full disk never leaves half a file where your work was.
 //!
-//! A project is always a plain 3D scene: there is no format here that holds a flat picture.
+//! A project is a 3D scene, with the reference pictures it was modelled from kept beside it (`refpics.rs`); no format here turns a flat picture into a model.
 
 pub mod atomic;
 pub mod barro;
@@ -64,6 +64,8 @@ pub struct Scene {
     pub skeleton: Option<crate::skeleton::Props>,
     /// A small PNG of the view as it was when this was saved (`png.rs`), kept in the file's `thmb` chunk for the recent-files list. Only a save from the window has one.
     pub thumb: Option<Arc<Vec<u8>>>,
+    /// The reference pictures saved inside the project (`refpics.rs`): each one's number and its file's bytes as they came, in `rpic` chunks. Their settings are in `settings["refs"]`.
+    pub pictures: Vec<(u32, Arc<Vec<u8>>)>,
 }
 
 /// What an object keeps in the project besides its mesh. Solo is a way of looking, so it isn't kept.
