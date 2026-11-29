@@ -191,6 +191,8 @@ pub struct Delta {
     pub edit: Option<Arc<crate::sculptlayers::Edit>>,
     /// A skeleton's joints moved with the points (a pose by bones): each joint's number and its old position and turn xor its new (`skeleton.rs`).
     pub skel: Option<Arc<crate::skeleton::Moved>>,
+    /// A stroke of the skin's weight brush: the points it touched and their two words, old xor new (`skeleton.rs`).
+    pub weights: Option<Arc<crate::skeleton::WeightXor>>,
 }
 
 /// A placement as the twelve numbers of its columns, for the xor a step keeps.
@@ -241,7 +243,7 @@ impl Delta {
             let now = mesh.tris[*s as usize];
             *t = [t[0] ^ now[0], t[1] ^ now[1], t[2] ^ now[2]];
         }
-        Delta { verts, pos, mask, hide: Change::default(), sets: crate::faceset::Change { tris: sets_tris, xor }, tris, tri, layers, place: None, edit: None, skel: None }
+        Delta { verts, pos, mask, hide: Change::default(), sets: crate::faceset::Change { tris: sets_tris, xor }, tris, tri, layers, place: None, edit: None, skel: None, weights: None }
     }
 
     /// Takes the mesh to the other side of the step, whole. The changes join this frame's `dirty`.
@@ -309,6 +311,9 @@ impl Delta {
         if let Some(m) = &self.skel {
             dirty.skel.push(m.clone());
         }
+        if let Some(w) = &self.weights {
+            dirty.weights.push(w.clone());
+        }
         if !self.sets.is_empty() {
             for v in mesh.apply_face_sets(&self.sets) {
                 dirty.note_set(v);
@@ -360,7 +365,7 @@ impl Delta {
     }
 
     pub fn bytes(&self) -> usize {
-        self.verts.len() * 4 + self.pos.len() * 12 + self.mask.len() * 4 + self.layers.len() * 4 + self.edit.as_ref().map_or(0, |e| e.bytes()) + self.hide.bytes() + self.sets.bytes() + self.tris.len() * 16
+        self.verts.len() * 4 + self.pos.len() * 12 + self.mask.len() * 4 + self.layers.len() * 4 + self.edit.as_ref().map_or(0, |e| e.bytes()) + self.hide.bytes() + self.sets.bytes() + self.tris.len() * 16 + self.weights.as_ref().map_or(0, |w| w.words.len() * 12)
     }
 }
 
@@ -384,12 +389,14 @@ pub struct PackedStep {
     edit: Option<Arc<crate::sculptlayers::Edit>>,
     /// The joints a pose by bones moved (kept as they are: a few numbers a joint).
     skel: Option<Arc<crate::skeleton::Moved>>,
+    /// A weight brush stroke (kept as it is: a few numbers a point it touched).
+    weights: Option<Arc<crate::skeleton::WeightXor>>,
 }
 
 impl PackedStep {
     pub fn pack(step: Delta) -> PackedStep {
         let n = step.verts.len();
-        let Delta { mut verts, mut pos, mut mask, hide, sets, mut tris, mut tri, mut layers, place, edit, skel } = step;
+        let Delta { mut verts, mut pos, mut mask, hide, sets, mut tris, mut tri, mut layers, place, edit, skel, weights } = step;
         if !tris.windows(2).all(|w| w[0] < w[1]) {
             let mut order: Vec<u32> = (0..tris.len() as u32).collect();
             order.sort_unstable_by_key(|&i| tris[i as usize]);
@@ -441,6 +448,7 @@ impl PackedStep {
             place,
             edit,
             skel,
+            weights,
         }
     }
 
@@ -515,7 +523,7 @@ impl PackedStep {
             }
             None => Vec::new(),
         };
-        (verts.len() == self.n).then_some(Delta { verts, pos, mask, hide, sets, tris, tri, layers, place: self.place, edit: self.edit.clone(), skel: self.skel.clone() })
+        (verts.len() == self.n).then_some(Delta { verts, pos, mask, hide, sets, tris, tri, layers, place: self.place, edit: self.edit.clone(), skel: self.skel.clone(), weights: self.weights.clone() })
     }
 
     pub fn bytes(&self) -> usize {
@@ -1126,6 +1134,20 @@ impl History {
         }
         self.new_work();
         let step = Delta { place: Some(std::array::from_fn(|i| a[i] ^ b[i])), ..Delta::default() };
+        let bytes = step.bytes() + 48;
+        let id = self.id();
+        self.undo.push_back(Entry { id, name: name.to_string(), flips: false, topo_prev: 0, body: Body::Hot(step), bytes });
+        self.tidy();
+        self.enforce();
+    }
+
+    /// A stroke of the skin's weight brush (already on the skin): one step, undone by the points' words going back.
+    pub fn push_weights(&mut self, change: crate::skeleton::WeightXor, name: &str) {
+        if change.words.is_empty() {
+            return;
+        }
+        self.new_work();
+        let step = Delta { weights: Some(Arc::new(change)), ..Delta::default() };
         let bytes = step.bytes() + 48;
         let id = self.id();
         self.undo.push_back(Entry { id, name: name.to_string(), flips: false, topo_prev: 0, body: Body::Hot(step), bytes });
@@ -2807,6 +2829,37 @@ mod tests {
         assert_eq!(h.name_at(1), "Draw with dynamic topology");
         h.label("Subdivide");
         assert_eq!(h.name_at(1), "Subdivide");
+    }
+
+    #[test]
+    fn a_weight_stroke_is_a_named_step_that_undoes_and_redoes_the_same_words() {
+        let mut mesh = SculptMesh::icosphere(2, 1.0);
+        let mut dirty = Dirty::default();
+        dirty.begin(mesh.pos.len());
+        let mut h = history(1 << 30);
+        h.push_weights(crate::skeleton::WeightXor { epoch: 7, words: vec![(3, [0xff, 0x10]), (9, [0, 1])] }, "Weight stroke");
+        h.push_weights(crate::skeleton::WeightXor::default(), "Weight stroke");
+        assert_eq!((h.len(), h.name_at(0)), (1, "Weight stroke"), "an empty stroke is no step");
+        let mut walk = |h: &mut History, redo: bool| {
+            h.request(redo);
+            let end = Instant::now() + Duration::from_secs(20);
+            let mut got = Vec::new();
+            loop {
+                let u = h.update(&mut mesh, &mut dirty);
+                got.append(&mut dirty.weights);
+                dirty.finish(&mut mesh);
+                dirty.begin(mesh.pos.len());
+                if h.idle() && !u.more {
+                    return got;
+                }
+                assert!(Instant::now() < end);
+            }
+        };
+        for redo in [false, true, false] {
+            let got = walk(&mut h, redo);
+            assert_eq!(got.len(), 1, "one stroke comes back to the window");
+            assert_eq!((got[0].epoch, got[0].words.clone()), (7, vec![(3, [0xff, 0x10]), (9, [0, 1])]));
+        }
     }
 
     /// `cargo test --release history_timing -- --ignored --nocapture`

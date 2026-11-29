@@ -1,7 +1,7 @@
 //! The skin's weight view and weight brush. The view tints the clay by how much one bone holds each point (blue none, through green and yellow, to red
 //! all of it), so you can see where a bone's reach ends; with the brush on it is the bone of the lit joint, and without it the bone under the pointer.
 //! The brush adds a bone's share to the points under it (or takes it away), walking the surface so a hand held against a thigh stays the hand's, and
-//! the other shares give way so each point's four still add up. A stroke can be undone from the panel. The maths is in `skeleton.rs` (`paint_words`),
+//! the other shares give way so each point's four still add up. A stroke is a step in the history (named **Weight stroke**), so Ctrl+Z takes it back like any other. The maths is in `skeleton.rs` (`paint_words`),
 //! GPU-free; the card is sent one number a point (`Renderer::pose_weights`) and, as the brush works, only the pages it changed.
 
 use std::collections::HashMap;
@@ -15,9 +15,6 @@ use crate::geodesic::Reach;
 use crate::mesh::PAGE;
 use crate::pose::Skin;
 use crate::skeleton::{paint_words, weight_of};
-
-/// The most strokes the panel can take back.
-const UNDO_STROKES: usize = 24;
 
 struct Stroke {
     last: Pos2,
@@ -44,12 +41,11 @@ pub struct Paint {
     /// The skin changed behind the view's back (a new skin, a stroke undone): its numbers are worked out again.
     pub(super) stale: bool,
     stroke: Option<Stroke>,
-    undo: Vec<Vec<(u32, [u32; 2])>>,
 }
 
 impl Default for Paint {
     fn default() -> Paint {
-        Paint { view: false, brush: false, remove: false, radius: 38.0, strength: 0.25, bone: None, serial: 0, data: Vec::new(), dirty: Vec::new(), stale: true, stroke: None, undo: Vec::new() }
+        Paint { view: false, brush: false, remove: false, radius: 38.0, strength: 0.25, bone: None, serial: 0, data: Vec::new(), dirty: Vec::new(), stale: true, stroke: None }
     }
 }
 
@@ -66,10 +62,6 @@ impl Paint {
 
     pub fn stale(&mut self) {
         self.stale = true;
-    }
-
-    pub fn strokes(&self) -> usize {
-        self.undo.len()
     }
 
     /// What the card is to be sent while the view is on: one number a point.
@@ -202,10 +194,11 @@ impl BarroApp {
         if let Some(s) = self.gizmo.skel.paint.stroke.take()
             && !s.before.is_empty()
         {
-            let pt = &mut self.gizmo.skel.paint;
-            pt.undo.push(s.before.into_iter().collect());
-            if pt.undo.len() > UNDO_STROKES {
-                pt.undo.remove(0);
+            // The step keeps each point's words old xor new, so undo and redo are the same walk.
+            if let Some(b) = self.gizmo.skel.bound.as_ref() {
+                let mut words: Vec<(u32, [u32; 2])> = s.before.into_iter().map(|(v, old)| (v, [old[0] ^ b.skin.words[v as usize * 2], old[1] ^ b.skin.words[v as usize * 2 + 1]])).collect();
+                words.sort_unstable_by_key(|e| e.0);
+                self.history.push_weights(crate::skeleton::WeightXor { epoch: b.epoch, words }, "Weight stroke");
             }
             self.files.changed();
         }
@@ -264,16 +257,4 @@ impl BarroApp {
         }
     }
 
-    /// Takes back the last stroke of the brush.
-    pub(super) fn skel_paint_undo(&mut self) {
-        let Some(before) = self.gizmo.skel.paint.undo.pop() else { return };
-        let Some(bound) = self.gizmo.skel.bound_mut() else { return };
-        let skin = Arc::make_mut(&mut bound.skin);
-        for (v, w) in before {
-            skin.words[v as usize * 2] = w[0];
-            skin.words[v as usize * 2 + 1] = w[1];
-        }
-        self.gizmo.skel.paint.stale();
-        self.files.changed();
-    }
 }

@@ -196,8 +196,8 @@ pub enum Deform {
     Bend(Bend),
     Twist(Twist),
     Skin(Vec<Affine3A>, Blend),
-    /// A skeleton put back to its rest pose: each point goes to where it stood when the skin was made, less what the bones had done to it, so what was
-    /// sculpted since stays (never drawn by the card: it is only put into the mesh).
+    /// A skeleton put back to its rest pose: each point goes to where it stood when the skin was made (the ones sculpted since, less what the bones
+    /// had done to them, so what was sculpted stays (never drawn by the card: it is only put into the mesh).
     Rest(Vec<Affine3A>, Blend),
 }
 
@@ -272,8 +272,9 @@ pub struct Session {
     deform: Deform,
     /// A skeleton pose's bones for each point (then `weights` is only which points move).
     skin: Option<Arc<Skin>>,
-    /// Where each point stood when the skin was made, for a skeleton's rest pose.
-    rest: Option<Arc<Vec<Vec3>>>,
+    /// Where each point stood when the skin was made, for a skeleton's rest pose, and which points have been sculpted (or moved some other way)
+    /// since, one bit a point: the rest of the others is exactly where they stood, the sculpted ones keep what was done to them.
+    rest: Option<(Arc<Vec<Vec3>>, Arc<Vec<u64>>)>,
     /// Each point's share of the change (0 for the held, hidden and dead), in the mesh's order: what the card draws by and what the points
     /// are put in the mesh by, so the two agree to the bit.
     weights: Vec<f32>,
@@ -341,12 +342,12 @@ impl Session {
     }
 
     /// Takes hold of the clay a skeleton's rest pose moves, with the matrices that carry each bone from the rest pose to where it stands.
-    pub fn begin_rest(mesh: &SculptMesh, skin: Arc<Skin>, rest: Arc<Vec<Vec3>>, mats: Vec<Affine3A>, blend: Blend) -> Option<Session> {
-        if rest.len() != mesh.pos.len() {
+    pub fn begin_rest(mesh: &SculptMesh, skin: Arc<Skin>, rest: Arc<Vec<Vec3>>, sculpted: Arc<Vec<u64>>, mats: Vec<Affine3A>, blend: Blend) -> Option<Session> {
+        if rest.len() != mesh.pos.len() || sculpted.len() < mesh.pos.len().div_ceil(64) {
             return None;
         }
         let mut s = Session::begin_skin(mesh, skin)?;
-        s.rest = Some(rest);
+        s.rest = Some((rest, sculpted));
         s.deform = Deform::Rest(mats, blend);
         Some(s)
     }
@@ -398,7 +399,7 @@ impl Session {
     /// added to `dirty`.
     pub fn step(&mut self, mesh: &mut SculptMesh, dirty: &mut Dirty, budget: Duration) -> Option<Step> {
         let started = Instant::now();
-        let (deform, weights, skin, rest) = (&self.deform, &self.weights, self.skin.as_deref(), self.rest.as_ref().map(|r| r.as_slice()));
+        let (deform, weights, skin, rest) = (&self.deform, &self.weights, self.skin.as_deref(), self.rest.as_ref().map(|(r, s)| (r.as_slice(), s.as_slice())));
         let duals = match deform {
             Deform::Skin(m, b) | Deform::Rest(m, b) => dual_bones(m, *b),
             _ => Vec::new(),
@@ -427,8 +428,11 @@ impl Session {
                                     now.push(match (deform, skin) {
                                         (Deform::Skin(mats, _), Some(skin)) => skin.at(mats, duals, v, mesh.pos[v]),
                                         (Deform::Rest(mats, _), Some(skin)) => {
-                                            let r = rest.expect("a rest pose has the rest points")[v];
-                                            r + (mesh.pos[v] - skin.at(mats, duals, v, r))
+                                            let (rest, sculpted) = rest.expect("a rest pose has the rest points");
+                                            let r = rest[v];
+                                            // Nothing but poses has moved this point: it goes back to where it stood, to the bit, whatever blends posed it.
+                                            // One that was sculpted is taken back by what the bones did to where it stood, so what was done to it stays.
+                                            if sculpted[v / 64] >> (v % 64) & 1 == 0 { r } else { r + (mesh.pos[v] - skin.at(mats, duals, v, r)) }
                                         }
                                         _ => deform.at(w, mesh.pos[v]),
                                     });

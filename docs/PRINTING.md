@@ -54,6 +54,8 @@ them, shown on the model as tinted, numbered parts; the cuts keep off thin parts
 numbered. **Base** gives a figure a round, oval, square or hex base with a bevel and a label, the figure sunk into it or on a peg. See
 `docs/ROADMAP.md` for how each is made.
 
+Task 103 is in the same panel, under **Joints that move**: a ball joint or a hinge with a gap the printer's clearance sets (less a **Tighter by** setting for friction), cut where you put the plane, at the skeleton's lit joint or at all its limb joints, as objects ready to print in place. For FDM nothing inside the joint overhangs more than 45 degrees; print with the socket's opening towards the bed.
+
 ## Order
 
 The connector library, fit and coupon, and magnet pockets are small and build straight on task 44,

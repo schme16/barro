@@ -41,6 +41,12 @@ impl BarroApp {
         }
         let update = self.history.update(&mut self.mesh, &mut self.dirty);
         self.carry_out_place();
+        // Undo or redo of a pose by bones moved points the bones moved; anything else it walked over was sculpted.
+        if update.moved && self.dirty.skel.is_empty() && !self.dirty.moved.is_empty() {
+            let moved = std::mem::take(&mut self.dirty.moved);
+            self.skel_sculpted(&moved);
+            self.dirty.moved = moved;
+        }
         self.carry_out_skeleton();
         if update.moved {
             if self.history.busy() {

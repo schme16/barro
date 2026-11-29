@@ -429,7 +429,7 @@ fn sites_on(raster: &Raster, face: &Face, room: f32, apart: f32, count: usize, b
     }
 }
 
-fn lift(face: &Face, p: Vec2) -> Vec3 {
+pub fn lift(face: &Face, p: Vec2) -> Vec3 {
     face.origin + face.u * p.x + face.v * p.y
 }
 
@@ -446,7 +446,7 @@ pub fn peg_sites(part: &Part, face: &Face, o: &KeyOptions) -> (Vec<Vec3>, usize)
 }
 
 /// How far a ray from `from` goes along `dir` before it leaves the model (nothing in the way is as far as can be).
-fn space_along(tree: &Bvh, from: Vec3, dir: Vec3, step: f32) -> f32 {
+pub fn space_along(tree: &Bvh, from: Vec3, dir: Vec3, step: f32) -> f32 {
     tree.ray(from + dir * step, dir, f32::MAX, |_| false).map_or(f32::MAX, |h| h.t)
 }
 

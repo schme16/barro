@@ -42,6 +42,8 @@ enum Phase {
     Release,
     Back(u32),
     Return,
+    /// With `BARRO_BENCH_SKEL_JOINTS=1`: a ball joint at every joint of the rig, on the worker; the frames it costs the window meanwhile.
+    Joints(Instant, u32),
 }
 
 fn pct(v: &mut [f32], p: f32) -> f32 {
@@ -207,14 +209,35 @@ impl BarroApp {
                 b.phase = Phase::Return;
             }
             Phase::Back(n) => b.phase = Phase::Back(n - 1),
+            Phase::Joints(at, frames) => {
+                b.settle.push(self.stats.work_ms);
+                if frames > 5 && !self.fixes.busy() && !self.swapping() {
+                    let mut t = b.settle.clone();
+                    println!("joints: ball joints at every joint of the rig on {} points: {:.0} ms to the end, {} frames, window ms median {:.2}, p95 {:.2}, worst {:.2} ({} objects)", self.mesh.pos.len(), at.elapsed().as_secs_f32() * 1000.0, t.len(), pct(&mut t, 0.5), pct(&mut t, 0.95), pct(&mut t, 1.0), self.objs.list.len());
+                    if let Some(why) = &self.files.problem {
+                        println!("joints: it said: {}", why.replace('\n', " "));
+                    }
+                    if let Some((label, worker, whole)) = &self.fixes.last {
+                        println!("joints: {label}: worker {worker:.0} ms, whole {whole:.0} ms");
+                    }
+                    return false;
+                }
+                b.phase = Phase::Joints(at, frames + 1);
+            }
             Phase::Return => {
                 b.settle.push(self.stats.work_ms);
                 b.real.push((self.stats.work_ms - self.stats.draw_ms).max(0.0));
                 if !self.gizmo.posing() {
                     let (mut t, mut r) = (b.settle.clone(), b.real.clone());
                     println!("skeleton: rest pose over {} frames: window ms median {:.2}, p95 {:.2}, worst {:.2}; without the card's wait worst {:.2}", t.len(), pct(&mut t, 0.5), pct(&mut t, 0.95), pct(&mut t, 1.0), pct(&mut r, 1.0));
-                    println!("skeleton: done (the history holds {} steps)", self.history.len());
-                    return false;
+                    if std::env::var_os("BARRO_BENCH_SKEL_JOINTS").is_some() {
+                        b.settle.clear();
+                        b.phase = Phase::Joints(Instant::now(), 0);
+                        self.joint_bench_start(ctx);
+                    } else {
+                        println!("skeleton: done (the history holds {} steps)", self.history.len());
+                        return false;
+                    }
                 }
             }
         }

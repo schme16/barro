@@ -93,6 +93,7 @@ mod stroketext;
 mod printlabel;
 mod splitfit;
 mod printbase;
+mod joints;
 mod printkey;
 mod hollow;
 mod printfix;

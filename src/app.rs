@@ -44,6 +44,7 @@ mod layers_bench;
 mod primitives;
 mod printing;
 mod printcheck;
+mod joints;
 mod printcut;
 mod printsplit;
 mod printbases;
@@ -1042,6 +1043,10 @@ impl BarroApp {
 
     /// Adds an undo step (packed on the worker, the oldest let go when the budget is spent).
     fn keep_step(&mut self, step: Step) {
+        // A stroke (or a pose that isn't the skeleton's) moves points the skeleton didn't: Rest pose keeps what it did to them.
+        if !step.pos.is_empty() && self.gizmo.skel.pending_pose().is_none() {
+            self.skel_sculpted(&step.verts);
+        }
         self.history.push(step, &self.mesh);
         self.files.changed();
     }

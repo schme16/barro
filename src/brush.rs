@@ -197,6 +197,8 @@ pub struct Dirty {
     pub place: [u32; 12],
     /// Undo or redo moved a skeleton's joints: what moved, for the window to carry out (`skeleton::Skeleton::flip`).
     pub skel: Vec<std::sync::Arc<crate::skeleton::Moved>>,
+    /// Undo or redo took a stroke of the weight brush back or forward: the points' words xor what they were, for the window to carry out.
+    pub weights: Vec<std::sync::Arc<crate::skeleton::WeightXor>>,
 }
 
 impl Dirty {
@@ -219,6 +221,7 @@ impl Dirty {
         self.tri_slots.clear();
         self.place = [0; 12];
         self.skel.clear();
+        self.weights.clear();
     }
 
     /// Room for `verts` vertices, mid-frame, when dynamic topology adds a page of them.

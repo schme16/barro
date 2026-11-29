@@ -95,6 +95,14 @@ impl Default for Skeleton {
 /// What turning a joint did to the joints below it: a joint's number, and the bits of its position and its turn (xyz, then xyzw), old xor new, which undo and redo carry out.
 pub type Moved = Vec<(u32, [u32; 7])>;
 
+/// What a stroke of the weight brush changed: each point and its two words (old xor new, so the same list undoes and redoes the stroke).
+#[derive(Clone, Debug, Default)]
+pub struct WeightXor {
+    /// Which skin it was painted on (the window's `Bound::epoch`).
+    pub epoch: u64,
+    pub words: Vec<(u32, [u32; 2])>,
+}
+
 /// The turn the twin of a joint makes when the joint turns by `q`: the mirror image (across X) of a turn is a turn about the mirrored axis the other way.
 pub fn mirrored_turn(q: Quat) -> Quat {
     Quat::from_xyzw(q.x, -q.y, -q.z, q.w)
@@ -1097,6 +1105,71 @@ mod tests {
         assert!(m.pos[top].distance(q * was[top]) < 0.02, "the tip turned with the upper bone: {:?} against {:?}", m.pos[top], q * was[top]);
         let bottom = (0..m.pos.len()).min_by(|&a, &b| was[a].y.total_cmp(&was[b].y)).unwrap();
         assert!(m.pos[bottom].distance(was[bottom]) < 1e-4, "the lower end held");
+    }
+
+    /// Poses the rod with each turn in `turns` (a joint, an angle about z, and the blend that made it), one session apiece as the window does.
+    fn pose_with(m: &mut SculptMesh, s: &mut Skeleton, skin: &Arc<Skin>, turns: &[(usize, f32, crate::pose::Blend)]) {
+        use crate::brush::Dirty;
+        use crate::pose::{Deform, Session};
+        let mut d = Dirty::default();
+        d.begin(m.pos.len());
+        for &(joint, angle, blend) in turns {
+            let q = Quat::from_rotation_z(angle);
+            let mut session = Session::begin_skin(m, skin.clone()).expect("points with bones");
+            session.set(Deform::Skin(s.turn_matrices(joint, q), blend));
+            s.apply_turn(joint, q);
+            session.finish(m, &mut d);
+        }
+    }
+
+    #[test]
+    fn rest_pose_after_linear_and_dual_quaternion_poses_mixed_is_the_rest_to_the_bit() {
+        use crate::brush::Dirty;
+        use crate::pose::{Blend, Session};
+        let mut m = rod();
+        let mut s = leg();
+        let skin = Arc::new(compute_skin(&SkinJob::of(&m, s.segments())));
+        s.set_rest();
+        let was = m.pos.clone();
+        let rest = Arc::new(was.clone());
+        pose_with(&mut m, &mut s, &skin, &[(1, 1.0, Blend::Linear), (1, -0.4, Blend::Dual), (1, 0.7, Blend::Linear), (1, 0.3, Blend::Dual)]);
+        assert!(s.posed() && m.pos.iter().zip(&was).any(|(a, b)| a.distance(*b) > 0.1), "it is posed");
+        // Rest with a blend that is neither the last pose's nor any one pose's: the points still come back as they were.
+        for blend in [Blend::Linear, Blend::Dual] {
+            let mut back = SculptMesh::new(m.pos.clone(), (*m.tris).clone());
+            let mut d = Dirty::default();
+            d.begin(back.pos.len());
+            let sculpted = Arc::new(vec![0u64; back.pos.len().div_ceil(64)]);
+            let mut session = Session::begin_rest(&back, skin.clone(), rest.clone(), sculpted, s.rest_matrices(), blend).expect("a rest pose");
+            session.finish(&mut back, &mut d);
+            let same = back.pos.iter().zip(&was).all(|(a, b)| a.x.to_bits() == b.x.to_bits() && a.y.to_bits() == b.y.to_bits() && a.z.to_bits() == b.z.to_bits());
+            assert!(same, "every point is exactly where it stood, with {blend:?} on");
+        }
+    }
+
+    #[test]
+    fn rest_pose_keeps_what_was_sculpted_since_and_only_that() {
+        use crate::brush::Dirty;
+        use crate::pose::{Blend, Session};
+        let mut m = rod();
+        let mut s = leg();
+        let skin = Arc::new(compute_skin(&SkinJob::of(&m, s.segments())));
+        s.set_rest();
+        let was = m.pos.clone();
+        pose_with(&mut m, &mut s, &skin, &[(1, 0.8, Blend::Dual)]);
+        // A bump on the point at the top, marked as sculpted.
+        let top = (0..m.pos.len()).max_by(|&a, &b| was[a].y.total_cmp(&was[b].y)).unwrap();
+        m.pos[top] += Vec3::new(0.0, 0.0, 0.05);
+        let mut sculpted = vec![0u64; m.pos.len().div_ceil(64)];
+        sculpted[top / 64] |= 1 << (top % 64);
+        let mut d = Dirty::default();
+        d.begin(m.pos.len());
+        let mut session = Session::begin_rest(&m, skin, Arc::new(was.clone()), Arc::new(sculpted), s.rest_matrices(), Blend::Dual).unwrap();
+        session.release(&m);
+        session.finish(&mut m, &mut d);
+        assert!(m.pos[top].distance(was[top] + Vec3::new(0.0, 0.0, 0.05)) < 1e-4, "the bump stays: {:?}", m.pos[top] - was[top]);
+        let others = (0..m.pos.len()).filter(|&v| v != top).all(|v| m.pos[v].to_array().map(f32::to_bits) == was[v].to_array().map(f32::to_bits));
+        assert!(others, "nothing else moved from the rest");
     }
 
     #[test]

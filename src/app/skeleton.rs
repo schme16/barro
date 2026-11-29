@@ -25,6 +25,20 @@ pub(super) struct Bound {
     key: Key,
     /// The points as they stood when the skin was made, for the rest pose.
     rest: Arc<Vec<Vec3>>,
+    /// Which skin this is (a new one each time it is worked out or taken up), so a weight stroke in the history only goes back onto the skin it was made on.
+    pub(super) epoch: u64,
+    /// One bit a point: set once anything but a pose by bones has moved it since the skin was made, so Rest pose puts the rest back exactly
+    /// on the others (see `Session::begin_rest`).
+    sculpted: Arc<Vec<u64>>,
+}
+
+impl Bound {
+    /// A skin just made, or taken up from a file (`known` false: what has been done to the clay since is unknown, so every point counts as sculpted).
+    fn new(skin: Arc<Skin>, key: Key, rest: Arc<Vec<Vec3>>, known: bool) -> Bound {
+        static EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let sculpted = Arc::new(vec![if known { 0 } else { u64::MAX }; rest.len().div_ceil(64)]);
+        Bound { skin, key, rest, epoch: EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed), sculpted }
+    }
 }
 
 /// A joint being dragged: which, and where it (and its twin) stood, for Escape.
@@ -84,13 +98,26 @@ impl SkelState {
         self.pending = Some((moved, label));
     }
 
+    pub fn pending_pose(&self) -> Option<&'static str> {
+        self.pending.as_ref().map(|p| p.1)
+    }
+
     pub fn take_pending(&mut self) -> Option<(Moved, &'static str)> {
         self.pending.take()
     }
 
-    /// The skin, to be changed by the brush (the key is the same: it is the same skin, painted).
-    pub(super) fn bound_mut(&mut self) -> Option<&mut Bound> {
-        self.bound.as_mut()
+    /// Undo or redo of a weight stroke: each point named takes its other words, and the weight view works its numbers out again.
+    pub fn carry_out_weights(&mut self, xor: &crate::skeleton::WeightXor) {
+        // A stroke made on a skin that has since been worked out again has nothing to go back onto.
+        let Some(bound) = self.bound.as_mut().filter(|b| b.epoch == xor.epoch) else { return };
+        let skin = Arc::make_mut(&mut bound.skin);
+        for &(v, x) in &xor.words {
+            if let Some(w) = skin.words.get_mut(v as usize * 2..v as usize * 2 + 2) {
+                w[0] ^= x[0];
+                w[1] ^= x[1];
+            }
+        }
+        self.paint.stale();
     }
 
     pub fn working(&self) -> bool {
@@ -154,7 +181,7 @@ impl BarroApp {
                 let key = job.key;
                 self.gizmo.skel.job = None;
                 if key == self.skel_key() {
-                    self.gizmo.skel.bound = Some(Bound { skin: Arc::new(skin), key, rest: Arc::new(pos) });
+                    self.gizmo.skel.bound = Some(Bound::new(Arc::new(skin), key, Arc::new(pos), true));
                     self.gizmo.skel.skel.set_rest();
                     self.gizmo.skel.bind_ms = Some(ms);
                     self.files.say(format!("The skin is ready ({ms:.0} ms). Turn a joint with its rings."));
@@ -183,8 +210,19 @@ impl BarroApp {
         // Saved only when the joints were posed; otherwise the shape as it stands is the rest.
         let rest = if store.rest.len() == n { store.rest.clone() } else { Arc::new(self.mesh.pos.clone()) };
         let key = self.skel_key();
-        self.gizmo.skel.bound = Some(Bound { skin: store.skin.clone(), key, rest });
+        self.gizmo.skel.bound = Some(Bound::new(store.skin.clone(), key, rest, false));
         self.gizmo.skel.paint.stale();
+    }
+
+    /// Points something other than a pose by bones has moved: Rest pose keeps what was done to them.
+    pub(super) fn skel_sculpted(&mut self, verts: &[u32]) {
+        let Some(b) = self.gizmo.skel.bound.as_mut() else { return };
+        let bits = Arc::make_mut(&mut b.sculpted);
+        for &v in verts {
+            if let Some(w) = bits.get_mut(v as usize / 64) {
+                *w |= 1 << (v % 64);
+            }
+        }
     }
 
     /// The skin as it stands, to be held with a project, with the rest shape when the joints are away from their rest.
@@ -318,7 +356,8 @@ impl BarroApp {
             return;
         }
         let mats = self.gizmo.skel.skel.rest_matrices();
-        let Some(mut session) = Session::begin_rest(&self.mesh, skin, rest, mats, self.gizmo.skel.blend) else {
+        let sculpted = self.gizmo.skel.bound.as_ref().map(|b| b.sculpted.clone()).unwrap_or_default();
+        let Some(mut session) = Session::begin_rest(&self.mesh, skin, rest, sculpted, mats, self.gizmo.skel.blend) else {
             self.files.say("The model has changed since the skin was made, so there's no rest pose to go back to. Turn a joint to make the skin afresh.");
             return;
         };
@@ -332,6 +371,10 @@ impl BarroApp {
     pub(super) fn carry_out_skeleton(&mut self) {
         for m in std::mem::take(&mut self.dirty.skel) {
             self.gizmo.skel.skel.flip(&m);
+        }
+        for w in std::mem::take(&mut self.dirty.weights) {
+            self.gizmo.skel.carry_out_weights(&w);
+            self.files.changed();
         }
     }
 
@@ -442,9 +485,6 @@ impl BarroApp {
                         }
                     }
                 });
-                if ui.add_enabled(self.gizmo.skel.paint.strokes() > 0, egui::Button::new(format!("Undo stroke ({})", self.gizmo.skel.paint.strokes()))).on_hover_text("Take back the last stroke of the brush").clicked() {
-                    self.skel_paint_undo();
-                }
             });
         } else if self.gizmo.skel.paint.view {
             ui.label(egui::RichText::new(if ready { "Move the pointer over the clay: it shows the bone there." } else { "Working out the skin..." }).font(theme::medium(11.0)).color(pal().text_3));
@@ -535,7 +575,7 @@ impl BarroApp {
                 remake |= ui.add(egui::Slider::new(&mut p.blend, 0.05..=0.8).fixed_decimals(2)).on_hover_text("How wide the blend between two bones is, as a share of the clay's thickness: small is a tight hinge, large is soft").changed();
             });
             ui.horizontal(|ui| {
-                if ui.add_enabled(joints > 0 && mine, egui::Button::new("Remake skin")).on_hover_text("Work the skin out again (any weight painting is lost)").clicked() {
+                if ui.add_enabled(joints > 0 && mine, egui::Button::new("Remake skin")).on_hover_text("Work the skin out again (any weight painting is lost, and its strokes leave the history's reach)").clicked() {
                     remake = true;
                 }
             });

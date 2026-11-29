@@ -132,6 +132,8 @@ pub struct PrintCut {
     auto_drains: bool,
     /// Where the last split's plane was, in the object's own space.
     last_plane: Option<(Vec3, Vec3)>,
+    /// Joints that move (`joints.rs`).
+    pub(super) joints: super::joints::JointsUi,
 }
 
 impl Default for PrintCut {
@@ -179,6 +181,7 @@ impl Default for PrintCut {
             view_tilt: 0.0,
             auto_drains: false,
             last_plane: None,
+            joints: Default::default(),
         }
     }
 }
@@ -223,6 +226,7 @@ impl PrintCut {
                         c.magnet = w[6..].parse().unwrap_or(1);
                     }
                     "nokeys" => c.keys = false,
+                    w if c.joints.word(w) => {}
                     "piece" => c.on_piece = true,
                     "go" => c.auto = Some((40, true)),
                     "apart" => c.apart = true,
@@ -504,6 +508,19 @@ impl BarroApp {
         // For the captures: by themselves after a few frames, once the model is in.
         let ready = self.can_fix().is_ok() && !self.mesh_new;
         let (mut coupon, mut under, mut label_under) = (false, false, false);
+        let (lit, joint_n) = self.joint_counts();
+        let mut joint_ask: Option<super::joints::JointAsk> = None;
+        match self.printcut.joints.auto {
+            Some((n, _)) if n > 0 => {
+                self.printcut.joints.auto = self.printcut.joints.auto.map(|(n, a)| (n - 1, a));
+                ctx.request_repaint();
+            }
+            Some((_, a)) if ready => {
+                self.printcut.joints.auto = None;
+                joint_ask = Some(a);
+            }
+            _ => {}
+        }
         for (slot, fire) in [(&mut self.printcut.auto_coupon, &mut coupon), (&mut self.printcut.auto_under, &mut under)] {
             match *slot {
                 Some(n) if n > 0 => {
@@ -586,6 +603,12 @@ impl BarroApp {
                         c.hand.clear();
                     }
                 });
+            });
+            egui::CollapsingHeader::new("Joints that move").default_open(c.joints.auto.is_some()).show(ui, |ui| {
+                let (clearance, fdm) = (c.clearance_mm, c.fit.printer == Printer::Fdm);
+                if let Some(a) = c.joints.section(ui, clearance, fdm, lit, joint_n) {
+                    joint_ask = Some(a);
+                }
             });
             egui::CollapsingHeader::new("Fit to the printer").default_open(c.auto_coupon.is_some()).show(ui, |ui| {
                 ui.label(RichText::new("Pick your printer and the clearance follows. Print a coupon once to settle the last fraction.").color(p.text_2));
@@ -729,6 +752,20 @@ impl BarroApp {
             self.printcut.hand_magnets.clear();
             self.printcut.placing = false;
             self.printcut.placing_magnet = false;
+        }
+        if let Some(ask) = joint_ask {
+            use super::joints::{JointAsk, Place};
+            let c = &self.printcut;
+            let o = c.joints.options(mm, c.clearance_mm, c.fit.printer == Printer::Fdm);
+            let j = c.joints.clone();
+            let places = match ask {
+                JointAsk::Here => vec![Place { point, normal, kind: o.kind, axis: None, name: String::new() }],
+                JointAsk::Lit => self.joint_places(false, &j),
+                JointAsk::All => self.joint_places(true, &j),
+            };
+            let o = crate::joints::JointOptions { at: if ask == JointAsk::Here { self.printcut.hand.first().copied() } else { None }, ..o };
+            self.printcut.hand.clear();
+            self.joint_start(ctx, places, o, mm);
         }
         if under {
             let m = self.printcut.magnet_options(mm);
