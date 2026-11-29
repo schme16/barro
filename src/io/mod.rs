@@ -58,6 +58,8 @@ pub struct Scene {
     pub more: Vec<Scene>,
     /// Which object (0 is this one, then `more` in order) was in hand.
     pub active: usize,
+    /// The panel's folders; the objects' `props.folder` count into this. Only the first object has them, as it has the camera.
+    pub folders: Vec<FolderProps>,
     /// A small PNG of the view as it was when this was saved (`png.rs`), kept in the file's `thmb` chunk for the recent-files list. Only a save from the window has one.
     pub thumb: Option<Arc<Vec<u8>>>,
 }
@@ -73,11 +75,30 @@ pub struct Props {
     pub ghost: bool,
     /// Its place in the scene (the columns of an affine transform), an identity until objects can be moved.
     pub transform: [f32; 12],
+    /// The folder it sits in, as a place in the first object's `folders` (version 7).
+    pub folder: Option<u32>,
+}
+
+/// A folder of the Objects panel as the project keeps it, in the order the panel lists them. Solo is a way of looking, so it isn't kept.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FolderProps {
+    pub name: String,
+    /// Whether its objects are listed under it.
+    pub open: bool,
+    pub visible: bool,
+    pub locked: bool,
+}
+
+impl Default for FolderProps {
+    fn default() -> FolderProps {
+        FolderProps { name: String::new(), open: true, visible: true, locked: false }
+    }
 }
 
 impl Default for Props {
     fn default() -> Props {
-        Props { name: String::new(), visible: true, locked: false, ghost: false, transform: glam::Affine3A::IDENTITY.to_cols_array() }
+        Props { name: String::new(), visible: true, locked: false, ghost: false, transform: glam::Affine3A::IDENTITY.to_cols_array(), folder: None }
     }
 }
 

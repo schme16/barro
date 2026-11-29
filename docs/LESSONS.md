@@ -73,6 +73,17 @@ to a few.
 **For Barro:** thumbnails, matcap previews, autosave and anything "idle" stop the moment the pen
 moves, and each slice of it fits in a few milliseconds.
 
+Barro's pose release (a few pages of points a frame going into the mesh) found two more ways a slice
+overruns its frame. A slice costs the frame more than its own time: every page it makes is sent to
+the card and drawn, about 1.7 times the slice at level 9, so the budget is sized from what the last
+frame cost as a whole (`frameclock::slice_budget_ms` on a frame no longer than 8 ms, divided by the
+multiple read off the last frame), not from the slice's own milliseconds. And anything that watches
+the mesh's revision and rebuilds when it changes (the mirror planes' cut through the model, 3 ms a
+frame) runs every frame while pages land, so it waits as it does during a stroke. Past that, one
+slice a frame is still one slice: the stages that do the most per page (settling normals and bounds,
+eight times moving the points) go two pages at a time, so a frame overruns its budget by one small
+unit and not by thirty-two pages.
+
 ## 6. Video memory only for what's used
 
 - A 4K project with 8 layers went from 9.2 GB to 3.6 GB, so an 8 GB card can paint at 4K: extras

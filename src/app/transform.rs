@@ -222,6 +222,15 @@ fn handle_name(h: Handle, pose: bool) -> &'static str {
     }
 }
 
+/// How the pose's release is paced: the milliseconds its last slice took, and how many times that a frame cost.
+#[derive(Default)]
+pub(super) struct PosePace {
+    pub(super) last_ms: Option<f32>,
+    cost: Option<f32>,
+    /// Frames still to leave the mirror planes' cuts alone after a pose landed.
+    pub(super) quiet: u8,
+}
+
 impl BarroApp {
     /// Where the pivot is in the scene right now.
     pub(super) fn pivot_world(&mut self) -> Vec3 {
@@ -342,13 +351,35 @@ impl BarroApp {
     /// Every frame: a pose that was let go goes into the mesh a few pages at a time (about 2 ms of the window's frame), while the card goes
     /// on drawing it from the old points until each page of the new ones is sent. Done, it is one undo step.
     pub(super) fn pose_tick(&mut self, ctx: &Context) {
+        if self.pose_pace.quiet > 0 {
+            self.pose_pace.quiet -= 1;
+            ctx.request_repaint();
+        }
         if !self.gizmo.committing() {
             return;
         }
-        let done = self.gizmo.session.as_mut().and_then(|s| s.step(&mut self.mesh, &mut self.dirty, std::time::Duration::from_micros(2000)));
+        // What a frame has for the pose. A frame's whole cost is about a multiple of its slice (the pages the slice made go to the card, and
+        // the card draws them), a multiple that differs from stage to stage, so it is read off the last frame and the slice is what a frame
+        // that is no longer than the window's (up to `RELEASE_FRAME_MAX_MS`) can hold, a margin left over. Until the window has seen
+        // enough frames to say how long they are, the slice stays the 2 ms it was.
+        let last = self.pose_pace.last_ms.take();
+        let budget = match (self.frame_clock.interval_ms(), last) {
+            (Some(interval), Some(ms)) if ms > 0.2 => {
+                let cost = ((self.stats.work_ms - self.stats.draw_ms) / ms).max(1.0);
+                let cost = self.pose_pace.cost.map_or(cost, |c| c * 0.5 + cost * 0.5);
+                self.pose_pace.cost = Some(cost);
+                (crate::frameclock::slice_budget_ms(interval.min(crate::pose::RELEASE_FRAME_MAX_MS), 0.0) / cost).clamp(crate::frameclock::slice_budget_ms(0.0, 0.0), crate::pose::RELEASE_BUDGET_MAX_MS)
+            }
+            _ => crate::frameclock::slice_budget_ms(0.0, 0.0),
+        };
+        let started = std::time::Instant::now();
+        let done = self.gizmo.session.as_mut().and_then(|s| s.step(&mut self.mesh, &mut self.dirty, std::time::Duration::from_secs_f32(budget / 1000.0)));
+        self.pose_pace.last_ms = Some(started.elapsed().as_secs_f32() * 1000.0);
         match done {
             Some(step) => {
                 self.gizmo.session = None;
+                // The frame the pose lands in has its last slice and the undo step to do; the mirror planes' cuts wait two frames for the next.
+                self.pose_pace = PosePace { quiet: 2, ..PosePace::default() };
                 self.keep_step(step);
                 self.history.label("Pose");
             }

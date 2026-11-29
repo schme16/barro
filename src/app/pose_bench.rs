@@ -20,6 +20,10 @@ pub struct PoseBench {
     waited: Vec<f32>,
     card: Vec<f32>,
     settle: Vec<f32>,
+    steps: Vec<f32>,
+    /// The window's frame without the card's wait (which only the bench's timing of the draw puts there).
+    real: Vec<f32>,
+    parts: Vec<(f32, f32, f32)>,
     uploads: f32,
 }
 
@@ -42,7 +46,7 @@ fn pct(v: &mut [f32], p: f32) -> f32 {
 impl PoseBench {
     pub fn from_env() -> Option<PoseBench> {
         let frames: usize = std::env::var("BARRO_BENCH_POSE").ok()?.parse().ok()?;
-        (frames > 0).then(|| PoseBench { frames, all: std::env::var_os("BARRO_BENCH_POSE_ALL").is_some(), phase: Phase::Mask, times: Vec::new(), waited: Vec::new(), card: Vec::new(), settle: Vec::new(), uploads: 0.0 })
+        (frames > 0).then(|| PoseBench { frames, all: std::env::var_os("BARRO_BENCH_POSE_ALL").is_some(), phase: Phase::Mask, times: Vec::new(), waited: Vec::new(), card: Vec::new(), settle: Vec::new(), steps: Vec::new(), real: Vec::new(), parts: Vec::new(), uploads: 0.0 })
     }
 }
 
@@ -123,9 +127,19 @@ impl BarroApp {
             }
             Phase::Release => {
                 b.settle.push(self.stats.work_ms);
+                b.steps.push(self.pose_pace.last_ms.unwrap_or(0.0));
+                b.real.push((self.stats.work_ms - self.stats.draw_ms).max(0.0));
+                b.parts.push((self.stats.finish_ms, self.stats.draw_ms, self.stats.upload_bytes as f32 / 1048576.0));
                 if !self.gizmo.posing() {
                     let mut t = b.settle.clone();
                     println!("pose: put into the mesh over {} frames: window ms median {:.2}, p95 {:.2}, worst {:.2}", t.len(), pct(&mut t, 0.5), pct(&mut t, 0.95), pct(&mut t, 1.0));
+                    let mut r = b.real.clone();
+                    println!("pose: the same without the card's wait: median {:.2}, p95 {:.2}, worst {:.2}", pct(&mut r, 0.5), pct(&mut r, 0.95), pct(&mut r, 1.0));
+                    if std::env::var_os("BARRO_BENCH_POSE_FRAMES").is_some() {
+                        println!("pose: release frames {:?}", b.settle.iter().map(|v| (v * 10.0).round() / 10.0).collect::<Vec<_>>());
+                        println!("pose: release parts (finish ms, draw ms, MB sent) {:?}", b.parts.iter().map(|v| ((v.0 * 10.0).round() / 10.0, (v.1 * 10.0).round() / 10.0, (v.2 * 10.0).round() / 10.0)).collect::<Vec<_>>());
+                        println!("pose: release steps  {:?}", b.steps.iter().map(|v| (v * 10.0).round() / 10.0).collect::<Vec<_>>());
+                    }
                     println!("pose: done");
                     return false;
                 }

@@ -45,6 +45,7 @@ mod open_bench;
 mod curve;
 mod curve_bench;
 mod boolean;
+mod compose;
 mod boolean_bench;
 mod cut;
 mod cut_bench;
@@ -166,6 +167,7 @@ pub struct BarroApp {
     curve_bench: Option<curve_bench::CurveBench>,
     /// Join, subtract and intersect between two objects (`app/boolean.rs`).
     boolean: boolean::Boolean,
+    compose: compose::Compose,
     boolean_bench: Option<boolean_bench::BooleanBench>,
     open_bench: Option<open_bench::OpenBench>,
     cam: OrbitCamera,
@@ -238,6 +240,8 @@ pub struct BarroApp {
     walked: Option<(usize, f32)>,
     /// How long the window's frames are, for the slices of work that follow them (the scrub, an undo of dynamic topology).
     frame_clock: crate::frameclock::FrameClock,
+    /// What the pose's release spent and what a frame spends beside it (`app/transform.rs`).
+    pose_pace: transform::PosePace,
     timeline: timeline::Timeline,
     undo_settings: history::Settings,
     stats: Stats,
@@ -356,6 +360,7 @@ impl BarroApp {
             extract_bench: None,
             curve_bench: None,
             boolean: Default::default(),
+            compose: Default::default(),
             boolean_bench: None,
             open_bench: None,
             cam,
@@ -410,6 +415,7 @@ impl BarroApp {
             },
             walked: None,
             frame_clock: crate::frameclock::FrameClock::new(),
+            pose_pace: Default::default(),
             timeline: Default::default(),
             undo_settings,
             stats: Stats::default(),
@@ -1612,9 +1618,10 @@ impl BarroApp {
             landed = spot.map(|s| (s, surfring::Look { pressed: None, ..look }));
         }
 
-        // The mirror planes, and where each copy of the brush lands.
+        // The mirror planes, and where each copy of the brush lands. A pose going into the mesh changes its shape a few pages a frame, and the cut of each
+        // plane through it is left until the pose has landed, as it is during a stroke (found again every frame it cost 3 ms of the release's frame).
         let landing = landed.as_ref().filter(|_| self.sym.is_on() && self.nav.is_none() && !self.mask_tools.dragging()).map(|(s, l)| (s, l, toward));
-        self.guides.paint(&ui.painter().with_clip_rect(rect), rect, &self.ocam(), &self.mesh, &self.sym, self.object, self.rev, self.active.is_some(), landing);
+        self.guides.paint(&ui.painter().with_clip_rect(rect), rect, &self.ocam(), &self.mesh, &self.sym, self.object, self.rev, self.active.is_some() || self.gizmo.committing() || self.pose_pace.quiet > 0, landing);
 
         self.mask_tools.paint(ui.painter(), mods.alt);
         self.gizmo_paint(ui, rect, hover);
@@ -1658,9 +1665,9 @@ impl BarroApp {
         }
 
         // The objects, over the view at the bottom right, above the chords line.
-        let busy = self.switch_blocked();
+        let gates = crate::objpanel::Gates { switch: self.switch_blocked(), compose: self.compose_blocked(), merge: self.merge_blocked() };
         let counts: Vec<usize> = (0..self.objs.len()).map(|i| self.tris_of_object(i)).collect();
-        let actions = self.objpanel.show(&ctx, rect, 30.0, &mut self.objs, busy, &|i| counts[i]);
+        let actions = self.objpanel.show(&ctx, rect, 30.0, &mut self.objs, gates, &|i| counts[i]);
         self.objects_actions(&ctx, actions);
         self.layers_panel(&ctx, rect);
 
@@ -1751,6 +1758,7 @@ impl eframe::App for BarroApp {
         self.remesh_frame(&ctx);
         self.decimate_frame(&ctx);
         self.cut_frame(&ctx);
+        self.compose_frame(&ctx);
         self.curve_frame(&ctx);
         self.extract_frame(&ctx);
         self.boolean_frame(&ctx);

@@ -49,7 +49,7 @@
 //! mesh in it would open in version 1, but the levels would be lost on the next save, so the version
 //! says so); a file with hidden triangles is version 3 (an older Barro would show them all and lose
 //! what was hidden on the next save); one with a level made the simple way is version 4 (an older Barro would step
-//! through it with Loop and bend the model); a file with face sets is version 5 (an older Barro would drop them); a file with sculpt layers is version 7; a file with more than one object is version 6 (an older Barro would show the first and lose the rest on the next save); a file with none of these is still written as version 1. New kinds of data arrive as new chunks. A tag that starts with a capital letter is one the work
+//! through it with Loop and bend the model); a file with face sets is version 5 (an older Barro would drop them); a file with sculpt layers is version 7; a file with folders in the Objects panel is version 8 (an older Barro would show the objects and drop the folders on the next save); a file with more than one object is version 6 (an older Barro would show the first and lose the rest on the next save); a file with none of these is still written as version 1. New kinds of data arrive as new chunks. A tag that starts with a capital letter is one the work
 //! depends on, so a Barro that doesn't know it refuses the file rather than quietly lose it; a
 //! tag that starts with a small letter (a thumbnail, say) is skipped. New fields in `HEAD` are
 //! ignored by older Barros.
@@ -64,7 +64,7 @@ use glam::Vec3;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use super::{Layer, Progress, Props, Scene, View};
+use super::{FolderProps, Layer, Progress, Props, Scene, View};
 use crate::multires::{Level, Multires, Parent, Rule};
 
 const _: () = assert!(cfg!(target_endian = "little"), "the .barro format is little-endian and Barro writes it by copying memory");
@@ -72,7 +72,7 @@ const _: () = assert!(cfg!(target_endian = "little"), "the .barro format is litt
 pub const EXTENSION: &str = "barro";
 pub const MAGIC: [u8; 8] = *b"\x89BARRO\r\n";
 /// The newest version this Barro writes and the newest it reads.
-pub const VERSION: u32 = 7;
+pub const VERSION: u32 = 8;
 
 const RAW: u8 = 0;
 const LZ4: u8 = 1;
@@ -99,6 +99,9 @@ struct Head {
     props: Props,
     #[serde(default)]
     active: usize,
+    /// The panel's folders (version 8).
+    #[serde(default)]
+    folders: Vec<FolderProps>,
 }
 
 #[allow(dead_code)]
@@ -178,8 +181,8 @@ pub fn write(w: &mut impl Write, scene: &Scene, progress: &Progress) -> Result<(
         }
     }
     w.write_all(&MAGIC)?;
-    // Only a file that needs a version says so, so a plain one still opens in an older Barro. Several objects are version 6.
-    let version = all.iter().map(|s| needed_version(s)).max().unwrap_or(1).max(if scene.more.is_empty() { 1 } else { 6 });
+    // Only a file that needs a version says so, so a plain one still opens in an older Barro. Several objects are version 6, sculpt layers 7 and folders 8.
+    let version = all.iter().map(|s| needed_version(s)).max().unwrap_or(1).max(if scene.more.is_empty() { 1 } else { 6 }).max(if scene.folders.is_empty() { 1 } else { 8 });
     w.write_all(&version.to_le_bytes())?;
     let head = Head {
         app: format!("Barro {}", env!("CARGO_PKG_VERSION")),
@@ -192,6 +195,7 @@ pub fn write(w: &mut impl Write, scene: &Scene, progress: &Progress) -> Result<(
         origin: scene.origin.clone(),
         props: scene.props.clone(),
         active: scene.active,
+        folders: scene.folders.clone(),
     };
     put(w, b"HEAD", &serde_json::to_vec(&head)?, false)?;
     if let Some(png) = &scene.thumb {
@@ -559,6 +563,7 @@ pub fn read(path: &Path, progress: &Progress) -> Result<Scene> {
     first.settings = head.settings;
     first.origin = head.origin;
     first.active = head.active.min(done.len());
+    first.folders = head.folders;
     first.more = done;
     Ok(first)
 }
@@ -680,6 +685,32 @@ mod tests {
         assert_eq!(version(&scene), 6);
         // The version is what the parts need: the second object's face sets would make a single file version 5.
         assert_eq!(version(&second()), 5);
+    }
+
+    #[test]
+    fn folders_are_version_eight_and_come_back_with_their_objects() {
+        let version = |s: &Scene| {
+            let mut b = Vec::new();
+            write(&mut b, s, &Progress::default()).unwrap();
+            u32::from_le_bytes(b[8..12].try_into().unwrap())
+        };
+        let mut scene = sample();
+        scene.more = vec![second()];
+        assert_eq!(version(&scene), 6, "objects without folders stay version 6, so an older Barro still opens them");
+        scene.folders = vec![FolderProps { name: "Hats".into(), open: false, visible: false, locked: true }];
+        scene.more[0].props.folder = Some(0);
+        assert_eq!(version(&scene), 8);
+        let back = round_trip(&scene);
+        assert_eq!(back.folders, scene.folders);
+        assert_eq!((back.props.folder, back.more[0].props.folder), (None, Some(0)));
+        assert!(back.more[0].props.locked && !back.more[0].props.visible, "its own switches are kept beside its folder's");
+        // A project from the version before has no folders, and its objects are in none.
+        let plain = round_trip(&{
+            let mut s = sample();
+            s.more = vec![second()];
+            s
+        });
+        assert!(plain.folders.is_empty() && plain.more[0].props.folder.is_none());
     }
 
     #[test]
@@ -998,6 +1029,10 @@ mod timing {
         let mut scene = ball("Sphere", 1.0, Vec3::ZERO, Vec3::new(1.0, 0.9, 1.0));
         scene.props.name = "Body".into();
         scene.more = vec![ball("Head", 0.62, Vec3::new(0.0, 1.45, 0.0), Vec3::ONE), ball("Hat", 0.5, Vec3::new(0.0, 2.15, 0.0), Vec3::new(1.0, 0.55, 1.0))];
+        // BARRO_WRITE_SCENE_ARM=1 adds an arm off to one side, so a mirror copy of it is easy to tell from it.
+        if std::env::var_os("BARRO_WRITE_SCENE_ARM").is_some() {
+            scene.more.push(ball("Arm", 0.4, Vec3::new(1.5, 0.5, 0.0), Vec3::new(1.7, 0.45, 0.6)));
+        }
         crate::io::save(Path::new(&path), &scene, false, &Progress::default()).unwrap();
     }
 

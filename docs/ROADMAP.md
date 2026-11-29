@@ -86,7 +86,7 @@ stack, its look and its lessons (`docs/LESSONS.md`).
   out; Crease digs the Crease brush's V along it. Moves in, moves out, so `app/border.rs` can lay them as a live preview, take them off
   and keep the old places as the one undo step; a mask or hidden clay holds, and a symmetry's mirror image of the border is worked too
 - `src/objects.rs`: the scene (see **Objects** below): a list of objects with an eye, solo, lock and ghost each, which show solid or ghosted,
-  which the brush and picks can reach, which are exported; GPU-free
+  which the brush and picks can reach, which are exported, and the panel's folders and picks; GPU-free
 - `src/gizmo.rs`: the gizmo's maths (handle places on the screen, which handle a point is on, what a drag on each asks for, snapping,
   the object's new placement, a pose change put in the object's own space); GPU-free, tested with plain numbers
 - `src/pose.rs`: posing through the mask: each point's share of the change (the mask's weight, eased) worked out once when the pointer goes
@@ -103,7 +103,10 @@ stack, its look and its lessons (`docs/LESSONS.md`).
   card adds `strength - s_buf` of the layer's offsets (a packed word a point, sent a few pages a frame) to the points as it draws
   (`layer_a` in `clay.wgsl`, shaded from the screen slope meanwhile), and on release the points go into the mesh in order, 40 pages a frame
 - `src/app/transform.rs`: the gizmo in the window (drawing, the press, the drag, the panel with the pivot and the numbers, the pivots)
-- `src/objpanel.rs`: the Objects panel, floating at the bottom right, folding like the brush panel
+- `src/objpanel.rs`: the Objects panel, floating at the bottom right, folding like the brush panel; its folders, Ctrl and Shift picks and drags
+  (`drop_at` works out where a drag lands, GPU-free)
+- `src/combine.rs`: a mirror copy of a mesh and a merge of several into one (points, triangles, mask, hidden triangles and a face set per
+  source), GPU-free; `src/app/compose.rs` is the window's side: the workers, the landing, and the panel's arrangements as undo steps
 - `src/app/scene.rs`: making another object active (a swap), adding, copying, deleting and bringing back, importing, picking across
   objects, parked objects' uploads
 - `src/seen.rs`: what the camera sees of the model for a box or lasso (a depth grid laid from the triangles; used by the mask's box and hiding)
@@ -421,7 +424,7 @@ untouched and one object costs what it always did. Switching waits for a stroke,
   object can be seen and picked but nothing changes it (brush, mask, hide, face sets, levels, remesh and undo say why and refuse).
 - Picking: a ray takes the nearest object that shows solid; the brush acts on the active object only where nothing else is in front
   of it. **Shift+Alt click** on another object (or its name in the panel) makes it active.
-- `.barro` version 6 holds every object: the first object's chunks as before, then `OBJT` and that object's chunks for each of the
+- `.barro` version 6 holds every object (version 8 when the panel has folders, see below): the first object's chunks as before, then `OBJT` and that object's chunks for each of the
   others (see `io/barro.rs`); a file from before objects, or with one, opens as one object. Export writes the objects that show (or
   the soloed ones): OBJ as one `o` group each, STL and glTF joined into one mesh. **File > Import model** and the panel's
   **Import** add an OBJ, STL, glTF or project's objects to the scene.
@@ -445,6 +448,40 @@ untouched and one object costs what it always did. Switching waits for a stroke,
   Quads are all about one size (the detail is quads along the longest side), each cut along its shorter diagonal, which keeps six neighbours on every
   inside point for Loop subdivision, remesh and the brushes.
 - Not yet: mirror, merge and folders.
+
+### Mirror, merge and folders (`combine.rs`, `app/compose.rs`, `objpanel.rs`)
+
+- **Picking several.** Click a row to work on it. **Ctrl click** picks or lets go of one (the object in hand counts as picked from the first
+  Ctrl click), **Shift click** picks a run from the last one clicked, and a click on a folder's row with either picks all its objects. What
+  **Merge**, **Mirror** and **Folder** act on is the picked objects, or the one in hand when none are picked (`Objects::targets`). While
+  the Boolean panel is open a Ctrl click still names the second object, as it did.
+- **Mirror** (the panel's button, or the row's menu) makes a copy across the scene's X, Y or Z plane or the object's own. Its points flip along
+  the axis and every triangle's corners swap so it still faces out; the mask, hidden triangles and face sets stay with their points and
+  triangles. A copy across the *scene's* plane stands at the mirror image of where the object does and turns the mirror image of the way it
+  does (`combine::mirrored_placement`), so a placement stays a move, a turn and one scale and never needs a reflection. Across the object's
+  *own* plane the copy stays where the object is. Subdivision levels don't come along. The copy sits after its source, in its folder.
+- **Merge** joins the picked objects into the one in hand (or the first of them, which is made the one in hand): every object's points are
+  brought into its space, the triangles end to end, the mask and hidden triangles carried over, and each source gets face sets of its own
+  (each set it had becomes a set of its own too), so the parts can still be told apart and picked out. It is plain concatenation: two
+  overlapping spheres are two shells in one mesh. **Join** (two picked) opens the Boolean panel set to join them into one watertight surface.
+  Locked objects can't be merged. Subdivision levels are dropped, and the line it says on landing says so.
+- **Folders.** **Folder** puts the picked objects in a new folder, named at once. A folder is only a way of holding objects: it has an eye, a
+  solo and a lock that work on every object in it (an object is on, soloed or locked when its own switch or its folder's says so; an
+  object's tip says when its folder is why), it opens and closes with a click, and it goes when its last object leaves. They don't nest.
+  Objects in a folder always sit together in the list, at the place of the first (`Objects::normalise`, after every change).
+- **Drag** an object (or all the picked ones, or a folder with its objects) to a place between rows or onto a folder's row; a line shows the
+  place, and over the set-in part below a folder's last object it means the end of the folder, otherwise the list (`objpanel::drop_at`).
+  A folder dragged never lands inside another. Escape lets it go.
+- **Each is one undo step.** The step is a mark on the history of the object in hand that changes nothing in it (`History::push_mark`), and
+  the scene follows the mark through undo, redo and the timeline (`splitlink.rs`): a mirror's copy comes and goes with it (the way a split's
+  piece does), a merge's sources are held away with their histories and come back (the way a boolean's second does), and a folder or a
+  move puts the panel's order and folders back (`Objects::layout` and `restore`). A merge also puts the merged mesh on the object's history as a
+  topology step, as a boolean does. Eyes, locks, solos, a folder's name or open state and a plain click aren't steps.
+- **In the file.** Each object's `props.folder` is its place in the first object's `folders` (their names, whether they are open, their eye and
+  lock; solo is a way of looking and isn't kept). A project with folders is version 8, which an older Barro refuses by name rather than show the
+  objects and lose the folders on its next save; one without stays at the version its objects need.
+- **Numbers.** A mirror or a merge is a worker's job and the window pays the swap only (the same as a copy or a boolean). The panel adds no
+  per-frame work beyond its rows.
 
 ## Gizmo and pose
 
@@ -471,7 +508,7 @@ near and a pen's tip can find it. With it on, a press off its handles turns the 
 - Measured at level 9 (2.6 million points, 5.2 million triangles, lower part masked so 1.56 million move; and with nothing masked so all move;
   busy machine, load 10 or so): the press 28 (half) to 40 ms (all) before, under 1 ms now (the frame it lands in, with the weights sent, 2.8 ms). A frame of a turn,
   window thread: 21.6 ms median (half) and 31.5 (all) before, 0.9 and 1.3 now; the card's own clock 0.71 ms for the posed model, the same as
-  the still one. The mesh takes the pose over 48 (half) to 81 (all) frames of about 3 ms median, 10 to 16 worst (a frame also draws and sends 3 to 5 MB).
+  the still one. The mesh takes the pose over 40 (half) to 55 (all) frames. Each frame's slice is sized from what the last frame cost as a whole (`app/transform.rs`: `frameclock::slice_budget_ms` on a frame no longer than 8 ms, over the multiple of the slice that frames cost, at most 4 ms), in units of 16 pages for the points, 2 for settling normals and bounds and 32 for the triangles' bounds; the mirror planes' cuts wait while it lands, and the undo step's points are turned over on every core. At level 9 the worst frame is 5.8 to 7.4 ms (6.3 to 9.2 with the bench's wait for the card), median 5.1, where it was 10.9 to 11.1 worst (median 2.7, p95 10 to 10.6).
   Brushes on a moved, turned and scaled object cost what they do unplaced: Draw 0.87 ms against 0.88 and 0.86 (symmetry off), 1.68 against
   1.86 with Local mirror X, fast zigzags 5.3 against 5.6 and 5.7. The globals are 352 bytes now, so each draw's slot is 512.
 - Snapping with Ctrl: a round grid (a power of ten times 1, 2 or 5 near a quarter of an arrow), 15 degrees, tenths of scale.

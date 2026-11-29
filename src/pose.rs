@@ -75,8 +75,18 @@ fn share(mesh: &SculptMesh, v: usize) -> f32 {
     if w > MIN_WEIGHT { w } else { 0.0 }
 }
 
-/// Pages a slice of work takes at a time.
-const SLICE: usize = 32;
+/// Pages a slice of work takes at a time, in each stage: the unit the budget is looked at between, so a frame overruns it by at most one of
+/// these. Settling a page (its normals, bounds and the page going to the card) costs about eight times what moving its points does, and a
+/// slice of 32 of them took 6 ms at level 9 where the frame was given 2.
+const SLICE_POINTS: usize = 16;
+const SLICE_SETTLE: usize = 2;
+const SLICE_TRIS: usize = 32;
+
+/// The longest a frame is allowed to be while the pose goes into the mesh, however long the window's frames are: a pose that takes a few
+/// frames longer to land costs nobody anything, and a frame that draws, sends the pages and does a slice stays under 8 ms at level 9.
+pub const RELEASE_FRAME_MAX_MS: f32 = 8.0;
+/// And the most of that a slice may take (the points stage costs the frame little more than the slice does).
+pub const RELEASE_BUDGET_MAX_MS: f32 = 4.0;
 
 /// A pose in hand. While the pointer is down nothing is worked out on the window's thread: the card is sent each point's share once
 /// (`weights`) and told the change every frame (`on_card`), and moves the clay itself, so a press is one number a point and a frame is
@@ -174,7 +184,12 @@ impl Session {
         let c = self.commit.as_mut()?;
         let pages = mesh.pos.len().div_ceil(PAGE);
         loop {
-            let (from, to) = (c.page, (c.page + SLICE).min(pages));
+            let slice = match c.stage {
+                Stage::Points => SLICE_POINTS,
+                Stage::Settle => SLICE_SETTLE,
+                Stage::Tris => SLICE_TRIS,
+            };
+            let (from, to) = (c.page, (c.page + slice).min(pages));
             match c.stage {
                 Stage::Points => {
                     let moved: Vec<(Vec<u32>, Vec<Vec3>, Vec<Vec3>)> = (from..to)
@@ -228,7 +243,7 @@ impl Session {
                 }
                 Stage::Tris => {
                     let all = mesh.tri_pages.len();
-                    let to = (from + SLICE * 4).min(all);
+                    let to = (from + slice).min(all);
                     let listed: Vec<usize> = (from..to).filter(|&p| c.tri_flags[p].load(Ordering::Relaxed)).collect();
                     mesh.refit_listed(&[], &listed);
                     c.page = to;

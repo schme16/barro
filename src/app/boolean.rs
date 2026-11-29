@@ -150,6 +150,13 @@ impl Boolean {
     pub fn pick(&mut self, id: u64) {
         self.second = Some(id);
     }
+
+    /// The panel opens set to join the object in hand with this one (from the Objects panel's "Join as one surface").
+    pub fn offer_join(&mut self, id: u64) {
+        self.op = Op::Join;
+        self.second = Some(id);
+        self.open = true;
+    }
 }
 
 fn verb(op: Op, smooth: bool) -> &'static str {
@@ -233,7 +240,7 @@ impl BarroApp {
         if self.mesh.tris.len() < 4 || self.objs.list[j].parked.as_ref().is_some_and(|s| s.mesh.tris.len() < 4) {
             return Err("There's too little of the model to combine");
         }
-        if !self.boolean.keep && self.objs.list[j].locked {
+        if !self.boolean.keep && self.objs.is_locked(j) {
             return Err("The second object is locked, and this uses it up: unlock it, or keep it");
         }
         Ok(())

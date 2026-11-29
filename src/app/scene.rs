@@ -195,26 +195,30 @@ impl BarroApp {
     }
 
     /// Opens a file's objects: the one in hand is in the window already, the others are parked in the file's order.
-    pub(super) fn assemble_scene(&mut self, object: String, props: &Props, at: usize, others: Vec<Placed>) {
+    pub(super) fn assemble_scene(&mut self, object: String, props: &Props, at: usize, others: Vec<Placed>, folders: &[crate::io::FolderProps]) {
         if let Some(r) = &mut self.renderer {
             r.clear_parked();
         }
         let total = others.len() + 1;
         let mut list: Vec<Option<Object>> = (0..total).map(|_| None).collect();
+        let mut member: Vec<(u64, Option<u32>)> = Vec::with_capacity(total);
         let mut mine = self.objs.blank(object, None);
         apply_props(&mut mine, props);
+        member.push((mine.id, props.folder));
         self.object = mine.transform;
         list[at.min(total - 1)] = Some(mine);
         for p in others {
             let slot = self.new_slot(p.mesh, p.pos_cache);
             let mut o = self.objs.blank(p.name, Some(slot));
             apply_props(&mut o, &p.props);
+            member.push((o.id, p.props.folder));
             if let Some(place) = list.get_mut(p.at) {
                 *place = Some(o);
             }
         }
         let active = list.iter().position(|o| o.as_ref().is_some_and(|o| o.parked.is_none())).unwrap_or(0);
         self.objs.set_all(list.into_iter().flatten().collect(), active);
+        self.objs.set_folders(folders, &member);
         self.pending = None;
     }
 
@@ -323,6 +327,7 @@ impl BarroApp {
             r.forget(id);
         }
         self.objs.trash = Some(Deleted { at, object });
+        self.objs.normalise();
         self.drawn = None;
         self.files.changed();
     }
@@ -336,6 +341,7 @@ impl BarroApp {
         if self.objs.active >= at {
             self.objs.active += 1;
         }
+        self.objs.normalise();
         self.files.changed();
     }
 
@@ -347,20 +353,30 @@ impl BarroApp {
                 Action::Activate(i) => {
                     self.activate(i);
                 }
+                Action::Mirror(i, axis, world) => self.mirror_object(ctx, i, axis, world),
+                Action::Merge => self.merge_picked(ctx),
+                Action::JoinSurface(id) => self.boolean.offer_join(id),
+                Action::Group => self.group_picked(),
+                Action::Ungroup(f) => self.arrange("Take objects out of a folder", |objs| {
+                    objs.ungroup(f);
+                    true
+                }),
+                Action::Relocate { ids, before, folder } => self.arrange(if folder.is_some() && before.is_none() { "Put in a folder" } else { "Move objects" }, |objs| objs.relocate(&ids, before, folder)),
                 Action::Delete(i) => self.delete_object(i),
                 Action::Duplicate(i) => self.duplicate_object(ctx, i),
-                Action::Move(i, down) => {
-                    self.objs.shift(i, down);
-                    self.files.changed();
-                }
+                Action::Move(i, down) => self.arrange("Move an object", |objs| {
+                    objs.shift(i, down);
+                    objs.normalise();
+                    true
+                }),
                 Action::Restore => self.restore_object(),
                 Action::Import => self.import_pick(ctx),
                 Action::Shape(kind, replace) => self.prim_chosen(ctx, kind, replace, None),
                 Action::Boolean => self.boolean.open = true,
+                // Ctrl+click picks objects in the panel; while the Boolean panel is open it also names the second.
                 Action::Second(i) => {
-                    if let Some(o) = self.objs.list.get(i) {
+                    if let (true, Some(o)) = (self.boolean.open, self.objs.list.get(i)) {
                         self.boolean.pick(o.id);
-                        self.boolean.open = true;
                     }
                 }
                 Action::Changed => {

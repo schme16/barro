@@ -209,9 +209,16 @@ impl Delta {
     /// The step a stroke or mask operation made (old values), against the mesh as it is now (new ones).
     pub fn from_step(step: Step, mesh: &SculptMesh) -> Delta {
         let Step { verts, mut pos, mut mask, sets_tris, sets_old, tris, mut tri, mut layers } = step;
-        for (v, p) in verts.iter().zip(&mut pos) {
+        // A pose lets go of a million points at once, and walking them one by one on the window's thread took 5 ms or more of its last frame.
+        let against = |(v, p): (&u32, &mut Vec3)| {
             let now = mesh.pos[*v as usize];
             *p = Vec3::new(flip(p.x, now.x), flip(p.y, now.y), flip(p.z, now.z));
+        };
+        if verts.len() > 100_000 {
+            use rayon::prelude::*;
+            verts.par_iter().zip(pos.par_iter_mut()).for_each(against);
+        } else {
+            verts.iter().zip(&mut pos).for_each(against);
         }
         for (v, m) in verts.iter().zip(&mut mask) {
             *m = flip(*m, mesh.mask.get(*v as usize));
@@ -529,6 +536,11 @@ impl MeshData {
     /// A copy of a mesh's data (the points and mask are copied; the triangles and levels are shared).
     pub fn of(mesh: &SculptMesh) -> MeshData {
         MeshData { pos: mesh.pos.clone(), tris: mesh.tris.clone(), mask: mesh.mask.values().to_vec(), hidden: mesh.hide.bits().clone(), sets: mesh.sets.ids().clone(), multi: mesh.multi.clone() }
+    }
+
+    /// A copy of the data (the points and mask are copied; the triangles, hidden bits, sets and levels are shared).
+    pub fn clone_data(&self) -> MeshData {
+        MeshData { pos: self.pos.clone(), tris: self.tris.clone(), mask: self.mask.clone(), hidden: self.hidden.clone(), sets: self.sets.clone(), multi: self.multi.clone() }
     }
 
     /// The mesh itself, with its adjacency and bounds built (slow on a dense one: a worker's job).
@@ -1854,6 +1866,41 @@ mod tests {
         let topo = TopoStep { before: Arc::new(packed), after: Arc::new(second) };
         assert!(topo.bytes() < topo.before.bytes() + topo.after.bytes());
         assert_eq!(topo.after.unpack().unwrap().pos, moved.pos);
+    }
+
+    #[test]
+    fn a_mark_changes_nothing_in_the_object_and_undoes_and_redoes_among_strokes() {
+        let mut mesh = SculptMesh::icosphere(3, 1.0);
+        let mut dirty = Dirty::default();
+        dirty.begin(mesh.pos.len());
+        let mut h = history(1 << 30);
+        let step = nudge(&mut mesh, &mut dirty, Tool::Draw, Vec3::Z, 0.4);
+        h.push(step, &mesh);
+        let after_stroke = mesh.pos.clone();
+        h.push_marker("Mirror");
+        let mark = h.newest().unwrap();
+        let step = nudge(&mut mesh, &mut dirty, Tool::Smooth, Vec3::Y, 0.4);
+        h.push(step, &mesh);
+        let after_both = mesh.pos.clone();
+        settle(&mut h, &mut mesh, &mut dirty);
+        assert_eq!((h.place(mark), h.name_at(1)), (Place::Done, "Mirror"));
+        h.request(false);
+        settle(&mut h, &mut mesh, &mut dirty);
+        assert_eq!(mesh.pos, after_stroke);
+        h.request(false);
+        settle(&mut h, &mut mesh, &mut dirty);
+        assert_eq!((h.place(mark), mesh.pos == after_stroke), (Place::Undone, true), "the mark is the step the scene follows, and it moved no point");
+        h.request(true);
+        h.request(true);
+        settle(&mut h, &mut mesh, &mut dirty);
+        assert_eq!((h.place(mark), mesh.pos == after_both), (Place::Done, true));
+        // New work ends what was undone, mark and all.
+        h.request(false);
+        h.request(false);
+        settle(&mut h, &mut mesh, &mut dirty);
+        let step = nudge(&mut mesh, &mut dirty, Tool::Draw, Vec3::X, 0.4);
+        h.push(step, &mesh);
+        assert_eq!(h.place(mark), Place::Gone);
     }
 
     #[test]

@@ -12,6 +12,7 @@ mod bench;
 mod boolcdt;
 mod blend;
 mod boolean;
+mod combine;
 mod brush;
 mod io;
 #[allow(dead_code)]

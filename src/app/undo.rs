@@ -52,6 +52,7 @@ impl BarroApp {
         // A split's new object goes and comes with its step, in the frame the step lands.
         let moved = self.splits.sync(&mut self.objs, &self.history);
         if moved.any() {
+            self.objs.normalise();
             if let Some(r) = &mut self.renderer {
                 for id in &moved.taken {
                     r.forget(*id);

@@ -5,10 +5,13 @@
 //! with the history it had, so the two are one step to whoever does it. The link is by step number, so it follows the step
 //! through scrubbing, and it ends when the step is let go (for the budget, or because new work ended what was undone).
 //!
+//! The same goes for the panel's folders: a step that moved objects about or put them in a folder is a mark on the history of the object in
+//! hand (it changes nothing in that object), and undoing it puts the panel back as it was.
+//!
 //! Nothing here touches the window or the card, so it is tested without either.
 
 use crate::history::{History, Place};
-use crate::objects::{Object, Objects};
+use crate::objects::{Layout, Object, Objects};
 
 struct Link {
     /// The object the piece was cut from, and the step on its history that did it.
@@ -25,6 +28,7 @@ struct Link {
 #[derive(Default)]
 pub struct Splits {
     links: Vec<Link>,
+    arrangements: Vec<Arrange>,
 }
 
 /// What a [`Splits::sync`] changed in the list of objects, by object number.
@@ -32,12 +36,23 @@ pub struct Splits {
 pub struct Moved {
     pub taken: Vec<u64>,
     pub returned: Vec<u64>,
+    /// The panel's folders or order were put back or done again.
+    pub arranged: bool,
 }
 
 impl Moved {
     pub fn any(&self) -> bool {
-        !(self.taken.is_empty() && self.returned.is_empty())
+        !(self.taken.is_empty() && self.returned.is_empty()) || self.arranged
     }
+}
+
+/// A step that arranged the panel: how it was before and after, and which of the two it is in now.
+struct Arrange {
+    parent: u64,
+    step: u64,
+    before: Layout,
+    after: Layout,
+    applied: bool,
 }
 
 impl Splits {
@@ -51,6 +66,11 @@ impl Splits {
     pub fn add_consumed(&mut self, parent: u64, step: u64, at: usize, object: Object) {
         let piece = object.id;
         self.links.push(Link { parent, step, piece, held: Some((at, object)), consumed: true });
+    }
+
+    /// The panel was arranged (objects moved or put in folders) by `step` on the history of `parent`: `before` and `after` are how it stood.
+    pub fn add_arrangement(&mut self, parent: u64, step: u64, before: Layout, after: Layout) {
+        self.arrangements.push(Arrange { parent, step, before, after, applied: true });
     }
 
     /// The histories of the pieces that are held away (they weigh in the undo memory like any other).
@@ -109,6 +129,29 @@ impl Splits {
         // Links made while this ran (none can be, but keep what is there) go after.
         links.append(&mut self.links);
         self.links = links;
+        let mut arrangements = std::mem::take(&mut self.arrangements);
+        arrangements.retain_mut(|a| {
+            let Some(parent) = objs.index_of(a.parent) else { return false };
+            let history = if parent == objs.active { Some(active) } else { objs.list[parent].parked.as_ref().map(|s| &s.history) };
+            let Some(place) = history.map(|h| h.place(a.step)) else { return true };
+            match (place, a.applied) {
+                (Place::Gone, _) => return false,
+                (Place::Undone, true) => {
+                    objs.restore(&a.before);
+                    a.applied = false;
+                    out.arranged = true;
+                }
+                (Place::Done, false) => {
+                    objs.restore(&a.after);
+                    a.applied = true;
+                    out.arranged = true;
+                }
+                _ => {}
+            }
+            true
+        });
+        arrangements.append(&mut self.arrangements);
+        self.arrangements = arrangements;
         out
     }
 }
@@ -165,14 +208,14 @@ mod tests {
 
         go(&mut hist, false);
         let moved = splits.sync(&mut objs, &hist);
-        assert_eq!(moved, Moved { taken: vec![piece], returned: vec![] });
+        assert_eq!(moved, Moved { taken: vec![piece], returned: vec![], arranged: false });
         assert_eq!(objs.len(), 1);
         assert_eq!(splits.histories().count(), 1, "the piece is held, history and all");
         assert!(!splits.sync(&mut objs, &hist).any(), "a second look changes nothing");
 
         go(&mut hist, true);
         let moved = splits.sync(&mut objs, &hist);
-        assert_eq!(moved, Moved { taken: vec![], returned: vec![piece] });
+        assert_eq!(moved, Moved { taken: vec![], returned: vec![piece], arranged: false });
         assert_eq!(objs.len(), 2);
         assert_eq!(objs.list[1].id, piece, "back in its own place");
         assert_eq!(splits.histories().count(), 0);
@@ -191,10 +234,10 @@ mod tests {
         splits.add(parent, step, shell);
         for _ in 0..2 {
             go(&mut hist, false);
-            assert_eq!(splits.sync(&mut objs, &hist), Moved { taken: vec![shell], returned: vec![] });
+            assert_eq!(splits.sync(&mut objs, &hist), Moved { taken: vec![shell], returned: vec![], arranged: false });
             assert_eq!(objs.len(), 1);
             go(&mut hist, true);
-            assert_eq!(splits.sync(&mut objs, &hist), Moved { taken: vec![], returned: vec![shell] });
+            assert_eq!(splits.sync(&mut objs, &hist), Moved { taken: vec![], returned: vec![shell], arranged: false });
             assert_eq!(objs.len(), 2);
         }
     }
@@ -284,12 +327,35 @@ mod tests {
 
         go(&mut hist, false);
         let moved = splits.sync(&mut objs, &hist);
-        assert_eq!(moved, Moved { taken: vec![], returned: vec![second] });
+        assert_eq!(moved, Moved { taken: vec![], returned: vec![second], arranged: false });
         assert_eq!(objs.list.iter().map(|o| o.id).collect::<Vec<_>>(), [parent, second]);
 
         go(&mut hist, true);
         let moved = splits.sync(&mut objs, &hist);
-        assert_eq!(moved, Moved { taken: vec![second], returned: vec![] });
+        assert_eq!(moved, Moved { taken: vec![second], returned: vec![], arranged: false });
         assert_eq!(objs.len(), 1);
+    }
+
+    #[test]
+    fn arranging_the_panel_is_one_step_and_goes_back_with_it() {
+        let (mut objs, mut hist, parent, _, piece) = split_scene();
+        let before = objs.layout();
+        objs.group(&[parent, piece], "Pair");
+        let after = objs.layout();
+        hist.push_marker("Group");
+        let step = hist.newest().expect("the mark");
+        let mut splits = Splits::default();
+        splits.add_arrangement(parent, step, before.clone(), after.clone());
+        assert!(!splits.sync(&mut objs, &hist).any(), "nothing moves while the step is done");
+
+        go(&mut hist, false);
+        let moved = splits.sync(&mut objs, &hist);
+        assert!(moved.arranged && moved.taken.is_empty());
+        assert!(objs.folders.is_empty() && objs.layout() == before);
+        assert!(!splits.sync(&mut objs, &hist).any(), "a second look changes nothing");
+
+        go(&mut hist, true);
+        assert!(splits.sync(&mut objs, &hist).arranged);
+        assert_eq!(objs.layout(), after);
     }
 }
