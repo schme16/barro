@@ -84,7 +84,17 @@ stack, its look and its lessons (`docs/LESSONS.md`).
   polishing or creasing along it asks of the clay: Polish eases each border point along the tangent plane towards the middle of its
   two neighbours on the line (Taubin's pull and push, so it doesn't shrink) and hands the move to the points within the width, fading
   out; Crease digs the Crease brush's V along it. Moves in, moves out, so `app/border.rs` can lay them as a live preview, take them off
-  and keep the old places as the one undo step; a mask or hidden clay holds, and a symmetry's mirror image of the border is worked too
+  and keep the old places as the one undo step; a mask or hidden clay holds, and a symmetry's mirror image of the border is worked too.
+  It works on a `Clay`, a copy of the points, normals and what's free of mask and hiding (the triangles and neighbours are shared), so
+  `app/border.rs` copies the model 100k points a frame and finds the border and every preview on a worker, laying the result 5k points a
+  frame: no slider tick holds a frame (see the bench `BARRO_BENCH_BORDER` in `docs/TESTING.md`)
+- `src/picture.rs`: Save a picture and Save a turntable without the drawing: the sizes (a multiple of the window, a preset or your own,
+  never past 8K a side), the tiles a big picture is drawn in and the matrix that narrows the view to one (so tiles join pixel for pixel),
+  the edges of a picture on nothing (premultiplied by the card's resolve, turned back), the turntable's angles, ffmpeg's command line and
+  the PNG sequence's names; `src/renderer/piece.rs` draws a tile offscreen with the view's own pipelines, a few passes over a share of the
+  triangles at a time, each step sent only once the card has finished the last, and the pixels come back on a worker; `src/app/picture.rs`
+  is the dialogs, the jobs and the progress line
+- `src/raytrace.rs`, `src/tracer.rs`, `src/shaders/trace.wgsl`, `src/app/trace.rs`: the ray-traced picture (see **Pictures**)
 - `src/objects.rs`: the scene (see **Objects** below): a list of objects with an eye, solo, lock and ghost each, which show solid or ghosted,
   which the brush and picks can reach, which are exported, and the panel's folders and picks; GPU-free
 - `src/gizmo.rs`: the gizmo's maths (handle places on the screen, which handle a point is on, what a drag on each asks for, snapping,
@@ -913,6 +923,32 @@ paths, as the task asked.
   its own history (`splitlink.rs`, the other way round from a split's piece). The levels of the first are dropped, after asking.
 - **Not yet.** A seam through a triangle with no area is refused after four tries (it says so); open meshes are joined, not closed;
   no seam face set for the blend.
+
+## Pictures (`picture.rs`, `renderer/piece.rs`, `raytrace.rs`, `tracer.rs`, `app/picture.rs`, `app/trace.rs`)
+
+**File > Save a picture...** writes a PNG of the view as it stands (look, lens, angle): 1x to 4x the window, a preset (Full HD, 4K, 6K, 8K)
+or a size of your own up to 8192 a side, on the view's background or on nothing (the PNG has alpha, and the model's edges fade into it
+properly). It is drawn offscreen into targets of its own, so the window never changes size: a tile of at most 2048 a side at a time, the
+view's projection narrowed to the tile, each tile drawn as passes over 800k triangles loaded onto the last. The creases the view darkens
+(`look.z` in the shader) are scaled by the picture's size against the window's so they come out as strong as they show on screen. Only
+the few frames it takes hold the brushes still.
+
+**File > Save a turntable...** turns the camera once round the up axis in 24 to 360 frames (default 120 at 30 a second), each drawn as a
+picture and handed to a worker that pipes raw frames to ffmpeg (an H.264 MP4) if it is on the path, or writes numbered PNGs in a folder
+named after the movie if it isn't. Progress and Cancel sit bottom left; Cancel takes a partial file away.
+
+**Ray-traced** (a choice in the picture dialog, never in the sculpting loop): a progressive path tracer in a compute shader over a BVH
+of the visible objects. The model's points go off a slice a frame; one worker builds the tree (a median split, leaves of up to four
+triangles, node count known up front so subtrees build in parallel: 5.2M triangles in about 0.3 s), sends it over, and traces a sample a
+pixel at a time in slices of a few milliseconds, two submissions in the queue (waiting on each alone cost a turn of the card's time slice
+when others share it, and a pass crawled). The light is the studio's key as a soft box, sampled directly (so its shadows are soft), and a
+sky found by rays that leave the model (so tucked-in clay is occluded); the clay is the look's colour and gloss, and where the mesh has
+layers named `colour` (3), `roughness` and `metal` (task 40) they are used instead, point by point. Fireflies are held to a bright
+sample's worth; there is no denoise, the samples average out. A popover shows the sums so far (a small picture the card writes on its
+own), with **Stop and save** (finish the pass in hand and save) and **Cancel**. Bigger than the card's buffer it traces a band of rows
+at a time. wgpu's ray queries (`EXPERIMENTAL_RAY_QUERY`, wgpu 30) were considered and left: they are experimental, have to be asked for when
+the device is made (for every user, on every start), and need bottom-level structures built for 5.2M triangles each time, where the
+compute BVH is the same on every card Barro runs on. Not in it yet: face-set tints and masks (the raster picture has them), ghosts.
 
 ## Research
 

@@ -14,6 +14,8 @@ use glam::Mat4;
 use crate::mesh::{PAGE, SculptMesh};
 use crate::view::{Look, MATCAP_SIZE, View, matcap_pixels};
 
+pub mod piece;
+
 const SAMPLES: u32 = 4;
 const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;

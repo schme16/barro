@@ -77,6 +77,10 @@ level 7 to 9, beside `BARRO_BENCH=9` for the same sphere with no levels.
 shared card's noise: the picking pages' size, a ray, the normals under a brush's reach and a refit (the window's brush ms swings by far more than a
 subdivided level's difference).
 
+`BARRO_BENCH_BORDER=polish` (or `crease`) with `BARRO_BENCH=9 BARRO_BENCH_SETS=1` opens the face set border panel on set 3 and drags its Width slider, printing the window's own thread time per frame while the model was copied and the first preview laid, and while the preview followed the drag. `cargo test --release border_timing -- --ignored --nocapture` (with `BARRO_BENCH_SETS=1`) times the worker's side.
+
+`BARRO_BENCH_PICTURE=<spec>` with `BARRO_PICTURE_TO=<folder>` and `BARRO_BENCH=<level>` asks for a picture as File > Save a picture would, and prints the seconds from the ask to the file and the window's frames meanwhile. `<spec>` is `raster:7680x4320`, `raster:3840x2160:transparent`, `traced:3840x2160:256` (samples a pixel) or `turntable:1280x720:48` (frames); `BARRO_BENCH_TRACE=1` adds a line a sample. `cargo test --release bvh_timing -- --ignored --nocapture` times the tree. `gpu_a_picture_drawn_in_tiles_is_the_picture_drawn_whole` and `gpu_the_ray_tracer_lights_a_sphere...` are the card's tests of both. `scripts/captures/picture.sh` is the capture (its first lines say how). The bench's sphere is cheap to trace; a card shared with other programs can slow a trace a lot at the start (watch `BARRO_BENCH_TRACE`).
+
 `BARRO_BENCH_OPEN=<file>,<file>...` and `BARRO_BENCH_NEW=<level>,<level>...` (with `BARRO_BENCH`) first open each project and make
 each new sphere, and print what the window's thread spent on the frames while a file was read, on the frame that swapped the
 model in, and on the frames until the card had all of it (a slice a frame). `BARRO_NO_STREAM=1` sends it all in the swap

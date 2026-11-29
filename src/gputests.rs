@@ -390,3 +390,77 @@ fn gpu_a_bend_a_twist_and_bones_drawn_by_the_card_are_the_pose_put_in_the_mesh()
         assert!(off < 60, "pose {which}: {off} pixels are shaded very differently");
     }
 }
+
+/// A picture of the mesh drawn as tiles of at most `max` a side (the way Save a picture does it), as RGBA bytes.
+fn drawn_in_tiles(rs: &RenderState, cam: &OrbitCamera, r: &mut Renderer, size: [u32; 2], max: u32) -> Vec<u8> {
+    let view = cam.view();
+    let globals = Globals::new(cam.projection(size[0] as f32 / size[1] as f32) * view, view, [0.50, 0.40, 0.33], 0.8, &View::default());
+    let mut canvas = vec![0u8; (size[0] * size[1] * 4) as usize];
+    for tile in crate::picture::tiles(size, max) {
+        let spec = crate::renderer::piece::PieceSpec { size, tile, globals, background: [GROUND[0], GROUND[1], GROUND[2], 1.0], wire: false, draws: vec![Draw { id: None, ghost: false, model: glam::Mat4::IDENTITY }] };
+        let mut run = r.piece_begin(rs, spec, None);
+        let out = loop {
+            if let Some(out) = r.piece_step(rs, &mut run) {
+                break out;
+            }
+            let _ = rs.device.poll(eframe::wgpu::PollType::wait_indefinitely());
+        };
+        out.read_into(&mut canvas, size);
+    }
+    canvas
+}
+
+#[test]
+fn gpu_a_picture_drawn_in_tiles_is_the_picture_drawn_whole() {
+    let _one_at_a_time = GPU.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(rs) = card() else { return };
+    let mesh = SculptMesh::icosphere(5, 1.0);
+    let mut r = Renderer::new(&rs.device, &rs.queue);
+    r.set_mesh(&rs.device, &rs.queue, &mesh);
+    let cam = framed(&mesh);
+    let size = [300, 200];
+    let whole = drawn_in_tiles(&rs, &cam, &mut r, size, 4096);
+    let tiled = drawn_in_tiles(&rs, &cam, &mut r, size, 128);
+    assert_eq!(whole.len(), tiled.len());
+    let off = whole.iter().zip(&tiled).filter(|(a, b)| a.abs_diff(**b) > 2).count();
+    assert!(off < whole.len() / 500, "{off} of {} bytes differ between the tiled picture and the whole one", whole.len());
+    assert!(whole.chunks_exact(4).any(|p| p[..3] != whole[..3]), "nothing was drawn");
+}
+
+#[test]
+fn gpu_the_ray_tracer_lights_a_sphere_and_leaves_the_ground_or_nothing_behind_it() {
+    let _one_at_a_time = GPU.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(rs) = card() else { return };
+    let mesh = SculptMesh::icosphere(4, 1.0);
+    let cam = framed(&mesh);
+    let size = [160, 120];
+    let dir = std::env::temp_dir().join(format!("barro-trace-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for transparent in [false, true] {
+        let mut part = crate::raytrace::Part::begin(&mesh, glam::Affine3A::IDENTITY);
+        part.read(&mesh, usize::MAX);
+        let camera = crate::tracer::Camera::of(&cam, size[0] as f32 / size[1] as f32);
+        let (key, up) = crate::tracer::Setup::lit_for(&camera);
+        let setup = crate::tracer::Setup { size, samples: 16, transparent, ground: [0.1, 0.2, 0.3], camera, material: crate::tracer::Material::of(crate::view::Look::Studio), key, up };
+        let shared = std::sync::Arc::new(crate::tracer::Shared::new(16));
+        let path = dir.join(format!("t{transparent}.png"));
+        crate::tracer::run(rs.device.clone(), rs.queue.clone(), vec![part], setup, shared.clone(), egui::Context::default(), path.clone());
+        let result = shared.result.lock().unwrap().take().expect("it finished");
+        assert!(result.is_ok(), "{result:?}");
+        let (w, h, img) = crate::io::png::decode(&std::fs::read(&path).unwrap(), 4096).unwrap();
+        assert_eq!([w, h], size);
+        let at = |x: u32, y: u32| {
+            let i = ((y * w + x) * 4) as usize;
+            [img[i], img[i + 1], img[i + 2], img[i + 3]]
+        };
+        let (corner, middle) = (at(1, 1), at(w / 2, h / 2));
+        if transparent {
+            assert_eq!(corner[3], 0, "something behind the model: {corner:?}");
+        } else {
+            assert!(corner[2] > corner[0] && corner[3] == 255, "the ground isn't the ground: {corner:?}");
+        }
+        assert_eq!(middle[3], 255);
+        assert!(middle[0] > 40 && middle[0] > middle[2], "the clay isn't lit and warm: {middle:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

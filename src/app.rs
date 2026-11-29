@@ -61,6 +61,7 @@ mod decimate_bench;
 mod extract;
 mod extract_bench;
 mod border_bench;
+mod picture_bench;
 mod remesh;
 mod prewalk;
 mod recent;
@@ -68,6 +69,8 @@ mod refwork;
 mod remesh_bench;
 mod scene;
 mod border;
+mod picture;
+mod trace;
 mod sets;
 mod timeline;
 mod undo;
@@ -178,6 +181,9 @@ pub struct BarroApp {
     cut_bench: Option<cut_bench::CutBench>,
     extract_bench: Option<extract_bench::ExtractBench>,
     border_bench: Option<border_bench::BorderBench>,
+    picture_bench: Option<picture_bench::PictureBench>,
+    /// Save a picture and Save a turntable (`app/picture.rs`).
+    picture: picture::Picture,
     curve_bench: Option<curve_bench::CurveBench>,
     /// Join, subtract and intersect between two objects (`app/boolean.rs`).
     boolean: boolean::Boolean,
@@ -384,6 +390,8 @@ impl BarroApp {
             cut_bench: None,
             extract_bench: None,
             border_bench: None,
+            picture_bench: None,
+            picture: picture::Picture::default(),
             curve_bench: None,
             boolean: Default::default(),
             compose: Default::default(),
@@ -493,6 +501,7 @@ impl BarroApp {
         app.cut_bench = app.bench.as_ref().and_then(|_| cut_bench::CutBench::from_env());
         app.extract_bench = app.bench.as_ref().and_then(|_| extract_bench::ExtractBench::from_env());
         app.border_bench = app.bench.as_ref().and_then(|_| border_bench::BorderBench::from_env());
+        app.picture_bench = app.bench.as_ref().and_then(|_| picture_bench::PictureBench::from_env());
         app.curve_bench = app.bench.as_ref().and_then(|_| curve_bench::CurveBench::from_env());
         app.boolean_bench = app.bench.as_ref().and_then(|_| boolean_bench::BooleanBench::from_env());
         app.open_bench = app.bench.as_ref().and_then(|_| open_bench::OpenBench::from_env());
@@ -1321,7 +1330,7 @@ impl BarroApp {
         let held = adjust::Frame {
             key_down: ctx.input(|i| i.key_down(adjust::KEY)) && !ctx.egui_wants_keyboard_input(),
             pointer: ctx.input(|i| i.pointer.latest_pos()),
-            may_begin: hover.filter(|_| mods.is_none() && !(self.brushes.over || (self.objpanel.over || self.layers.panel.over)) && self.active.is_none() && self.nav.is_none() && !self.mask_tools.dragging() && !self.history.busy() && !self.swapping()),
+            may_begin: hover.filter(|_| mods.is_none() && !(self.brushes.over || (self.objpanel.over || self.layers.panel.over)) && self.active.is_none() && self.nav.is_none() && !self.mask_tools.dragging() && !self.history.busy() && !self.swapping() && !self.picture.holding()),
             cancel: ctx.input(|i| i.key_pressed(egui::Key::Escape) || i.pointer.button_pressed(egui::PointerButton::Secondary)),
             range: self.size_range(),
         };
@@ -1484,6 +1493,7 @@ impl BarroApp {
 
         let ppp = ctx.pixels_per_point();
         let size = [(rect.width() * ppp).round() as u32, (rect.height() * ppp).round() as u32];
+        self.picture.window = size;
         // With no triangle in a set the shader is told there's nothing to tint, so it skips the work.
         let tint = self.tint_sets() && self.any_sets();
         let checks = self.check_bits();
@@ -1608,6 +1618,8 @@ impl BarroApp {
             if let Some(id) = id {
                 ui.painter().image(id, rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
             }
+            // A picture or turntable being made is drawn a slice a frame, behind the view's own draw.
+            self.picture.step(rs, r, &ctx);
             // A save asked for a small picture of the view: it is drawn now, and taken a frame or two later when the card has brought it.
             if let Some(tx) = self.files.thumb_ask.take() {
                 let w = crate::io::THUMB_WIDTH;
@@ -1858,6 +1870,7 @@ impl eframe::App for BarroApp {
         self.printcut_frame(&ctx);
         self.sets_frame(&ctx);
         self.border_frame(&ctx);
+        self.picture_frame(&ctx);
         self.prim_frame(&ctx);
         self.dyntopo_frame(&ctx);
         let saving = Instant::now();

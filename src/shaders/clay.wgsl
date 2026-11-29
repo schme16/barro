@@ -6,7 +6,7 @@ struct Globals {
     view: mat4x4<f32>,
     // rgb: clay colour
     clay: vec4<f32>,
-    // x: cavity strength, y: rim strength
+    // x: cavity strength, y: rim strength, z: how many times the view's size a picture is (0 for the view itself)
     look: vec4<f32>,
     // x: shading (0 studio, 1 matcap, 2 silhouette, 3 zebra), y: matcap layer, z: wireframe on
     show: vec4<f32>,
@@ -267,7 +267,8 @@ fn shade(n_in: vec3<f32>, p_view: vec3<f32>, mask: f32, tinted: vec4<f32>, front
 
     // Fine-detail darkening from how fast the normal bends across the screen: creases and
     // pores read without a separate occlusion pass.
-    let curve = length(fwidth(n));
+    // (A picture at some times the view's size says how many in `look.z`, so the creases come out as strong as they show on screen.)
+    let curve = length(fwidth(n)) * select(1.0, g.look.z, g.look.z > 0.0);
     let cavity = 1.0 - clamp(curve * g.look.x, 0.0, 0.45);
 
     // Zebra: stripes reflected off the surface, fixed in the world, so they slide as you turn

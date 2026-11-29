@@ -240,6 +240,15 @@ impl Files {
         self.job.is_some() || self.picking.is_some()
     }
 
+    /// The project's name and the folder its last dialog was in, for a picture's save dialog.
+    pub(super) fn name_for_picture(&self) -> String {
+        self.name.clone()
+    }
+
+    pub(super) fn dir_for_picture(&self) -> Option<PathBuf> {
+        self.dir.clone().or_else(|| self.path.as_ref().and_then(|p| p.parent().map(Path::to_path_buf)))
+    }
+
     /// Whether a file is being read, written or exported on a worker.
     pub fn working(&self) -> bool {
         self.job.is_some()
@@ -1036,6 +1045,8 @@ impl BarroApp {
                     }
                 });
             });
+            ui.separator();
+            self.picture_menu(ui, idle);
             self.update_menu(ui);
         });
     }
