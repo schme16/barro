@@ -1,6 +1,7 @@
-//! Scale figures: a 28 mm and a 32 mm miniature, a coin and a hand, drawn as faint ghosts beside the model so you can see how big
-//! it really is. Each is a flat silhouette with some thickness, built in millimetres standing on the floor and facing the view, and the
-//! card scales it to the scene's unit, so changing the unit or the model costs no upload.
+//! Scale figures: a 28 mm and a 32 mm miniature, a coin, a hand, a 75 mm bust plinth, a 180 cm person and a 28 mm and a 32 mm round
+//! base, drawn as faint ghosts beside the model so you can see how big it really is. Each is a flat silhouette with some thickness (the
+//! bases and the plinth are solids of their own), built in millimetres standing on the floor and facing the view, and the card scales it
+//! to the scene's unit, so changing the unit or the model costs no upload.
 //!
 //! Nothing here touches the window or the card: [`mesh`] gives the points and triangles, [`layout`] says where each one stands.
 
@@ -13,10 +14,14 @@ pub enum Figure {
     Mini32,
     Coin,
     Hand,
+    Base28,
+    Base32,
+    Plinth75,
+    Person,
 }
 
 impl Figure {
-    pub const ALL: [Figure; 4] = [Figure::Mini28, Figure::Mini32, Figure::Coin, Figure::Hand];
+    pub const ALL: [Figure; 8] = [Figure::Mini28, Figure::Mini32, Figure::Coin, Figure::Hand, Figure::Base28, Figure::Base32, Figure::Plinth75, Figure::Person];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -24,6 +29,10 @@ impl Figure {
             Figure::Mini32 => "32 mm figure",
             Figure::Coin => "Coin",
             Figure::Hand => "Hand",
+            Figure::Base28 => "28 mm round base",
+            Figure::Base32 => "32 mm round base",
+            Figure::Plinth75 => "75 mm bust plinth",
+            Figure::Person => "180 cm person",
         }
     }
 
@@ -33,6 +42,10 @@ impl Figure {
             Figure::Mini32 => "A tabletop miniature 32 mm tall, head to feet, as a ghost beside the model",
             Figure::Coin => "A coin 24 mm across and 1.75 mm thick, standing on its edge",
             Figure::Hand => "An open hand 190 mm from wrist to fingertip",
+            Figure::Base28 => "A round base 28 mm across and 3 mm thick, to stand a figure on, lying flat on the floor",
+            Figure::Base32 => "A round base 32 mm across and 3 mm thick, to stand a figure on, lying flat on the floor",
+            Figure::Plinth75 => "A stepped plinth 75 mm square, the size a 75 mm bust stands on",
+            Figure::Person => "A person 180 cm tall, head to feet: for a statue or a prop to stand beside",
         }
     }
 
@@ -43,6 +56,10 @@ impl Figure {
             Figure::Mini32 => "mini32",
             Figure::Coin => "coin",
             Figure::Hand => "hand",
+            Figure::Base28 => "base28",
+            Figure::Base32 => "base32",
+            Figure::Plinth75 => "plinth75",
+            Figure::Person => "person",
         }
     }
 
@@ -52,7 +69,8 @@ impl Figure {
 
     /// Which place it has on the card (an object id no object of the scene has).
     pub fn id(self) -> u64 {
-        u64::MAX - 1 - self as u64
+        // Well clear of the top few ids that the curve and extract previews take.
+        u64::MAX - 0x100 - self as u64
     }
 
     /// How tall it stands, in millimetres.
@@ -62,11 +80,19 @@ impl Figure {
             Figure::Mini32 => 32.0,
             Figure::Coin => 24.0,
             Figure::Hand => 190.0,
+            Figure::Base28 | Figure::Base32 => BASE_HEIGHT,
+            Figure::Plinth75 => PLINTH_HEIGHT,
+            Figure::Person => 1800.0,
         }
     }
 
     /// How wide it is, in millimetres.
     pub fn width_mm(self) -> f32 {
+        match self {
+            Figure::Base28 => return 28.0,
+            Figure::Base32 => return 32.0,
+            _ => {}
+        }
         let (lo, hi) = outline(self).iter().fold((f32::MAX, f32::MIN), |(lo, hi), p| (lo.min(p.x), hi.max(p.x)));
         (hi - lo) * self.height_mm()
     }
@@ -76,9 +102,22 @@ impl Figure {
             Figure::Mini28 | Figure::Mini32 => 0.22 * self.height_mm() * 0.35,
             Figure::Coin => 1.75,
             Figure::Hand => 14.0,
+            Figure::Base28 => 28.0,
+            Figure::Base32 => 32.0,
+            Figure::Plinth75 => 75.0,
+            Figure::Person => 0.22 * self.height_mm() * 0.35,
         }
     }
 }
+
+/// How thick a round base is, in millimetres: the usual 3 mm slotta-less resin or plastic base.
+const BASE_HEIGHT: f32 = 3.0;
+/// How tall the bust plinth is, in millimetres.
+const PLINTH_HEIGHT: f32 = 22.0;
+
+/// The right side of the plinth from the floor up, as (half width in widths, height in heights): a foot, a long neck and a cap that juts
+/// out a little, which is what a bust sits on.
+const PLINTH_RIGHT: [(f32, f32); 6] = [(0.5, 0.0), (0.5, 0.18), (0.40, 0.18), (0.40, 0.82), (0.46, 0.82), (0.46, 1.0)];
 
 /// A person's body from the neck down, 1 tall in all with the head, arms a little away from the body, centred on x = 0: the right half, from
 /// the neck to the crotch. The head is a round one put on top by [`person_half`], and the other half is this turned about the middle.
@@ -158,7 +197,7 @@ const HAND: &[(f32, f32)] = &[
 /// The silhouette as points going round it, 1 tall, standing on y = 0 and centred on x = 0.
 fn outline(f: Figure) -> Vec<Vec2> {
     match f {
-        Figure::Mini28 | Figure::Mini32 => {
+        Figure::Mini28 | Figure::Mini32 | Figure::Person => {
             let half = person_half();
             // Down the right side, then up the left: skip the two points that sit on the middle so they aren't there twice.
             let left: Vec<Vec2> = half[1..half.len() - 1].iter().rev().map(|p| Vec2::new(-p.x, p.y)).collect();
@@ -166,12 +205,66 @@ fn outline(f: Figure) -> Vec<Vec2> {
         }
         Figure::Coin => (0..48).map(|i| (i as f32 / 48.0) * std::f32::consts::TAU).map(|a| Vec2::new(a.cos() * 0.5, 0.5 + a.sin() * 0.5)).collect(),
         Figure::Hand => HAND.iter().map(|&(x, y)| Vec2::new(x, y)).collect(),
+        Figure::Plinth75 => plinth_outline(),
+        // The bases are solids of their own; this is the round shape seen from above, for the width.
+        Figure::Base28 | Figure::Base32 => (0..48).map(|i| (i as f32 / 48.0) * std::f32::consts::TAU).map(|a| Vec2::new(a.cos() * 0.5, 0.5 + a.sin() * 0.5)).collect(),
     }
+}
+
+/// The plinth as a silhouette 1 tall (it is 75 mm wide and `PLINTH_HEIGHT` tall, so a width of 1 is `75 / PLINTH_HEIGHT` heights): up the
+/// right side, then back down the left.
+fn plinth_outline() -> Vec<Vec2> {
+    let ratio = 75.0 / PLINTH_HEIGHT;
+    let right: Vec<Vec2> = PLINTH_RIGHT.iter().map(|&(w, y)| Vec2::new(w * ratio, y)).collect();
+    let left = right.iter().rev().map(|p| Vec2::new(-p.x, p.y));
+    right.iter().copied().chain(left).collect()
+}
+
+/// A round base: a short disc with a rim cut at 45 degrees, `across` wide, lying flat on y = 0. All its points are shared, so it is closed.
+fn base_mesh(across: f32) -> (Vec<Vec3>, Vec<[u32; 3]>) {
+    const SIDES: u32 = 48;
+    let (r, h, bevel) = (across * 0.5, BASE_HEIGHT, 0.6);
+    // Four rings: the foot (a little in), the foot of the wall, the top of the wall, the lid's rim (a little in), and a middle point each for the lids.
+    let rings = [(r - bevel, 0.0), (r, bevel), (r, h - bevel), (r - bevel, h)];
+    let mut pos: Vec<Vec3> = Vec::new();
+    for &(rad, y) in &rings {
+        for i in 0..SIDES {
+            let a = i as f32 / SIDES as f32 * std::f32::consts::TAU;
+            pos.push(Vec3::new(a.cos() * rad, y, a.sin() * rad));
+        }
+    }
+    let (under, over) = (pos.len() as u32, pos.len() as u32 + 1);
+    pos.push(Vec3::ZERO);
+    pos.push(Vec3::new(0.0, h, 0.0));
+    let mut tris = Vec::new();
+    for i in 0..SIDES {
+        let j = (i + 1) % SIDES;
+        // The wall between each pair of rings, wound so the outside faces out (x to z going round is clockwise seen from above).
+        for k in 0..3 {
+            let (a, b) = (k * SIDES + i, k * SIDES + j);
+            let (c, d) = (a + SIDES, b + SIDES);
+            tris.push([a, d, c]);
+            tris.push([a, b, d]);
+        }
+        tris.push([under, j, i]);
+        tris.push([over, 3 * SIDES + i, 3 * SIDES + j]);
+    }
+    if volume(&pos, &tris) < 0.0 {
+        for t in &mut tris {
+            t.swap(1, 2);
+        }
+    }
+    (pos, tris)
 }
 
 /// The points and triangles of a figure in millimetres, standing on y = 0, centred on x = 0 and z = 0, facing +z, triangles wound
 /// counter-clockwise from outside.
 pub fn mesh(f: Figure) -> (Vec<Vec3>, Vec<[u32; 3]>) {
+    match f {
+        Figure::Base28 => return base_mesh(28.0),
+        Figure::Base32 => return base_mesh(32.0),
+        _ => {}
+    }
     let h = f.height_mm();
     let pts: Vec<Vec2> = outline(f).into_iter().map(|p| p * h).collect();
     extrude(&pts, f.thickness_mm())
@@ -385,6 +478,26 @@ mod tests {
         // It stands in the same place whichever way it faces.
         let foot = |yaw: f32| layout(&[Figure::Mini28], 1.0, min, max, yaw)[0].1.transform_point3(Vec3::ZERO);
         assert!((foot(0.0) - foot(quarter)).length() < 1e-5);
+    }
+
+    #[test]
+    fn the_bases_the_plinth_and_the_person_are_the_size_they_are_named() {
+        let span = |f: Figure| {
+            let (pos, _) = mesh(f);
+            let (lo, hi) = pos.iter().fold((Vec3::MAX, Vec3::MIN), |(lo, hi), p| (lo.min(*p), hi.max(*p)));
+            hi - lo
+        };
+        let (b28, b32) = (span(Figure::Base28), span(Figure::Base32));
+        assert!((b28.x - 28.0).abs() < 0.1 && (b28.z - 28.0).abs() < 0.1 && (b28.y - 3.0).abs() < 1e-4, "{b28}");
+        assert!((b32.x - 32.0).abs() < 0.1 && (b32.z - 32.0).abs() < 0.1, "{b32}");
+        // The plinth is 75 mm square at the foot.
+        let p = span(Figure::Plinth75);
+        assert!((p.x - 75.0).abs() < 1e-3 && (p.z - 75.0).abs() < 1e-3, "{p}");
+        // A person stands 180 cm tall, and the width the layout uses is the mesh's own.
+        assert!((span(Figure::Person).y - 1800.0).abs() < 0.5);
+        for f in [Figure::Base28, Figure::Base32, Figure::Plinth75, Figure::Person] {
+            assert!((f.width_mm() - span(f).x).abs() < 0.2, "{f:?}: {} against {}", f.width_mm(), span(f).x);
+        }
     }
 
     #[test]
