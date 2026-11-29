@@ -1,0 +1,60 @@
+# Printing: split, join and the rest worth doing
+
+Barro already checks a model for printing (holes, edges that don't close, flipped parts, thin
+walls), splits it along a plane with round or keyed pegs and sockets, and hollows it with drain
+holes (tasks 43 and 44). This note looks at what the print tools people use today do on top of
+that, and what's worth having in Barro. Each idea is a task on the board, tagged `print`.
+
+## What the slicers already do
+
+- **PrusaSlicer's cut tool** has three kinds of connector. A plug is a pin on one side and a hole
+  on the other. A dowel takes a hole out of both sides and makes the pin a separate part to print.
+  A snap is a snap-fit on one side with the matching space cut on the other. Plugs come in
+  several shapes, depths and turns.
+- **Bambu Studio** has the same idea, with a clear rule for tolerance: it shrinks every edge of
+  the pin by the amount you give, as hole compensation does. A test kit printed at 0.10 mm found
+  frustum plugs and round dowels fit loosely, square and hex dowels fit tightly, and the default
+  snap didn't fit at all. So a fit worth trusting needs a test print.
+- **Lychee and Meshmixer** hollow a model and add drain holes, round or square, by hand. Prusa
+  advises at least two holes, so resin can't be trapped inside.
+
+## Worth doing in Barro
+
+1. **A connector library** (task 95). Beyond round and keyed pegs: dowels printed as their own
+   part, snap-fits, square, hex and triangle plugs, frustums that self-align, dovetail slides and
+   puzzle keys. Each with its own depth, size and turn.
+2. **Fit from the printer, and a test coupon** (task 96). Pick FDM or resin and a nozzle or a
+   layer height, and the clearance follows, as a per-edge shrink like Bambu's. One click makes a
+   small coupon of pegs at 0.05 mm steps to print once and settle the right number.
+3. **Magnet pockets** (task 97). Pick a magnet (3 x 2 mm, 5 x 2 mm and so on) and Barro sinks a
+   matching pocket into both cut faces, at the same place, with glue room. The same for a base.
+4. **Split to fit the printer** (task 98). Give the build volume and Barro cuts the model into
+   parts that fit, keyed, with cuts kept away from thin parts and faces.
+5. **Labels on the parts** (task 99). Each part gets its number or name sunk into its cut face,
+   so a kit goes together the right way.
+6. **Bases and plinths** (task 100). Round, oval, square and hex miniature bases (25, 28, 32,
+   40 mm and so on) with a bevel and a rim label, with the figure sunk into it a set depth.
+7. **Ready for the plate** (task 101). Lay each part on its cut face, arrange them on the build
+   plate, and export one plate per file.
+8. **Overhangs and orientation** (task 102). For FDM, a heat tint of overhangs past an angle and
+   a suggested turn of the part. For resin, islands (bits that start mid-air) and suction cups
+   (cavities that seal against the screen).
+9. **Joints for figures that move** (task 103). Ball joints and hinges with a printed-in-place gap,
+   cut into a posed figure (the skeleton from task 46 gives the joint places).
+10. **Drain hole suggestions** (task 91, already on the board). Find the enclosed cavities and their
+    lowest points after hollowing, and suggest at least two holes for each.
+
+## Order
+
+The connector library, fit and coupon, and magnet pockets are small and build straight on task 44,
+so they come first. Split to fit, labels and bases next. Plate layout, overhangs and joints are
+larger and come last.
+
+## Sources
+
+- [PrusaSlicer cut tool](https://help.prusa3d.com/article/cut-tool_1779)
+- [Bambu Studio forum: the cut menu's size, depth and tolerance](https://forum.bambulab.com/t/cut-menu-in-studio/152029)
+- [MakerWorld: a cut connector tolerance test kit](https://makerworld.com/models/2422160)
+- [Prusa: hollowing and drain holes](https://help.prusa3d.com/en/article/hollowing_117285)
+- [Formlabs: hollowing in Meshmixer and PreForm](https://formlabs.com/blog/how-to-hollow-out-3d-models/)
+- [Lychee Slicer: hollowing](https://sites.google.com/mango3d.io/lycheesliceredu/hollowing)
