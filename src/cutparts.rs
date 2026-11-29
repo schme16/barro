@@ -194,6 +194,17 @@ fn assemble(w: &Work, side: bool, input: &Input, opts: &Options, report: &mut Re
     let mut mask: Vec<f32> = if w.mask.is_empty() { Vec::new() } else { from.par_iter().map(|&v| w.mask[v as usize]).collect() };
     let mut tris: Vec<[u32; 3]> = keep.par_iter().map(|&t| w.tris[t as usize].map(|v| remap[v as usize])).collect();
     let n_kept = tris.len();
+    // From here the rings and the surface edges between their points are numbered as the part is.
+    let mut loops: Vec<Vec<u32>> = loops.iter().map(|r| r.iter().map(|&v| remap[v as usize]).collect()).collect();
+    let mut surface: Vec<(u32, u32)> = surface.iter().map(|&(a, b)| (remap[a as usize], remap[b as usize])).collect();
+    if opts.visible_only {
+        // Where only what shows is cut, the hole can touch itself, or a second hole, at a point of the model's own (a strip of the front no
+        // wider than a triangle, or a patch of the silhouette no bigger than one). That point is a place of two rings, and a cap that has
+        // it twice leaves slivers, or an edge shared by four triangles. It becomes one point to each fan of triangles round it first.
+        if split_pinched(&mut pos, &mut mask, &mut tris, &mut loops, &mut touches_edge) {
+            surface = surface_between(&tris, &loops);
+        }
+    }
     let hidden_in = |p: u32| input.hidden.get((p >> 6) as usize).is_some_and(|x| x >> (p & 63) & 1 == 1);
     let any_hidden = !input.hidden.is_empty();
     let mut hidden: Vec<u64> = if any_hidden {
@@ -207,7 +218,7 @@ fn assemble(w: &Work, side: bool, input: &Input, opts: &Options, report: &mut Re
     let mut sets: Vec<u16> = if input.sets.is_empty() { Vec::new() } else { keep.par_iter().map(|&t| input.sets.get(w.parent[t as usize] as usize).copied().unwrap_or(0)).collect() };
 
     // The caps: each ring, with the rings inside it that go the other way round left open.
-    let rings: Vec<Vec<Vec3>> = loops.iter().map(|r| r.iter().map(|&v| w.pos[v as usize]).collect()).collect();
+    let rings: Vec<Vec<Vec3>> = loops.iter().map(|r| r.iter().map(|&v| pos[v as usize]).collect()).collect();
     let parent = cap::nest(&rings);
     for (i, outer) in loops.iter().enumerate() {
         if parent[i].is_some() {
@@ -222,11 +233,25 @@ fn assemble(w: &Work, side: bool, input: &Input, opts: &Options, report: &mut Re
         // The points the cap's triangles number: the ring's, then each hole's.
         let ids: Vec<u32> = outer.iter().chain(holes.iter().flat_map(|&j| loops[j].iter())).copied().collect();
         let hole_rings: Vec<&[Vec3]> = holes.iter().map(|&j| &rings[j][..]).collect();
-        let place: HashMap<u32, u32> = ids.iter().enumerate().map(|(k, &v)| (v, k as u32)).collect();
-        let chords: HashSet<(u32, u32)> = surface.iter().filter_map(|(a, b)| Some((*place.get(a)?, *place.get(b)?))).map(|(i, j)| (i.min(j), i.max(j))).collect();
+        // A hole that touches its outer ring (or another hole) at a point of the model's own has that point twice among the cap's places, so
+        // a place is a list: a chord is any pair of places whose points the surface has an edge between.
+        let mut place: HashMap<u32, Vec<u32>> = HashMap::new();
+        for (k, &v) in ids.iter().enumerate() {
+            place.entry(v).or_default().push(k as u32);
+        }
+        let mut chords: HashSet<(u32, u32)> = HashSet::new();
+        for (a, b) in &surface {
+            if let (Some(pa), Some(pb)) = (place.get(a), place.get(b)) {
+                for &i in pa {
+                    for &j in pb {
+                        chords.insert((i.min(j), i.max(j)));
+                    }
+                }
+            }
+        }
         let Some(c) = cap::cap(&rings[i], &hole_rings, opts.fill == Fill::Even, edge, opts.spread, &chords) else { continue };
         let first_extra = pos.len() as u32;
-        let ring_mask = if w.mask.is_empty() { 0.0 } else { ids.iter().map(|&v| w.mask[v as usize]).sum::<f32>() / ids.len() as f32 };
+        let ring_mask = if mask.is_empty() { 0.0 } else { ids.iter().map(|&v| mask[v as usize]).sum::<f32>() / ids.len() as f32 };
         for p in &c.extra {
             pos.push(*p);
             if !mask.is_empty() {
@@ -234,12 +259,20 @@ fn assemble(w: &Work, side: bool, input: &Input, opts: &Options, report: &mut Re
             }
         }
         let n = ids.len() as u32;
-        let at = |k: u32| if k < n { remap[ids[k as usize] as usize] } else { first_extra + (k - n) };
+        let at = |k: u32| if k < n { ids[k as usize] } else { first_extra + (k - n) };
+        // Where a hole touches its ring the cap can have a sliver between the two places of that one point: it folds back on itself, so
+        // taking it out leaves the two triangles either side of it sharing the edge.
+        let mut kept_tris = 0;
         for t in &c.tris {
-            tris.push([at(t[0]), at(t[1]), at(t[2])]);
+            let tri = [at(t[0]), at(t[1]), at(t[2])];
+            if tri[0] == tri[1] || tri[1] == tri[2] || tri[0] == tri[2] {
+                continue;
+            }
+            tris.push(tri);
+            kept_tris += 1;
         }
         report.caps += 1;
-        report.cap_tris += c.tris.len();
+        report.cap_tris += kept_tris;
         report.cap_points += c.extra.len();
     }
     if tris.len() > n_kept {
@@ -258,10 +291,88 @@ fn assemble(w: &Work, side: bool, input: &Input, opts: &Options, report: &mut Re
     // Where only what shows is cut, the hole can touch itself at a point of the model's own (a strip of the front no wider than a triangle),
     // and the point would then be one fan of triangles of the surface and another of the cap: it becomes two.
     if opts.visible_only {
-        let touched: Vec<u32> = loops.iter().flatten().map(|&v| remap[v as usize]).filter(|&v| v != u32::MAX).collect();
+        let touched: Vec<u32> = loops.iter().flatten().copied().collect();
         unpinch(&mut pos, &mut mask, &mut tris, &touched);
     }
     Part { pos, tris, mask, hidden, sets }
+}
+
+/// The edges the triangles have between points of the rings (the cap mustn't make a third face on one).
+fn surface_between(tris: &[[u32; 3]], loops: &[Vec<u32>]) -> Vec<(u32, u32)> {
+    let on: HashSet<u32> = loops.iter().flatten().copied().collect();
+    let mut out = Vec::new();
+    for tri in tris {
+        if tri.iter().filter(|v| on.contains(v)).count() < 2 {
+            continue;
+        }
+        for k in 0..3 {
+            let (a, b) = (tri[k], tri[(k + 1) % 3]);
+            if on.contains(&a) && on.contains(&b) {
+                out.push((a.min(b), a.max(b)));
+            }
+        }
+    }
+    out
+}
+
+/// Where two rings (or a ring and itself) pass through one point, gives each fan of triangles round the point a point of its own, and
+/// joins the rings again from the edges, so each point is on one ring only. Returns whether it changed anything.
+fn split_pinched(pos: &mut Vec<Vec3>, mask: &mut Vec<f32>, tris: &mut [[u32; 3]], loops: &mut Vec<Vec<u32>>, touches_edge: &mut Vec<bool>) -> bool {
+    let mut count: HashMap<u32, u32> = HashMap::new();
+    for &v in loops.iter().flatten() {
+        *count.entry(v).or_default() += 1;
+    }
+    let shared: HashSet<u32> = count.iter().filter(|(_, n)| **n > 1).map(|(v, _)| *v).collect();
+    if shared.is_empty() {
+        return false;
+    }
+    let affected: Vec<usize> = (0..loops.len()).filter(|&i| loops[i].iter().any(|v| shared.contains(v))).collect();
+    // Which triangle has each ring edge that ends at a shared point, found before the points are split.
+    let mut owner: HashMap<(u32, u32), (usize, usize)> = HashMap::new();
+    for (t, tri) in tris.iter().enumerate() {
+        if tri.iter().any(|v| shared.contains(v)) {
+            for k in 0..3 {
+                owner.insert((tri[k], tri[(k + 1) % 3]), (t, k));
+            }
+        }
+    }
+    let mut ring_edges: Vec<(usize, usize, u32, u32)> = Vec::new();
+    for &i in &affected {
+        let r = &loops[i];
+        for k in 0..r.len() {
+            let (a, b) = (r[k], r[(k + 1) % r.len()]);
+            ring_edges.push((i, k, a, b));
+        }
+    }
+    let found: Vec<Option<(usize, usize)>> = ring_edges.iter().map(|&(_, _, a, b)| if shared.contains(&a) || shared.contains(&b) { owner.get(&(a, b)).copied() } else { None }).collect();
+    let mut points: Vec<u32> = shared.iter().copied().collect();
+    points.sort_unstable();
+    unpinch(pos, mask, tris, &points);
+    let mut edges: Vec<(u32, u32)> = Vec::new();
+    for (e, &(_, _, a, b)) in ring_edges.iter().enumerate() {
+        match found[e] {
+            Some((t, k)) => edges.push((tris[t][k], tris[t][(k + 1) % 3])),
+            None if shared.contains(&a) || shared.contains(&b) => return true,
+            None => edges.push((a, b)),
+        }
+    }
+    let (rings, _) = rings_of(edges);
+    let touch = affected.iter().any(|&i| touches_edge[i]);
+    let mut keep_loops: Vec<Vec<u32>> = Vec::new();
+    let mut keep_touch: Vec<bool> = Vec::new();
+    for (i, r) in loops.drain(..).enumerate() {
+        if !affected.contains(&i) {
+            keep_loops.push(r);
+            keep_touch.push(touches_edge[i]);
+        }
+    }
+    for r in rings {
+        keep_loops.push(r);
+        keep_touch.push(touch);
+    }
+    *loops = keep_loops;
+    *touches_edge = keep_touch;
+    true
 }
 
 /// Gives each separate fan of triangles round a point of `touched` a point of its own (a copy where the first one stands), so no point is
@@ -778,6 +889,29 @@ mod tests {
             closed(&out.main).unwrap_or_else(|e| panic!("{name}: {e}"));
             manifold(&out.main).unwrap_or_else(|e| panic!("{name}: {e}"));
             assert_eq!(out.report.caps, 1, "the {name}'s ring");
+        }
+    }
+
+    /// Lines and a lasso over the silhouette at levels 3 to 7 of the icosphere (a few hundred to 330 thousand triangles): the surface's own
+    /// triangles near the silhouette fall differently at each, and a hole touching its outer ring at a point of the model used to leave
+    /// slivers, or an edge with four faces (82k and 330k, task 83a). Every one must be closed and manifold.
+    #[test]
+    fn a_cut_of_only_what_shows_is_closed_at_every_resolution() {
+        for level in 3..=7u32 {
+            let m = SculptMesh::icosphere(level, 1.0);
+            let mut shapes: Vec<(String, Box<dyn Fn() -> Polygon>)> = vec![("lasso".into(), Box::new(|| lasso(&[(40.0, 120.0), (230.0, 40.0), (360.0, 200.0), (220.0, 370.0), (60.0, 300.0)])))];
+            for x in [140.0, 170.0, 200.0, 230.0, 260.0] {
+                shapes.push((format!("line at {x}"), Box::new(move || crate::cut::half_plane_polygon(DVec2::new(x, 0.0), DVec2::new(x, 400.0), 4000.0).unwrap())));
+                shapes.push((format!("tilted line at {x}"), Box::new(move || crate::cut::half_plane_polygon(DVec2::new(x - 60.0, 0.0), DVec2::new(x + 60.0, 400.0), 4000.0).unwrap())));
+            }
+            for (name, make) in shapes {
+                let fills: &[Fill] = if level <= 6 { &[Fill::Flat, Fill::Even] } else { &[Fill::Flat] };
+                for &fill in fills {
+                    let Ok(out) = go(&m, make(), Options { visible_only: true, ..opts(What::Trim, fill) }) else { continue };
+                    closed(&out.main).unwrap_or_else(|e| panic!("level {level} {name} {fill:?}: {e} ({} caps)", out.report.caps));
+                    manifold(&out.main).unwrap_or_else(|e| panic!("level {level} {name} {fill:?}: {e} ({} caps)", out.report.caps));
+                }
+            }
         }
     }
 

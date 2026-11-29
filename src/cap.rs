@@ -93,6 +93,41 @@ pub fn cap(outer: &[Vec3], holes: &[&[Vec3]], even: bool, edge: f32, spread: f32
         spans.push((at, h.len()));
         at += h.len();
     }
+    // A hole that touches its ring (or another hole) at a point of the model has that point on top of the other's: a point of the hole there
+    // is drawn in a hair towards the hole's middle, so the join between them has a length and no triangle is made of the two alone. Only
+    // the flat drawing moves; the triangles still number the ring's own points.
+    // The ring's own points too: where it passes through one point twice (the fans there were pulled apart) the second is drawn in a hair.
+    let mut taken: HashSet<(u64, u64)> = HashSet::new();
+    let turn = (0..outer.len()).map(|i| q[i].perp_dot(q[(i + 1) % outer.len()])).sum::<f64>().signum();
+    let size = (0..outer.len()).map(|i| q[i].distance(q[(i + 1) % outer.len()])).fold(0.0, f64::max);
+    for i in 0..outer.len() {
+        let (prev, next) = (q[(i + outer.len() - 1) % outer.len()], q[(i + 1) % outer.len()]);
+        let mut k = 0;
+        while taken.contains(&(q[i].x.to_bits(), q[i].y.to_bits())) && k < 8 {
+            let (a, b) = ((prev - q[i]).normalize_or_zero(), (next - q[i]).normalize_or_zero());
+            // Into the ring: along the middle of the corner if it turns the ring's way, back along it if it turns the other, along the side of a straight one.
+            let mut d = a + b;
+            let inwards = if a.perp_dot(b) * turn < 0.0 { 1.0 } else { -1.0 };
+            d = if d.length_squared() < 1e-12 { DVec2::new(-b.y, b.x) * turn } else { d.normalize() * inwards };
+            let step = d * size * 1e-4 * (k + 1) as f64;
+            q[i] += step;
+            k += 1;
+        }
+        taken.insert((q[i].x.to_bits(), q[i].y.to_bits()));
+    }
+    for &(start, len) in &spans[1..] {
+        let middle = q[start..start + len].iter().fold(DVec2::ZERO, |a, p| a + *p) / len as f64;
+        let size = q[start..start + len].iter().map(|p| p.distance(middle)).fold(0.0, f64::max);
+        for i in start..start + len {
+            let mut k = 0;
+            while taken.contains(&(q[i].x.to_bits(), q[i].y.to_bits())) && k < 8 {
+                let step = (middle - q[i]).normalize_or_zero() * size * 1e-4 * (k + 1) as f64;
+                q[i] += step;
+                k += 1;
+            }
+            taken.insert((q[i].x.to_bits(), q[i].y.to_bits()));
+        }
+    }
     let mut ring: Vec<usize> = (0..outer.len()).collect();
     // A hole is joined to the outside by a pair of edges to a point it can see; the right-hand ones first, so none is in the way.
     let mut order: Vec<usize> = (1..spans.len()).collect();
@@ -412,6 +447,10 @@ impl Flat {
             let (pa, pb, pc, pd) = (q[a as usize], q[b as usize], q[c as usize], q[d as usize]);
             // Only where the four make a convex quadrilateral, and the circle says the other diagonal is better.
             if in_circle(pa, pb, pc, pd) <= 1e-12 * (pa - pb).length_squared().max(1e-300) || orient(pc, pa, pd) <= 0.0 || orient(pc, pd, pb) <= 0.0 {
+                continue;
+            }
+            // The other diagonal is already an edge elsewhere (the ring comes close to itself there): flipping would make it twice.
+            if self.edge.contains_key(&(c, d)) || self.edge.contains_key(&(d, c)) {
                 continue;
             }
             self.tris[t1 as usize] = [c, a, d];
