@@ -10,6 +10,7 @@ use egui::Context;
 use glam::{Affine3A, Vec3};
 
 use super::BarroApp;
+use crate::keymap::Action;
 use super::levels::pool;
 use crate::combine::{self, Piece};
 use crate::history::MeshData;
@@ -79,17 +80,14 @@ impl BarroApp {
     /// The keys for Merge and Mirror: Ctrl+Shift+M merges the picked objects, Ctrl+Shift+X, Y or Z mirrors the object in hand across the scene's
     /// plane, and with Alt too across its own. Each says why when it can't, as the buttons do.
     pub(super) fn compose_keys(&mut self, ctx: &Context) {
-        use egui::{Key, Modifiers as M};
-        let (merge, mirror) = ctx.input_mut(|i| {
-            let mirror = [Key::X, Key::Y, Key::Z].iter().enumerate().find_map(|(axis, k)| {
-                if i.consume_key(M::COMMAND | M::SHIFT | M::ALT, *k) {
-                    Some((axis, false))
-                } else {
-                    i.consume_key(M::COMMAND | M::SHIFT, *k).then_some((axis, true))
-                }
-            });
-            (i.consume_key(M::COMMAND | M::SHIFT, Key::M), mirror)
+        let mirror = (0..3u8).find_map(|axis| {
+            if self.keys.fired(ctx, Action::OwnMirror(axis)) {
+                Some((axis as usize, false))
+            } else {
+                self.keys.fired(ctx, Action::SceneMirror(axis)).then_some((axis as usize, true))
+            }
         });
+        let merge = self.keys.fired(ctx, Action::Merge);
         if merge {
             self.merge_picked(ctx);
         }

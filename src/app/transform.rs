@@ -9,6 +9,7 @@ use egui::{Align2, Area, Color32, Context, Id, Order, Pos2, Rect, Shape, Stroke,
 use glam::{Affine3A, Quat, Vec3};
 
 use super::{BarroApp, scene};
+use crate::keymap::Action;
 use crate::gizmo::{self, Delta, Drag, Gizmo, Handle, Snap, Space};
 use crate::history::{place_bits, place_from_bits};
 use crate::pose::{self, Bend, Deform, Op, Session, Twist};
@@ -746,13 +747,13 @@ impl BarroApp {
                 ui.set_max_width(372.0);
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new("GIZMO").font(theme::semibold(10.5)).color(pal().text_2));
-                    ui.selectable_value(&mut self.gizmo.pose, false, "Object").on_hover_text("Move, turn and scale the whole object in the scene. Brushes and symmetry follow it (Shift+B switches)");
-                    ui.selectable_value(&mut self.gizmo.pose, true, "Pose").on_hover_text("Move, turn and stretch the clay the mask leaves free, about the pivot. The mask's soft edge is the bend (Shift+B switches)");
+                    ui.selectable_value(&mut self.gizmo.pose, false, "Object").on_hover_text(format!("Move, turn and scale the whole object in the scene. Brushes and symmetry follow it{}", crate::keymap::switches(Action::GizmoPose)));
+                    ui.selectable_value(&mut self.gizmo.pose, true, "Pose").on_hover_text(format!("Move, turn and stretch the clay the mask leaves free, about the pivot. The mask's soft edge is the bend{}", crate::keymap::switches(Action::GizmoPose)));
                     ui.add_space(6.0);
                     ui.selectable_value(&mut self.gizmo.local, false, "World").on_hover_text("The gizmo's axes along the scene's X, Y and Z");
                     ui.selectable_value(&mut self.gizmo.local, true, "Local").on_hover_text("The gizmo's axes along the object's own X, Y and Z, wherever it is turned to");
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("Done").on_hover_text("Put the gizmo away (B)").clicked() {
+                        if ui.small_button("Done").on_hover_text(crate::keymap::with_key("Put the gizmo away", Action::Gizmo)).clicked() {
                             self.gizmo.on = false;
                         }
                     });

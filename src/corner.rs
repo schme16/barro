@@ -154,7 +154,7 @@ impl Corner {
             p.rect_stroke(seen.intersect(at.shrink(2.0)), 2.0, Stroke::new(1.3, pal().accent), StrokeKind::Middle);
             p.with_clip_rect(at.shrink(1.0)).circle_filled(seen.center(), 2.2, pal().accent);
         }
-        r.clone().on_hover_text("The whole model from where you're looking, with a box for what the view covers. Click to frame it (F)").on_hover_cursor(egui::CursorIcon::PointingHand);
+        r.clone().on_hover_text(format!("The whole model from where you're looking, with a box for what the view covers. Click to frame it{}", crate::keymap::paren(crate::keymap::Action::Frame))).on_hover_cursor(egui::CursorIcon::PointingHand);
         r.clicked()
     }
 }

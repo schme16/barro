@@ -14,6 +14,7 @@ use egui::{Align2, Context, Pos2, RichText};
 use glam::{Affine3A, Vec3};
 
 use super::BarroApp;
+use crate::keymap::Action;
 use super::levels::{pool, short_count};
 use crate::history::MeshData;
 use crate::io::snapshot::PageCache;
@@ -330,7 +331,7 @@ impl BarroApp {
 
     /// What Shift+A asks: a menu of shapes at the pointer, if it is over the view.
     pub(super) fn prim_keys(&mut self, ctx: &Context) {
-        let asked = ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::A));
+        let asked = self.keys.fired(ctx, Action::NewShape);
         if !asked || self.active.is_some() || self.nav.is_some() {
             return;
         }

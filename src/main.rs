@@ -53,7 +53,11 @@ mod multires;
 #[allow(dead_code)]
 mod pen;
 mod pencurve;
+mod penbuttons;
 mod penprefs;
+mod keymap;
+mod keysui;
+mod navpreset;
 mod pills;
 mod primitives;
 mod recent;

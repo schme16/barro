@@ -17,9 +17,8 @@ impl BarroApp {
     /// Once a frame, last: the ring's input, what a pick does, the ring itself, and the settings' saving.
     pub(super) fn quick_frame(&mut self, ctx: &Context, rect: Rect, ask: bool) {
         let now = Instant::now();
-        let pen = self.pen.status();
         let typing = ctx.egui_wants_keyboard_input();
-        let (pointer, pressed, released, escape, key, any_down) = ctx.input(|i| (i.pointer.latest_pos(), i.pointer.button_pressed(egui::PointerButton::Primary), i.pointer.button_released(egui::PointerButton::Primary), i.key_pressed(egui::Key::Escape), i.key_down(radial::KEY), i.pointer.any_down()));
+        let (pointer, pressed, released, escape, key, any_down) = ctx.input(|i| (i.pointer.latest_pos(), i.pointer.button_pressed(egui::PointerButton::Primary), i.pointer.button_released(egui::PointerButton::Primary), i.key_pressed(egui::Key::Escape), false, i.pointer.any_down()));
         // Where it may open: over the view, off every panel, with no stroke, turn or adjustment going.
         let free = !(self.brushes.over || self.objpanel.over || self.layers.panel.over || self.refs.panel.over || self.timeline.over || self.camui.gizmo.over || self.corner.over)
             && self.active.is_none()
@@ -28,7 +27,7 @@ impl BarroApp {
             && !self.mask_tools.dragging()
             && !self.history.busy();
         let may_open = pointer.filter(|p| rect.contains(*p) && free);
-        let input = radial::Input { key: key && !typing, barrel: pen.barrel, ask, pointer, primary_pressed: pressed, primary_released: released, escape, now, may_open, view: rect };
+        let input = radial::Input { key: (key || self.keys.held_key(ctx, crate::keymap::Action::QuickMenu)) && !typing, barrel: self.keys.held_pen(crate::keymap::Action::QuickMenu), ask, pointer, primary_pressed: pressed, primary_released: released, escape, now, may_open, view: rect };
         if let Some(action) = self.quick.update(&input) {
             let said = self.quick_apply(action);
             self.quick_said = Some((said, now));
@@ -126,8 +125,9 @@ impl BarroApp {
             self.screen.menu(ui);
             ui.separator();
             ui.label(egui::RichText::new("Quick menu").font(theme::medium(11.5)).color(pal().text_3));
-            if ui.checkbox(&mut self.quick.prefs.barrel, "The pen's button opens it").on_hover_text("Hold the button on the pen's barrel, or hold ` (backtick). Off leaves the button as it was: turning the view").changed() {
-                self.quick.dirty = true;
+            if ui.button("Its key and pen button...").on_hover_text("Hold a pen button, or the backtick key, to open it. Change which in Keys and navigation").clicked() {
+                self.keysui.open = true;
+                ui.close();
             }
             if ui.button("Choose what is on it").on_hover_text("Twelve places round the pen: brushes, size, strength, undo, mask, symmetry").clicked() {
                 self.quick.editing = true;

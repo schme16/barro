@@ -1,6 +1,6 @@
 //! The quick menu: a ring of twelve things you reach for most, opened at the pen's tip so nothing needs the top bar or a panel.
 //!
-//! Hold the button on the pen's barrel, or hold the backtick key (`), and the ring opens round the pen. **Flick**: move the pen the
+//! Hold the button on the pen's barrel, or hold the backtick key (`) (both are in the key table, `keymap.rs`, so either can be changed), and the ring opens round the pen. **Flick**: move the pen the
 //! way of the thing you want and let go (the button, or the pen's tip lifting): which one is the direction alone, never how far,
 //! so it is a movement of the wrist and not an aim. A tap, no movement, leaves it open to aim at one and tap it; Escape or a tap on
 //! the middle puts it away. The ring's twelve places are yours to change (View > Screen and pen > Quick menu), kept in `radial.json`.
@@ -97,8 +97,6 @@ impl Action {
 pub struct Prefs {
     /// The twelve places from the top, clockwise: a name from `Action::id`, or nothing for an empty place.
     pub slots: Vec<Option<String>>,
-    /// The pen's barrel button opens the ring.
-    pub barrel: bool,
 }
 
 impl Default for Prefs {
@@ -118,7 +116,7 @@ impl Default for Prefs {
             Brush(Tool::Grab),
             Brush(Tool::Smooth),
         ];
-        Prefs { slots: usual.iter().map(|a| Some(a.id().to_owned())).collect(), barrel: true }
+        Prefs { slots: usual.iter().map(|a| Some(a.id().to_owned())).collect() }
     }
 }
 
@@ -262,7 +260,7 @@ impl Radial {
 
     /// Runs the machine for a frame. Returns the action chosen, if one was.
     pub fn update(&mut self, i: &Input) -> Option<Action> {
-        let barrel = i.barrel && self.prefs.barrel;
+        let barrel = i.barrel;
         let opener = if i.key { Some(By::Key) } else if barrel { Some(By::Barrel) } else { None };
         let rising = (i.key && !self.was_key) || (barrel && !self.was_barrel);
         self.was_key = i.key;
@@ -365,7 +363,7 @@ impl Radial {
         egui::Window::new("Quick menu").open(&mut open).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
             ui.label(egui::RichText::new("Twelve places, from the top clockwise. Flick the way of one and let go.").font(theme::medium(12.0)).color(pal().text_2));
             ui.add_space(4.0);
-            ui.checkbox(&mut self.prefs.barrel, "The pen's button opens it").on_hover_text("Hold the button on the pen's barrel; or hold ` (backtick) on the keyboard. Off leaves the button turning the view");
+            ui.label(egui::RichText::new("Which pen button or key opens it is set in View > Keys and navigation.").font(theme::medium(11.5)).color(pal().text_3));
             ui.add_space(4.0);
             egui::Grid::new("quick slots").num_columns(4).spacing([10.0, 6.0]).show(ui, |ui| {
                 for s in 0..SLOTS {
@@ -388,7 +386,7 @@ impl Radial {
             });
             ui.add_space(6.0);
             if ui.button("Put the usual back").clicked() {
-                self.prefs = Prefs { barrel: self.prefs.barrel, ..Prefs::default() };
+                self.prefs = Prefs::default();
             }
         });
         if !open {
@@ -498,7 +496,7 @@ mod tests {
     }
 
     #[test]
-    fn the_barrel_button_does_it_too_and_can_be_turned_off() {
+    fn the_barrel_button_does_it_too() {
         let mut r = Radial::new(Prefs::default());
         let t = Instant::now();
         let mut i = input(t);
@@ -510,11 +508,6 @@ mod tests {
         i.barrel = false;
         assert_eq!(r.update(&i), Some(Action::Brush(Tool::Draw)));
 
-        let mut off = Radial::new(Prefs { barrel: false, ..Prefs::default() });
-        let mut j = input(t);
-        j.barrel = true;
-        off.update(&j);
-        assert!(!off.active());
     }
 
     #[test]

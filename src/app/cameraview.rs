@@ -9,6 +9,7 @@ use glam::Vec3;
 use super::BarroApp;
 use crate::camera::{FOCAL_PRESETS, OrbitCamera, Snap, Turning, focal_for_fov, fov_for_focal, preset_for_fov};
 use crate::camviews::{Gizmo, SavedViews, nearest_axis};
+use crate::keymap::{Action, Mods};
 
 #[derive(Default)]
 pub(super) struct CameraUi {
@@ -149,7 +150,7 @@ impl BarroApp {
     /// A turn of the view. With A held it takes the nearest side instead, swinging there, so you can
     /// flick towards where you want to look from and let the view settle square.
     pub(super) fn camera_orbit(&mut self, ctx: &Context, delta: Vec2, pivot: Vec3) {
-        let aligning = ctx.input(|i| i.key_down(egui::Key::A) && !i.modifiers.any());
+        let aligning = self.keys.held(ctx, Action::SnapOrbit) || self.nav_preset().snaps(Mods::of(&ctx.input(|i| i.modifiers)));
         if !aligning {
             self.camui.aim = None;
             self.cam.cancel_snap();
@@ -169,17 +170,39 @@ impl BarroApp {
         self.camui.aim = Some(aim);
     }
 
-    /// The number pad's 1, 3 and 7 (with Ctrl, the opposite side) swing the view to a side; the number row is left alone, since it picks brushes.
-    pub(super) fn camera_numpad(&mut self, ctx: &Context, pad: &[(u8, bool)]) {
-        if !ctx.input(|i| i.focused) {
-            return;
+    /// The preset that says how a drag moves the view; Barro's own until one is chosen.
+    pub(super) fn nav_preset(&self) -> crate::navpreset::Preset {
+        self.keys.preset.unwrap_or(crate::navpreset::Preset::Barro)
+    }
+
+    /// What the number pad (or whatever else has the keys) does to the view: the six sides, perspective or flat, and steps of a turn.
+    /// The number row is left alone, since it picks brushes (a pad press also takes away the row's twin, in `shortcuts`).
+    pub(super) fn camera_numpad(&mut self, ctx: &Context) {
+        for (action, side) in [
+            (Action::ViewFront, Snap::Front),
+            (Action::ViewBack, Snap::Back),
+            (Action::ViewRight, Snap::Right),
+            (Action::ViewLeft, Snap::Left),
+            (Action::ViewTop, Snap::Top),
+            (Action::ViewBottom, Snap::Bottom),
+        ] {
+            if self.keys.fired(ctx, action) {
+                self.cam.snap_to(side, Self::now(ctx));
+                ctx.request_repaint();
+            }
         }
-        for &(digit, ctrl) in pad {
-            let (Some(side), Some(key)) = (crate::numpad::side(digit, ctrl), crate::numpad::egui_key(digit)) else { continue };
-            // The same press also reached egui as the row's key, which would pick a brush (whatever modifiers egui has caught up with).
-            ctx.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Key { key: k, .. } if *k == key)));
-            self.cam.snap_to(side, Self::now(ctx));
-            ctx.request_repaint();
+        if self.keys.fired(ctx, Action::ViewOrtho) {
+            let on = !self.cam.ortho;
+            self.cam.set_ortho(on);
+        }
+        // A step of a turn is 15 degrees, as Blender's is.
+        let step = 15f32.to_radians();
+        let pivot = self.scene_bounds().centre();
+        for (action, yaw, pitch) in [(Action::TurnLeft, -step, 0.0), (Action::TurnRight, step, 0.0), (Action::TurnUp, 0.0, -step), (Action::TurnDown, 0.0, step)] {
+            if self.keys.fired(ctx, action) {
+                self.cam.step_turn(yaw, pitch, pivot);
+                ctx.request_repaint();
+            }
         }
     }
 

@@ -12,7 +12,9 @@ use crate::brush::{Before, Dab, Dirty, Step, Stroke, Tool};
 use crate::geodesic::Reach;
 use crate::layout::Flyout;
 use crate::camera::OrbitCamera;
+use crate::keymap::{Action, KeyMap};
 use crate::mask_ui::{Ask, MaskTools, Pick};
+use crate::navpreset::{Button, Device, Nav};
 use crate::mesh::SculptMesh;
 use crate::objects::Objects;
 use crate::pen::PenInput;
@@ -85,14 +87,6 @@ const DAB_BUDGET_MS: f32 = 6.0;
 
 /// The detail levels a new sphere can start at.
 const LEVELS: [(u32, &str); 5] = [(5, "20k"), (6, "80k"), (7, "330k"), (8, "1.3M"), (9, "5.2M")];
-
-/// How a drag that isn't sculpting moves the view.
-#[derive(Clone, Copy, PartialEq)]
-enum Nav {
-    Orbit,
-    Pan,
-    Zoom,
-}
 
 /// What a pill turns off.
 #[derive(Clone, Copy)]
@@ -199,6 +193,13 @@ pub struct BarroApp {
     corner: crate::corner::Corner,
     /// The number pad's keys, told apart from the number row (`numpad.rs`).
     numpad: crate::numpad::Numpad,
+    /// Every key, pen button and the navigation preset (`keymap.rs`), and the window that changes them (`keysui.rs`).
+    keys: KeyMap,
+    keysui: crate::keysui::Panel,
+    /// Whether the drag in hand (a slide) began with Alt held, so letting go of Alt can carry it on as a zoom (ZBrush's way).
+    nav_alt: bool,
+    /// Fingers on the screen (`navpreset::Device::Touch`).
+    touch: crate::navpreset::Touch,
     /// Where the stack down the view's right edge ends, in window points (the gizmo, and the corner silhouette when it's on), so the updater's popup sits below it.
     right_stack: f32,
     /// The scale, the pen hand's side, compact and large targets, and what folds to the rail (`layout.rs`).
@@ -414,6 +415,10 @@ impl BarroApp {
             camui: Default::default(),
             corner: Default::default(),
             numpad,
+            keys: KeyMap::load(bench.is_some()),
+            keysui: Default::default(),
+            nav_alt: false,
+            touch: Default::default(),
             right_stack: 64.0,
             screen: crate::layout::Screen::new(crate::layout::Layout::from_env(bench.is_some())),
             quick: crate::radial::Radial::new(crate::radial::Prefs::from_env(bench.is_some())),
@@ -655,9 +660,9 @@ impl BarroApp {
     fn size_switch(&mut self, ui: &mut egui::Ui, label: egui::Response) {
         let (lo, hi) = self.size_range();
         let tip = if self.world_size {
-            format!("Brush size in the world, {} (the same size on the clay at any zoom; [ and ] , or hold Q and drag across on the model). Click to keep it on the screen instead", self.size_label(true, self.radius))
+            format!("Brush size in the world, {} (the same size on the clay at any zoom; {} and {}, or hold {} and drag across on the model). Click to keep it on the screen instead", self.size_label(true, self.radius), crate::keymap::hints(Action::SizeDown), crate::keymap::hints(Action::SizeUp), crate::keymap::hints(Action::Adjust))
         } else {
-            "Brush size on the screen (the same number of points across at any zoom, so zooming in gives finer detail; [ and ] , or hold Q and drag across on the model). Right click Size or the World button to keep it in the world instead".to_string()
+            format!("Brush size on the screen (the same number of points across at any zoom, so zooming in gives finer detail; {} and {}, or hold {} and drag across on the model). Right click Size or the World button to keep it in the world instead", crate::keymap::hints(Action::SizeDown), crate::keymap::hints(Action::SizeUp), crate::keymap::hints(Action::Adjust))
         };
         ui.add(egui::Slider::new(&mut self.radius, lo..=hi).logarithmic(true).show_value(false)).on_hover_text(tip);
         let mut world = self.world_size;
@@ -1015,40 +1020,50 @@ impl BarroApp {
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
         // Read every frame, so a press while typing in a box isn't taken for a new one afterwards.
-        let pad = self.numpad.pressed();
-        if ctx.egui_wants_keyboard_input() {
+        let mut pad = self.numpad.pressed();
+        let (pen_presses, pen_down) = self.pen.take_buttons();
+        if !ctx.input(|i| i.focused) {
+            pad.clear();
+        }
+        // The key editor listens to a key (or a pad key or a pen button) that is to be given to an action, and nothing acts while it does.
+        let listening = self.keysui.listening();
+        self.keysui.hear(&pad, &pen_presses);
+        self.keys.begin_frame(if listening { Vec::new() } else { pad.clone() }, if listening { Vec::new() } else { pen_presses }, if listening { Vec::new() } else { pen_down });
+        // A pad key also reaches egui as the row's key (or the sign's), which would act as well; it is taken away here.
+        for (p, _) in &pad {
+            if let Some(key) = crate::keymap::pad_egui_key(*p).filter(|_| *p < 10 || self.keys.pad_is_bound(*p)) {
+                ctx.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Key { key: k, .. } if *k == key)));
+            }
+        }
+        if ctx.egui_wants_keyboard_input() || listening {
             return;
         }
-        self.camera_numpad(ctx, &pad);
+        if self.keys.fired(ctx, Action::Keys) {
+            self.keysui.open = !self.keysui.open;
+        }
+        self.camera_numpad(ctx);
         self.levels_keys(ctx);
         self.remesh_keys(ctx);
         self.prim_keys(ctx);
         self.compose_keys(ctx);
         self.curve_keys(ctx);
-        let (undo, redo) = ctx.input_mut(|i| {
-            let redo = i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::Z) || i.consume_key(egui::Modifiers::COMMAND, egui::Key::Y);
-            (i.consume_key(egui::Modifiers::COMMAND, egui::Key::Z), redo)
-        });
+        // Redo first: it is asked for with Ctrl+Y too, and a press is taken once.
+        let (redo, undo) = (self.keys.fired(ctx, Action::Redo), self.keys.fired(ctx, Action::Undo));
         if undo && !self.curve_undo(false) {
             self.undo(false);
         }
         if redo && !self.curve_undo(true) {
             self.undo(true);
         }
-        // Clear first: a key press with Shift also matches Ctrl+I as far as egui can tell.
-        let (clear, invert) = ctx.input_mut(|i| (i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::I), i.consume_key(egui::Modifiers::COMMAND, egui::Key::I)));
-        if invert {
+        if self.keys.fired(ctx, Action::MaskInvert) {
             self.mask_ask(Ask::Invert);
         }
-        if clear {
+        if self.keys.fired(ctx, Action::MaskClear) {
             self.mask_ask(Ask::Clear);
         }
-        // Hiding: Ctrl+Shift+H hides what isn't masked, Ctrl+H what is, Alt+H shows it all (Shift+Alt+H is left alone).
-        let (hide_unmasked, hide_masked, show_all) = ctx.input_mut(|i| {
-            (i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::H), i.consume_key(egui::Modifiers::COMMAND, egui::Key::H), i.consume_key(egui::Modifiers::ALT, egui::Key::H))
-        });
-        for (on, ask) in [(hide_unmasked, Ask::HideUnmasked), (hide_masked, Ask::HideMasked), (show_all, Ask::ShowAll)] {
-            if on {
+        // Hiding: one key hides what isn't masked, another what is, a third shows it all.
+        for (action, ask) in [(Action::HideUnmasked, Ask::HideUnmasked), (Action::HideMasked, Ask::HideMasked), (Action::ShowAll, Ask::ShowAll)] {
+            if self.keys.fired(ctx, action) {
                 self.mask_ask(ask);
             }
         }
@@ -1056,48 +1071,47 @@ impl BarroApp {
             self.cut.tool.cancel();
             self.mask_tools.hide_arm = None;
         }
-        let typing = ctx.egui_wants_keyboard_input();
-        ctx.input(|i| {
-            for t in Tool::ALL {
-                if t.key().is_some_and(|k| i.key_pressed(k)) && i.modifiers.is_none() {
-                    self.tool = t;
-                }
+        for t in Tool::ALL {
+            if self.keys.fired(ctx, Action::Tool(t)) {
+                self.tool = t;
             }
-            if i.key_pressed(egui::Key::B) && !typing && (i.modifiers.is_none() || i.modifiers.shift && !i.modifiers.command && !i.modifiers.alt) {
-                // B puts the gizmo on or away; Shift+B, with it on, swaps placing the object for posing the clay.
-                if i.modifiers.shift && self.gizmo.on {
-                    self.gizmo.pose = !self.gizmo.pose;
-                } else if !i.modifiers.shift {
-                    self.gizmo.on = !self.gizmo.on;
-                    self.gizmo.arming = false;
-                }
-            }
-            if i.key_pressed(egui::Key::X) && i.modifiers.is_none() {
-                self.sym.mirror[0] = !self.sym.mirror[0];
-            }
-            if i.key_pressed(egui::Key::M) && !i.modifiers.command {
-                self.view.look = self.view.look.step(i.modifiers.shift);
-            }
-            if i.key_pressed(egui::Key::W) && i.modifiers.is_none() {
-                self.view.wire = !self.view.wire;
-            }
-            if i.key_pressed(egui::Key::S) && i.modifiers.is_none() {
-                self.view.silhouette = !self.view.silhouette;
-            }
-            if i.key_pressed(egui::Key::OpenBracket) {
-                self.radius = (self.radius / 1.15).max(self.size_range().0);
-            }
-            if i.key_pressed(egui::Key::CloseBracket) {
-                self.radius = (self.radius * 1.15).min(self.size_range().1);
-            }
-            if i.key_pressed(egui::Key::F3) {
-                self.show_stats = !self.show_stats;
-            }
-            if i.key_pressed(egui::Key::F) && i.modifiers.is_none() {
-                let b = scene::placed_bounds(&self.mesh, self.object);
-                self.cam.frame(b.centre(), b.radius());
-            }
-        });
+        }
+        // The gizmo goes on or away; with it on, a second key swaps placing the object for posing the clay.
+        if self.keys.fired(ctx, Action::Gizmo) {
+            self.gizmo.on = !self.gizmo.on;
+            self.gizmo.arming = false;
+        }
+        if self.keys.fired(ctx, Action::GizmoPose) && self.gizmo.on {
+            self.gizmo.pose = !self.gizmo.pose;
+        }
+        if self.keys.fired(ctx, Action::MirrorX) {
+            self.sym.mirror[0] = !self.sym.mirror[0];
+        }
+        if self.keys.fired(ctx, Action::LookNext) {
+            self.view.look = self.view.look.step(false);
+        }
+        if self.keys.fired(ctx, Action::LookPrev) {
+            self.view.look = self.view.look.step(true);
+        }
+        if self.keys.fired(ctx, Action::Wire) {
+            self.view.wire = !self.view.wire;
+        }
+        if self.keys.fired(ctx, Action::Silhouette) {
+            self.view.silhouette = !self.view.silhouette;
+        }
+        if self.keys.fired(ctx, Action::SizeDown) {
+            self.radius = (self.radius / 1.15).max(self.size_range().0);
+        }
+        if self.keys.fired(ctx, Action::SizeUp) {
+            self.radius = (self.radius * 1.15).min(self.size_range().1);
+        }
+        if self.keys.fired(ctx, Action::Stats) {
+            self.show_stats = !self.show_stats;
+        }
+        if self.keys.fired(ctx, Action::Frame) {
+            let b = scene::placed_bounds(&self.mesh, self.object);
+            self.cam.frame(b.centre(), b.radius());
+        }
     }
 
     /// The top bar holds the menus and what you reach for mid-stroke; the brushes are in their own panel over the view (`toolpanel.rs`), so adding a brush or a menu entry never widens it.
@@ -1121,7 +1135,7 @@ impl BarroApp {
             let size_label = ui.add(egui::Label::new("Size").sense(Sense::click()));
             self.size_switch(ui, size_label);
             ui.label("Strength");
-            let own = format!("How hard {} works. Every brush keeps its own strength. Hold Q and drag up and down on the model to change it.", self.tool.name());
+            let own = format!("How hard {} works. Every brush keeps its own strength. Hold {} and drag up and down on the model to change it.", self.tool.name(), crate::keymap::hints(Action::Adjust));
             ui.add(egui::Slider::new(&mut self.strengths[self.tool as usize], 0.0..=1.0).show_value(false)).on_hover_text(own);
             // Pen settings: pressure curves, tilt, the stabiliser, and a check that the pen works. The dot says something is set.
             let set = self.prefs != PenPrefs::default();
@@ -1134,7 +1148,7 @@ impl BarroApp {
             ui.add_space(8.0);
             let tf_label = if self.gizmo.on { "Gizmo \u{2022}" } else { "Gizmo" };
             let tf = ui.toggle_value(&mut self.gizmo.on, tf_label);
-            tf.on_hover_text("Move, turn and scale the object, or pose the clay the mask leaves free (B)");
+            tf.on_hover_text(crate::keymap::with_key("Move, turn and scale the object, or pose the clay the mask leaves free", Action::Gizmo));
             ui.add_space(8.0);
             self.undo_buttons(ui);
             // How wide the bar is when drawn in full, kept for the frames when it is folded.
@@ -1255,22 +1269,26 @@ impl BarroApp {
         let on = self.view.silhouette || self.view.wire || self.view.corner;
         let menu = ui.menu_button(if on { "View \u{2022}" } else { "View" }, |ui| {
             ui.set_min_width(170.0);
-            ui.label(egui::RichText::new("Look (M, Shift+M for the one before)").font(theme::medium(11.5)).color(pal().text_3));
+            ui.label(egui::RichText::new(format!("Look ({}, {} for the one before)", crate::keymap::hints(Action::LookNext), crate::keymap::hints(Action::LookPrev))).font(theme::medium(11.5)).color(pal().text_3));
             for look in Look::ALL {
                 ui.selectable_value(&mut self.view.look, look, look.name()).on_hover_text(look.about());
             }
             ui.separator();
-            ui.add(egui::Checkbox::new(&mut self.view.silhouette, "Silhouette")).on_hover_text("The model pure black against a light ground (S)");
-            ui.add(egui::Checkbox::new(&mut self.view.wire, "Wireframe")).on_hover_text("Triangle edges over the model; they fade out where triangles get tiny (W)");
+            ui.add(egui::Checkbox::new(&mut self.view.silhouette, "Silhouette")).on_hover_text(crate::keymap::with_key("The model pure black against a light ground", Action::Silhouette));
+            ui.add(egui::Checkbox::new(&mut self.view.wire, "Wireframe")).on_hover_text(crate::keymap::with_key("Triangle edges over the model; they fade out where triangles get tiny", Action::Wire));
             let mut tinted = !self.sets.off;
             if ui.add(egui::Checkbox::new(&mut tinted, "Face sets")).on_hover_text("Tint each face set a colour of its own, softly, in every lit look (the Face set brush shows them whatever this says)").changed() {
                 self.sets.off = !tinted;
             }
-            ui.add(egui::Checkbox::new(&mut self.view.corner, "Whole model in the corner")).on_hover_text("A small black silhouette of the whole model, turned the way you look, with a box for what the view covers. Click it to frame the model (F)");
+            ui.add(egui::Checkbox::new(&mut self.view.corner, "Whole model in the corner")).on_hover_text(format!("A small black silhouette of the whole model, turned the way you look, with a box for what the view covers. Click it to frame the model{}", crate::keymap::paren(Action::Frame)));
             self.units_menu(ui);
             self.camera_menu(ui);
             ui.separator();
             self.screen_menu(ui);
+            if ui.add(egui::Button::new("Keys and navigation...").shortcut_text(crate::keymap::hint(Action::Keys).unwrap_or_default())).on_hover_text("Every key and pen button, changed by pressing the new one, and how the mouse, pen and fingers move the view").clicked() {
+                self.keysui.open = true;
+                ui.close();
+            }
         });
         menu.response.on_hover_text("How the model looks: its lighting, silhouette, wireframe and the corner view");
     }
@@ -1370,9 +1388,16 @@ impl BarroApp {
         let (pressed, down, space) = ctx.input(|i| (i.pointer.button_pressed(egui::PointerButton::Primary), i.pointer.button_down(egui::PointerButton::Primary), i.key_down(egui::Key::Space)));
         let started = Instant::now();
         let mods = ctx.input(|i| i.modifiers);
+        // What moves the pointer, which the navigation preset may treat differently, and two fingers on the view, which slide and pinch it and never sculpt.
+        self.touch.update(&ctx);
+        let device = if self.touch.any() { Device::Touch } else if self.pen.status().active { Device::Pen } else { Device::Mouse };
+        let gesture = ctx.input(|i| i.multi_touch()).is_some_and(|m| rect.contains(m.center_pos));
+        let (pressed, down) = (pressed && !gesture, down && !gesture);
+        let kmods = crate::keymap::Mods::of(&mods);
+        let preset = self.nav_preset();
         // Hold Q and move: size across, strength up and down. The stroke and the view's turning stand aside while it's held.
         let held = adjust::Frame {
-            key_down: ctx.input(|i| i.key_down(adjust::KEY)) && !ctx.egui_wants_keyboard_input(),
+            key_down: self.keys.held(&ctx, Action::Adjust) && !ctx.egui_wants_keyboard_input(),
             pointer: ctx.input(|i| i.pointer.latest_pos()),
             may_begin: hover.filter(|_| mods.is_none() && !(self.brushes.over || (self.objpanel.over || self.layers.panel.over)) && self.active.is_none() && self.nav.is_none() && !self.mask_tools.dragging() && !self.history.busy() && !self.swapping() && !self.picture.holding()),
             cancel: ctx.input(|i| i.key_pressed(egui::Key::Escape) || i.pointer.button_pressed(egui::PointerButton::Secondary)),
@@ -1393,10 +1418,12 @@ impl BarroApp {
         // Painting the mask with a box or lasso: Ctrl and the Mask menu's pick, or Ctrl+Shift for a box from anywhere.
         let masking = mods.ctrl || self.tool == Tool::Mask;
         let selecting = masking && (self.mask_tools.pick != Pick::Brush || (mods.ctrl && mods.shift));
-        // Hiding: a box or lasso armed from the menu, or H held (Shift as well for a lasso).
-        let hold_h = ctx.input(|i| i.key_down(egui::Key::H)) && !mods.ctrl && !mods.alt && !mods.command;
-        let hiding = self.mask_tools.hide_arm.is_some() || hold_h;
-        let hide_lasso = self.mask_tools.hide_arm == Some(Pick::Lasso) || (hold_h && mods.shift);
+        // Hiding: a box or lasso armed from the menu, or its key held (H for a box, Shift+H for a lasso).
+        let (hold_box, hold_lasso) = (self.keys.held(&ctx, Action::HideBox), self.keys.held(&ctx, Action::HideLasso));
+        let hiding = self.mask_tools.hide_arm.is_some() || hold_box || hold_lasso;
+        let hide_lasso = self.mask_tools.hide_arm == Some(Pick::Lasso) || hold_lasso;
+        // A key or a pen button held for the view (a turn, a slide or a zoom): the drag moves the view wherever it begins.
+        let held_nav = [(Action::NavOrbit, Nav::Orbit), (Action::NavPan, Nav::Pan), (Action::NavZoom, Nav::Zoom)].into_iter().find(|(a, _)| self.keys.held(&ctx, *a)).map(|(_, n)| n);
         if pressed && resp.hovered() {
             // Taking hold of the view stops a swing that's under way where it is.
             self.cam.cancel_snap();
@@ -1404,7 +1431,14 @@ impl BarroApp {
         if pressed && resp.hovered()
             && let Some(p) = hover
         {
-            if self.refs.moving.is_some() && self.refs_press(space) {
+            if let Some(n) = held_nav {
+                self.nav = Some(n);
+                self.nav_alt = false;
+            } else if preset.takes_press(device) {
+                // A finger in Nomad's way turns the view and never sculpts.
+                self.nav = Some(Nav::Orbit);
+                self.nav_alt = false;
+            } else if self.refs.moving.is_some() && self.refs_press(space) {
                 // A picture is being moved: the drag slides it (the drag itself is below).
             } else if (masking && self.mask_tools.busy()) || self.history.busy() || self.swapping() || self.remesh_holding() {
                 // The mask is being worked on, or undo is rebuilding the model; wait for it.
@@ -1439,9 +1473,11 @@ impl BarroApp {
                 }
             } else if !space && self.objs.many() && self.object_under(rect, p).is_some_and(|i| i != self.objs.active) {
                 self.files.say("That's another object. Shift+Alt click it, or pick it in the Objects panel, to work on it");
-                self.nav = Some(if mods.shift { Nav::Pan } else if mods.ctrl { Nav::Zoom } else { Nav::Orbit });
+                self.nav = preset.off_model(device, kmods);
+                self.nav_alt = mods.alt;
             } else {
-                self.nav = Some(if mods.shift { Nav::Pan } else if mods.ctrl { Nav::Zoom } else { Nav::Orbit });
+                self.nav = preset.off_model(device, kmods);
+                self.nav_alt = mods.alt;
             }
         } else if down && self.active.is_some() {
             self.continue_stroke(&ctx, rect);
@@ -1481,12 +1517,20 @@ impl BarroApp {
         let delta = ctx.input(|i| i.pointer.delta());
         let pivot = self.scene_bounds().centre();
         let depth = self.cam.depth_of(pivot);
-        let nav = if adjusting {
+        // ZBrush's Alt-then-let-go: a slide that began with Alt turns into a zoom as Alt comes up, and stays one.
+        if down && let Some(n) = self.nav {
+            let carried = preset.carry_on(n, self.nav_alt, kmods);
+            if carried != n {
+                self.nav = Some(carried);
+                self.nav_alt = false;
+            }
+        }
+        let nav = if adjusting || gesture {
             None
         } else if resp.dragged_by(egui::PointerButton::Secondary) {
-            Some(Nav::Orbit)
+            preset.by_button(Button::Secondary, kmods)
         } else if resp.dragged_by(egui::PointerButton::Middle) {
-            Some(Nav::Pan)
+            preset.by_button(Button::Middle, kmods)
         } else if down { self.nav } else { None };
         match nav {
             Some(Nav::Orbit) => self.camera_orbit(&ctx, delta, pivot),
@@ -1496,6 +1540,15 @@ impl BarroApp {
         }
         if nav != Some(Nav::Orbit) {
             self.camui.aim = None;
+        }
+        // Two fingers slide the view and pinch it closer or away, in every preset.
+        if gesture && let Some(m) = ctx.input(|i| i.multi_touch()) {
+            self.cam.cancel_snap();
+            self.cam.pan(m.translation_delta.x, m.translation_delta.y, rect.height(), depth);
+            if m.zoom_delta != 1.0 {
+                let towards = self.hit(rect, m.center_pos).map(|h| self.object.transform_point3(h));
+                self.cam.zoom(m.zoom_delta.ln() * 7.8, towards);
+            }
         }
         if resp.hovered() {
             let scroll = ctx.input(|i| i.smooth_scroll_delta.y);
@@ -1882,10 +1935,24 @@ impl BarroApp {
             self.prefs_dirty = false;
         }
 
+        // The key editor, and (until it is answered) the first-run choice of how to move about the model.
+        if self.keys.preset.is_none() && let Some(p) = crate::keysui::chooser(&ctx) {
+            self.keys.set_preset(p);
+            self.keys.save();
+        }
+        let pen_now = self.pen.status();
+        let places: Vec<String> = (0..crate::radial::SLOTS).map(|s| self.quick.prefs.action(s).map_or("empty", |a| a.name()).to_lowercase()).collect();
+        if self.keysui.show(&ctx, &mut self.keys, pen_now.device.as_deref().filter(|_| pen_now.problem.is_none()), &places) {
+            self.keys.save();
+        }
+        if std::mem::take(&mut self.keysui.wants_quick) {
+            self.quick.editing = true;
+        }
+
         // The chords, always in view, the held ones lit.
         let held = ctx.input(|i| i.modifiers);
         let mut at = rect.right_bottom() + Vec2::new(-14.0, -12.0);
-        for (name, what, on) in [("Shift", "smooth", held.shift), ("Ctrl", "mask", held.ctrl), ("Alt", "invert", held.alt), ("Q", "size, strength", self.adjust.active()), ("`", "quick menu", self.quick.active())] {
+        for (name, what, on) in [("Shift", "smooth", held.shift), ("Ctrl", "mask", held.ctrl), ("Alt", "invert", held.alt), (&crate::keymap::hint(Action::Adjust).unwrap_or_else(|| "Hold".to_string()), "size, strength", self.adjust.active()), (&crate::keymap::hint(Action::QuickMenu).unwrap_or_else(|| "Hold".to_string()), "quick menu", self.quick.active())] {
             let col = if on { pal().accent } else { pal().text_3 };
             let r = ui.painter().text(at, egui::Align2::RIGHT_BOTTOM, format!("{name} {what}"), theme::mono(11.0), col);
             at.x = r.min.x - 14.0;
@@ -1929,6 +1996,13 @@ impl eframe::App for BarroApp {
     }
 
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
+        // A barrel button you've given an action is that action's alone: the driver also sends it as a middle or right click, which the view would turn or slide with.
+        if self.pen.status().active {
+            let taken: Vec<egui::PointerButton> = self.keys.pen_bound().into_iter().filter_map(crate::penbuttons::pointer_button).collect();
+            if !taken.is_empty() {
+                raw.events.retain(|e| !matches!(e, egui::Event::PointerButton { button, .. } if taken.contains(button)));
+            }
+        }
         if let Some(bench) = &mut self.bench {
             raw.events.append(&mut bench.events);
             for r in bench.pen.drain(..) {

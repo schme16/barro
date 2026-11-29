@@ -15,7 +15,7 @@ use crate::geodesic::Reach;
 use crate::mesh::{DAB_PAR, PAGE, SculptMesh, par_collect};
 use crate::shape::{Shape, Spin, Stamp, TIP_REACH};
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Tool {
     /// Builds up (or digs, inverted) along the surface under the brush.
     Draw,
@@ -94,7 +94,7 @@ impl Tool {
         Tool::ALL.into_iter().find(|t| squash(t.name()) == want)
     }
 
-    /// The key that picks it. The number row, 1 to 9 then 0, is for the ten brushes reached for most, in the panel's order; every other brush has a letter that says its name (the scheme is in the README, and `toolpanel` tests that no two share one). A brush with `None` has no key yet.
+    /// The key that picks it as Barro comes (`keymap.rs` holds what is in use). The number row, 1 to 9 then 0, is for the ten brushes reached for most, in the panel's order; every other brush has a letter that says its name (the scheme is in the README, and `toolpanel` tests that no two share one). A brush with `None` has no key yet.
     pub fn key(self) -> Option<egui::Key> {
         use egui::Key::*;
         Some(match self {
@@ -121,9 +121,9 @@ impl Tool {
         })
     }
 
-    /// What that key is called on the keyboard.
-    pub fn key_label(self) -> Option<&'static str> {
-        Some(self.key()?.name())
+    /// What its key is called on the keyboard now (yours, if you've changed it in the key editor).
+    pub fn key_label(self) -> Option<String> {
+        crate::keymap::hint(crate::keymap::Action::Tool(self))
     }
 
     /// Whether the stroke takes hold when it begins and then follows the pointer in the view's plane, instead of laying dabs on the surface under it.

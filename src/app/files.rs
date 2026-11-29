@@ -14,6 +14,7 @@ use egui::{Align2, Context, RichText};
 use glam::{Quat, Vec3};
 
 use super::BarroApp;
+use crate::keymap::Action;
 use crate::brush::Tool;
 use crate::io::session::{self, Edits, Recoverable};
 use crate::io::snapshot::{ChannelCaches, PageCache, PageSnap};
@@ -806,10 +807,7 @@ impl BarroApp {
         self.poll_files(ctx);
 
         if !ctx.egui_wants_keyboard_input() && self.files.ask.is_none() && self.files.offer.is_empty() {
-            let (open, save, save_as) = ctx.input_mut(|i| {
-                let save_as = i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::S);
-                (i.consume_key(egui::Modifiers::COMMAND, egui::Key::O), i.consume_key(egui::Modifiers::COMMAND, egui::Key::S), save_as)
-            });
+            let (save_as, open, save) = (self.keys.fired(ctx, Action::SaveAs), self.keys.fired(ctx, Action::Open), self.keys.fired(ctx, Action::Save));
             if !self.files.busy() {
                 if open {
                     self.replace_with(ctx, After::Open);
@@ -987,16 +985,16 @@ impl BarroApp {
         let idle = !self.files.busy();
         ui.menu_button("File", |ui| {
             ui.set_min_width(190.0);
-            if ui.add_enabled(idle, egui::Button::new("Open...").shortcut_text("Ctrl+O")).clicked() {
+            if ui.add_enabled(idle, egui::Button::new("Open...").shortcut_text(crate::keymap::hint(Action::Open).unwrap_or_default())).clicked() {
                 self.replace_with(&ctx, After::Open);
                 ui.close();
             }
             self.recent_menu(ui, idle);
-            if ui.add_enabled(idle, egui::Button::new("Save").shortcut_text("Ctrl+S")).clicked() {
+            if ui.add_enabled(idle, egui::Button::new("Save").shortcut_text(crate::keymap::hint(Action::Save).unwrap_or_default())).clicked() {
                 self.save(&ctx, None);
                 ui.close();
             }
-            if ui.add_enabled(idle, egui::Button::new("Save as...").shortcut_text("Ctrl+Shift+S")).clicked() {
+            if ui.add_enabled(idle, egui::Button::new("Save as...").shortcut_text(crate::keymap::hint(Action::SaveAs).unwrap_or_default())).clicked() {
                 self.pick(&ctx, Purpose::SaveAs(None));
                 ui.close();
             }
@@ -1046,6 +1044,10 @@ impl BarroApp {
                 });
             });
             ui.separator();
+            if ui.add(egui::Button::new("Keys and navigation...").shortcut_text(crate::keymap::hint(Action::Keys).unwrap_or_default())).on_hover_text("Every key and pen button, changed by pressing the new one, and how the mouse, pen and fingers move the view").clicked() {
+                self.keysui.open = true;
+                ui.close();
+            }
             self.picture_menu(ui, idle);
             self.update_menu(ui);
         });

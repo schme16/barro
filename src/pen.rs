@@ -45,8 +45,6 @@ pub struct PenStatus {
     pub sample: PenSample,
     /// Why there is no pen input, when there is none.
     pub problem: Option<String>,
-    /// A button on the pen's barrel is held (the quick menu opens on it). Drivers send them as buttons 2 and 3, and 8 and 9 on some, from the pen's own device.
-    pub barrel: bool,
 }
 
 /// What the pen reported since the frame before, oldest first (one per raw event, each with its
@@ -72,6 +70,8 @@ fn queue_push(queue: &Mutex<Vec<PenSample>>, mut sample: PenSample) {
 pub struct PenInput {
     shared: Arc<Mutex<PenStatus>>,
     queue: Readings,
+    /// The buttons on the pen's barrel and the tablet's own keys.
+    buttons: crate::penbuttons::Buttons,
     /// On Wayland, the tablet protocol, read each frame on the window's thread.
     #[cfg(target_os = "linux")]
     wayland: std::cell::RefCell<Option<octotablet::Manager>>,
@@ -84,12 +84,14 @@ impl PenInput {
         let shared = Arc::new(Mutex::new(PenStatus::default()));
         let thread_shared = shared.clone();
         let queue = Readings::default();
+        let buttons = crate::penbuttons::Buttons::default();
         #[cfg(target_os = "linux")]
         let thread_queue = queue.clone();
         #[cfg(target_os = "linux")]
         {
+            let thread_buttons = buttons.clone();
             let spawned = std::thread::Builder::new().name("pen-xi2".into()).spawn(move || {
-                if let Err(e) = xinput2::run(&thread_shared, &thread_queue, &ctx) {
+                if let Err(e) = xinput2::run(&thread_shared, &thread_queue, &thread_buttons, &ctx) {
                     log::warn!("pen input stopped: {e:#}");
                     thread_shared.lock().unwrap().problem = Some(format!("{e:#}"));
                 }
@@ -100,7 +102,7 @@ impl PenInput {
         }
         #[cfg(not(target_os = "linux"))]
         let _ = (thread_shared, ctx);
-        Self { shared, queue, #[cfg(target_os = "linux")] wayland: Default::default(), window_seen: Default::default() }
+        Self { shared, queue, buttons, #[cfg(target_os = "linux")] wayland: Default::default(), window_seen: Default::default() }
     }
 
     pub fn status(&self) -> PenStatus {
@@ -110,6 +112,16 @@ impl PenInput {
     /// Everything the pen reported since the last call, oldest first. Call once a frame.
     pub fn take_readings(&self) -> Vec<PenSample> {
         std::mem::take(&mut *self.queue.lock().unwrap())
+    }
+
+    /// The pen's barrel buttons and the tablet's keys that went down since the last call, and the ones down now. Call once a frame.
+    pub fn take_buttons(&self) -> (Vec<crate::keymap::PenButton>, Vec<crate::keymap::PenButton>) {
+        self.buttons.take()
+    }
+
+    /// Presses or lets go of a button as if the pen had (`BARRO_PEN_DEMO` and the key editor's capture).
+    pub fn push_button(&self, button: crate::keymap::PenButton, pressed: bool) {
+        self.buttons.set(button, pressed);
     }
 
     /// Names a pen that isn't there, so a capture can show the pen check with a pen in it
@@ -167,6 +179,12 @@ impl PenInput {
             // its closing event arrives (all the poses in a frame happened together).
             let mut batch: Vec<PenSample> = Vec::new();
             for e in events {
+                if let octotablet::events::Event::Pad { event: octotablet::events::PadEvent::Button { button_idx, pressed, .. }, .. } = &e
+                    && let Some(b) = crate::penbuttons::express_from_index(*button_idx)
+                {
+                    self.buttons.set(b, *pressed);
+                    continue;
+                }
                 let octotablet::events::Event::Tool { tool, event } = e else { continue };
                 use octotablet::events::ToolEvent;
                 // Every pose, down and up is a reading, so the stroke gets each one's pressure.
@@ -180,10 +198,15 @@ impl PenInput {
                     }
                     ToolEvent::Out => {
                         st.active = false;
-                        st.barrel = false;
                         st.sample.at = None;
+                        self.buttons.release_all();
                     }
-                    ToolEvent::Button { pressed, .. } => st.barrel = pressed,
+                    ToolEvent::Button { button_id, pressed } => {
+                        // The button's number is the system's input code (BTN_STYLUS and its neighbours), which prints as plain digits.
+                        if let Some(b) = format!("{button_id:?}").trim().parse::<u32>().ok().and_then(crate::penbuttons::barrel_from_evdev) {
+                            self.buttons.set(b, pressed);
+                        }
+                    }
                     ToolEvent::Down => st.sample.touching = true,
                     ToolEvent::Up => st.sample.touching = false,
                     ToolEvent::Frame(stamp) => {
@@ -321,6 +344,8 @@ mod xinput2 {
         pens: HashMap<u16, PenDevice>,
         /// Devices that move by relative motion: real mice and touchpads.
         mice: Vec<u16>,
+        /// The tablet's own keys (a pad has buttons and no pressure).
+        pads: std::collections::HashSet<u16>,
     }
 
     struct Atoms {
@@ -334,7 +359,7 @@ mod xinput2 {
         v.integral as f64 + v.frac as f64 / 4_294_967_296.0
     }
 
-    pub(super) fn run(shared: &Mutex<PenStatus>, queue: &Mutex<Vec<PenSample>>, ctx: &egui::Context) -> anyhow::Result<()> {
+    pub(super) fn run(shared: &Mutex<PenStatus>, queue: &Mutex<Vec<PenSample>>, buttons: &crate::penbuttons::Buttons, ctx: &egui::Context) -> anyhow::Result<()> {
         if std::env::var_os("DISPLAY").is_none() {
             anyhow::bail!("no X11 display; pen pressure needs X11 for now");
         }
@@ -363,20 +388,15 @@ mod xinput2 {
             let event = conn.wait_for_event()?;
             let changed = match event {
                 Event::XinputRawMotion(e) => on_raw(shared, queue, &mut devices, e.sourceid, &e.valuator_mask, &e.axisvalues, None),
-                Event::XinputRawButtonPress(e) if is_barrel(e.detail) && devices.pens.contains_key(&e.sourceid) => {
-                    shared.lock().unwrap().barrel = true;
-                    true
-                }
-                Event::XinputRawButtonRelease(e) if is_barrel(e.detail) && devices.pens.contains_key(&e.sourceid) => {
-                    shared.lock().unwrap().barrel = false;
-                    true
-                }
-                Event::XinputRawButtonPress(e) if e.detail == 1 => {
+                Event::XinputRawButtonPress(e) if e.detail == 1 && !devices.pads.contains(&e.sourceid) => {
                     on_raw(shared, queue, &mut devices, e.sourceid, &e.valuator_mask, &e.axisvalues, Some(true))
                 }
-                Event::XinputRawButtonRelease(e) if e.detail == 1 => {
+                Event::XinputRawButtonRelease(e) if e.detail == 1 && !devices.pads.contains(&e.sourceid) => {
                     on_raw(shared, queue, &mut devices, e.sourceid, &e.valuator_mask, &e.axisvalues, Some(false))
                 }
+                // The barrel's buttons come from the pen's own device, the tablet's keys from its pad.
+                Event::XinputRawButtonPress(e) => other_button(&devices, buttons, e.sourceid, e.detail, true),
+                Event::XinputRawButtonRelease(e) => other_button(&devices, buttons, e.sourceid, e.detail, false),
                 Event::XinputHierarchy(_) => {
                     devices = scan(&conn, &atoms)?;
                     publish_devices(shared, &devices);
@@ -390,9 +410,19 @@ mod xinput2 {
         }
     }
 
-    /// The buttons on a pen's barrel: the second and third, and the eighth and ninth that some drivers use (the wheel is 4 to 7).
-    fn is_barrel(detail: u32) -> bool {
-        matches!(detail, 2 | 3 | 8 | 9)
+    /// A button other than the tip: one on the pen's barrel or on the tablet's pad. True when it was one of those.
+    fn other_button(devices: &Devices, buttons: &crate::penbuttons::Buttons, source: u16, detail: u32, pressed: bool) -> bool {
+        let button = if devices.pads.contains(&source) {
+            crate::penbuttons::express_from_x11(detail)
+        } else if devices.pens.contains_key(&source) {
+            crate::penbuttons::barrel_from_x11(detail)
+        } else {
+            None
+        };
+        button.is_some_and(|b| {
+            buttons.set(b, pressed);
+            true
+        })
     }
 
     fn scan(conn: &impl Connection, atoms: &Atoms) -> anyhow::Result<Devices> {
@@ -428,6 +458,8 @@ mod xinput2 {
                 out.pens.insert(info.deviceid, PenDevice { name, pressure, tilt, values: HashMap::new() });
             } else if relative {
                 out.mice.push(info.deviceid);
+            } else if name.to_lowercase().contains("pad") {
+                out.pads.insert(info.deviceid);
             }
         }
         Ok(out)

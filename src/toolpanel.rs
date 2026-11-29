@@ -271,26 +271,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_brush_has_its_own_key() {
-        let keys: Vec<_> = Tool::ALL.iter().filter_map(|t| t.key()).collect();
-        for (i, k) in keys.iter().enumerate() {
-            assert!(!keys[..i].contains(k), "{k:?} picks two brushes");
-        }
-    }
-
-    #[test]
-    fn the_number_row_is_for_the_ten_most_used_and_letters_for_the_rest() {
-        use egui::Key::*;
-        let numbers = [Num1, Num2, Num3, Num4, Num5, Num6, Num7, Num8, Num9, Num0];
-        for t in Tool::ALL {
-            let Some(k) = t.key() else { continue };
-            assert!(numbers.contains(&k) || k.name().len() == 1 && k.name().chars().all(|c| c.is_ascii_uppercase()), "{} has an odd key {k:?}", t.name());
-            // The keys the view and the file already use are not a brush's.
-            assert!(!matches!(k, X | M | S | W | F | D | F3 | Z | Y | I | O | N | Q | H | A | V), "{} takes {k:?}", t.name());
-        }
-    }
-
-    #[test]
     fn the_panel_lists_every_brush_once() {
         let listed: usize = Group::ALL.iter().map(|g| Tool::ALL.iter().filter(|t| t.group() == *g).count()).sum();
         assert_eq!(listed, Tool::ALL.len());

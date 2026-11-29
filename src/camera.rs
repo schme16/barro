@@ -368,6 +368,12 @@ impl OrbitCamera {
         self.turn(radians / TURN_PER_POINT, 0.0, pivot, Turning::Turntable);
     }
 
+    /// A step of the turntable, `yaw` and `pitch` in radians (the number pad's 4, 6, 8 and 2), the same way a drag turns it.
+    pub fn step_turn(&mut self, yaw: f32, pitch: f32, pivot: Vec3) {
+        self.cancel_snap();
+        self.turn(-yaw / TURN_PER_POINT, pitch / TURN_PER_POINT, pivot, Turning::Turntable);
+    }
+
     pub fn turn(&mut self, dx: f32, dy: f32, pivot: Vec3, turning: Turning) {
         let old = self.rot;
         let new = match turning {

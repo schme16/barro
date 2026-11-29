@@ -54,9 +54,9 @@ pub fn menu(ui: &mut egui::Ui, sym: &mut Symmetry) {
     ui.horizontal(|ui| {
         for a in Axis::ALL {
             let tip = match a {
-                Axis::X => "Sculpt both sides at once (X)",
-                Axis::Y => "Sculpt above and below the plane at once",
-                Axis::Z => "Sculpt front and back at once",
+                Axis::X => crate::keymap::with_key("Sculpt both sides at once", crate::keymap::Action::MirrorX),
+                Axis::Y => "Sculpt above and below the plane at once".to_string(),
+                Axis::Z => "Sculpt front and back at once".to_string(),
             };
             ui.toggle_value(&mut sym.mirror[a as usize], a.name()).on_hover_text(tip);
         }

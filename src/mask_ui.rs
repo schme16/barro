@@ -9,6 +9,7 @@ use glam::Vec2;
 use crate::brush::{Dirty, Step};
 use crate::camera::OrbitCamera;
 use crate::hide::{self, Change};
+use crate::keymap::{Action, with_key};
 use crate::maskops::{self, Eye, Job, Op, Shape, Sight};
 use crate::mesh::SculptMesh;
 use crate::theme::pal;
@@ -110,12 +111,12 @@ impl MaskTools {
         ui.label("Whole mask");
         ui.horizontal_wrapped(|ui| {
             for (a, name, tip, enabled) in [
-                (Ask::Invert, "Invert", "Swap masked and free (Ctrl+I)", idle),
-                (Ask::Clear, "Clear", "Free everything (Ctrl+Shift+I)", idle && !mask_is_empty),
-                (Ask::Sharpen, "Sharpen", "Firm up soft edges", idle && !mask_is_empty),
-                (Ask::Cavity, "By cavity", "Mask the hollows and creases", idle),
-                (Ask::Peaks, "By peaks", "Mask the ridges and bumps", idle),
-                (Ask::Extract, "Extract as a shell...", "Turn the masked part into a shell of its own, with a live preview of the thickness. For plates, capes, collars and boots. This model stays as it is", !mask_is_empty),
+                (Ask::Invert, "Invert", with_key("Swap masked and free", Action::MaskInvert), idle),
+                (Ask::Clear, "Clear", with_key("Free everything", Action::MaskClear), idle && !mask_is_empty),
+                (Ask::Sharpen, "Sharpen", "Firm up soft edges".to_string(), idle && !mask_is_empty),
+                (Ask::Cavity, "By cavity", "Mask the hollows and creases".to_string(), idle),
+                (Ask::Peaks, "By peaks", "Mask the ridges and bumps".to_string(), idle),
+                (Ask::Extract, "Extract as a shell...", "Turn the masked part into a shell of its own, with a live preview of the thickness. For plates, capes, collars and boots. This model stays as it is".to_string(), !mask_is_empty),
             ] {
                 if ui.add_enabled(enabled, egui::Button::new(name)).on_hover_text(tip).clicked() {
                     ask = Some(a);
@@ -141,13 +142,13 @@ impl MaskTools {
         });
         ui.separator();
         ui.label(egui::RichText::new("Hide parts of the model").color(pal().text_2));
-        ui.label(egui::RichText::new("Hidden clay is out of the view and out of reach of every brush, and comes back with Show all. Hold H and drag to hide a box of it (Shift+H for a lasso).").size(11.5).color(pal().text_3));
+        ui.label(egui::RichText::new(format!("Hidden clay is out of the view and out of reach of every brush, and comes back with Show all. Hold {} and drag to hide a box of it ({} for a lasso).", crate::keymap::hints(Action::HideBox), crate::keymap::hints(Action::HideLasso))).size(11.5).color(pal().text_3));
         ui.add_space(6.0);
         ui.label("Hide what you drag over");
         ui.horizontal(|ui| {
             for (a, p, name, tip) in [
-                (Ask::ArmBox, Pick::Box, "Box", "Then drag a box over the model to hide the visible surface it covers (hold H and drag, any time)"),
-                (Ask::ArmLasso, Pick::Lasso, "Lasso", "Then draw round the part to hide (hold Shift+H and drag, any time)"),
+                (Ask::ArmBox, Pick::Box, "Box", format!("Then drag a box over the model to hide the visible surface it covers (hold {} and drag, any time)", crate::keymap::hints(Action::HideBox))),
+                (Ask::ArmLasso, Pick::Lasso, "Lasso", format!("Then draw round the part to hide (hold {} and drag, any time)", crate::keymap::hints(Action::HideLasso))),
             ] {
                 if ui.add_enabled(idle, egui::Button::selectable(self.hide_arm == Some(p), name)).on_hover_text(tip).clicked() {
                     ask = Some(a);
@@ -158,10 +159,10 @@ impl MaskTools {
         ui.label("Whole model");
         ui.horizontal_wrapped(|ui| {
             for (a, name, tip, enabled) in [
-                (Ask::HideMasked, "Hide masked", "Hide everything that's masked (Ctrl+H)", idle && !mask_is_empty),
-                (Ask::HideUnmasked, "Hide unmasked", "Hide everything that isn't masked, to work on the masked part alone (Ctrl+Shift+H)", idle && !mask_is_empty),
-                (Ask::InvertHidden, "Swap hidden", "Show what's hidden and hide what's shown", idle && hidden),
-                (Ask::ShowAll, "Show all", "Bring everything back (Alt+H)", idle && hidden),
+                (Ask::HideMasked, "Hide masked", with_key("Hide everything that's masked", Action::HideMasked), idle && !mask_is_empty),
+                (Ask::HideUnmasked, "Hide unmasked", with_key("Hide everything that isn't masked, to work on the masked part alone", Action::HideUnmasked), idle && !mask_is_empty),
+                (Ask::InvertHidden, "Swap hidden", "Show what's hidden and hide what's shown".to_string(), idle && hidden),
+                (Ask::ShowAll, "Show all", with_key("Bring everything back", Action::ShowAll), idle && hidden),
             ] {
                 if ui.add_enabled(enabled, egui::Button::new(name)).on_hover_text(tip).clicked() {
                     ask = Some(a);

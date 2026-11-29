@@ -16,6 +16,7 @@ use egui::{Align2, Context, Pos2, Rect, RichText};
 use glam::{Affine3A, Vec3};
 
 use super::BarroApp;
+use crate::keymap::Action;
 use super::levels::{pool, short_count};
 use crate::brush::Tool;
 use crate::curve::CurvePt;
@@ -437,10 +438,7 @@ impl BarroApp {
     /// The keys that belong to the curve: Delete takes the picked point away, Enter makes it clay.
     pub(super) fn curve_keys(&mut self, ctx: &Context) {
         let Some(kind) = self.curve_kind() else { return };
-        let (del, enter) = ctx.input_mut(|i| {
-            let del = i.consume_key(egui::Modifiers::NONE, egui::Key::Delete) || i.consume_key(egui::Modifiers::NONE, egui::Key::Backspace);
-            (del, i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
-        });
+        let (del, enter) = (self.keys.fired(ctx, Action::CurveDelete), self.keys.fired(ctx, Action::CurveMake));
         if del {
             self.curve.edit_mut(kind).remove_selected();
         }
@@ -802,10 +800,10 @@ impl BarroApp {
             ui.horizontal(|ui| {
                 let can = cv.edit(kind).pts.len() >= 2 && problem.is_none() && !busy;
                 let b = ui.add_enabled(can, egui::Button::new(if cv.join { "Make it clay and join" } else { "Make it clay" }));
-                make = (if can { b.on_hover_text("Add it as a new object, next to this one, with its own undo (Enter). The clay you are sculpting isn't touched") } else { b.on_disabled_hover_text("Draw a curve first") }).clicked();
-                start_again = ui.add_enabled(!cv.edit(kind).is_empty(), egui::Button::new("Start again")).on_hover_text("Throw the curve away and begin another (Ctrl+Z gets it back)").clicked();
+                make = (if can { b.on_hover_text(format!("Add it as a new object, next to this one, with its own undo{}. The clay you are sculpting isn't touched", crate::keymap::paren(Action::CurveMake))) } else { b.on_disabled_hover_text("Draw a curve first") }).clicked();
+                start_again = ui.add_enabled(!cv.edit(kind).is_empty(), egui::Button::new("Start again")).on_hover_text(format!("Throw the curve away and begin another{}", crate::keymap::hint(Action::Undo).map(|h| format!(" ({h} gets it back)")).unwrap_or_default())).clicked();
                 let e = cv.edit_mut(kind);
-                if ui.add_enabled(e.can_undo(), egui::Button::new("Undo")).on_hover_text("Take the last change to the points back (Ctrl+Z)").clicked() {
+                if ui.add_enabled(e.can_undo(), egui::Button::new("Undo")).on_hover_text(crate::keymap::with_key("Take the last change to the points back", Action::Undo)).clicked() {
                     e.undo();
                 }
                 if ui.add_enabled(e.can_redo(), egui::Button::new("Redo")).clicked() {

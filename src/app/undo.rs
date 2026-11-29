@@ -4,6 +4,7 @@
 use std::time::Instant;
 
 use super::BarroApp;
+use crate::keymap::Action;
 use crate::history::{self, Built, MB};
 
 /// The sizes the menu offers, in megabytes.
@@ -106,8 +107,8 @@ impl BarroApp {
         let s = self.undo_stats();
         let across = if self.objs.many() { format!(" across {} objects", self.objs.len()) } else { String::new() };
         let held = format!("{} steps held{across}, {} of {}", s.undo + s.redo, history::size_text(s.used), history::size_text(s.budget));
-        let undo = ui.add_enabled(self.history.can_undo(), egui::Button::new("Undo")).on_hover_text(format!("Ctrl+Z\n{held}\nRight-click to change how much memory undo may use"));
-        let redo = ui.add_enabled(self.history.can_redo(), egui::Button::new("Redo")).on_hover_text("Ctrl+Shift+Z");
+        let undo = ui.add_enabled(self.history.can_undo(), egui::Button::new("Undo")).on_hover_text(format!("{}\n{held}\nRight-click to change how much memory undo may use", crate::keymap::hints(Action::Undo)));
+        let redo = ui.add_enabled(self.history.can_redo(), egui::Button::new("Redo")).on_hover_text(crate::keymap::hints(Action::Redo));
         if undo.clicked() {
             self.undo(false);
         }

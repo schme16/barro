@@ -34,6 +34,9 @@ mkdir -p "$OUT"
 # A fresh preferences folder unless one is given, so first-run tips show as they would for
 # someone new, and the captures never touch the real one.
 export BARRO_CONFIG_DIR=${BARRO_CONFIG_DIR:-$(mktemp -d)}
+# Navigation: Barro's own unless one is given, so the first-run choice of how to move about (which asks once, along the foot
+# of the view) doesn't sit over a capture. BARRO_NAV= (empty) leaves it unset, to capture that choice.
+export BARRO_NAV=${BARRO_NAV-barro}
 # Likewise recovery copies, so a capture never leaves "unsaved work" on the real welcome card.
 export BARRO_RECOVERY_DIR=${BARRO_RECOVERY_DIR:-$(mktemp -d)}
 

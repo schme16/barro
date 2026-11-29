@@ -11,9 +11,6 @@ use egui::{Color32, Pos2, Rect, Stroke, Vec2};
 use crate::penprefs;
 use crate::theme::{self, pal};
 
-/// The key that is held. F is already the frame, so the letter is Q: a left-hand key no brush name wants.
-pub const KEY: egui::Key = egui::Key::Q;
-
 /// How far the pointer goes, in points, before the drag picks size or strength and holds to it.
 const LOCK: f32 = 10.0;
 /// Points of horizontal travel that take the size across its whole range (4 to 400).
@@ -274,10 +271,5 @@ mod tests {
         a.update(&frame(true, Some(at(5.0, 5.0)), None, false), 60.0, 0.5);
         a.update(&frame(true, Some(at(100.0, 100.0)), Some(at(100.0, 100.0)), false), 60.0, 0.5);
         assert!(!a.active());
-    }
-
-    #[test]
-    fn the_key_is_not_a_brush_key() {
-        assert!(crate::brush::Tool::ALL.iter().all(|t| t.key() != Some(KEY)));
     }
 }

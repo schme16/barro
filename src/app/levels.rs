@@ -19,6 +19,7 @@ use egui::{Align2, Context, RichText};
 use glam::Vec3;
 
 use super::BarroApp;
+use crate::keymap::Action;
 use crate::history::{self, MeshData};
 use crate::io::Progress;
 use crate::io::snapshot::PageCache;
@@ -315,18 +316,10 @@ impl BarroApp {
         }
     }
 
-    /// D steps up a level, Shift+D down, Ctrl+D subdivides (the same keys as ZBrush's), Ctrl+Shift+D subdivides the simple way.
+    /// The keys for the levels (the same as ZBrush's: D up, Shift+D down, Ctrl+D subdivide, Ctrl+Shift+D subdivide the simple way, unless you've changed them).
     pub(super) fn levels_keys(&mut self, ctx: &Context) {
-        let (simple, divide, lower, raise) = ctx.input_mut(|i| {
-            (
-                i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::D),
-                i.consume_key(egui::Modifiers::COMMAND, egui::Key::D),
-                i.consume_key(egui::Modifiers::SHIFT, egui::Key::D),
-                i.consume_key(egui::Modifiers::NONE, egui::Key::D),
-            )
-        });
-        for (asked, op) in [(simple, Op::SubdivideSimple), (divide, Op::Subdivide), (lower, Op::Lower), (raise, Op::Raise)] {
-            if asked {
+        for (action, op) in [(Action::SubdivideSimple, Op::SubdivideSimple), (Action::Subdivide, Op::Subdivide), (Action::LevelDown, Op::Lower), (Action::LevelUp, Op::Raise)] {
+            if self.keys.fired(ctx, action) {
                 self.levels_start(ctx, op);
             }
         }
@@ -340,13 +333,13 @@ impl BarroApp {
             ui.label(RichText::new(format!("Level {now} of {top}, {} triangles", short_count(self.mesh.tris.len()))).color(pal().text_2));
             ui.separator();
             let after = short_count(self.mesh.tris.len() * 4);
-            let lower_tip = "Step down to a lower level to make big changes. The detail above comes back with you when you step up (Shift+D)";
-            let raise_tip = "Step up a level, with the detail you made there carried onto whatever you changed below (D)";
-            let sub_tip = format!("Make a smoother level with four times the triangles ({after}), and keep this one to step back to (Ctrl+D)");
-            let simple_tip = format!("Make a level with four times the triangles ({after}) that keeps the shape: every point stays where it is and the new ones sit halfway along the edges, so nothing softens or shrinks (Ctrl+Shift+D)");
+            let lower_tip = crate::keymap::with_key("Step down to a lower level to make big changes. The detail above comes back with you when you step up", Action::LevelDown);
+            let raise_tip = crate::keymap::with_key("Step up a level, with the detail you made there carried onto whatever you changed below", Action::LevelUp);
+            let sub_tip = crate::keymap::with_key(&format!("Make a smoother level with four times the triangles ({after}), and keep this one to step back to"), Action::Subdivide);
+            let simple_tip = format!("Make a level with four times the triangles ({after}) that keeps the shape: every point stays where it is and the new ones sit halfway along the edges, so nothing softens or shrinks{}", crate::keymap::paren(Action::SubdivideSimple));
             let steps = [
-                (Op::Lower, "Lower level".to_string(), lower_tip.to_string()),
-                (Op::Raise, "Higher level".to_string(), raise_tip.to_string()),
+                (Op::Lower, "Lower level".to_string(), lower_tip),
+                (Op::Raise, "Higher level".to_string(), raise_tip),
                 (Op::Subdivide, format!("Subdivide to {after} triangles"), sub_tip),
                 (Op::SubdivideSimple, format!("Simple subdivide to {after} triangles"), simple_tip),
             ];

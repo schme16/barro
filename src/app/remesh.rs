@@ -15,6 +15,7 @@ use egui::{Align2, Context, RichText};
 use glam::Vec3;
 
 use super::BarroApp;
+use crate::keymap::Action;
 use super::levels::{pool, short_count};
 use crate::history::MeshData;
 use crate::io::Progress;
@@ -227,8 +228,8 @@ impl BarroApp {
         if ctx.egui_wants_keyboard_input() || self.remesh.busy() {
             return;
         }
-        let (held, drag, at) = ctx.input(|i| (i.key_down(egui::Key::V) && i.modifiers.is_none(), i.pointer.button_down(egui::PointerButton::Primary).then(|| i.pointer.delta().x), i.pointer.latest_pos()));
-        if !held {
+        let (drag, at) = ctx.input(|i| (i.pointer.button_down(egui::PointerButton::Primary).then(|| i.pointer.delta().x), i.pointer.latest_pos()));
+        if !self.keys.held(ctx, Action::RemeshSize) {
             return;
         }
         self.remesh_area();
@@ -248,9 +249,9 @@ impl BarroApp {
         self.remesh.sizing
     }
 
-    /// Ctrl+R remeshes at the chosen size (Blender's key for it too).
+    /// Ctrl+R remeshes at the chosen size (Blender's key for it too), unless you've changed it.
     pub(super) fn remesh_keys(&mut self, ctx: &Context) {
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::R)) {
+        if self.keys.fired(ctx, Action::Remesh) {
             self.remesh_area();
             self.remesh_ask(ctx);
         }
@@ -285,7 +286,7 @@ impl BarroApp {
             let can = self.can_remesh();
             let button = ui.add_enabled(can.is_ok(), egui::Button::new("Remesh now"));
             let button = match can {
-                Ok(()) => button.on_hover_text("Rebuild the whole model as one even mesh at this voxel size (Ctrl+R)"),
+                Ok(()) => button.on_hover_text(format!("Rebuild the whole model as one even mesh at this voxel size{}", crate::keymap::paren(Action::Remesh))),
                 Err(why) => button.on_disabled_hover_text(why),
             };
             if button.clicked() {
@@ -319,7 +320,7 @@ impl BarroApp {
             }
         } else if self.remesh.sizing && self.remesh.size > 0.0 {
             let est = remesh::estimate_tris(self.remesh.area, self.remesh.size);
-            let text = format!("Voxel size {} \u{b7} about {} triangles \u{b7} Ctrl+R remeshes", size_text(self.remesh.size), short_count(est));
+            let text = format!("Voxel size {} \u{b7} about {} triangles \u{b7} {} remeshes", size_text(self.remesh.size), short_count(est), crate::keymap::hints(Action::Remesh));
             crate::layout::note(ctx, egui::Area::new(size_id), -84.0).interactable(false).show(ctx, |ui| {
                 frame().show(ui, |ui| {
                     ui.add(egui::Label::new(RichText::new(text).font(theme::medium(13.0)).color(p.text)).extend());
