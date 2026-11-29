@@ -67,7 +67,7 @@ impl BarroApp {
     }
 
     pub(super) fn new_slot(&self, mesh: SculptMesh, pos_cache: PageCache<Vec3>) -> Slot {
-        Slot { mesh, level: 0, history: self.new_history(), pos_cache, mask_cache: PageCache::default(), mask_epoch: 0 }
+        Slot { mesh, level: 0, history: self.new_history(), pos_cache, mask_cache: PageCache::default(), mask_epoch: 0, layer_cache: Default::default() }
     }
 
     /// Why another object can't be made the one in hand right now, if it can't.
@@ -88,6 +88,7 @@ impl BarroApp {
         std::mem::swap(&mut self.files.pos_cache, &mut slot.pos_cache);
         std::mem::swap(&mut self.files.mask_cache, &mut slot.mask_cache);
         std::mem::swap(&mut self.files.mask_epoch, &mut slot.mask_epoch);
+        std::mem::swap(&mut self.files.layer_cache, &mut slot.layer_cache);
     }
 
     /// Makes object `i` the one the brushes work on. False (and says why) when it can't be now.

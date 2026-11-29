@@ -1,25 +1,25 @@
 //! The window's side of the sculpt layers (`sculptlayers.rs`, `layerpanel.rs`): what the panel asks for becomes an undo step, strokes on a
 //! layer are made the layer's own after each frame's dabs, and a changed strength or an undo moves the points a few pages a frame.
-//! A change of topology (a remesh, a decimate, dynamic topology, a pose) can't carry the layers along, so it asks first and offers to bake
-//! them into the clay.
+//! A change of topology that builds the model again (a remesh, a decimate, a cut, a split) takes the layers into its own undo step, baked
+//! into the clay, so one undo brings them back; the subdivision levels carry them level by level (`multires.rs`). What moves points in a
+//! way the layers can't follow (dynamic topology, a pose, a new shape) bakes them first, as a step of its own, and says so.
 
 use std::time::Duration;
 
-use egui::{Align2, Context, Rect};
+use egui::{Context, Rect};
 
-use super::{BarroApp, levels};
+use super::BarroApp;
 use crate::brush::Tool;
 use crate::layerpanel::{Action, Panel, Phase};
 use crate::sculptlayers::{self as sl, Settle, Stack};
 
-/// What waits for a yes to baking the layers, and is done again once they are.
+/// What is about to change the model, for the layers to be dealt with first (`BarroApp::layers_gate`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Ask {
-    Remesh,
-    Decimate,
-    Levels(levels::Op),
-    /// Something that needs the tool in hand (dynamic topology, a pose, a cut): the layers are baked and the person tries again.
-    Other(&'static str),
+    /// A step that builds the model again and keeps the layers in its own undo step (they are baked into the clay as it goes).
+    Carry,
+    /// Something that can't follow the layers: they are baked first, as a step of their own, and the thing goes on.
+    Bake(&'static str),
 }
 
 /// How much of a frame the points following a slider may take, and how many pages at the most (a page is 20 KB to the card).
@@ -51,7 +51,6 @@ pub struct LayerWork {
     pub settle: Option<Settle>,
     /// A slider being dragged: the layers as they were when it began, and the pages the layer reaches.
     drag: Option<(Stack, Vec<u32>)>,
-    pub ask: Option<Ask>,
     /// For the bench: the frames a settle took and what they cost.
     pub frame_ms: Vec<f32>,
 }
@@ -190,7 +189,6 @@ impl BarroApp {
         for a in actions {
             self.layers_action(a);
         }
-        self.layers_ask_ui(ctx);
     }
 
     pub(super) fn layers_action(&mut self, a: Action) {
@@ -291,8 +289,8 @@ impl BarroApp {
         }
     }
 
-    /// Before something that can't carry the layers along: with none, it may go on; with some, a question is put and it may not yet.
-    /// `Ask::Other` is for what the person starts again by hand once the layers are baked.
+    /// Before something that changes the model's points: with none of the layers it may go on; while they are settling it may not yet; and
+    /// when it can't follow them (`Ask::Bake`) they are baked into the clay first, as a step of their own that undo brings back.
     pub(super) fn layers_gate(&mut self, ask: Ask) -> bool {
         if !sl::has(&self.mesh) {
             return true;
@@ -301,51 +299,12 @@ impl BarroApp {
             self.files.say("The layers are still settling; try again in a moment");
             return false;
         }
-        self.layers.ask = Some(ask);
-        false
-    }
-
-    fn layers_ask_ui(&mut self, ctx: &Context) {
-        let Some(ask) = self.layers.ask else { return };
-        let what = match ask {
-            Ask::Remesh => "A remesh builds the model again with new points",
-            Ask::Decimate => "Decimating builds the model again with fewer points",
-            Ask::Levels(_) => "Changing the subdivision levels builds the model again",
-            Ask::Other(w) => w,
-        };
-        let mut done = None;
-        egui::Window::new("Layers can't go through this").anchor(Align2::CENTER_CENTER, egui::Vec2::ZERO).collapsible(false).resizable(false).show(ctx, |ui| {
-            ui.set_max_width(340.0);
-            ui.label(format!("{what}, and the sculpt layers are made for the points they were sculpted on. Bake them into the clay first and everything looks just as it does now, but the layers are gone (undo brings them back)."));
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                if ui.button("Bake the layers and go on").clicked() {
-                    done = Some(true);
-                }
-                if ui.button("Cancel").clicked() {
-                    done = Some(false);
-                }
-            });
-        });
-        let Some(go) = done else { return };
-        self.layers.ask = None;
-        if !go {
-            return;
+        if let Ask::Bake(why) = ask {
+            self.layers.settle = None;
+            let edit = sl::bake(&mut self.mesh);
+            self.layers_push(edit, "Bake layers");
+            self.files.say(format!("{why}, so the layers were baked into the clay (undo brings them back)"));
         }
-        self.layers.settle = None;
-        let edit = sl::bake(&mut self.mesh);
-        self.layers_push(edit, "Bake layers");
-        match ask {
-            Ask::Remesh => {
-                self.remesh_start(ctx);
-            }
-            Ask::Decimate => {
-                self.decimate_start(ctx);
-            }
-            Ask::Levels(op) => {
-                self.levels_start(ctx, op);
-            }
-            Ask::Other(_) => self.files.say("Layers baked. Go on."),
-        }
+        true
     }
 }

@@ -192,6 +192,12 @@ Resize the targets only when the size changes; reuse the egui texture id.
 - GPU-free tests for the maths (mesh, brushes, camera, pen curve) so most of the suite runs
   anywhere. Umber's audit noted no CI at all: add a lavapipe job early.
 
+- A card's own clock that reads 6.65 ms for a level 9 draw that is 0.72 ms a minute later is the card at its idle clock (`nvidia-smi` shows P3 and
+  255 MHz), not the code: a whole bench run sits at one or the other, drag or no drag. Compare runs only within one state (the draw with nothing
+  being dragged is the yardstick), and don't chase a number until it shows in both. Barro's sculpt layer drag (one storage read a point) cost 0.76 ms
+  against 0.71 ms at full clocks; at the idle clock a second vertex buffer, no decoding and no derivative shading all read 6 to 7 ms like the plain draw,
+  so none of them was kept.
+
 ## 14. Robustness Umber found it needed
 
 Atomic saves (write to a temporary file, then rename), a recovery folder, undo budgets keyed to

@@ -16,7 +16,7 @@ use glam::{Quat, Vec3};
 use super::BarroApp;
 use crate::brush::Tool;
 use crate::io::session::{self, Edits, Recoverable};
-use crate::io::snapshot::{PageCache, PageSnap};
+use crate::io::snapshot::{ChannelCaches, PageCache, PageSnap};
 use crate::io::{self, Format, Layer, Progress, Props, Scene, View};
 use crate::objects::Objects;
 use crate::mesh::SculptMesh;
@@ -56,14 +56,21 @@ pub(super) struct Snapshot {
     pub(super) scene: Scene,
     pos: PageSnap<Vec3>,
     mask: Option<PageSnap<f32>>,
+    /// The sculpt layers' channels, and what the file says about them (`sculptlayers::meta`).
+    sculpt: Option<(serde_json::Value, Vec<PageSnap<f32>>)>,
     /// The objects after this one.
     more: Vec<Snapshot>,
 }
 
 impl Snapshot {
     pub(super) fn into_scene(self) -> Scene {
-        let Snapshot { mut scene, pos, mask, more } = self;
+        let Snapshot { mut scene, pos, mask, sculpt, more } = self;
         scene.pos = pos.flatten();
+        if let Some((meta, channels)) = sculpt {
+            let flat: Vec<Vec<f32>> = channels.iter().map(|c| c.flatten()).collect();
+            let all: Vec<&[f32]> = flat.iter().map(|c| c.as_slice()).collect();
+            scene.layers.extend(crate::sculptlayers::files_of(&meta, &all, scene.pos.len()));
+        }
         if let Some(m) = mask {
             scene.layers.push(Layer { name: crate::mask::LAYER.into(), values: m.flatten() });
         }
@@ -73,7 +80,7 @@ impl Snapshot {
 }
 
 /// One mesh as a worker will write it: its triangles shared, and only the pages of points (and mask) that moved since the last copy taken.
-fn object_snapshot(mesh: &SculptMesh, pos_cache: &mut PageCache<Vec3>, mask_cache: &mut PageCache<f32>, mask_epoch: &mut u32) -> Snapshot {
+fn object_snapshot(mesh: &SculptMesh, pos_cache: &mut PageCache<Vec3>, mask_cache: &mut PageCache<f32>, mask_epoch: &mut u32, layer_cache: &mut ChannelCaches) -> Snapshot {
     let pos = pos_cache.snapshot(&mesh.pos);
     // The mask only has a layer once something is masked; a whole new mask starts its copy over.
     let mask = if mesh.mask.is_empty() {
@@ -87,15 +94,19 @@ fn object_snapshot(mesh: &SculptMesh, pos_cache: &mut PageCache<Vec3>, mask_cach
         Some(mask_cache.snapshot(mesh.mask.values()))
     };
     let scene = Scene {
-        // Per-vertex layers (later paint too) are stitched in by the worker, in the mesh's vertex order. The sculpt layers are copied now.
-        layers: crate::sculptlayers::export(mesh),
+        // Per-vertex layers (later paint too) are stitched in by the worker, in the mesh's vertex order, and so are the sculpt layers.
         tris: mesh.tris.clone(),
         multires: mesh.multi.clone(),
         hidden: mesh.hide.bits().clone(),
         sets: mesh.sets.ids().clone(),
         ..Scene::default()
     };
-    Snapshot { scene, pos, mask, more: Vec::new() }
+    // The sculpt layers go the same way as the points: pages that moved are copied, the rest shared, the worker stitches.
+    let sculpt = crate::sculptlayers::meta(mesh).map(|m| (m, layer_cache.snapshot(&mesh.layers)));
+    if sculpt.is_none() {
+        *layer_cache = ChannelCaches::default();
+    }
+    Snapshot { scene, pos, mask, sculpt, more: Vec::new() }
 }
 
 /// An object of a file other than the one in hand, built on the worker and ready to be parked.
@@ -165,6 +176,8 @@ pub struct Files {
     /// The same for the mask, and the mask's `epoch` it was copied at.
     pub mask_cache: PageCache<f32>,
     pub(super) mask_epoch: u32,
+    /// The same for the sculpt layers' channels.
+    pub layer_cache: ChannelCaches,
     /// Off for the bench, which closes itself and shouldn't write to your recovery folder (unless
     /// it's asked to bench autosave, and then it writes to a folder of its own).
     on: bool,
@@ -198,6 +211,7 @@ impl Files {
             pos_cache: PageCache::default(),
             mask_cache: PageCache::default(),
             mask_epoch: 0,
+            layer_cache: ChannelCaches::default(),
             on,
             saves: 0,
             recent: super::recent::RecentUi::default(),
@@ -358,10 +372,10 @@ impl BarroApp {
         for &i in &order {
             let mut part = if i == self.objs.active {
                 let f = &mut self.files;
-                object_snapshot(&self.mesh, &mut f.pos_cache, &mut f.mask_cache, &mut f.mask_epoch)
+                object_snapshot(&self.mesh, &mut f.pos_cache, &mut f.mask_cache, &mut f.mask_epoch, &mut f.layer_cache)
             } else {
                 let slot = self.objs.list[i].parked.as_mut().expect("an object that isn't active is parked");
-                object_snapshot(&slot.mesh, &mut slot.pos_cache, &mut slot.mask_cache, &mut slot.mask_epoch)
+                object_snapshot(&slot.mesh, &mut slot.pos_cache, &mut slot.mask_cache, &mut slot.mask_epoch, &mut slot.layer_cache)
             };
             let o = &self.objs.list[i];
             part.scene.name = o.name.clone();
@@ -799,6 +813,7 @@ impl BarroApp {
             // A little of the next save's copying at a time, so none of it lands on one frame.
             self.files.pos_cache.top_up(&self.mesh.pos, 64);
             self.files.mask_cache.top_up(self.mesh.mask.values(), 64);
+            self.files.layer_cache.top_up(&self.mesh.layers, 64);
         }
         if self.files.job.is_none() && self.files.picking.is_none() {
             match self.files.edits.next_autosave(Instant::now(), idle) {
@@ -1024,6 +1039,48 @@ mod tests {
     use super::*;
 
     /// Two objects as the window would hold them (one parked), taken, written, read and built into meshes again: each comes back with its own
+    /// A save's copy of the sculpt layers, kept by page, comes out as the layers themselves after strokes, a merge and an undo of it.
+    #[test]
+    fn sculpt_layers_in_a_snapshot_match_the_mesh() {
+        use crate::sculptlayers as sl;
+        let mut m = SculptMesh::icosphere(4, 1.0);
+        let (mut pos, mut mask, mut epoch, mut layers) = (PageCache::build(&m.pos), PageCache::default(), 0, ChannelCaches::default());
+        let same = |m: &SculptMesh, pos: &mut PageCache<Vec3>, mask: &mut PageCache<f32>, epoch: &mut u32, layers: &mut ChannelCaches| {
+            let got = object_snapshot(m, pos, mask, epoch, layers).into_scene().layers;
+            let want = sl::export(m);
+            assert_eq!(got.len(), want.len());
+            for (g, w) in got.iter().zip(&want) {
+                assert_eq!((&g.name, &g.values), (&w.name, &w.values));
+            }
+        };
+        same(&m, &mut pos, &mut mask, &mut epoch, &mut layers);
+        sl::add_layer(&mut m);
+        sl::add_layer(&mut m);
+        m.layers.channel_mut(2).values[(crate::mesh::PAGE + 4) * 3 + 1] = 0.25;
+        let mut cheap = ChannelCaches::default();
+        same(&m, &mut pos, &mut mask, &mut epoch, &mut layers);
+        same(&m, &mut pos, &mut mask, &mut epoch, &mut cheap);
+        // A row of the top layer moves on the second page, and the frame says so.
+        m.layers.channel_mut(2).values[(crate::mesh::PAGE + 9) * 3] = -0.5;
+        layers.note(&m.layers, &[1], 0b100);
+        same(&m, &mut pos, &mut mask, &mut epoch, &mut layers);
+        // A row nobody noted isn't looked for.
+        m.layers.channel_mut(1).values[7] = 3.0;
+        let first = |ls: Vec<Layer>| ls.into_iter().find(|l| l.name.starts_with("sl.0.1")).unwrap().values;
+        assert_ne!(first(object_snapshot(&m, &mut pos, &mut mask, &mut epoch, &mut layers).into_scene().layers), first(sl::export(&m)));
+        layers.note(&m.layers, &[0], 0b10);
+        same(&m, &mut pos, &mut mask, &mut epoch, &mut layers);
+        // A layer merged down puts a whole channel in its place; the one under it keeps its copy.
+        sl::merge_down(&mut m, 1);
+        same(&m, &mut pos, &mut mask, &mut epoch, &mut layers);
+        // No layers any more: nothing is saved and the copies are let go.
+        while m.layers.len() > 0 {
+            m.layers.remove(0);
+        }
+        m.layers.stack = None;
+        same(&m, &mut pos, &mut mask, &mut epoch, &mut layers);
+    }
+
     /// points, mask, hidden triangles and face sets, and the one that was in hand is the one that's in hand.
     #[test]
     fn two_objects_survive_being_taken_written_and_opened() {
@@ -1036,11 +1093,11 @@ mod tests {
         head.set_positions(moved);
 
         let (mut c1, mut c2, mut c3, mut c4, mut e1, mut e2) = (PageCache::build(&body.pos), PageCache::default(), PageCache::build(&head.pos), PageCache::default(), 0, 0);
-        let mut first = object_snapshot(&body, &mut c1, &mut c2, &mut e1);
+        let mut first = object_snapshot(&body, &mut c1, &mut c2, &mut e1, &mut Default::default());
         first.scene.name = "Project".into();
         first.scene.props.name = "Body".into();
         first.scene.active = 1;
-        let mut second = object_snapshot(&head, &mut c3, &mut c4, &mut e2);
+        let mut second = object_snapshot(&head, &mut c3, &mut c4, &mut e2, &mut Default::default());
         second.scene.name = "Head".into();
         second.scene.props = Props { locked: true, ..Props::default() };
         first.more = vec![second];

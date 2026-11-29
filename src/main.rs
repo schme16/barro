@@ -45,6 +45,7 @@ mod mesh;
 mod numpad;
 mod objects;
 mod objpanel;
+mod multilayers;
 mod multires;
 #[allow(dead_code)]
 mod pen;

@@ -270,5 +270,7 @@ impl BarroApp {
 /// An object's mesh as a worker has it from a snapshot: points, triangles, mask, hidden triangles and face sets.
 fn scene_data(scene: crate::io::Scene) -> MeshData {
     let mask: Vec<f32> = scene.layers.iter().find(|l| l.name == crate::mask::LAYER).map(|l| l.values.clone()).unwrap_or_default();
-    MeshData { pos: scene.pos, tris: scene.tris, mask, hidden: scene.hidden, sets: scene.sets, multi: None }
+    // An object that goes into a merge keeps its sculpt layers in its own side of the step, so undo has them.
+    let layers = crate::sculptlayers::layers_from_files(&scene.layers, scene.pos.len()).map(std::sync::Arc::new);
+    MeshData { pos: scene.pos, tris: scene.tris, mask, hidden: scene.hidden, sets: scene.sets, multi: None, layers }
 }

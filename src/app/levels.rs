@@ -139,7 +139,7 @@ impl BarroApp {
     /// let go of on a thread, the card is told to take the new one a slice a frame (`stream`) and everything that knew the old one is reset.
     /// `blank` leaves nothing on screen until the new one is whole (a different model, not a changed one).
     pub(super) fn install_mesh(&mut self, mesh: SculptMesh, pos_cache: PageCache<Vec3>, stream: bool, blank: bool) {
-        let old = (std::mem::replace(&mut self.mesh, mesh), std::mem::replace(&mut self.files.pos_cache, pos_cache), std::mem::take(&mut self.files.mask_cache));
+        let old = (std::mem::replace(&mut self.mesh, mesh), std::mem::replace(&mut self.files.pos_cache, pos_cache), std::mem::take(&mut self.files.mask_cache), std::mem::take(&mut self.files.layer_cache));
         // Letting go of a few hundred megabytes takes a moment, and while the memory is being given back to the system every frame that
         // asks for a fresh page waits behind it (a frame that sends the card its first slice went from 3 ms to 12): it is let go of on a
         // thread once the card has the new model (see `bury`).
@@ -153,7 +153,12 @@ impl BarroApp {
     }
 
     /// Swaps in a mesh a worker built (a level, a remesh) and keeps both sides for undo; the card gets it a slice a frame.
-    pub(super) fn adopt_mesh(&mut self, mesh: SculptMesh, pos_cache: PageCache<Vec3>, before: MeshData, after: MeshData) {
+    pub(super) fn adopt_mesh(&mut self, mesh: SculptMesh, pos_cache: PageCache<Vec3>, mut before: MeshData, after: MeshData) {
+        // A step that builds the model again leaves the sculpt layers with the old one, baked: the points are shown where they are, so the
+        // new mesh just has no layers, and the step's undo has them (a step that carries them itself has put them in `before`).
+        if before.layers.is_none() && !self.mesh.layers.is_empty() {
+            before.layers = Some(Arc::new(std::mem::take(&mut self.mesh.layers)));
+        }
         self.install_mesh(mesh, pos_cache, true, false);
         self.history.push_topology(before, after);
         self.files.changed();
@@ -203,7 +208,7 @@ impl BarroApp {
 
     /// Starts a step on the worker, if one can start. Returns whether it did.
     pub(super) fn levels_start(&mut self, ctx: &Context, op: Op) -> bool {
-        if self.can_step(op).is_err() || !self.layers_gate(super::layerwork::Ask::Levels(op)) {
+        if self.can_step(op).is_err() || !self.layers_gate(super::layerwork::Ask::Carry) {
             return false;
         }
         let (now, _) = self.level_now();
@@ -224,26 +229,32 @@ impl BarroApp {
                     let t = Instant::now();
                     let scene = snap.into_scene();
                     let mask: Vec<f32> = scene.layers.iter().find(|l| l.name == crate::mask::LAYER).map(|l| l.values.clone()).unwrap_or_default();
-                    let before = MeshData { pos: scene.pos.clone(), tris: scene.tris.clone(), mask: mask.clone(), hidden: scene.hidden.clone(), sets: scene.sets.clone(), multi: multi.clone() };
+                    // The sculpt layers come across as the save has them (the window copied none of them).
+                    let layers = crate::sculptlayers::layers_from_files(&scene.layers, scene.pos.len()).map(Arc::new);
+                    let before = MeshData { pos: scene.pos.clone(), tris: scene.tris.clone(), mask: mask.clone(), hidden: scene.hidden.clone(), sets: scene.sets.clone(), multi: multi.clone(), layers: layers.clone() };
                     if op.deletes() {
                         // Not a point moves: the same mesh, with the levels it remembers cut down.
                         let m = multi.as_ref().ok_or("this model has no levels")?;
                         let cut = if op == Op::DeleteAbove { m.without_above() } else { m.without_below() }.map(Arc::new);
-                        let after = MeshData { pos: scene.pos, tris: scene.tris.clone(), mask, hidden: scene.hidden.clone(), sets: scene.sets.clone(), multi: cut.clone() };
+                        let after = MeshData { pos: scene.pos, tris: scene.tris.clone(), mask, hidden: scene.hidden.clone(), sets: scene.sets.clone(), multi: cut.clone(), layers: layers.clone() };
                         return Ok(Done { made: Made::Levels(cut), before, after, worker_ms: t.elapsed().as_secs_f32() * 1000.0 });
                     }
                     // Empty slots dynamic topology left are closed up first: a subdivision can't take a triangle with a corner twice.
+                    // The layers don't go through that (they are baked into the clay for this one step, and undo has them).
                     let tidy = if multi.is_none() && op.subdivides() { crate::topo::compact(&scene.pos, &scene.tris, &scene.hidden, &scene.sets) } else { None };
                     let tidy_mask = tidy.as_ref().map(|c| crate::topo::compact_layer(&mask, &c.from)).unwrap_or_default();
+                    // The levels are worked out on the base (the clay under the layers), which for a model without layers is its points.
+                    let carried = if tidy.is_some() { None } else { layers.clone() };
+                    let base: Option<&[Vec3]> = carried.as_ref().map(|l| bytemuck::cast_slice(&l.channel(0).values));
                     let src = match &tidy {
                         Some(c) => Source { pos: &c.pos, tris: &c.tris, adj: &c.adj, mask: &tidy_mask, hidden: &c.hidden, sets: &c.sets, multi: None },
-                        None => Source { pos: &scene.pos, tris: &scene.tris, adj: &adj, mask: &mask, hidden: &scene.hidden, sets: &scene.sets, multi: multi.as_ref() },
+                        None => Source { pos: base.unwrap_or(&scene.pos), tris: &scene.tris, adj: &adj, mask: &mask, hidden: &scene.hidden, sets: &scene.sets, multi: multi.as_ref() },
                     };
                     let say = |f: f32| {
                         p.set(f);
                         ctx2.request_repaint();
                     };
-                    let mesh = match op {
+                    let mut mesh = match op {
                         Op::Subdivide => multires::subdivide(&src, &say),
                         Op::SubdivideSimple => multires::subdivide_with(&src, Rule::Simple, &say),
                         Op::Raise => multires::raise(&src, &say),
@@ -251,6 +262,14 @@ impl BarroApp {
                         Op::DeleteAbove | Op::DeleteBelow => unreachable!("a delete returned above"),
                     }
                     .map_err(|e| format!("{e:#}"))?;
+                    if let Some(l) = &carried {
+                        match (op, multi.as_deref()) {
+                            (Op::Subdivide | Op::SubdivideSimple, _) => crate::multilayers::subdivided(l, &mut mesh),
+                            (Op::Raise, Some(old)) => crate::multilayers::raised(l, old, &mut mesh),
+                            (Op::Lower, Some(old)) => crate::multilayers::lowered(l, old, &mut mesh),
+                            _ => {}
+                        }
+                    }
                     let after = MeshData::of(&mesh);
                     let pos_cache = PageCache::build(&mesh.pos);
                     Ok(Done { made: Made::Mesh(mesh, pos_cache), before, after, worker_ms: t.elapsed().as_secs_f32() * 1000.0 })

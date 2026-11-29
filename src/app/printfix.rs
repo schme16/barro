@@ -77,7 +77,7 @@ impl Fixes {
 }
 
 fn into_mesh(p: Part) -> SculptMesh {
-    MeshData { pos: p.pos, tris: Arc::new(p.tris), mask: p.mask, hidden: Arc::new(p.hidden), sets: Arc::new(p.sets), multi: None }.into_mesh()
+    MeshData { pos: p.pos, tris: Arc::new(p.tris), mask: p.mask, hidden: Arc::new(p.hidden), sets: Arc::new(p.sets), multi: None, layers: None }.into_mesh()
 }
 
 impl BarroApp {
@@ -114,7 +114,7 @@ impl BarroApp {
                     let t = Instant::now();
                     let scene = snap.into_scene();
                     let mask: Vec<f32> = scene.layers.iter().find(|l| l.name == crate::mask::LAYER).map(|l| l.values.clone()).unwrap_or_default();
-                    let before = MeshData { pos: scene.pos.clone(), tris: scene.tris.clone(), mask: mask.clone(), hidden: scene.hidden.clone(), sets: scene.sets.clone(), multi };
+                    let before = MeshData { pos: scene.pos.clone(), tris: scene.tris.clone(), mask: mask.clone(), hidden: scene.hidden.clone(), sets: scene.sets.clone(), multi, layers: None };
                     let say = |f: f32| {
                         p.set(f * 0.95);
                         ctx2.request_repaint();

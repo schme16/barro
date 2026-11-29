@@ -311,6 +311,7 @@ pub fn sync(mesh: &mut SculptMesh, moved: &[u32], mode: Mode, mut before: Option
                     (v as u32, (want - others) / ek)
                 })
                 .collect();
+            dirty.note_layers(1 << (k + 1).min(63));
             let c = &mut mesh.layers.channel_mut(k + 1).values;
             for (v, o) in new {
                 c[v as usize * 3..v as usize * 3 + 3].copy_from_slice(&o.to_array());
@@ -327,6 +328,7 @@ pub fn sync(mesh: &mut SculptMesh, moved: &[u32], mode: Mode, mut before: Option
                     (v, if l == Vec3::ZERO { at } else { at - to_world(&frame(base(mesh), &mesh.tris, &mesh.adj, v), l) })
                 })
                 .collect();
+            dirty.note_layers(1);
             let c = &mut mesh.layers.channel_mut(0).values;
             for (v, b) in nb {
                 c[v as usize * 3..v as usize * 3 + 3].copy_from_slice(&b.to_array());
@@ -398,7 +400,7 @@ impl Edit {
             Op::Replace(at, slot) => {
                 let mut s = slot.lock().unwrap();
                 if let Some(c) = s.take() {
-                    let old = std::mem::replace(mesh.layers.channel_mut(*at), c);
+                    let old = mesh.layers.replace(*at, c);
                     *s = Some(old);
                 }
             }
@@ -496,7 +498,7 @@ pub fn merge_down(mesh: &mut SculptMesh, at: usize) -> Option<Edit> {
     let (el, eu) = (before.list[at - 1].eff(), before.list[at].eff());
     let (lo, up) = (&mesh.layers.channel(at).values, &mesh.layers.channel(at + 1).values);
     let merged: Vec<f32> = lo.iter().zip(up).map(|(a, b)| a * el + b * eu).collect();
-    let old = std::mem::replace(mesh.layers.channel_mut(at), Channel { name: "layer".into(), stride: 3, values: merged });
+    let old = mesh.layers.replace(at, Channel { name: "layer".into(), stride: 3, values: merged });
     let gone = mesh.layers.remove(at + 1);
     let mut after = before.clone();
     after.list.remove(at);
@@ -558,33 +560,48 @@ pub fn is_saved(name: &str) -> bool {
 
 /// The layers as a file holds them: three scalar layers for the base and for each layer (a copy; empty when there are none).
 pub fn export(mesh: &SculptMesh) -> Vec<crate::io::Layer> {
-    let Some(s) = stack(mesh).filter(|s| !s.list.is_empty()) else { return Vec::new() };
-    let meta = serde_json::json!({
+    let Some(meta) = meta(mesh) else { return Vec::new() };
+    let all: Vec<&[f32]> = (0..mesh.layers.len()).map(|c| mesh.layers.channel(c).values.as_slice()).collect();
+    files_of(&meta, &all, mesh.pos.len())
+}
+
+/// What the file says about the layers (their names, strengths and which is on), or `None` with no layers.
+pub fn meta(mesh: &SculptMesh) -> Option<serde_json::Value> {
+    let s = stack(mesh).filter(|s| !s.list.is_empty())?;
+    Some(serde_json::json!({
         "next": s.next_id,
         "active": s.active,
         "list": s.list.iter().map(|l| serde_json::json!({ "id": l.id, "name": l.name, "strength": l.strength, "visible": l.visible })).collect::<Vec<_>>(),
-    });
-    let n = mesh.pos.len();
-    let mut out = Vec::new();
-    for c in 0..mesh.layers.len() {
-        let tag = if c == 0 { "b".to_string() } else { (c - 1).to_string() };
-        let v = &mesh.layers.channel(c).values;
+    }))
+}
+
+/// The file's per-point layers for these channels (three numbers a point each, base first), a number a point apiece, as `export` makes them.
+/// The window hands the worker the channels in pages (`io::snapshot`) and the worker calls this, so the window copies none of it.
+pub fn files_of(meta: &serde_json::Value, channels: &[&[f32]], n: usize) -> Vec<crate::io::Layer> {
+    use rayon::prelude::*;
+    let mut jobs = Vec::new();
+    for (c, v) in channels.iter().enumerate() {
         for k in 0..3 {
+            jobs.push((c, k, *v));
+        }
+    }
+    jobs.into_par_iter()
+        .map(|(c, k, v)| {
+            let tag = if c == 0 { "b".to_string() } else { (c - 1).to_string() };
             let mut name = format!("{PREFIX}{tag}.{k}");
             if c == 0 && k == 0 {
                 name = format!("{name}|{meta}");
             }
-            out.push(crate::io::Layer { name, values: (0..n).map(|i| v[i * 3 + k]).collect() });
-        }
-    }
-    out
+            crate::io::Layer { name, values: (0..n).map(|i| v[i * 3 + k]).collect() }
+        })
+        .collect()
 }
 
-/// Puts the layers of a loaded file on a mesh. Anything that doesn't fit the mesh is left out, and the layers with it.
-pub fn import(mesh: &mut SculptMesh, saved: &[crate::io::Layer]) {
-    let n = mesh.pos.len();
-    let Some(first) = saved.iter().find(|l| l.name.starts_with("sl.b.0|")) else { return };
-    let Ok(meta) = serde_json::from_str::<serde_json::Value>(&first.name["sl.b.0|".len()..]) else { return };
+/// The layers a file's per-point layers hold, for `n` points: the channels (the base, then each layer) and their numbers. `None` when the
+/// file has none, or they don't fit.
+pub fn layers_from_files(saved: &[crate::io::Layer], n: usize) -> Option<crate::layers::Layers> {
+    let first = saved.iter().find(|l| l.name.starts_with("sl.b.0|"))?;
+    let meta = serde_json::from_str::<serde_json::Value>(&first.name["sl.b.0|".len()..]).ok()?;
     let mut stack = Stack { next_id: meta["next"].as_u64().unwrap_or(0) as u32, ..Stack::default() };
     for l in meta["list"].as_array().into_iter().flatten() {
         stack.list.push(Layer {
@@ -596,20 +613,45 @@ pub fn import(mesh: &mut SculptMesh, saved: &[crate::io::Layer]) {
     }
     stack.active = meta["active"].as_u64().map(|a| a as usize).filter(|&a| a < stack.list.len());
     let find = |tag: &str, k: usize| saved.iter().find(|l| l.name.split('|').next() == Some(&format!("{PREFIX}{tag}.{k}"))).filter(|l| l.values.len() == n);
-    let mut channels = Vec::new();
+    let mut out = crate::layers::Layers::default();
     for c in 0..=stack.list.len() {
         let tag = if c == 0 { "b".to_string() } else { (c - 1).to_string() };
-        let (Some(x), Some(y), Some(z)) = (find(&tag, 0), find(&tag, 1), find(&tag, 2)) else { return };
+        let (Some(x), Some(y), Some(z)) = (find(&tag, 0), find(&tag, 1), find(&tag, 2)) else { return None };
         let values: Vec<f32> = (0..n).flat_map(|i| [x.values[i], y.values[i], z.values[i]]).collect();
-        channels.push(Channel { name: if c == 0 { "base".into() } else { "layer".into() }, stride: 3, values });
+        out.insert(c, Channel { name: if c == 0 { "base".into() } else { "layer".into() }, stride: 3, values });
     }
-    if stack.list.is_empty() || !mesh.layers.is_empty() {
+    if stack.list.is_empty() {
+        return None;
+    }
+    out.stack = Some(stack);
+    Some(out)
+}
+
+/// Puts the layers of a loaded file on a mesh. Anything that doesn't fit the mesh is left out, and the layers with it.
+pub fn import(mesh: &mut SculptMesh, saved: &[crate::io::Layer]) {
+    if !mesh.layers.is_empty() {
         return;
     }
-    for (i, c) in channels.into_iter().enumerate() {
-        mesh.layers.insert(i, c);
+    if let Some(l) = layers_from_files(saved, mesh.pos.len()) {
+        mesh.layers = l;
     }
+}
+
+/// Gives a mesh whose points are a new level's base these layers: `offsets` (three numbers a point, a layer each, in the stack's order) go
+/// on top of the base the mesh's own points are, and the points are shown again, so the mesh is base plus layers as ever.
+pub fn attach(mesh: &mut SculptMesh, stack: Stack, offsets: Vec<Vec<f32>>) {
+    let n = mesh.pos.len();
+    let flat: Vec<f32> = mesh.pos.iter().flat_map(|p| p.to_array()).collect();
+    mesh.layers = crate::layers::Layers::default();
+    mesh.layers.insert(0, Channel { name: "base".into(), stride: 3, values: flat });
+    for (k, o) in offsets.into_iter().enumerate() {
+        debug_assert_eq!(o.len(), n * 3);
+        mesh.layers.insert(k + 1, Channel { name: "layer".into(), stride: 3, values: o });
+    }
+    let effs = stack.effs();
     mesh.layers.stack = Some(stack);
+    let pos: Vec<Vec3> = (0..n).into_par_iter().map(|v| shown(mesh, &effs, v)).collect();
+    mesh.set_positions(pos);
 }
 
 #[cfg(test)]
@@ -633,6 +675,44 @@ mod tests {
         sync(m, &moved, mode, Some(&mut s.before), dirty);
         dirty.finish(m);
         moved
+    }
+
+    /// The History brush paints the points back to where they were pinned. With a layer in hand that is the layer's work undone there: the bump
+    /// goes out of the layer's offsets and the base is left as it was, at any strength.
+    #[test]
+    fn the_history_brush_paints_a_layer_back_to_the_pinned_shape() {
+        for strength in [1.0, 0.5, 2.0] {
+            let mut m = sphere();
+            add_layer(&mut m).unwrap();
+            let mut st = stack(&m).unwrap().clone();
+            st.list[0].strength = strength;
+            set_stack(&mut m, st);
+            let (plain, bases) = (m.pos.clone(), base(&m).to_vec());
+            let mut dirty = Dirty::default();
+            let moved = sculpt(&mut m, &mut dirty, Vec3::Y, Mode::Active);
+            assert!(!moved.is_empty());
+            let push = |m: &SculptMesh| moved.iter().map(|&v| (m.pos[v as usize] - plain[v as usize]).length()).fold(0.0f32, f32::max);
+            assert!(push(&m) > 0.02, "the stroke bumped the layer ({})", push(&m));
+            let bumped: f32 = m.layers.channel(1).values.iter().map(|x| x.abs()).sum();
+            // History, over the same place, back to the plain sphere.
+            let pin = std::sync::Arc::new(plain.clone());
+            for _ in 0..30 {
+                dirty.begin(m.pos.len());
+                let mut s = Stroke::begin(Tool::History, &m, Before::default());
+                s.pinned(pin.clone());
+                s.dab(&mut m, Dab { centre: Vec3::Y, radius: 0.9, strength: 1.0, invert: false }, &mut dirty);
+                let moved = dirty.moved.clone();
+                sync(&mut m, &moved, Mode::Active, Some(&mut s.before), &mut dirty);
+                dirty.finish(&mut m);
+            }
+            assert!(push(&m) < 0.005, "at {strength} the points are back where they were pinned ({})", push(&m));
+            let left: f32 = m.layers.channel(1).values.iter().map(|x| x.abs()).sum();
+            assert!(left < bumped * 0.2, "and the layer's offsets went with them: {left} of {bumped}");
+            assert!(base(&m).iter().zip(&bases).all(|(a, b)| close(*a, *b)), "the base is as it was");
+            // The shown points are still base plus layers.
+            let effs = stack(&m).unwrap().effs();
+            assert!(moved.iter().all(|&v| close(shown(&m, &effs, v as usize), m.pos[v as usize])));
+        }
     }
 
     #[test]

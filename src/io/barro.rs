@@ -19,7 +19,8 @@
 //!   the lowest). Then, each with a `u32` level number first: `MPAR` the parents of a level's
 //!   points (four `u32` each, from the level below), `MTRI` the triangles of every level but the
 //!   current, and for the levels above the current `MDET` the detail (three `f32` a point) and
-//!   `MMSK` what the mask adds to the level below's. `simple` in the JSON lists, per level, whether it was
+//!   `MMSK` what the mask adds to the level below's, and `MLYR` (one for each sculpt layer that has finer offsets there: its `u32` id, then three
+//!   `f32` a point) what a sculpt layer's offsets add to the level below's. `simple` in the JSON lists, per level, whether it was
 //!   made by the shape-keeping split instead of Loop (absent: all Loop).
 //! - `HIDE` (something is hidden, see `hide.rs`): one bit per triangle, 64 to a `u64`, set when the
 //!   triangle is hidden. In a model with levels each level above the current one also has `MHID`:
@@ -289,6 +290,14 @@ fn write_levels(w: &mut impl Write, m: &Multires, step: &mut impl FnMut(usize)) 
             put_level(w, b"MMSK", j, bytemuck::cast_slice(k))?;
             step(k.len() * 4);
         }
+        for d in &l.layers {
+            // A sculpt layer's finer offsets: the level, the layer's id, then three numbers a point.
+            let mut raw = Vec::with_capacity(4 + d.values.len() * 4);
+            raw.extend_from_slice(&d.id.to_le_bytes());
+            raw.extend_from_slice(bytemuck::cast_slice(&d.values));
+            put_level(w, b"MLYR", j, &raw)?;
+            step(d.values.len() * 4);
+        }
         if let Some(h) = &l.hide {
             put_level(w, b"MHID", j, bytemuck::cast_slice(h))?;
             step(h.len() * 8);
@@ -316,6 +325,7 @@ struct LevelsRead {
     hide: Vec<Option<Vec<u64>>>,
     sets: Vec<Option<Vec<u16>>>,
     made: Vec<Option<Vec<u32>>>,
+    layers: Vec<Vec<crate::multires::LayerDetail>>,
 }
 
 impl LevelsRead {
@@ -330,6 +340,7 @@ impl LevelsRead {
         self.hide = (0..n).map(|_| None).collect();
         self.sets = (0..n).map(|_| None).collect();
         self.made = (0..n).map(|_| None).collect();
+        self.layers = (0..n).map(|_| Vec::new()).collect();
         self.head = Some(head);
         Ok(())
     }
@@ -346,9 +357,21 @@ impl LevelsRead {
         Ok(())
     }
 
+    /// A sculpt layer's finer offsets for a level: its id, then three numbers a point.
+    fn layer_detail(&mut self, c: &Chunk) -> Result<()> {
+        ensure!(self.head.is_some() && c.data.len() >= 8, "the subdivision levels are damaged");
+        let level = u32::from_le_bytes(c.data[..4].try_into().unwrap()) as usize;
+        let id = u32::from_le_bytes(c.data[4..8].try_into().unwrap());
+        let verts = &self.head.as_ref().unwrap().verts;
+        ensure!(level < verts.len() && c.data.len() == 8 + verts[level] * 12, "the subdivision levels are damaged");
+        self.layers[level].push(crate::multires::LayerDetail { id, values: Arc::new(vec_from_bytes::<f32>(&c.data[8..])) });
+        Ok(())
+    }
+
     fn into_multires(self, verts: usize, tris: usize) -> Result<Multires> {
         let head = self.head.context("the subdivision levels are damaged")?;
         let mut levels = Vec::new();
+        let mut layer_details = self.layers.into_iter();
         for (j, (((((parent, t), (d, k)), h), sets), made)) in self.parent.into_iter().zip(self.tris).zip(self.detail.into_iter().zip(self.mask)).zip(self.hide).zip(self.sets).zip(self.made).enumerate() {
             levels.push(Level {
                 verts: head.verts[j],
@@ -359,6 +382,7 @@ impl LevelsRead {
                 mask: k.map(Arc::new),
                 hide: h.map(Arc::new),
                 sets: sets.map(Arc::new),
+                layers: layer_details.next().unwrap_or_default(),
                 made: made.map(Arc::new),
             });
         }
@@ -477,6 +501,7 @@ impl ObjectRead {
             b"MTRI" => self.levels.level(c, |_| None, |l| &mut l.tris)?,
             b"MDET" => self.levels.level(c, |v| Some(v), |l| &mut l.detail)?,
             b"MMSK" => self.levels.level(c, |v| Some(v), |l| &mut l.mask)?,
+            b"MLYR" => self.levels.layer_detail(c)?,
             b"MHID" => self.levels.level(c, |_| None, |l| &mut l.hide)?,
             b"MSET" => self.levels.level(c, |_| None, |l| &mut l.sets)?,
             b"mkid" => self.levels.level(c, |_| None, |l| &mut l.made)?,
@@ -760,6 +785,27 @@ mod tests {
             ..Scene::default()
         };
         (scene, mid)
+    }
+
+    /// A sculpt layer's finer offsets above the level on screen are written with the levels and read back by the layer's id.
+    #[test]
+    fn a_sculpt_layers_detail_in_the_levels_comes_back() {
+        let (mut scene, _) = levelled();
+        let mut multi = (**scene.multires.as_ref().unwrap()).clone();
+        let n = multi.levels[2].verts;
+        multi.levels[2].layers = vec![crate::multires::LayerDetail { id: 7, values: Arc::new((0..n * 3).map(|i| i as f32 * 0.001).collect()) }];
+        multi.check(scene.pos.len(), scene.tris.len()).unwrap();
+        scene.multires = Some(Arc::new(multi));
+        let dir = temp_dir("barro-layer-levels");
+        let path = dir.join("l.barro");
+        crate::io::save(&path, &scene, false, &Progress::default()).unwrap();
+        let back = read(&path, &Progress::default()).unwrap();
+        let d = &back.multires.as_ref().unwrap().levels[2].layers;
+        assert_eq!(d.len(), 1);
+        assert_eq!(d[0].id, 7);
+        assert_eq!(d[0].values.len(), n * 3);
+        assert_eq!(d[0].values[5], 5.0 * 0.001);
+        assert!(back.multires.as_ref().unwrap().levels[1].layers.is_empty());
     }
 
     #[test]

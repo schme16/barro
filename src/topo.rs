@@ -672,6 +672,7 @@ impl Work<'_> {
         }
         if !self.mesh.layers.is_empty() {
             self.mesh.layers.mix(mi, a as usize, b as usize);
+            self.dirty.note_layers(u64::MAX);
         }
         {
             let b = &mut self.mesh.pages[mi / PAGE];
@@ -844,6 +845,7 @@ impl Work<'_> {
             // The point that stays moved to the middle, so its layers go to the mean of the two it joins.
             if !self.mesh.layers.is_empty() {
                 self.mesh.layers.mix(keep as usize, keep as usize, gone as usize);
+                self.dirty.note_layers(u64::MAX);
             }
         }
         let ring: Vec<u32> = self.mesh.neighbours(gone).to_vec();

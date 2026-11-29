@@ -489,6 +489,7 @@ impl BarroApp {
         }
         self.files.pos_cache = crate::io::snapshot::PageCache::build(&self.mesh.pos);
         self.files.mask_cache = Default::default();
+        self.files.layer_cache = Default::default();
         self.level = level;
         self.mesh_new = true;
         self.stream_new = stream && std::env::var_os("BARRO_NO_STREAM").is_none();
@@ -1433,6 +1434,7 @@ impl BarroApp {
         // The pages that moved are the ones the next save has to copy again.
         self.files.pos_cache.note(&self.dirty.pages);
         self.files.mask_cache.note(&self.dirty.pages);
+        self.files.layer_cache.note(&self.mesh.layers, &self.dirty.pages, self.dirty.layer_rows);
         self.stats.finish_ms = finish.elapsed().as_secs_f32() * 1000.0;
 
         let ppp = ctx.pixels_per_point();

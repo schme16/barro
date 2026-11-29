@@ -166,7 +166,7 @@ mod tests {
     fn slot() -> Slot {
         let mesh = SculptMesh::icosphere(1, 1.0);
         let pos_cache = PageCache::build(&mesh.pos);
-        Slot { mesh, level: 0, history: History::new(1 << 30, || {}), pos_cache, mask_cache: PageCache::default(), mask_epoch: 0 }
+        Slot { mesh, level: 0, history: History::new(1 << 30, || {}), pos_cache, mask_cache: PageCache::default(), mask_epoch: 0, layer_cache: Default::default() }
     }
 
     /// A scene of a model with a piece cut off it, as the window makes one, and the history the split step is on.

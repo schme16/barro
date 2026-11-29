@@ -32,6 +32,7 @@ pub struct Slot {
     pub pos_cache: PageCache<glam::Vec3>,
     pub mask_cache: PageCache<f32>,
     pub mask_epoch: u32,
+    pub layer_cache: crate::io::snapshot::ChannelCaches,
 }
 
 pub struct Object {
@@ -862,7 +863,7 @@ mod tests {
         let ids: Vec<u64> = (1..4).map(|i| o.list[i].id).collect();
         let f = o.group(&ids, "Face").unwrap();
         o.active = 1;
-        let at = o.add("Piece", Slot { mesh: crate::mesh::SculptMesh::icosphere(1, 1.0), level: 0, history: crate::history::History::new(1 << 20, || {}), pos_cache: Default::default(), mask_cache: Default::default(), mask_epoch: 0 });
+        let at = o.add("Piece", Slot { mesh: crate::mesh::SculptMesh::icosphere(1, 1.0), level: 0, history: crate::history::History::new(1 << 20, || {}), pos_cache: Default::default(), mask_cache: Default::default(), mask_epoch: 0, layer_cache: Default::default() });
         assert_eq!(o.list[at].name, "Piece");
         assert_eq!(o.members(f), vec![1, 2, 3], "the folder's objects are still together");
         assert_eq!(o.rows().iter().filter(|r| matches!(r, Row::Folder(_))).count(), 1);

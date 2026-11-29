@@ -61,7 +61,7 @@ impl BarroApp {
             None => Some("there is no recovery file".to_string()),
             Some(path) => match barro::read(path, &Progress::default()) {
                 Err(e) => Some(format!("couldn't read the recovery file back: {e:#}")),
-                Ok(file) => compare_saved(&file, &self.mesh.pos, &self.mesh.tris, self.mesh.mask.values()),
+                Ok(file) => compare_saved(&file, &self.mesh.pos, &self.mesh.tris, self.mesh.mask.values(), &crate::sculptlayers::export(&self.mesh)),
             },
         };
         SaveCheck { saves, problem }

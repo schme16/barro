@@ -19,9 +19,24 @@ pub struct LayersBench {
     after: Vec<f32>,
     ready: Vec<f32>,
     prep: usize,
+    /// With `BARRO_BENCH_LAYERS_LEVELS`: the steps to take instead of the drag, and where it is in them.
+    steps: Vec<Step>,
+    at: usize,
+    waited: u32,
+    first: Option<f64>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Step {
+    Level(crate::app::levels::Op),
+    Remesh,
+    Decimate,
+    Undo,
 }
 
 enum Phase {
+    /// `BARRO_BENCH_LAYERS_LEVELS`: the level, remesh and decimate steps with layers on, and undoing them.
+    Steps,
     Make,
     Follow(usize),
     Pause(u32),
@@ -40,11 +55,26 @@ fn pct(v: &mut [f32], p: f32) -> f32 {
 impl LayersBench {
     pub fn from_env() -> Option<LayersBench> {
         let frames: usize = std::env::var("BARRO_BENCH_LAYERS").ok()?.parse().ok()?;
-        (frames > 0).then(|| LayersBench { frames, phase: Phase::Make, times: Vec::new(), uploads: 0.0, after: Vec::new(), ready: Vec::new(), prep: 0 })
+        let steps = if std::env::var_os("BARRO_BENCH_LAYERS_LEVELS").is_some() {
+            use crate::app::levels::Op;
+            vec![Step::Level(Op::Subdivide), Step::Level(Op::Lower), Step::Level(Op::Raise), Step::Remesh, Step::Undo, Step::Undo, Step::Undo, Step::Undo, Step::Decimate, Step::Undo]
+        } else {
+            Vec::new()
+        };
+        (frames > 0).then(|| LayersBench { frames, phase: Phase::Make, times: Vec::new(), uploads: 0.0, after: Vec::new(), ready: Vec::new(), prep: 0, steps, at: 0, waited: 0, first: None })
     }
 }
 
 impl BarroApp {
+    /// How many layers the model has, how far the points are from base plus layers, and what the first layer's offsets add up to.
+    fn layers_check(&self) -> (usize, f32, f64) {
+        let Some(s) = sl::stack(&self.mesh) else { return (0, 0.0, 0.0) };
+        let effs = s.effs();
+        let worst = (0..self.mesh.pos.len()).step_by(7).map(|v| (sl::shown(&self.mesh, &effs, v) - self.mesh.pos[v]).length()).fold(0.0f32, f32::max);
+        let sum: f64 = self.mesh.layers.channel(1).values.iter().map(|&x| x as f64).sum();
+        (s.list.len(), worst, sum)
+    }
+
     /// Called once a frame by the bench. True while the layers' parts are still going (the strokes wait).
     pub(super) fn layers_bench_step(&mut self, ctx: &Context) -> bool {
         let Some(mut b) = self.layers_bench.take() else { return false };
@@ -70,6 +100,7 @@ impl BarroApp {
                             c[v * 3 + 2] = 0.012 * bump;
                         }
                     }
+                    self.mesh.layers.renew(k + 1);
                 }
                 println!("layers: three layers made on {} points in {:.0} ms; a layer weighs {:.1} MB, the base {:.1} MB", n, t.elapsed().as_secs_f32() * 1000.0, n as f32 * 12.0 / 1e6, n as f32 * 12.0 / 1e6);
                 let pages = sl::reach_all(&self.mesh);
@@ -86,7 +117,48 @@ impl BarroApp {
             }
             Phase::Pause(0) => {
                 println!("layers: before the drag the card draws the model in {:.2} ms (its own clock), {:.2} waited", self.stats.draw_gpu_ms.unwrap_or(0.0), self.stats.draw_ms);
-                b.phase = Phase::Drag(0);
+                b.phase = if b.steps.is_empty() { Phase::Drag(0) } else { Phase::Steps };
+            }
+            Phase::Steps => {
+                // A step is over when nothing is working and nothing is being sent to the card.
+                let idle = !self.swapping() && !self.history.busy() && !self.layers.busy();
+                if b.waited > 0 && !idle {
+                    b.waited += 1;
+                } else if b.waited > 0 {
+                    if b.waited > 3 {
+                        let what = b.steps[b.at - 1];
+                        let (n, worst, sum) = self.layers_check();
+                        let fingerprint = b.first.get_or_insert(sum);
+                        println!("layers: after {what:?}: {n} layers on {} points, the points are within {worst:.2e} of base plus layers, the first layer's offsets sum to {sum:.4} (at the start {:.4})", self.mesh.pos.len(), *fingerprint);
+                        b.waited = 0;
+                    } else {
+                        b.waited += 1;
+                    }
+                } else if b.at >= b.steps.len() {
+                    println!("layers: the steps are done");
+                    return false;
+                } else {
+                    if b.first.is_none() {
+                        let (n, worst, sum) = self.layers_check();
+                        println!("layers: at the start {n} layers on {} points, within {worst:.2e}, the first layer's offsets sum to {sum:.4}", self.mesh.pos.len());
+                        b.first = Some(sum);
+                    }
+                    let step = b.steps[b.at];
+                    b.at += 1;
+                    let started = match step {
+                        Step::Level(op) => self.levels_start(ctx, op),
+                        Step::Remesh => self.remesh_start(ctx),
+                        Step::Decimate => self.decimate_start(ctx),
+                        Step::Undo => {
+                            self.history.request(false);
+                            true
+                        }
+                    };
+                    if !started {
+                        println!("layers: {step:?} wouldn't start");
+                    }
+                    b.waited = 1;
+                }
             }
             Phase::Pause(n) => b.phase = Phase::Pause(n - 1),
             Phase::Drag(k) => {

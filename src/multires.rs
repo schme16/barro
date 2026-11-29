@@ -93,6 +93,14 @@ pub enum Rule {
     Simple,
 }
 
+/// How far a sculpt layer's offsets at a level sit from what the level below gives them (kept points copy, new points average their edge),
+/// three numbers a point in the layer's own frames, for the layer with this `id` (`sculptlayers.rs`). What a step down leaves behind and a step up puts back.
+#[derive(Clone)]
+pub struct LayerDetail {
+    pub id: u32,
+    pub values: Arc<Vec<f32>>,
+}
+
 /// One level of the stack.
 #[derive(Clone)]
 pub struct Level {
@@ -116,6 +124,8 @@ pub struct Level {
     /// Above the one on screen: which triangles' face sets differ from the level below's, split in four, as the xor of the two
     /// numbers (`faceset.rs`). `None` is none.
     pub sets: Option<Arc<Vec<u16>>>,
+    /// Above the one on screen: each sculpt layer's offsets beyond what the level below gives them (`multilayers.rs`). Empty is none.
+    pub layers: Vec<LayerDetail>,
     /// Where each of this level's triangles was made: triangle `t` of the level below splits into `4t` to `4t + 3`, and the
     /// triangles are then sorted so the picking pages stay tight, so `made[i]` is the number triangle `i` had before the sort
     /// (what the hidden triangles and the face sets go up and down a level by). `None` when they stand where they were made.
@@ -183,6 +193,9 @@ impl Multires {
             if let Some(s) = &l.sets {
                 out.push((Arc::as_ptr(s) as usize, s.len() * 2));
             }
+            for d in &l.layers {
+                out.push((Arc::as_ptr(&d.values) as usize, d.values.len() * 4));
+            }
             if let Some(m) = &l.made {
                 out.push((Arc::as_ptr(m) as usize, m.len() * 4));
             }
@@ -211,7 +224,7 @@ impl Multires {
             }
             if j == self.current {
                 ensure!(l.made.as_ref().is_none_or(|m| m.len() == tris && m.iter().all(|&i| (i as usize) < tris)), "the levels are damaged");
-                ensure!(l.tris.is_none() && l.detail.is_none() && l.mask.is_none() && l.hide.is_none() && l.sets.is_none(), "the levels are damaged");
+                ensure!(l.tris.is_none() && l.detail.is_none() && l.mask.is_none() && l.hide.is_none() && l.sets.is_none() && l.layers.is_empty(), "the levels are damaged");
                 continue;
             }
             let t = l.tris.as_ref();
@@ -225,8 +238,9 @@ impl Multires {
                 ensure!(l.mask.as_ref().is_none_or(|m| m.len() == l.verts), "the levels are damaged");
                 ensure!(l.hide.as_ref().is_none_or(|h| h.len() == crate::hide::words_for(t.len())), "the levels are damaged");
                 ensure!(l.sets.as_ref().is_none_or(|s| s.len() == t.len()), "the levels are damaged");
+                ensure!(l.layers.iter().all(|d| d.values.len() == l.verts * 3), "the levels are damaged");
             } else {
-                ensure!(l.detail.is_none() && l.mask.is_none() && l.hide.is_none() && l.sets.is_none(), "the levels are damaged");
+                ensure!(l.detail.is_none() && l.mask.is_none() && l.hide.is_none() && l.sets.is_none() && l.layers.is_empty(), "the levels are damaged");
             }
         }
         for j in 1..self.levels.len() {
@@ -417,7 +431,7 @@ pub fn subdivide_with(src: &Source, rule: Rule, say: Say) -> Result<SculptMesh> 
             ensure!(!m.can_raise(), "step up to the top level before subdividing again");
             (**m).clone()
         }
-        None => Multires { current: 0, levels: vec![Level { verts: n, rule: Rule::Loop, parent: Arc::new(Vec::new()), tris: None, detail: None, mask: None, hide: None, sets: None, made: None }] },
+        None => Multires { current: 0, levels: vec![Level { verts: n, rule: Rule::Loop, parent: Arc::new(Vec::new()), tris: None, detail: None, mask: None, hide: None, sets: None, layers: Vec::new(), made: None }] },
     };
     ensure!(src.tris.len() * 4 <= MAX_TRIS, "that would be over {} million triangles, more than Barro holds", MAX_TRIS / 1_000_000);
     let nat = split_topology(src.tris, n)?;
@@ -458,7 +472,7 @@ pub fn subdivide_with(src: &Source, rule: Rule, say: Say) -> Result<SculptMesh> 
     }
     let current = multi.current;
     multi.levels[current].tris = Some(src.tris.clone());
-    multi.levels.push(Level { verts: mesh.pos.len(), rule, parent: Arc::new(parents), tris: None, detail: None, mask: None, hide: None, sets: None, made: Some(Arc::new(made)) });
+    multi.levels.push(Level { verts: mesh.pos.len(), rule, parent: Arc::new(parents), tris: None, detail: None, mask: None, hide: None, sets: None, layers: Vec::new(), made: Some(Arc::new(made)) });
     multi.current += 1;
     mesh.multi = Some(Arc::new(multi));
     Ok(mesh)
@@ -509,6 +523,7 @@ pub fn raise(src: &Source, say: Say) -> Result<SculptMesh> {
     m.levels[m.current].tris = Some(src.tris.clone());
     let up = &mut m.levels[m.current + 1];
     (up.tris, up.detail, up.mask, up.hide, up.sets) = (None, None, None, None, None);
+    up.layers = Vec::new();
     m.current += 1;
     mesh.multi = Some(Arc::new(m));
     Ok(mesh)

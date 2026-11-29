@@ -97,8 +97,12 @@ stack, its look and its lessons (`docs/LESSONS.md`).
   offset. After a frame's dabs `sync` turns what moved into the active layer's offsets (so a stroke at 150% lands under the brush) or, on the
   base, moves the base and shows the layers again on its turned frames. `Settle` works the points out again a few pages a frame after a
   strength, an eye or an undo; `Edit` is a layer edit (add, delete, merge down, move, rename, strength, bake) as one undo step. Saved as `sl.*`
-  per-point layers in the `.barro` (version 7). A change of topology (remesh, decimate, levels, dynamic topology, pose, cut, split, replace with a
-  shape) asks to bake them first (`app/layerwork.rs`); carrying them through levels is still to do
+  per-point layers in the `.barro` (version 7); a save copies them by page like the points (`io::snapshot::ChannelCaches`, a channel known by `Layers::id`,
+  `Dirty::layer_rows` saying which were written), so autosave costs the window next to nothing. A step that builds the model again (remesh,
+  decimate, cut, split) keeps the layers in its own undo side (`MeshData::layers`), baked into the clay as it goes, so one undo brings them back;
+  dynamic topology, a pose and replacing with a shape bake them first as a step of their own (`app/layerwork.rs`, no question). The subdivision levels
+  carry them (`multilayers.rs`): the level maths runs on the base, each layer's offsets are prolonged up and what a step down leaves is kept per level
+  and layer id (`Level::layers`, `MLYR` chunks in the `.barro`)
 - `src/layerpanel.rs`, `src/app/layerwork.rs`: the Layers panel (above the Objects panel) and the window's side of it; while a slider is dragged the
   card adds `strength - s_buf` of the layer's offsets (a packed word a point, sent a few pages a frame) to the points as it draws
   (`layer_a` in `clay.wgsl`, shaded from the screen slope meanwhile), and on release the points go into the mesh in order, 40 pages a frame

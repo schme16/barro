@@ -104,7 +104,7 @@ impl Shell {
     /// The mesh, with its sets and `layers` (the model's, carried over by point; none when the model has none).
     pub fn into_mesh(self, layers: &Layers) -> SculptMesh {
         let carried = carry_layers(layers, &self.from);
-        let data = MeshData { pos: self.pos, tris: Arc::new(self.tris), mask: self.mask, hidden: Arc::default(), sets: Arc::new(self.sets), multi: None };
+        let data = MeshData { pos: self.pos, tris: Arc::new(self.tris), mask: self.mask, hidden: Arc::default(), sets: Arc::new(self.sets), multi: None, layers: None };
         let mut mesh = data.into_mesh();
         mesh.layers = carried;
         mesh

@@ -139,7 +139,7 @@ impl BarroApp {
                     let before = replacing.map(|(snap, multi)| {
                         let scene = snap.into_scene();
                         let mask: Vec<f32> = scene.layers.iter().find(|l| l.name == crate::mask::LAYER).map(|l| l.values.clone()).unwrap_or_default();
-                        MeshData { pos: scene.pos, tris: scene.tris, mask, hidden: scene.hidden, sets: scene.sets, multi }
+                        MeshData { pos: scene.pos, tris: scene.tris, mask, hidden: scene.hidden, sets: scene.sets, multi, layers: None }
                     });
                     Ok(Made { mesh, pos_cache, after, before })
                 })
@@ -165,7 +165,7 @@ impl BarroApp {
                 pool().install(|| {
                     let scene = snap.into_scene();
                     let mask: Vec<f32> = scene.layers.iter().find(|l| l.name == crate::mask::LAYER).map(|l| l.values.clone()).unwrap_or_default();
-                    let mesh = MeshData { pos: scene.pos, tris: scene.tris, mask, hidden: scene.hidden, sets: scene.sets, multi }.into_mesh();
+                    let mesh = MeshData { pos: scene.pos, tris: scene.tris, mask, hidden: scene.hidden, sets: scene.sets, multi, layers: None }.into_mesh();
                     let pos_cache = PageCache::build(&mesh.pos);
                     Ok(Made { mesh, pos_cache, after: None, before: None })
                 })
@@ -349,7 +349,7 @@ impl BarroApp {
     /// What the Objects panel's Add or the pointer menu chose.
     pub(super) fn prim_chosen(&mut self, ctx: &Context, kind: Kind, replace: bool, hit: Option<(Vec3, Vec3)>) {
         if replace {
-            if !self.layers_gate(super::layerwork::Ask::Other("Replacing the model with a shape builds it again")) {
+            if !self.layers_gate(super::layerwork::Ask::Bake("Replacing the model with a shape builds it again")) {
                 return;
             }
             self.prim_start(ctx, kind, Intent::Replace);

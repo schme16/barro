@@ -13,9 +13,17 @@ pub struct Channel {
     pub values: Vec<f32>,
 }
 
+/// A number no other channel has had, so a save's copy of a channel can tell the channel it copied from one put in its place.
+fn fresh_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Layers {
     list: Vec<Channel>,
+    /// One for each channel, new whenever the channel is added, put back or replaced whole (see [`Layers::id`]).
+    ids: Vec<u64>,
     /// The sculpt layers these channels hold (`sculptlayers.rs`): which channel is the base and which is each layer, with the strengths.
     /// `None` until the first layer is made.
     pub stack: Option<crate::sculptlayers::Stack>,
@@ -34,7 +42,13 @@ impl Layers {
     /// Adds a channel of `stride` numbers a point for `n` points, all `fill`. Returns its place.
     pub fn add(&mut self, name: &str, stride: usize, n: usize, fill: f32) -> usize {
         self.list.push(Channel { name: name.to_string(), stride, values: vec![fill; n * stride] });
+        self.ids.push(fresh_id());
         self.list.len() - 1
+    }
+
+    /// What the channels weigh, in bytes.
+    pub fn bytes(&self) -> usize {
+        self.list.iter().map(|c| c.values.len() * 4).sum()
     }
 
     /// How many channels there are.
@@ -49,10 +63,30 @@ impl Layers {
     /// Puts a channel in at `at`, the ones from there on moving along.
     pub fn insert(&mut self, at: usize, channel: Channel) {
         self.list.insert(at, channel);
+        self.ids.insert(at, fresh_id());
+    }
+
+    /// Swaps channel `at` for another, whole. Returns the old one.
+    pub fn replace(&mut self, at: usize, channel: Channel) -> Channel {
+        self.ids[at] = fresh_id();
+        std::mem::replace(&mut self.list[at], channel)
+    }
+
+    /// Which channel `i` is, for as long as only its rows change: the save keeps its copy of a channel by this, and copies
+    /// again only the pages the brushes touched. Adding, putting back or replacing a channel gives it a new one, so its first copy is whole.
+    pub fn id(&self, i: usize) -> u64 {
+        self.ids[i]
+    }
+
+    /// Says channel `i` was rewritten in place all over (its next save copy is whole).
+    #[allow(dead_code)] // the bench fills channels this way
+    pub fn renew(&mut self, i: usize) {
+        self.ids[i] = fresh_id();
     }
 
     /// Takes channel `at` out, the ones after it closing up.
     pub fn remove(&mut self, at: usize) -> Channel {
+        self.ids.remove(at);
         self.list.remove(at)
     }
 

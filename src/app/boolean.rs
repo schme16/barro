@@ -171,7 +171,7 @@ fn verb(op: Op, smooth: bool) -> &'static str {
 }
 
 fn into_mesh(p: Part) -> SculptMesh {
-    MeshData { pos: p.pos, tris: Arc::new(p.tris), mask: p.mask, hidden: Arc::new(p.hidden), sets: Arc::new(p.sets), multi: None }.into_mesh()
+    MeshData { pos: p.pos, tris: Arc::new(p.tris), mask: p.mask, hidden: Arc::new(p.hidden), sets: Arc::new(p.sets), multi: None, layers: None }.into_mesh()
 }
 
 /// A size said the way the remesh menu says it: "0.0123".
@@ -350,7 +350,7 @@ impl BarroApp {
                     let t = Instant::now();
                     let scene = snap.into_scene();
                     let mask: Vec<f32> = scene.layers.iter().find(|l| l.name == crate::mask::LAYER).map(|l| l.values.clone()).unwrap_or_default();
-                    let before = MeshData { pos: scene.pos.clone(), tris: scene.tris.clone(), mask: mask.clone(), hidden: scene.hidden.clone(), sets: scene.sets.clone(), multi: a_multi };
+                    let before = MeshData { pos: scene.pos.clone(), tris: scene.tris.clone(), mask: mask.clone(), hidden: scene.hidden.clone(), sets: scene.sets.clone(), multi: a_multi, layers: None };
                     let say = |f: f32| {
                         p.set(f * 0.95);
                         ctx2.request_repaint();
@@ -399,7 +399,7 @@ impl BarroApp {
                         let mask_after = if mask_all.is_empty() { Vec::new() } else { remesh::carry(&mask_all, &all_tris, &out.source) };
                         let sets_after = crate::faceset::carry_remesh(&sets_all, &out.tris, &out.source);
                         let hidden_after = crate::hide::carry_remesh(&hidden_all, &out.tris, &out.source);
-                        (MeshData { pos: out.pos, tris: Arc::new(out.tris), mask: mask_after, hidden: Arc::new(hidden_after), sets: Arc::new(sets_after), multi: None }.into_mesh(), None)
+                        (MeshData { pos: out.pos, tris: Arc::new(out.tris), mask: mask_after, hidden: Arc::new(hidden_after), sets: Arc::new(sets_after), multi: None, layers: None }.into_mesh(), None)
                     } else {
                         let a_in = Input { pos: &scene.pos, tris: &scene.tris, mask: &mask, hidden: &scene.hidden, sets: &scene.sets };
                         let b_in = Input { pos: &b_pos, tris: &b_tris, mask: &b_data.mask, hidden: &b_data.hidden, sets: &b_data.sets };

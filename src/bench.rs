@@ -479,9 +479,9 @@ fn line(v: &[f32]) -> String {
     format!("median {m:6.2}  p95 {p:6.2}  max {x:6.2}")
 }
 
-/// Says why a saved file isn't the scene it should be (the points, the triangles and the mask,
-/// compared exactly), or nothing when it is.
-pub fn compare_saved(file: &Scene, pos: &[Vec3], tris: &[[u32; 3]], mask: &[f32]) -> Option<String> {
+/// Says why a saved file isn't the scene it should be (the points, the triangles, the mask and the sculpt
+/// layers `sculpt` (as `sculptlayers::export` makes them), compared exactly), or nothing when it is.
+pub fn compare_saved(file: &Scene, pos: &[Vec3], tris: &[[u32; 3]], mask: &[f32], sculpt: &[crate::io::Layer]) -> Option<String> {
     if file.pos.len() != pos.len() {
         return Some(format!("the file has {} points, the mesh {}", file.pos.len(), pos.len()));
     }
@@ -496,6 +496,19 @@ pub fn compare_saved(file: &Scene, pos: &[Vec3], tris: &[[u32; 3]], mask: &[f32]
     let saved_mask = file.layers.iter().find(|l| l.name == crate::mask::LAYER).map(|l| l.values.as_slice()).unwrap_or(&[]);
     if saved_mask.len() != mask.len() || saved_mask.iter().zip(mask).any(|(a, b)| a.to_bits() != b.to_bits()) {
         return Some("the mask differs".into());
+    }
+    let saved: Vec<&crate::io::Layer> = file.layers.iter().filter(|l| crate::sculptlayers::is_saved(&l.name)).collect();
+    if saved.len() != sculpt.len() {
+        return Some(format!("the file has {} sculpt layer channels, the mesh {}", saved.len(), sculpt.len()));
+    }
+    for want in sculpt {
+        match saved.iter().find(|l| l.name == want.name) {
+            None => return Some(format!("the file has no sculpt layer channel {}", want.name.split('|').next().unwrap_or(""))),
+            Some(got) if got.values.len() != want.values.len() || got.values.iter().zip(&want.values).any(|(a, b)| a.to_bits() != b.to_bits()) => {
+                return Some(format!("the sculpt layer channel {} differs", want.name.split('|').next().unwrap_or("")));
+            }
+            Some(_) => {}
+        }
     }
     None
 }
@@ -521,22 +534,22 @@ mod tests {
     fn a_stale_point_in_the_file_is_caught() {
         let pos = vec![Vec3::X, Vec3::Y, Vec3::Z];
         let tris = [[0, 1, 2]];
-        assert_eq!(compare_saved(&scene(pos.clone()), &pos, &tris, &[]), None);
+        assert_eq!(compare_saved(&scene(pos.clone()), &pos, &tris, &[], &[]), None);
         let mut old = pos.clone();
         old[1] = Vec3::new(0.0, 1.0, 0.001);
-        assert!(compare_saved(&scene(old), &pos, &tris, &[]).unwrap().contains("1 points differ"));
-        assert!(compare_saved(&scene(pos[..2].to_vec()), &pos, &tris, &[]).unwrap().contains("2 points"));
-        assert!(compare_saved(&scene(pos.clone()), &pos, &[[0, 2, 1]], &[]).unwrap().contains("triangles"));
+        assert!(compare_saved(&scene(old), &pos, &tris, &[], &[]).unwrap().contains("1 points differ"));
+        assert!(compare_saved(&scene(pos[..2].to_vec()), &pos, &tris, &[], &[]).unwrap().contains("2 points"));
+        assert!(compare_saved(&scene(pos.clone()), &pos, &[[0, 2, 1]], &[], &[]).unwrap().contains("triangles"));
     }
 
     #[test]
     fn the_mask_is_compared_too() {
         let pos = vec![Vec3::X, Vec3::Y, Vec3::Z];
         let mut file = scene(pos.clone());
-        assert!(compare_saved(&file, &pos, &[[0, 1, 2]], &[0.5, 0.0, 0.0]).is_some(), "mesh masked, file not");
+        assert!(compare_saved(&file, &pos, &[[0, 1, 2]], &[0.5, 0.0, 0.0], &[]).is_some(), "mesh masked, file not");
         file.layers.push(Layer { name: crate::mask::LAYER.into(), values: vec![0.5, 0.0, 0.0] });
-        assert_eq!(compare_saved(&file, &pos, &[[0, 1, 2]], &[0.5, 0.0, 0.0]), None);
-        assert!(compare_saved(&file, &pos, &[[0, 1, 2]], &[0.5, 0.0, 0.25]).is_some());
+        assert_eq!(compare_saved(&file, &pos, &[[0, 1, 2]], &[0.5, 0.0, 0.0], &[]), None);
+        assert!(compare_saved(&file, &pos, &[[0, 1, 2]], &[0.5, 0.0, 0.25], &[]).is_some());
     }
 
     #[test]

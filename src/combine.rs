@@ -13,7 +13,7 @@ use crate::history::MeshData;
 pub fn mirror(data: &MeshData, axis: usize) -> MeshData {
     let pos = data.pos.iter().map(|p| reflect(*p, axis)).collect();
     let tris = data.tris.iter().map(|t| [t[0], t[2], t[1]]).collect();
-    MeshData { pos, tris: Arc::new(tris), mask: data.mask.clone(), hidden: data.hidden.clone(), sets: data.sets.clone(), multi: None }
+    MeshData { pos, tris: Arc::new(tris), mask: data.mask.clone(), hidden: data.hidden.clone(), sets: data.sets.clone(), multi: None, layers: None }
 }
 
 fn reflect(mut p: Vec3, axis: usize) -> Vec3 {
@@ -88,7 +88,7 @@ pub fn merge(pieces: Vec<Piece>) -> MeshData {
             sets.push(new);
         }
     }
-    MeshData { pos, tris: Arc::new(tris), mask, hidden: Arc::new(hidden), sets: Arc::new(sets), multi: None }
+    MeshData { pos, tris: Arc::new(tris), mask, hidden: Arc::new(hidden), sets: Arc::new(sets), multi: None, layers: None }
 }
 
 #[cfg(test)]

@@ -180,6 +180,10 @@ pub struct Dirty {
     /// An undo or redo changed the sculpt layers themselves (their strengths, their number): the points are worked out again from them
     /// (`sculptlayers::Settle`).
     pub layer_edit: bool,
+    /// Which of the sculpt layers' channels (a bit each, the base first) had rows written this frame, for the save's copy of them
+    /// (`io::snapshot::ChannelCaches`): a stroke on a layer writes that layer's alone, and one that moves the points only (the settling after a
+    /// strength change) writes none.
+    pub layer_rows: u64,
     /// Triangle slots dynamic topology wrote this frame (repeats and all): the card is sent just those.
     pub tri_slots: Vec<u32>,
     /// Undo or redo moved the object itself: the bits of its placement (12 numbers) xor what they were, for the window to carry out
@@ -203,6 +207,7 @@ impl Dirty {
         self.mask_pages.clear();
         self.hide_changed = false;
         self.layer_edit = false;
+        self.layer_rows = 0;
         self.tri_slots.clear();
         self.place = [0; 12];
     }
@@ -224,6 +229,11 @@ impl Dirty {
         for (a, b) in self.place.iter_mut().zip(xor) {
             *a ^= b;
         }
+    }
+
+    /// Rows of these channels (bit `i` for channel `i`; `u64::MAX` for all of them) were written.
+    pub fn note_layers(&mut self, channels: u64) {
+        self.layer_rows |= channels;
     }
 
     /// Triangles were hidden or shown.
