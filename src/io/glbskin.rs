@@ -253,7 +253,7 @@ mod files {
     #[ignore]
     fn write_rigged_files() {
         std::fs::create_dir_all("target/rigs").unwrap();
-        for (f, name) in [(Figure::Male, "male"), (Figure::Child, "child"), (Figure::Dog, "dog"), (Figure::Bird, "bird")] {
+        for (f, name) in [(Figure::Male, "male"), (Figure::Child, "child"), (Figure::Dog, "dog"), (Figure::Cat, "cat"), (Figure::Bird, "bird")] {
             let m = starters::build(f);
             let probe = Probe::of(&m);
             let s = place(&m, &probe, classify(&probe, &m)).unwrap();

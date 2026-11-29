@@ -573,67 +573,142 @@ fn place_human(mesh: &SculptMesh, probe: &Probe) -> Option<Skeleton> {
     Some(finish(b, Kind::Human))
 }
 
-/// A four-legged animal: hips, spine, chest, neck and head along its length, a tail of three, and a leg off each corner.
+/// The centre of a ball of the sample's points, when it holds enough to say (`near` is the radius).
+fn centre_near(probe: &Probe, at: Vec3, near: f32) -> Option<Vec3> {
+    let (mut sum, mut n) = (Vec3::ZERO, 0);
+    for p in probe.pts.iter().filter(|p| p.distance_squared(at) < near * near) {
+        sum += *p;
+        n += 1;
+    }
+    (n >= 10).then(|| sum / n as f32)
+}
+
+/// A tail: the furthest the clay reaches behind the hips and above the legs (a husky's curls up over its back, a cat's hangs), and three joints
+/// along the way from the hips to there, each pulled to the middle of the tail where it passes through.
+fn put_tail(b: &mut Build, probe: &Probe, hips: usize, hips_z: f32, low: f32, joints: usize) -> Option<()> {
+    let length = probe.max.z - probe.min.z;
+    let from = b.s.joints[hips].pos;
+    let tip = probe.pts.iter().copied().filter(|p| p.z < hips_z - 0.02 * length && p.y > low).max_by(|a, c| a.distance_squared(from).total_cmp(&c.distance_squared(from)));
+    let Some(tip) = tip.filter(|t| t.distance(from) > 0.1 * length) else { return Some(()) };
+    let mut p = hips;
+    for k in 0..joints {
+        let t = 0.4 + 0.5 * k as f32 / (joints.max(2) - 1) as f32;
+        let at = lerp(from, tip, t);
+        let at = centre_near(probe, at, 0.06 * length).map_or(at, |c| Vec3::new(0.0, c.y, c.z));
+        p = b.put(Role::new(Part::Tail, k as u8), Vec3::new(0.0, at.y, at.z), Some(p))?;
+    }
+    Some(())
+}
+
+/// A four-legged animal: hips, spine, chest, neck and head along its length, a tail, and a leg off each corner. It stands on four feet (a husky), or
+/// sits with its feet together in one patch (a cat statue), in which case the legs are put where a sitting animal has them.
 fn place_four_legged(mesh: &SculptMesh, probe: &Probe) -> Option<Skeleton> {
     let feet = probe.feet();
-    if feet.len() != 4 {
+    if feet.is_empty() {
         return None;
     }
-    let (ground, h, top) = (probe.ground(), probe.height(), probe.max.y);
+    let (ground, top) = (probe.ground(), probe.max.y);
     let (zmin, zmax) = (probe.min.z, probe.max.z);
     let length = zmax - zmin;
-    // Front feet are the two furthest forward.
-    let mut by_z = feet.clone();
-    by_z.sort_by(|a, b| a.at.z.total_cmp(&b.at.z));
-    let (hind, front) = (&by_z[..2], &by_z[2..]);
-    let avg = |f: &[Foot], g: fn(&Foot) -> f32| (g(&f[0]) + g(&f[1])) * 0.5;
-    let (hind_z, front_z) = (avg(hind, |f| f.at.z), avg(front, |f| f.at.z));
-    let (hind_x, front_x) = (avg(hind, |f| f.at.x.abs()), avg(front, |f| f.at.x.abs()));
+    let sitting = feet.len() != 4;
+    let (hind_z, front_z, hind_x, front_x);
+    let bh;
+    if !sitting {
+        // Front feet are the two furthest forward.
+        let mut by_z = feet.clone();
+        by_z.sort_by(|a, b| a.at.z.total_cmp(&b.at.z));
+        let (hind, front) = (&by_z[..2], &by_z[2..]);
+        let avg = |f: &[Foot], g: fn(&Foot) -> f32| (g(&f[0]) + g(&f[1])) * 0.5;
+        (hind_z, front_z) = (avg(hind, |f| f.at.z), avg(front, |f| f.at.z));
+        (hind_x, front_x) = (avg(hind, |f| f.at.x.abs()), avg(front, |f| f.at.x.abs()));
+        // How high the body stands: its back over the front legs, not the tail curled over it or the head held up.
+        let over = probe.pts.iter().filter(|p| p.z > front_z - 0.12 * length && p.z < front_z + 0.02 * length).map(|p| p.y).fold(ground, f32::max);
+        bh = (over - ground).clamp(0.2 * probe.height(), probe.height());
+    } else {
+        // One base (or two, or three, where the paws and the haunches stand apart): the feet are folded under it.
+        let (back, front) = (feet.iter().map(|f| f.back).fold(f32::MAX, f32::min), feet.iter().map(|f| f.front).fold(f32::MIN, f32::max));
+        let wide = feet.iter().map(|f| f.wide).fold(0.0, f32::max).max((probe.max.x - probe.min.x) * 0.5);
+        (hind_z, front_z) = (back + 0.3 * (front - back), front - 0.2 * (front - back));
+        (hind_x, front_x) = (0.36 * wide, 0.3 * wide);
+        bh = probe.height();
+    }
     let mut b = Build { s: Skeleton::default(), mesh, eps: probe.max.x.max(1e-6) * 0.01 };
-    let far_y = top + h * 4.0;
-    // The head is the forward end above the belly; the tail the back end.
-    let belly = ground + 0.45 * h;
+    let far_y = top + probe.height() * 4.0;
+    // The head is the forward end above the belly.
+    let belly = ground + 0.45 * bh;
     let head_pts: Vec<Vec3> = probe.pts.iter().copied().filter(|p| p.z > zmax - 0.2 * length && p.y > belly).collect();
     let head_c = head_pts.iter().fold(Vec3::ZERO, |a, p| a + *p) / head_pts.len().max(1) as f32;
-    let body_y = |b: &Build, z: f32| b.mid_y(0.0, ground + 0.7 * h, z, far_y);
-    let hips_z = hind_z - 0.02 * length;
-    let chest_z = front_z + 0.02 * length;
-    let neck_z = chest_z + (head_c.z - chest_z) * 0.45;
-    let hips = b.put(Role::new(Part::Body, HIPS), Vec3::new(0.0, body_y(&b, hips_z), hips_z), None)?;
-    let spine_z = (hips_z + chest_z) * 0.5;
-    let spine = b.put(Role::new(Part::Body, SPINE), Vec3::new(0.0, body_y(&b, spine_z), spine_z), Some(hips))?;
-    let chest = b.put(Role::new(Part::Body, CHEST), Vec3::new(0.0, body_y(&b, chest_z), chest_z), Some(spine))?;
-    let neck_y = body_y(&b, neck_z).max(lerp(Vec3::new(0.0, body_y(&b, chest_z), 0.0), Vec3::new(0.0, head_c.y, 0.0), 0.45).y);
-    let neck = b.put(Role::new(Part::Body, NECK), Vec3::new(0.0, neck_y, neck_z), Some(chest))?;
-    b.put(Role::new(Part::Body, HEAD), Vec3::new(0.0, head_c.y, head_c.z), Some(neck))?;
-    // The tail: three joints at the middle of what is behind the hips, in bins from the root to the tip.
-    let tail_pts: Vec<Vec3> = probe.pts.iter().copied().filter(|p| p.z < hips_z - 0.02 * length && p.x.abs() < 0.12 * length).collect();
-    if tail_pts.len() > 12 {
-        let (lo, hi) = (zmin, hips_z - 0.04 * length);
-        let mut p = hips;
-        for k in 0..3 {
-            let (z0, z1) = (hi - (hi - lo) * (k as f32 + 1.0) / 3.0, hi - (hi - lo) * k as f32 / 3.0);
-            let bin: Vec<&Vec3> = tail_pts.iter().filter(|q| q.z >= z0 && q.z <= z1).collect();
-            if bin.is_empty() {
-                break;
-            }
-            let c = bin.iter().fold(Vec3::ZERO, |a, q| a + **q) / bin.len() as f32;
-            p = b.put(Role::new(Part::Tail, k), Vec3::new(0.0, c.y, c.z), Some(p))?;
-        }
+    let (hips, chest);
+    if !sitting {
+        let body_y = |b: &Build, z: f32| b.mid_y(0.0, ground + 0.7 * bh, z, far_y);
+        let hips_z = hind_z - 0.02 * length;
+        let chest_z = front_z - 0.04 * length;
+        let neck_z = chest_z + (head_c.z - chest_z) * 0.5;
+        hips = b.put(Role::new(Part::Body, HIPS), Vec3::new(0.0, body_y(&b, hips_z), hips_z), None)?;
+        let spine_z = (hips_z + chest_z) * 0.5;
+        let spine = b.put(Role::new(Part::Body, SPINE), Vec3::new(0.0, body_y(&b, spine_z), spine_z), Some(hips))?;
+        chest = b.put(Role::new(Part::Body, CHEST), Vec3::new(0.0, body_y(&b, chest_z), chest_z), Some(spine))?;
+        let chest_p = b.s.joints[chest].pos;
+        let neck_p = lerp(chest_p, head_c, 0.45);
+        let neck = b.put(Role::new(Part::Body, NECK), Vec3::new(0.0, neck_p.y.max(body_y(&b, neck_z)), neck_z), Some(chest))?;
+        b.put(Role::new(Part::Body, HEAD), Vec3::new(0.0, head_c.y, head_c.z), Some(neck))?;
+        put_tail(&mut b, probe, hips, hips_z, ground + 0.3 * bh, 3)?;
+    } else {
+        // Sat up: the spine rises from the haunches to the head.
+        let at = |up: f32, along: f32| Vec3::new(0.0, ground + up * bh, lerp(Vec3::new(0.0, 0.0, hind_z), Vec3::new(0.0, 0.0, head_c.z), along).z);
+        hips = b.put(Role::new(Part::Body, HIPS), at(0.2, 0.0), None)?;
+        let spine = b.put(Role::new(Part::Body, SPINE), at(0.38, 0.25), Some(hips))?;
+        chest = b.put(Role::new(Part::Body, CHEST), at(0.56, 0.5), Some(spine))?;
+        let neck_p = lerp(b.s.joints[chest].pos, head_c, 0.5);
+        let neck = b.put(Role::new(Part::Body, NECK), Vec3::new(0.0, neck_p.y, neck_p.z), Some(chest))?;
+        b.put(Role::new(Part::Body, HEAD), Vec3::new(0.0, head_c.y, head_c.z), Some(neck))?;
+        // Its tail lies on the floor behind it (a cat statue has only the end of its back there): one short joint.
+        b.put(Role::new(Part::Tail, 0), Vec3::new(0.0, ground + 0.12 * bh, zmin + 0.08 * length), Some(hips))?;
     }
-    // Each leg: root up in the body over its foot, middle halfway, end near the paw, tip at its toes.
-    let belly_y = ground + 0.5 * h;
-    for (part, foot_x, foot_z, parent) in [(Part::FrontLeg, front_x, front_z, chest), (Part::HindLeg, hind_x, hind_z, hips)] {
-        let root = Vec3::new(foot_x, belly_y + 0.18 * h, foot_z);
-        let end = Vec3::new(foot_x, ground + 0.07 * h, foot_z);
-        let mid = lerp(root, end, 0.5);
-        let toes = Vec3::new(foot_x, ground + 0.025 * h, foot_z + 0.025 * length);
+    // Each leg: root up in the body at the shoulder or the hip, middle at the elbow or the knee, end near the paw, tip at its toes.
+    let (front_root, hind_root) = if sitting { (0.6, 0.3) } else { (0.72, 0.68) };
+    let (front_mid, hind_mid) = if sitting { (0.32, 0.16) } else { (0.42, 0.4) };
+    let (shoulder_z, hip_z) = if sitting { (front_z, hind_z) } else { (front_z - 0.05 * length, hind_z + 0.01 * length) };
+    for (part, foot_x, foot_z, root_z, root_up, mid_up, parent) in [(Part::FrontLeg, front_x, front_z, shoulder_z, front_root, front_mid, chest), (Part::HindLeg, hind_x, hind_z, hip_z, hind_root, hind_mid, hips)] {
+        let root = Vec3::new(foot_x, ground + root_up * bh, root_z);
+        let end = Vec3::new(foot_x, ground + 0.07 * bh, foot_z);
+        let mid = Vec3::new(foot_x, ground + mid_up * bh, lerp(root, end, 0.5).z);
+        let toes = Vec3::new(foot_x, ground + 0.025 * bh, foot_z + 0.025 * length);
         b.limb(part, parent, &[root, mid, end, toes])?;
     }
     Some(finish(b, Kind::FourLegged))
 }
 
-/// A bird: hips, spine, chest, neck and head, a short tail, two legs and two wings, folded along the body.
+/// Whether a bird has a neck: the thinnest ring of its clay between the body and the top of the head, against the fullest part of its body. A plump
+/// round bird has none (its head is its body's top), a long-necked one is a good deal thinner there.
+fn neck_ratio(probe: &Probe) -> f32 {
+    let h = probe.height().max(1e-6);
+    let ring = |lo: f32, hi: f32| -> Option<f32> {
+        let (mut a, mut b, mut z0, mut z1, mut n) = (f32::MAX, f32::MIN, f32::MAX, f32::MIN, 0);
+        for p in probe.pts.iter().filter(|p| p.y >= lo && p.y < hi) {
+            a = a.min(p.x);
+            b = b.max(p.x);
+            z0 = z0.min(p.z);
+            z1 = z1.max(p.z);
+            n += 1;
+        }
+        (n >= 4).then(|| (b - a) * (z1 - z0).max(1e-6))
+    };
+    let slice = |y: f32| ring(probe.min.y + y * h, probe.min.y + (y + 0.04) * h);
+    let (mut full, mut thin) = (0.0f32, f32::MAX);
+    for k in 0..24 {
+        let y = 0.1 + 0.9 * k as f32 / 24.0;
+        let Some(size) = slice(y) else { continue };
+        if y < 0.55 {
+            full = full.max(size);
+        } else if y < 0.8 {
+            thin = thin.min(size);
+        }
+    }
+    if full <= 0.0 || thin == f32::MAX { 1.0 } else { thin / full }
+}
+
+/// A bird: hips, spine, chest, neck (when it has one) and head, a short tail, two legs and two wings, folded along the body.
 fn place_bird(mesh: &SculptMesh, probe: &Probe) -> Option<Skeleton> {
     let feet = probe.feet();
     if feet.len() != 2 {
@@ -655,9 +730,14 @@ fn place_bird(mesh: &SculptMesh, probe: &Probe) -> Option<Skeleton> {
     let spine = b.put(Role::new(Part::Body, SPINE), Vec3::new(0.0, body_y(&b, spine_z), spine_z), Some(hips))?;
     let chest = b.put(Role::new(Part::Body, CHEST), Vec3::new(0.0, body_y(&b, chest_z), chest_z), Some(spine))?;
     let chest_p = b.s.joints[chest].pos;
-    let neck_p = lerp(chest_p, Vec3::new(0.0, head_c.y, head_c.z), 0.5);
-    let neck = b.put(Role::new(Part::Body, NECK), neck_p, Some(chest))?;
-    b.put(Role::new(Part::Body, HEAD), Vec3::new(0.0, head_c.y, head_c.z), Some(neck))?;
+    let head_p = Vec3::new(0.0, head_c.y, head_c.z);
+    // No neck on a round bird: the head turns on the chest.
+    let up = if neck_ratio(probe) < 0.45 {
+        b.put(Role::new(Part::Body, NECK), lerp(chest_p, head_p, 0.5), Some(chest))?
+    } else {
+        chest
+    };
+    b.put(Role::new(Part::Body, HEAD), head_p, Some(up))?;
     // The tail: two joints back from the hips.
     let tail_pts: Vec<Vec3> = probe.pts.iter().copied().filter(|p| p.z < hips_z - 0.03 * length && p.x.abs() < 0.5 * width).collect();
     if tail_pts.len() > 12 {
@@ -673,9 +753,21 @@ fn place_bird(mesh: &SculptMesh, probe: &Probe) -> Option<Skeleton> {
             p = b.put(Role::new(Part::Tail, k), Vec3::new(0.0, c.y, c.z), Some(p))?;
         }
     }
-    // Wings: root at the side of the chest, the tip back along the body.
-    let wing_root = Vec3::new(width * 0.8, chest_p.y + 0.02 * h, chest_z);
-    let wing_tip = Vec3::new(width * 0.8, chest_p.y - 0.05 * h, zmin + 0.1 * length);
+    // Wings: the bump out at each side is the wing. Its root is at the front and top of it, the tip at the back and the bottom.
+    let side: Vec<Vec3> = probe.pts.iter().copied().filter(|p| p.x > 0.8 * width).collect();
+    let (wing_root, wing_tip) = if side.len() >= 20 {
+        let pick = |f: fn(&Vec3) -> f32, q: f32| {
+            let mut v: Vec<f32> = side.iter().map(f).collect();
+            v.sort_by(f32::total_cmp);
+            v[((v.len() - 1) as f32 * q) as usize]
+        };
+        let x = width * 0.85;
+        let (z_front, z_back) = (pick(|p| p.z, 0.95), pick(|p| p.z, 0.05));
+        let (y_top, y_low) = (pick(|p| p.y, 0.9), pick(|p| p.y, 0.1));
+        (Vec3::new(x, lerp_f(y_top, y_low, 0.3), z_front), Vec3::new(x, lerp_f(y_top, y_low, 0.75), z_back))
+    } else {
+        (Vec3::new(width * 0.8, chest_p.y + 0.02 * h, chest_z), Vec3::new(width * 0.8, chest_p.y - 0.05 * h, zmin + 0.1 * length))
+    };
     b.limb(Part::Wing, chest, &[wing_root, lerp(wing_root, wing_tip, 0.5), wing_tip])?;
     // Legs: down from under the body to the feet.
     let foot = Foot { at: (feet[0].at.abs() + feet[1].at.abs()) * 0.5, back: (feet[0].back + feet[1].back) * 0.5, front: (feet[0].front + feet[1].front) * 0.5, wide: feet[0].wide };
@@ -684,6 +776,10 @@ fn place_bird(mesh: &SculptMesh, probe: &Probe) -> Option<Skeleton> {
     let toes = Vec3::new(foot.at.x, ground + 0.025 * h, foot.front - 0.1 * foot.length());
     b.limb(Part::Leg, hips, &[root, lerp(root, end, 0.5), end, toes])?;
     Some(finish(b, Kind::Bird))
+}
+
+fn lerp_f(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
 }
 
 /// A bendy shape: a spine of five joints along the longest way through the clay, from its low end (the root) to its high end.
@@ -931,20 +1027,119 @@ mod tests {
         }
     }
 
+    /// Every joint of a rig lies inside its model's box, give or take a hair.
+    fn assert_inside(f: Figure, m: &SculptMesh, s: &Skeleton) {
+        let b = m.bounds();
+        for j in &s.joints {
+            assert!(j.pos.cmpge(b.min - Vec3::splat(0.01)).all() && j.pos.cmple(b.max + Vec3::splat(0.01)).all(), "{}: {} is outside the box at {:?}", f.name(), j.name, j.pos);
+        }
+    }
+
     #[test]
-    fn the_animals_get_their_legs_a_tail_and_wings() {
-        for (f, limbs, tail) in [(Figure::Dog, 4, 3), (Figure::Cat, 4, 3), (Figure::Bird, 4, 2)] {
-            let (m, s) = rig_of(f);
-            let st = Structure::of(&s);
-            assert_eq!(st.limbs.len(), limbs, "{}", f.name());
-            assert_eq!(st.tail.len(), tail, "{}", f.name());
-            assert!(st.body.iter().all(|&j| j != NONE), "{}", f.name());
-            // Every joint is inside the model's box.
-            let b = m.bounds();
-            for j in &s.joints {
-                assert!(j.pos.cmpge(b.min - Vec3::splat(0.01)).all() && j.pos.cmple(b.max + Vec3::splat(0.01)).all(), "{}: {} is outside the box at {:?}", f.name(), j.name, j.pos);
+    fn the_husky_is_a_four_legged_animal_with_a_tail_that_curls_up() {
+        let (m, s) = rig_of(Figure::Dog);
+        assert_eq!(s.kind, Kind::FourLegged);
+        let st = Structure::of(&s);
+        assert!(st.body.iter().all(|&j| j != NONE), "the middle line is whole");
+        assert_eq!(st.limbs.len(), 4);
+        assert_eq!(st.tail.len(), 3);
+        assert_inside(Figure::Dog, &m, &s);
+        let p = |j: usize| s.joints[j].pos;
+        // Hips at the back, then the spine, the chest, the neck and the head forward and higher, as a husky stands (+Z is forward).
+        assert!(p(st.body[0]).z < p(st.body[1]).z && p(st.body[1]).z < p(st.body[2]).z && p(st.body[2]).z < p(st.body[3]).z && p(st.body[3]).z < p(st.body[4]).z);
+        assert!(p(st.body[4]).y > p(st.body[2]).y + 0.05, "the head is held up above the chest");
+        // The tail goes up and back from the rump: each joint further out and higher than the one before it, past the hips.
+        assert!(p(st.tail[0]).z < p(st.body[0]).z + 0.01);
+        assert!(p(st.tail[1]).y > p(st.tail[0]).y && p(st.tail[2]).y > p(st.tail[1]).y, "the tail curls up");
+        assert!(p(st.tail[2]).y > p(st.body[0]).y + 0.1);
+        // Two legs at the front under the chest, two behind under the hips, each straight down to a paw on the ground, left at +X.
+        let ground = m.bounds().min.y;
+        for (part, near) in [(Part::FrontLeg, st.body[2]), (Part::HindLeg, st.body[0])] {
+            for side in [1, -1] {
+                let l = st.limb(part, side).unwrap_or_else(|| panic!("a {part:?} on side {side}"));
+                assert_eq!(l.joints.len(), 4);
+                assert!((p(l.root()).z - p(near).z).abs() < 0.09, "{part:?} hangs from its end of the body");
+                assert!(p(l.root()).x * side as f32 > 0.03, "{part:?} is at its own side");
+                assert!(p(l.root()).y > p(l.mid()).y && p(l.mid()).y > p(l.end()).y && p(l.end()).y > p(l.tip().unwrap()).y);
+                assert!(p(l.end()).y < ground + 0.1, "the paw is near the floor");
+                // The legs are in the body and not out in the air: the root is under the back.
+                assert!(p(l.root()).y < p(st.body[1]).y + 0.1);
             }
         }
+        // It stands on its front legs ahead of its hind ones.
+        assert!(p(st.limb(Part::FrontLeg, 1).unwrap().end()).z > p(st.limb(Part::HindLeg, 1).unwrap().end()).z + 0.3);
+    }
+
+    /// The seated cat statue (a stand-in until the cat is replaced): read as a four-legged animal with a head, four legs and some tail, whether it
+    /// stands or sits.
+    #[test]
+    fn a_cat_is_a_four_legged_animal_with_a_head_legs_and_a_tail_standing_or_sitting() {
+        let (m, s) = rig_of(Figure::Cat);
+        assert_eq!(s.kind, Kind::FourLegged);
+        let st = Structure::of(&s);
+        assert!(st.at(HIPS).is_some() && st.at(CHEST).is_some() && st.at(HEAD).is_some());
+        assert_eq!(st.limbs.iter().filter(|l| l.part == Part::FrontLeg).count(), 2);
+        assert_eq!(st.limbs.iter().filter(|l| l.part == Part::HindLeg).count(), 2);
+        assert!(!st.tail.is_empty());
+        assert_inside(Figure::Cat, &m, &s);
+        // The head is the highest of the middle line.
+        assert!(st.body.iter().all(|&j| s.joints[j].pos.y <= s.joints[st.body[4]].pos.y));
+    }
+
+    #[test]
+    fn a_plump_bird_has_wings_legs_and_a_head_on_no_neck() {
+        let (m, s) = rig_of(Figure::Bird);
+        assert_eq!(s.kind, Kind::Bird);
+        let st = Structure::of(&s);
+        assert_eq!(st.body[3], NONE, "a round bird has no neck");
+        assert!(st.at(HEAD).is_some() && st.at(HIPS).is_some() && st.at(CHEST).is_some());
+        assert_eq!(s.joints[st.body[4]].parent, Some(st.body[2]), "the head sits on the chest");
+        assert_eq!(st.limbs.iter().filter(|l| l.part == Part::Wing).count(), 2);
+        assert_eq!(st.limbs.iter().filter(|l| l.part == Part::Leg).count(), 2);
+        assert_eq!(st.tail.len(), 2);
+        assert_inside(Figure::Bird, &m, &s);
+        let p = |j: usize| s.joints[j].pos;
+        let b = m.bounds();
+        // The head is the highest of the middle line and in the upper half of the model; the feet stand on the floor.
+        assert!(st.body.iter().filter(|&&j| j != NONE).all(|&j| p(j).y <= p(st.body[4]).y));
+        assert!(p(st.body[4]).y > b.min.y + 0.6 * (b.max.y - b.min.y));
+        for side in [1, -1] {
+            let leg = st.limb(Part::Leg, side).unwrap();
+            assert!(p(leg.end()).y < b.min.y + 0.2 * (b.max.y - b.min.y));
+            // The wing is on the side of the body, folded: the root at the front, the tip back along the body but not off its end.
+            let w = st.limb(Part::Wing, side).unwrap();
+            assert!(p(w.root()).x * side as f32 > 0.7 * b.max.x, "the wing is out at the side");
+            assert!(p(w.root()).z > p(w.end()).z + 0.04, "the wing folds back");
+            assert!(p(w.end()).z > b.min.z + 0.3 * (b.max.z - b.min.z), "and stops on the body");
+        }
+    }
+
+    #[test]
+    fn a_neck_is_told_from_a_head_that_is_the_top_of_the_body() {
+        // A ball of points, and the same ball with a slim column rising from it and a small head on that.
+        let ball = |extra: bool| {
+            let mut pts = Vec::new();
+            for i in 0..40 {
+                for k in 0..40 {
+                    let (a, b) = (i as f32 / 40.0 * std::f32::consts::TAU, (k as f32 + 0.5) / 40.0 * std::f32::consts::PI);
+                    pts.push(Vec3::new(b.sin() * a.cos(), b.cos(), b.sin() * a.sin()) * 0.5);
+                }
+            }
+            if extra {
+                for k in 0..30 {
+                    let y = 0.5 + k as f32 * 0.02;
+                    let r = if y > 1.0 { 0.18 } else { 0.06 };
+                    for a in 0..8 {
+                        let t = a as f32 / 8.0 * std::f32::consts::TAU;
+                        pts.push(Vec3::new(t.cos() * r, y, t.sin() * r));
+                    }
+                }
+            }
+            let (min, max) = (pts.iter().fold(Vec3::MAX, |m, p| m.min(*p)), pts.iter().fold(Vec3::MIN, |m, p| m.max(*p)));
+            Probe { sets: vec![0; pts.len()], pts, min, max }
+        };
+        assert!(neck_ratio(&ball(false)) > 0.45, "a ball has no neck: {}", neck_ratio(&ball(false)));
+        assert!(neck_ratio(&ball(true)) < 0.3, "a slim neck: {}", neck_ratio(&ball(true)));
     }
 
     #[test]
@@ -965,9 +1160,15 @@ mod tests {
     #[test]
     #[ignore]
     fn report() {
-        for f in [Figure::Male, Figure::Female, Figure::MaleStylised, Figure::FemaleStylised, Figure::Child, Figure::Dog, Figure::Cat, Figure::Bird] {
-            let (m, s) = rig_of(f);
-            println!("== {} ({} points) {:?}", f.name(), m.pos.len(), s.kind);
+        for f in [Figure::Dog, Figure::Cat, Figure::Bird] {
+            let m = starters::build(f);
+            let probe = Probe::of(&m);
+            let kind = classify(&probe, &m);
+            println!("== {} ({} points) {:?} box {:?} {:?}", f.name(), m.pos.len(), kind, probe.min, probe.max);
+            for ft in probe.feet() {
+                println!("foot {:?} z {}..{} wide {}", ft.at, ft.back, ft.front, ft.wide);
+            }
+            let Some(s) = place(&m, &probe, kind) else { println!("not placed"); continue };
             for j in &s.joints {
                 println!("{:14} {:?}", j.name, j.pos);
             }

@@ -131,7 +131,8 @@ pub fn follow_chain(s: &mut Skeleton, chain: &[usize], target: Vec3) {
 
 /// Turns and nods the head by `delta`: how far the pointer has gone towards the body's left (a turn) and up (a nod), in head-bone lengths.
 pub fn turn_head(s: &mut Skeleton, st: &Structure, delta: Vec3) {
-    let (Some(neck), Some(head)) = (st.at(NECK), st.at(HEAD)) else { return };
+    // A bird with no neck turns its head on its chest.
+    let (Some(neck), Some(head)) = (st.at(NECK).or(st.at(CHEST)), st.at(HEAD)) else { return };
     let frame = s.joints[neck].rot;
     let length = (s.joints[head].pos - s.joints[neck].pos).length().max(1e-6);
     let (left, up) = (frame * Vec3::X, frame * Vec3::Y);
@@ -330,6 +331,56 @@ mod tests {
         assert!(turned.x > 0.1, "{turned:?}");
         let s2 = Grab::Head.apply(&s, &st, Input { delta: Vec3::new(0.0, -0.3, 0.0) });
         assert!((s2.joints[head].rot * Vec3::Z).y < -0.05);
+    }
+
+    fn animal(f: Figure) -> (Skeleton, Structure) {
+        let m = starters::build(f);
+        let probe = Probe::of(&m);
+        let s = place(&m, &probe, classify(&probe, &m)).unwrap();
+        let st = Structure::of(&s);
+        (s, st)
+    }
+
+    #[test]
+    fn a_husky_lifts_a_paw_with_the_elbow_back_and_a_hind_knee_forward() {
+        let (s, st) = animal(Figure::Dog);
+        for (part, forward) in [(Part::FrontLeg, -1.0f32), (Part::HindLeg, 1.0)] {
+            let i = st.limbs.iter().position(|l| l.part == part && l.side == 1).unwrap();
+            let l = &st.limbs[i];
+            let was = s.joints[l.end()].pos;
+            let s1 = Grab::Limb(i).apply(&s, &st, Input { delta: Vec3::new(0.0, 0.15, 0.12) });
+            let (r, m, e) = (s1.joints[l.root()].pos, s1.joints[l.mid()].pos, s1.joints[l.end()].pos);
+            assert!((e - (was + Vec3::new(0.0, 0.15, 0.12))).length() < 0.02, "{part:?} reaches the pointer");
+            let on_line = r + (e - r) * ((m - r).dot(e - r) / (e - r).length_squared());
+            assert!((m - on_line).z * forward > 0.005, "{part:?}: the middle joint sticks out the right way: {:?}", m - on_line);
+            // The other three paws stay where they stood.
+            for o in st.limbs.iter().filter(|o| o.root() != l.root()) {
+                assert_eq!(s1.joints[o.end()].pos, s.joints[o.end()].pos);
+            }
+        }
+    }
+
+    #[test]
+    fn carrying_a_husky_by_the_hips_keeps_its_paws_planted() {
+        let (s, st) = animal(Figure::Dog);
+        let paws: Vec<Vec3> = st.limbs.iter().map(|l| s.joints[l.end()].pos).collect();
+        let s1 = Grab::Body.apply(&s, &st, Input { delta: Vec3::new(0.0, -0.1, 0.0) });
+        for (l, was) in st.limbs.iter().zip(&paws) {
+            assert!((s1.joints[l.end()].pos - *was).length() < 0.01, "{}", s1.joints[l.end()].name);
+        }
+        assert!(s1.joints[st.body[0]].pos.y < s.joints[st.body[0]].pos.y - 0.09);
+    }
+
+    #[test]
+    fn a_bird_with_no_neck_turns_its_head_on_its_chest() {
+        let (s, st) = animal(Figure::Bird);
+        assert!(st.at(crate::rig::NECK).is_none());
+        let head = st.body[4];
+        let s1 = Grab::Head.apply(&s, &st, Input { delta: Vec3::new(0.05, 0.0, 0.0) });
+        assert!((s1.joints[head].rot * Vec3::Z).x > 0.1, "the head turned");
+        assert!(s1.joints[head].pos != s.joints[head].pos, "swung round the chest");
+        let s2 = Grab::Head.apply(&s, &st, Input { delta: Vec3::new(0.0, -0.05, 0.0) });
+        assert!((s2.joints[head].rot * Vec3::Z).y < -0.05, "and nods");
     }
 
     #[test]
