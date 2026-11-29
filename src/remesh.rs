@@ -294,6 +294,114 @@ pub(crate) fn critical(cfg: usize) -> bool {
     })[cfg]
 }
 
+/// A point this far (in voxels) from every triangle is clear of the surface: a step of one voxel along an axis can't cross it from
+/// there unless the other end is within half a voxel of it, so two points both this far apart from the surface, a step apart, are on the same side.
+const CLEAR: f32 = 0.51;
+
+/// The winding number has to be this far from a half (the line between inside and outside) to overrule the sign the nearest triangle gives a point
+/// that is next to the surface: right at a lone sheet the number is a half, give or take the tree's error, and says nothing there.
+const SURE: f32 = 0.2;
+
+/// The lattice point `i` of block `gi` steps one along `axis` (0, 1 or 2): its index in a field laid out block by block, or `None` past the box
+/// or into a block the field has none of. `block_ids` is each block's number in the grid, in the field's order, and `table` the reverse.
+fn step(gi: usize, i: usize, axis: usize, block_ids: &[u32], table: &[u32], grid: &Grid) -> Option<usize> {
+    let stride = [1, B, B * B][axis];
+    let c = [i % B, (i / B) % B, i / (B * B)][axis];
+    if c + 1 < B {
+        return Some(gi * B3 + i + stride);
+    }
+    let mut b = grid.block_coords(block_ids[gi] as usize);
+    b[axis] += 1;
+    if b[axis] >= grid.blocks[axis] {
+        return None;
+    }
+    let n = table[grid.block_index(b)];
+    (n != u32::MAX).then(|| n as usize * B3 + i + stride - B * stride)
+}
+
+/// Whether the signed field has a step of one voxel, between two points both clear of the surface, that goes from inside to outside: the
+/// nearest triangle's side can't say that (it is the nearest-normal sign of a scan that crosses itself, flipping between neighbours where two
+/// shells overlap), so the whole field has to be signed again by `sign_by_winding`.
+pub(crate) fn has_far_flips(dist: &[f32], block_ids: &[u32], table: &[u32], grid: &Grid) -> bool {
+    let clear = |d: f32| d.is_finite() && d.abs() > CLEAR;
+    dist.par_chunks(B3).enumerate().any(|(gi, d)| {
+        (0..B3).any(|i| {
+            clear(d[i]) && (0..3).any(|axis| step(gi, i, axis, block_ids, table, grid).is_some_and(|j| clear(dist[j]) && (dist[j] < 0.0) != (d[i] < 0.0)))
+        })
+    })
+}
+
+/// Signs a field again by the winding number, where the nearest triangle's side is wrong because the scan crosses itself (it passes through
+/// its own toes, lips and lids, as a stack of overlapping shells would). The distances stay as they are, only which side they are on changes.
+/// - Points clear of the surface (`CLEAR`) are grouped into the lumps that join by steps of one voxel (such a step can't cross the surface), and
+///   each lump takes the side the number says at its farthest point from the surface, more than a half wrapped round it, either way up, being inside.
+///   So a lump is one side throughout, and the field can't flip between two clear points.
+/// - A point next to the surface keeps the side of its nearest triangle, unless the number is sure (`SURE`) of the other.
+/// The tree is asked once for each lump and once for each point at the surface, not once for every point.
+pub(crate) fn sign_by_winding(dist: &mut [f32], block_ids: &[u32], table: &[u32], grid: &Grid, tree: &Winding) {
+    let n = dist.len();
+    let clear = |d: f32| d.is_finite() && d.abs() > CLEAR;
+    let mut parent: Vec<u32> = (0..n as u32).collect();
+    fn find(parent: &mut [u32], mut i: u32) -> u32 {
+        while parent[i as usize] != i {
+            parent[i as usize] = parent[parent[i as usize] as usize];
+            i = parent[i as usize];
+        }
+        i
+    }
+    for gi in 0..n / B3 {
+        for i in 0..B3 {
+            let a = gi * B3 + i;
+            if !clear(dist[a]) {
+                continue;
+            }
+            for axis in 0..3 {
+                if let Some(b) = step(gi, i, axis, block_ids, table, grid).filter(|&b| clear(dist[b])) {
+                    let (ra, rb) = (find(&mut parent, a as u32), find(&mut parent, b as u32));
+                    if ra != rb {
+                        parent[ra as usize] = rb;
+                    }
+                }
+            }
+        }
+    }
+    // Each lump's point farthest from the surface.
+    let mut farthest = vec![u32::MAX; n];
+    for a in 0..n {
+        if clear(dist[a]) {
+            let r = find(&mut parent, a as u32) as usize;
+            if farthest[r] == u32::MAX || dist[a].abs() > dist[farthest[r] as usize].abs() {
+                farthest[r] = a as u32;
+            }
+        }
+    }
+    let world = |a: usize| -> Vec3 {
+        let (gi, i) = (a / B3, a % B3);
+        let o = grid.block_coords(block_ids[gi] as usize) * B as i32 + grid.lo;
+        (o + IVec3::new((i % B) as i32, ((i / B) % B) as i32, (i / (B * B)) as i32)).as_vec3() * grid.size
+    };
+    let inside = |a: usize| tree.at(world(a)).abs() > 0.5;
+    let lumps: Vec<(u32, bool)> = (0..n).into_par_iter().filter(|&r| farthest[r] != u32::MAX).map(|r| (r as u32, inside(farthest[r] as usize))).collect();
+    let mut lump_inside = vec![false; n];
+    for (r, v) in lumps {
+        lump_inside[r as usize] = v;
+    }
+    let roots: Vec<u32> = (0..n).map(|a| if clear(dist[a]) { find(&mut parent, a as u32) } else { 0 }).collect();
+    dist.par_iter_mut().enumerate().for_each(|(a, d)| {
+        if !d.is_finite() {
+            return;
+        }
+        let inside = if clear(*d) {
+            lump_inside[roots[a] as usize]
+        } else {
+            let w = tree.at(world(a)).abs();
+            if (w - 0.5).abs() > SURE { w > 0.5 } else { *d < 0.0 }
+        };
+        let m = d.abs();
+        *d = if inside { -m.max(1e-5) } else { m };
+    });
+}
+
 /// Makes the field one the surface can be drawn through whole, from `start`, the cells (by lower corner) the cell pass found to look at.
 /// Returns the blocks (as numbered in `table`) whose cells have to be made again.
 /// - A `critical` cell: its outside corner nearest the surface is made inside (its distance turned about zero, so the surface bulges across
@@ -623,6 +731,15 @@ pub fn remesh_with(pos: &[Vec3], tris: &[[u32; 3]], adj: &Adjacency, size: f32, 
     });
     ctl.check()?;
 
+    // A scan that crosses itself can flip the side between neighbours far from any surface; where it does, the winding number says the sides.
+    if rim.is_empty() {
+        let block_ids: Vec<u32> = groups.iter().map(|g| g.0).collect();
+        if has_far_flips(&dist, &block_ids, &table, &grid) {
+            sign_by_winding(&mut dist, &block_ids, &table, &grid, &Winding::new(pos, tris));
+        }
+        ctl.check()?;
+    }
+
     // The 9 by 9 by 9 corners a block's cells reach, gathered from it and the blocks beyond.
     let gather = |bi: usize, dist: &[f32], which: &[u32]| -> (Vec<f32>, Vec<u32>) {
         let b = grid.block_coords(groups[bi].0 as usize);
@@ -898,22 +1015,48 @@ mod tests {
         r.pos.len() as i64 - edges.len() as i64 + r.tris.len() as i64
     }
 
-    /// The scans touch themselves (toes, lips, lids), so a cell can have two sheets through it: whatever the voxel size, a remesh of
-    /// each shipped figure has to come out closed with no doubled edge, and the same by the print check's own counters.
+    /// The scans touch and cross themselves (toes, lips, lids, the stylised figures' overlapping parts), so a cell can have two sheets through
+    /// it and the nearest triangle's side can flip between neighbours far from any surface: whatever the voxel size, up to 400 voxels along,
+    /// a remesh of each shipped figure has to come out closed with no doubled edge, and the same by the print check's own counters.
     #[test]
-    fn the_starters_remesh_closed_and_manifold_at_three_voxel_sizes() {
+    fn the_starters_remesh_closed_and_manifold_at_every_voxel_size() {
         use crate::starters::{Figure, build};
         for f in [Figure::Male, Figure::Female, Figure::MaleStylised, Figure::FemaleStylised, Figure::Child, Figure::Head, Figure::Hand] {
             let m = build(f);
             let (lo, hi) = m.pos.iter().fold((Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)), |(a, b), &p| (a.min(p), b.max(p)));
             let longest = (hi - lo).max_element();
-            for cells in [48.0, 83.0, 140.0] {
+            for cells in [48.0, 83.0, 140.0, 190.0, 260.0, 400.0] {
                 let r = run(&m, longest / cells);
                 let (open, doubled) = edge_problems(&r.tris);
                 assert_eq!((open, doubled), (0, 0), "{} at {cells} voxels along: {open} open, {doubled} doubled", f.name());
+                if cells > 140.0 {
+                    continue;
+                }
                 let report = crate::printcheck::check(&r.pos, &r.tris, &crate::printcheck::Settings { thin: 0.001, reach: 0.01, crossings: false, walls: false }, &|_| {}, &|| false).unwrap();
                 assert!(report.open.is_empty() && report.nonmanifold.is_empty() && report.conflicts.is_empty() && report.pinched.is_empty(), "{} at {cells}: {} open, {} non-manifold, {} conflicts, {} pinched", f.name(), report.open.len(), report.nonmanifold.len(), report.conflicts.len(), report.pinched.len());
             }
+        }
+    }
+
+    /// Two closed balls put into one mesh that cross each other: the inside is the two together, so the remesh is one closed surface with
+    /// nothing of either ball's skin left inside the other, whatever the voxel size.
+    #[test]
+    fn two_balls_that_cross_remesh_as_their_union() {
+        let a = SculptMesh::icosphere(5, 1.0);
+        let b = SculptMesh::icosphere(5, 1.0);
+        let mut pos = a.pos.clone();
+        pos.extend(b.pos.iter().map(|p| *p + Vec3::new(1.0, 0.2, 0.1)));
+        let n = a.pos.len() as u32;
+        let mut tris: Vec<[u32; 3]> = a.tris.to_vec();
+        tris.extend(b.tris.iter().map(|t| [t[0] + n, t[1] + n, t[2] + n]));
+        let m = SculptMesh::new(pos, tris);
+        for size in [0.11, 0.07, 0.05, 0.031] {
+            let r = run(&m, size);
+            assert_eq!(edge_problems(&r.tris), (0, 0), "at {size}");
+            assert_eq!(euler(&r), 2, "one closed surface at {size}");
+            // Less than two balls' worth of skin (they share a lens of it), more than one's.
+            let cells = run(&a, size).tris.len();
+            assert!(r.tris.len() > cells && r.tris.len() < 2 * cells, "{} triangles against {cells} for one ball", r.tris.len());
         }
     }
 

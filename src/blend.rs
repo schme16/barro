@@ -25,7 +25,7 @@ use rayon::prelude::*;
 
 use crate::boolean::Op;
 use crate::mesh::{Adjacency, paged_order, renumbered};
-use crate::remesh::{B, B3, BAND, Carry, Ctl, EDGES, Grid, MAX_TABLE, Remeshed, SNAP, Stop, angle_normals, closest, critical, repair_field, side, signed_volume};
+use crate::remesh::{B, B3, BAND, Carry, Ctl, EDGES, Grid, MAX_TABLE, Remeshed, SNAP, Stop, angle_normals, closest, critical, has_far_flips, repair_field, side, sign_by_winding, signed_volume};
 use crate::bvh::Bvh;
 use crate::winding::Winding;
 
@@ -338,6 +338,17 @@ pub fn blend(a: &Model, b: &Model, op: Op, radius: f32, size: f32, ctl: &Ctl) ->
     lap("fields done, trees next");
     let (wa_tree, wb_tree) = rayon::join(|| Winding::new(a.pos, a.tris), || Winding::new(b.pos, b.tris));
     let wind = [wa_tree, wb_tree];
+    // A scan that crosses itself flips the nearest triangle's side between neighbours far from any surface (and a quad then loses a cell), so
+    // its field is signed again by its own winding number, as the remesh does.
+    let (mut fa, mut fb) = (fa, fb);
+    let mut crossing = [false; 2];
+    for (s, f) in [(0, &mut fa), (1, &mut fb)] {
+        let m = if s == 0 { a } else { b };
+        if crate::remesh::rim_triangles(m.adj, m.tris, m.pos.len()).is_empty() && has_far_flips(&f.dist, &groups, &table, &grid) {
+            sign_by_winding(&mut f.dist, &groups, &table, &grid, &wind[s]);
+            crossing[s] = true;
+        }
+    }
     let boxes = (zone_blocks > 0).then(|| {
         let (ta, tb) = rayon::join(|| Bvh::build(a.pos, a.tris), || Bvh::build(b.pos, b.tris));
         [ta, tb]
@@ -373,7 +384,8 @@ pub fn blend(a: &Model, b: &Model, op: Op, radius: f32, size: f32, ctl: &Ctl) ->
                 // The distance and side the way the narrow band gives them, from the triangle the tree found.
                 let tri = models[s].tris[hit.tri as usize].map(|v| grid.to_lattice(models[s].pos[v as usize]));
                 let vn = models[s].tris[hit.tri as usize].map(|v| vns[s][v as usize]);
-                d[s] = closest(p, tri[0], tri[1], tri[2]).2.sqrt() * side(p, tri, vn, flips[s]);
+                // (Out of the narrow band the number is sure, so a scan that crosses itself is signed by it here too.)
+                d[s] = closest(p, tri[0], tri[1], tri[2]).2.sqrt() * if crossing[s] { if inside(s, p) { -1.0 } else { 1.0 } } else { side(p, tri, vn, flips[s]) };
                 near[s] = hit.tri;
             };
             if trees.is_some() {
@@ -791,13 +803,15 @@ mod tests {
         use crate::starters::{Figure, build};
         let cancel = AtomicBool::new(false);
         let say = |_: f32| {};
-        for f in [Figure::Head, Figure::Hand, Figure::Male] {
+        for f in [Figure::Head, Figure::Hand, Figure::Male, Figure::MaleStylised, Figure::FemaleStylised, Figure::Child] {
             let a = build(f);
             let (lo, hi) = a.pos.iter().fold((Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)), |(l, h), &p| (l.min(p), h.max(p)));
             let longest = (hi - lo).max_element();
             let mut b = build(f);
             b.set_positions(b.pos.iter().map(|p| *p + Vec3::new(0.13, 0.04, 0.07) * longest * 0.3).collect());
-            for cells in [48.0, 83.0, 140.0] {
+            // The stylised figures and the child cross themselves: they go finer, where the sign used to flip far from the surface.
+            let crossing = matches!(f, Figure::MaleStylised | Figure::FemaleStylised | Figure::Child);
+            for cells in [48.0, 83.0, 140.0, if crossing { 260.0 } else { 200.0 }] {
                 for op in Op::ALL {
                     let out = blend(&Model { pos: &a.pos, tris: &a.tris, adj: &a.adj }, &Model { pos: &b.pos, tris: &b.tris, adj: &b.adj }, op, longest * 0.02, longest / cells, &Ctl { say: &say, cancel: &cancel }).expect("blends").mesh;
                     assert!(closed(&out.tris), "{} {op:?} at {cells} voxels along", f.name());

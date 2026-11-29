@@ -750,7 +750,14 @@ It is for after heavy pulling has stretched the triangles, or to make the mesh e
   inside, so the sheets join (the surface moves less than a voxel there); where the nearest-normal sign flips between neighbours
   far from any surface (a scan that crosses itself) the corners the field never reached are filled in by their neighbours' sign,
   so every quad has its four cells, taken back if it would only move the break. `blend.rs` does the same. Without it a remesh of
-  a starter left 20 to 126 doubled edges and, on the stylised ones, open ones.
+  a starter left 20 to 126 doubled edges and, on the stylised ones, open ones. That fill only held to about 220 voxels along, so
+  the cause is put right as well: when a closed scan has a step of one voxel between two points both clear of the surface (over half a
+  voxel from it) that goes from inside to outside (`has_far_flips`, a millisecond at level 9), `sign_by_winding` signs the field again
+  from the winding number: the clear points join into lumps by single steps (which can't cross the surface), each lump takes the side the
+  number says at its farthest point, and a point at the surface keeps the nearest triangle's side unless the number is sure (more than 0.2
+  from a half) of the other. So the overlapping parts of the stylised figures and the child come out as their union, with no skin left
+  inside, closed and manifold at every size to 400 voxels along. A blend does this to each model's field, and asks the winding for
+  the sign of the points it gets from the tree of boxes.
 - **What goes across.** Every new point keeps the old triangle nearest it and the weights of its corners (`Carry`).
   Three calls cover any per-point layer: `remesh::carry` (the mask: blended and kept between 0 and 1), `carry_blend`
   (any layer of numbers that blends, `stride` numbers a point, so colour is stride 3 or 4, unclamped) and `carry_nearest`
