@@ -38,6 +38,7 @@ stack, its look and its lessons (`docs/LESSONS.md`).
 - `src/tidy.rs`: a worked model put in order for the file: empty slots closed up, pages sorted tight again, every layer (mask,
   hidden bits, face sets) carried through the permutation; runs on the worker at a save and on an open of an unordered file
 - `src/brush.rs`: the brushes, strokes, the dirty set and the plain before picture of a stroke
+- `src/frameclock.rs`: the interval between the window's frames and the share of it a slice of work may take.
 - `src/history.rs`: undo and redo (see **Undo** below): packed steps on a worker, a memory budget, and
   whole-mesh steps for topology changes, the timeline you scrub and the pin the History brush paints from
 - `src/app/timeline.rs`: the History panel (steps, scrubber, the pins and which one the brush paints from) and the words it says over the view
@@ -456,8 +457,10 @@ near and a pen's tip can find it. With it on, a press off its handles turns the 
   (`Delta::apply_part`; every change is an xor, so slices commute and a slice done twice is undone). `Partial` remembers how far
   the step on top has got; turning round, stopping on a place or asking for a key's undo puts back what was taken or carries on,
   and `History::busy` is true meanwhile so no stroke begins on clay that is half one state. A frame takes as many points as the
-  window has found fit in 2 ms of normals and bounds (`note_cost`, learned from the last walk frame, between 4 and 160 thousand;
-  `BARRO_WALK_VERTS` fixes it for the bench).
+  window has found fit in the time the frame has to give (`note_cost` learns a point's cost from the last walk frame, between 4
+  and 160 thousand; `note_frame` sets the time: the interval `FrameClock` reads off the window's frames, less the rest of the
+  frame's work and a quarter of the interval, never under 2 ms; a dynamic topology step's triangle slice scales with it;
+  `BARRO_WALK_VERTS` fixes the count for the bench, `BARRO_FRAME_MS` the interval).
 - **The pins:** `History::pin(snap)` takes a `PageSnap` of the points from the same page cache a save uses
   (`files.pos_cache`), so the window copies only the pages that moved since the last top-up and the worker joins them, packs them
   with the same byte planes and lz4 as a step (about 0.75 of plain) and hands the plain points back for the brush. Up to four are

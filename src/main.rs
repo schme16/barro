@@ -15,6 +15,7 @@ mod io;
 mod camera;
 mod extract;
 mod faceset;
+mod frameclock;
 mod hide;
 mod layers;
 #[cfg(test)]
@@ -70,7 +71,8 @@ fn wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
     let mut options = WgpuConfiguration::default();
     // The benchmark runs flat out, so frame times are throughput and the GPU isn't idling at its
     // lowest clocks between frames.
-    if std::env::var_os("BARRO_BENCH").is_some() {
+    // (`BARRO_BENCH_VSYNC=1` keeps it, for the scrub's slices that follow the display's frames.)
+    if std::env::var_os("BARRO_BENCH").is_some() && std::env::var_os("BARRO_BENCH_VSYNC").is_none() {
         options.surface.present_mode = eframe::wgpu::PresentMode::AutoNoVsync;
     }
     if let WgpuSetup::CreateNew(setup) = &mut options.wgpu_setup {

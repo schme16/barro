@@ -16,8 +16,14 @@ impl BarroApp {
         // The History brush's pin is unpacked while the brush is in hand, and let go of when it isn't.
         let _ = self.history.pin_points(self.tool == crate::brush::Tool::History, &self.mesh);
         // What the last frame's walk cost to finish, now that its normals and bounds are done, tells the walk how much to take.
+        self.frame_clock.tick(started);
         if let Some((moved, ms)) = self.walked.take() {
             self.history.note_cost(moved, ms + self.stats.finish_ms);
+            // And how long the frame is and what it spent beside the walk say how much of it the walk may have. (The bench waits for the
+            // card inside the frame to time it, which the window doesn't; that wait isn't the frame's work.)
+            if let Some(interval) = self.frame_clock.interval_ms() {
+                self.history.note_frame(interval, self.stats.work_ms - self.stats.draw_ms - ms - self.stats.finish_ms);
+            }
         }
         let update = self.history.update(&mut self.mesh, &mut self.dirty);
         self.carry_out_place();

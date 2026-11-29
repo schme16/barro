@@ -855,6 +855,9 @@ pub struct History {
     /// The points a frame of a walk may move, and what the window last found a moved point cost, in milliseconds.
     walk_verts: usize,
     walk_cost: Option<f32>,
+    /// The milliseconds a frame may give the walk (all of it: applying the points, then their normals and bounds), and what the rest of the frame was last found to take.
+    walk_ms: f32,
+    rest_ms: Option<f32>,
     budget: usize,
     dropped: usize,
     /// Jobs the worker hasn't answered yet.
@@ -866,15 +869,14 @@ pub struct History {
 /// Requests beyond this are ignored; a held key can't build a pile the size of the history.
 const QUEUE_MAX: usize = 64;
 
-/// Walking to a place in the timeline: steps held ready ahead of it, steps held ready behind (the ones just passed), and
-/// the milliseconds a frame may spend applying them.
+/// Walking to a place in the timeline: steps held ready ahead of it and steps held ready behind (the ones just passed).
 const WALK_AHEAD: usize = 4;
 const WALK_BEHIND: usize = 6;
-const WALK_MS: f32 = 2.0;
 /// And the points they may have moved between them: the frame's normals, bounds and upload follow the moved points, so a walk takes steps only while the pile is smaller than this.
 const WALK_VERTS: usize = 20_000;
 /// A walk learns what a moved point costs the window (its normals, bounds and the rest of the frame that follow the move) and
-/// takes as many a frame as fit in this many milliseconds, between these two counts.
+/// takes as many a frame as fit in the milliseconds the frame has to give (`walk_ms`: see [`History::note_frame`]), between these two counts.
+/// Until the window has seen enough frames to know how long one is, the walk is given this many.
 const WALK_FINISH_MS: f32 = 2.0;
 const WALK_MIN_VERTS: usize = 4_000;
 const WALK_MAX_VERTS: usize = 160_000;
@@ -906,6 +908,8 @@ impl History {
             pin_loading: false,
             partial: None,
             walk_verts: walk_verts(),
+            walk_ms: WALK_FINISH_MS,
+            rest_ms: None,
             walk_cost: None,
             budget,
             dropped: 0,
@@ -922,16 +926,38 @@ impl History {
     }
 
     /// What the window spent on `verts` points a walk moved (applying them, then their normals and bounds): the next frames of the
-    /// walk take as many as fit in [`WALK_FINISH_MS`]. A machine that finds them cheap takes more a frame, a busy one fewer.
+    /// walk take as many as fit in the milliseconds a frame has for it. A machine that finds them cheap takes more a frame, a busy one fewer.
     /// (`BARRO_WALK_VERTS` sets the count by hand, for the bench, and this leaves it alone.)
     pub fn note_cost(&mut self, verts: usize, ms: f32) {
         if verts < 2_000 || !ms.is_finite() || ms <= 0.0 || std::env::var_os("BARRO_WALK_VERTS").is_some() {
             return;
         }
         let each = ms / verts as f32;
-        let cost = self.walk_cost.map_or(each, |c| c * 0.7 + each * 0.3);
-        self.walk_cost = Some(cost);
-        self.walk_verts = ((WALK_FINISH_MS / cost) as usize).clamp(WALK_MIN_VERTS, WALK_MAX_VERTS);
+        self.walk_cost = Some(self.walk_cost.map_or(each, |c| c * 0.7 + each * 0.3));
+        self.fit();
+    }
+
+    /// How long the window's frames are (`interval_ms`, from the [`FrameClock`](crate::frameclock::FrameClock)) and what a frame that walked
+    /// took apart from the walk (`rest_ms`: the drawing, the interface). The walk is given what is left of the frame after those and a margin,
+    /// so a 60 Hz window moves about three times as much a frame as a 165 Hz one and a scrub is as quick on either. A step of dynamic
+    /// topology's triangles are given their slice of the same budget. (`BARRO_WALK_VERTS` leaves all of this alone.)
+    pub fn note_frame(&mut self, interval_ms: f32, rest_ms: f32) {
+        if !interval_ms.is_finite() || !rest_ms.is_finite() || interval_ms <= 0.0 || std::env::var_os("BARRO_WALK_VERTS").is_some() {
+            return;
+        }
+        let rest = self.rest_ms.map_or(rest_ms, |r| r * 0.7 + rest_ms * 0.3);
+        self.rest_ms = Some(rest);
+        self.walk_ms = crate::frameclock::slice_budget_ms(interval_ms, rest);
+        // The triangles' slice was a millisecond when the walk had two.
+        self.slice = std::time::Duration::from_secs_f32(SLICE_US as f32 * 1e-6 * self.walk_ms / WALK_FINISH_MS);
+        self.fit();
+    }
+
+    /// The points a frame takes: what fits in the walk's milliseconds at the cost found for a point.
+    fn fit(&mut self) {
+        if let Some(cost) = self.walk_cost {
+            self.walk_verts = ((self.walk_ms / cost) as usize).clamp(WALK_MIN_VERTS, WALK_MAX_VERTS);
+        }
     }
 
     pub fn set_budget(&mut self, bytes: usize) {
@@ -1262,7 +1288,7 @@ impl History {
                     self.queue.pop_front();
                     self.tidy();
                     // A held key does one a frame, as it always did; walking to a place takes what it can.
-                    if !walking || dirty.moved.len() >= self.walk_verts || started.elapsed().as_secs_f32() * 1000.0 > WALK_MS {
+                    if !walking || dirty.moved.len() >= self.walk_verts || started.elapsed().as_secs_f32() * 1000.0 > self.walk_ms {
                         break;
                     }
                     continue;
@@ -2533,6 +2559,48 @@ mod tests {
         let mut quick = history(1 << 30);
         quick.note_cost(100_000, 0.01);
         assert_eq!(quick.walk_verts, WALK_MAX_VERTS);
+    }
+
+    #[test]
+    fn a_walk_takes_what_the_frame_has_room_for_so_a_slower_display_gets_more_a_frame() {
+        if std::env::var_os("BARRO_WALK_VERTS").is_some() {
+            return;
+        }
+        let mut fast = history(1 << 30);
+        let mut slow = history(1 << 30);
+        for h in [&mut fast, &mut slow] {
+            // A point costs 0.0001 ms, so 2 ms takes 20 000 of them.
+            h.note_cost(30_000, 3.0);
+            assert_eq!(h.walk_verts, 20_000);
+        }
+        // 165 Hz and 60 Hz, each with 1.5 ms of other work in the frame.
+        for _ in 0..20 {
+            fast.note_frame(6.06, 1.5);
+            slow.note_frame(16.7, 1.5);
+        }
+        assert!(fast.walk_verts > 20_000 && fast.walk_verts < 35_000, "{}", fast.walk_verts);
+        assert!(slow.walk_verts > 2 * fast.walk_verts, "{} against {}", slow.walk_verts, fast.walk_verts);
+        // A point's cost is in a frame's milliseconds, so the points a frame takes never cost more than the interval less the rest and margin.
+        for h in [&fast, &slow] {
+            assert!(h.walk_verts as f32 * 0.0001 + 1.5 < if std::ptr::eq(h, &fast) { 6.06 } else { 16.7 });
+        }
+        // The triangles of a dynamic topology step are given their share of it.
+        assert!(slow.slice > fast.slice && fast.slice > std::time::Duration::from_micros(SLICE_US));
+        // Before any cost is known, the frame still sets the milliseconds, and the points follow the first cost seen.
+        let mut fresh = history(1 << 30);
+        fresh.note_frame(16.7, 1.5);
+        assert!(fresh.walk_ms > 2.0);
+        fresh.note_cost(30_000, 3.0);
+        assert!(fresh.walk_verts > 20_000);
+        // Nonsense is ignored, and a busy frame (more other work than interval) falls back to the least.
+        let before = fresh.walk_ms;
+        fresh.note_frame(f32::NAN, 1.0);
+        fresh.note_frame(0.0, 1.0);
+        assert_eq!(fresh.walk_ms, before);
+        for _ in 0..40 {
+            fresh.note_frame(6.0, 30.0);
+        }
+        assert!((fresh.walk_ms - WALK_FINISH_MS).abs() < 1e-3, "{}", fresh.walk_ms);
     }
 
     #[test]

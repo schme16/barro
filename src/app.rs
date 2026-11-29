@@ -218,6 +218,8 @@ pub struct BarroApp {
     history: History,
     /// The points the last walk step moved and what the window spent applying them, until the frame's normals and bounds add theirs.
     walked: Option<(usize, f32)>,
+    /// How long the window's frames are, for the slices of work that follow them (the scrub, an undo of dynamic topology).
+    frame_clock: crate::frameclock::FrameClock,
     timeline: timeline::Timeline,
     undo_settings: history::Settings,
     stats: Stats,
@@ -380,6 +382,7 @@ impl BarroApp {
                 History::new(undo_settings.budget(), move || ctx.request_repaint())
             },
             walked: None,
+            frame_clock: crate::frameclock::FrameClock::new(),
             timeline: Default::default(),
             undo_settings,
             stats: Stats::default(),
