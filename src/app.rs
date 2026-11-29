@@ -48,6 +48,9 @@ mod joints;
 mod printcut;
 mod printsplit;
 mod printbases;
+mod printorient;
+mod printdrain;
+mod printplate;
 mod printfix;
 mod printdemo;
 mod history_bench;
@@ -308,6 +311,9 @@ pub struct BarroApp {
     printcut: printcut::PrintCut,
     splitfit: printsplit::SplitFit,
     bases: printbases::Bases,
+    orient: printorient::Orient,
+    drains: printdrain::DrainUi,
+    plate: printplate::PlateUi,
     fixes: printfix::Fixes,
     updater: updater::Updater,
     /// The scene: every object, which one is in hand (its mesh, history and level are this struct's own fields) and which show (`objects.rs`).
@@ -528,6 +534,9 @@ impl BarroApp {
             printcut: printcut::PrintCut::from_env(),
             splitfit: printsplit::SplitFit::from_env(),
             bases: printbases::Bases::from_env(),
+            orient: printorient::Orient::from_env(),
+            drains: printdrain::DrainUi::from_env(),
+            plate: printplate::PlateUi::from_env(),
             fixes: Default::default(),
             updater: updater::Updater::new(on),
             objs: Objects::new("Sphere"),
@@ -1950,6 +1959,8 @@ impl BarroApp {
         self.boolean_paint(ui.painter(), rect);
         self.check_paint(&ui.painter().with_clip_rect(rect), rect);
         self.printcut_paint(&ui.painter().with_clip_rect(rect), rect);
+        self.drain_paint(&ui.painter().with_clip_rect(rect), rect);
+        self.plate_paint(&ui.painter().with_clip_rect(rect), rect);
         self.splitfit_paint(&ui.painter().with_clip_rect(rect), rect);
         self.bases_paint(&ui.painter().with_clip_rect(rect), rect);
         self.camera_gizmo(ui, rect);
@@ -2183,6 +2194,8 @@ impl eframe::App for BarroApp {
         self.fix_frame(&ctx);
         self.check_frame(&ctx);
         self.printcut_frame(&ctx);
+        self.drain_frame(&ctx);
+        self.plate_frame(&ctx);
         self.splitfit_frame(&ctx);
         self.bases_frame(&ctx);
         self.sets_frame(&ctx);

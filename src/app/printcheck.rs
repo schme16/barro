@@ -244,7 +244,12 @@ impl BarroApp {
     pub(super) fn check_clear(&mut self) {
         self.check.done = None;
         self.check.step = None;
-        self.check_untint();
+        self.heat_update();
+    }
+
+    /// What the check found, as a tint for the clay.
+    pub(super) fn check_tint(&self) -> Option<Arc<Vec<u8>>> {
+        self.check.done.as_ref().map(|d| d.tint.clone())
     }
 
     pub(super) fn check_untint(&mut self) {
@@ -339,9 +344,8 @@ impl BarroApp {
                             if !job.retint {
                                 self.check.step = None;
                             }
-                            self.mesh.heat = Some(done.tint.clone());
-                            self.restream();
                             self.check.done = Some(done);
+                            self.heat_update();
                             if let Some(k) = self.check.want_step.take() {
                                 self.check_step(k, true);
                             }
@@ -355,7 +359,7 @@ impl BarroApp {
             if !Arc::ptr_eq(&d.tris, &self.mesh.tris) {
                 self.check_clear();
             }
-        } else if self.mesh.heat.is_some() && self.check.job.is_none() && !self.splitfit.tinting() {
+        } else if self.mesh.heat.is_some() && self.check.job.is_none() && !self.splitfit.tinting() && self.orient.bits().is_none() {
             self.check_untint();
         }
         if let Some((f, left)) = self.check.want_fix {
@@ -372,12 +376,21 @@ impl BarroApp {
         if self.check.wants_run() && self.check.job.is_none() && !self.mesh_new && !self.swapping() {
             self.check_start(ctx, false);
         }
+        self.orient_frame(ctx);
         self.check_panel(ctx);
     }
 
     /// The bits of the kinds that are on, for the card; none when nothing has been found or the panel is shut.
     pub(super) fn check_bits(&self) -> Option<u32> {
-        (self.mesh.heat.is_some() && self.check.done.is_some()).then_some(self.check.shown)
+        if self.mesh.heat.is_none() {
+            return None;
+        }
+        let (c, o) = (self.check.done.is_some().then_some(self.check.shown & 31), self.orient.bits());
+        (c.is_some() || o.is_some()).then(|| c.unwrap_or(0) | o.unwrap_or(0))
+    }
+
+    pub(super) fn check_step_clear(&mut self) {
+        self.check.step = None;
     }
 
     fn check_step(&mut self, kind: Kind, forward: bool) {
@@ -391,6 +404,7 @@ impl BarroApp {
             _ => 0,
         };
         self.check.step = Some((kind, next));
+        self.orient.step_clear();
         self.check.shown |= kind.bit();
         let scale = self.object.matrix3.x_axis.length();
         let place = &d.places[kind as usize][next];
@@ -402,7 +416,7 @@ impl BarroApp {
 
     /// The ring drawn round the place stepped to.
     pub(super) fn check_paint(&self, painter: &egui::Painter, rect: Rect) {
-        let Some(place) = self.check.marker() else { return };
+        let Some(place) = self.check.marker().or_else(|| self.orient.marker()) else { return };
         let aspect = rect.width() / rect.height().max(1.0);
         let vp = self.cam.projection(aspect) * self.cam.view();
         let w = self.object.transform_point3(place.at);
@@ -558,6 +572,7 @@ impl BarroApp {
                     fix = Some(Fix::Remesh);
                 }
             }
+            self.orient_section(ui, ctx);
         });
         if !open {
             self.check.open = false;

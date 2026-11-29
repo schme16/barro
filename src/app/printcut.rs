@@ -121,7 +121,7 @@ pub struct PrintCut {
     auto_under: Option<u32>,
     pub hollow_open: bool,
     wall_mm: f32,
-    drain_mm: f32,
+    pub(super) drain_mm: f32,
     drains: Vec<Drain>,
     placing_drain: bool,
     /// For the captures: do it by itself after this many frames, and (for a split) put the parts side by side with their faces up.
@@ -187,6 +187,11 @@ impl Default for PrintCut {
 }
 
 impl PrintCut {
+    /// Whether a hollow asked for by the captures is still to come.
+    pub fn hollowing(&self) -> bool {
+        self.auto.is_some()
+    }
+
     /// `BARRO_PRINTCUT=y50+keyed+size9+depth6+turn30+dowel+magnets+magnet2+coupon+under+fdm+hand` and `BARRO_HOLLOW=2+drains` open the panels with those settings, for the captures.
     pub fn from_env() -> PrintCut {
         let mut c = PrintCut::default();
@@ -340,6 +345,9 @@ fn project(vp: &glam::Mat4, rect: Rect, w: Vec3) -> Option<Pos2> {
 impl BarroApp {
     /// A click in the view while a place is being picked (a peg, or a drain hole). Returns whether it took the click.
     pub(super) fn printcut_press(&mut self, rect: Rect, p: Pos2) -> bool {
+        if self.drain_press(rect, p) || self.plate_press(rect, p) {
+            return true;
+        }
         if !((self.printcut.placing || self.printcut.placing_magnet) && self.printcut.open) && !(self.printcut.placing_drain && self.printcut.hollow_open) {
             return false;
         }
@@ -464,6 +472,10 @@ impl BarroApp {
             }
             if ui.button("Split to fit\u{2026}").on_hover_text("Give your printer's build volume and the model is cut into keyed parts that each fit it, away from thin parts and the borders of face sets").clicked() {
                 self.splitfit.open = true;
+                ui.close();
+            }
+            if ui.button("Plate\u{2026}").on_hover_text("Lay each part of a kit on its cut face (or its largest flat face), arrange them on your printer's build plate with a gap, and export one file for each plate").clicked() {
+                self.plate.open = true;
                 ui.close();
             }
             if ui.button("Base\u{2026}").on_hover_text("A round, oval, square or hex base for a miniature, with a bevel and a label, the figure sunk into it or standing on a peg").clicked() {
@@ -907,6 +919,7 @@ impl BarroApp {
             if ui.add_enabled(can, egui::Button::new("Hollow")).on_hover_text("One undo step. Works on a copy and swaps it in; a model with levels drops them (undo brings them back)").clicked() {
                 go = true;
             }
+            self.drain_section(ui, ctx);
         });
         if !open {
             self.printcut.hollow_open = false;
@@ -947,7 +960,7 @@ impl BarroApp {
             );
             self.printcut.drains.clear();
             self.printcut.placing_drain = false;
-            if auto {
+            if auto && self.drains.auto_find.is_none() {
                 self.printcut.hollow_open = false;
             }
         }

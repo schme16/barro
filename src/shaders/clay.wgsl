@@ -63,6 +63,12 @@ struct VsOut {
 // problems (see `printcheck::colour_of`, which is this maths for the panel's swatches). `g.sets.z` says which kinds are shown.
 fn check_tint(slot: u32) -> vec4<f32> {
     let on = u32(g.sets.z);
+    // 201 to 240 is how far an overhang leans past its angle, orange to a deep red (see `printorient::colour_of`).
+    if slot >= 201u && slot <= 240u {
+        if (on & 32u) == 0u { return vec4<f32>(0.0); }
+        let t = f32(slot - 201u) / 39.0;
+        return vec4<f32>(mix(vec3<f32>(1.0, 0.62, 0.0), vec3<f32>(0.8, 0.0, 0.35), t), 1.0);
+    }
     if slot >= 241u {
         var rgb = vec3<f32>(0.0);
         var bit = 0u;
@@ -70,6 +76,8 @@ fn check_tint(slot: u32) -> vec4<f32> {
         else if slot == 242u { rgb = vec3<f32>(0.85, 0.25, 0.95); bit = 4u; }
         else if slot == 243u { rgb = vec3<f32>(1.0, 0.55, 0.0); bit = 16u; }
         else if slot == 244u { rgb = vec3<f32>(0.05, 0.95, 0.85); bit = 2u; }
+        else if slot == 245u { rgb = vec3<f32>(0.55, 0.95, 0.15); bit = 64u; }
+        else if slot == 246u { rgb = vec3<f32>(1.0, 0.35, 0.6); bit = 128u; }
         if (on & bit) == 0u { return vec4<f32>(0.0); }
         return vec4<f32>(rgb, 1.0);
     }

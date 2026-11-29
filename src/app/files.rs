@@ -616,6 +616,10 @@ impl BarroApp {
             return;
         }
         // What's showing goes out (or only what's soloed); an OBJ keeps the objects apart, the others hold the one mesh they're joined into.
+        let order: Vec<usize> = (0..self.objs.len()).filter(|&i| self.objs.exported(i)).collect();
+        let order = if order.is_empty() { vec![self.objs.active] } else { order };
+        // Plates (see `printplate.rs`): one file for each, if the Plate panel asked for it.
+        let plates = self.plate_groups(&order);
         let mut snap = self.snapshot_of(|o, i| o.exported(i));
         if !snap.more.is_empty() {
             snap.scene.name = snap.scene.props.name.clone();
@@ -627,9 +631,12 @@ impl BarroApp {
             _ => None,
         };
         self.start_job(ctx, Kind::Export { path }, move |progress| {
-            match print {
-                Some((kind, opts)) => io::print::export(&p, kind, &snap.into_scene(), &opts, progress)?,
-                None => io::export(&p, &snap.into_scene(), progress)?,
+            match (print, plates) {
+                (Some((kind, opts)), Some((groups, shift))) => {
+                    io::print::export_plates(&p, kind, &snap.into_scene(), &groups, &shift, &opts, progress)?;
+                }
+                (Some((kind, opts)), None) => io::print::export(&p, kind, &snap.into_scene(), &opts, progress)?,
+                (None, _) => io::export(&p, &snap.into_scene(), progress)?,
             }
             Ok(Output::Wrote)
         });

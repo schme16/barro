@@ -51,10 +51,12 @@ Tasks 95 to 100 are in the **Print** menu. **Cut and key** has the connector lib
 the face; a snap-fit is a ridge on a round peg with a slit down its middle, so it flexes on any size, and a first print is worth the coupon.
 Dowels lie on their sides beside the model, ready for a plate. **Split to fit** takes a printer or a build volume and plans the cuts before making
 them, shown on the model as tinted, numbered parts; the cuts keep off thin parts and the borders of face sets, each is keyed, and each part is
-numbered. **Base** gives a figure a round, oval, square or hex base with a bevel and a label, the figure sunk into it or on a peg. See
+numbered. **Plate** lays each part on its cut face (or its largest flat face, or one you pick), arranges them on your printer's plate with a gap, and exports a file for each plate. **Base** gives a figure a round, oval, square or hex base with a bevel and a label, the figure sunk into it or on a peg. See
 `docs/ROADMAP.md` for how each is made.
 
 Task 103 is in the same panel, under **Joints that move**: a ball joint or a hinge with a gap the printer's clearance sets (less a **Tighter by** setting for friction), cut where you put the plane, at the skeleton's lit joint or at all its limb joints, as objects ready to print in place. For FDM nothing inside the joint overhangs more than 45 degrees; print with the socket's opening towards the bed.
+
+Tasks 91, 101 and 102 are in too: **Hollow** finds each cavity nothing reaches and suggests a drain at its lowest place and a vent at its highest, to accept, move and drill; the **Print check** panel has **How it stands**, with overhangs painted and a better way up for FDM, and islands and suction cups for resin; and **Print > Plate** is the plate layout above.
 
 ## Order
 

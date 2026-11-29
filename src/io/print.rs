@@ -434,18 +434,22 @@ pub fn export(path: &std::path::Path, kind: Kind, scene: &Scene, opts: &Options,
         bail!("there is nothing to write: every triangle is hidden or left out");
     }
     let title = if scene.name.is_empty() { "Barro".to_string() } else { scene.name.clone() };
-    super::atomic::write(path, false, |w| match kind {
-        Kind::Stl => write_stl(w, &parts, progress),
-        Kind::Obj => write_obj(w, &parts, opts.sets, progress),
+    super::atomic::write(path, false, |w| write_kind(w, kind, &parts, opts, &title, progress)).with_context(|| format!("couldn't write {}", path.display()))
+}
+
+fn write_kind(w: &mut std::io::BufWriter<std::fs::File>, kind: Kind, parts: &[Part], opts: &Options, title: &str, progress: &Progress) -> Result<()> {
+    match kind {
+        Kind::Stl => write_stl(w, parts, progress),
+        Kind::Obj => write_obj(w, parts, opts.sets, progress),
         Kind::Threemf => {
             let one;
             let list: &[Part] = if opts.merge && parts.len() > 1 {
-                one = [merged(&parts, &title)];
+                one = [merged(parts, title)];
                 &one
             } else {
-                &parts
+                parts
             };
-            write_3mf(w, list, opts.to, &title, opts.sets, progress)
+            write_3mf(w, list, opts.to, title, opts.sets, progress)
         }
         // A painted model goes out with its maps, UVs and materials (no face sets then: a primitive's material is its painting's). Merged into one, it has nowhere
         // to keep each object's maps, so only the unmerged file carries them.
@@ -456,15 +460,55 @@ pub fn export(path: &std::path::Path, kind: Kind, scene: &Scene, opts: &Options,
         Kind::Gltf => {
             let one;
             let list: &[Part] = if opts.merge && parts.len() > 1 {
-                one = [merged(&parts, &title)];
+                one = [merged(parts, title)];
                 &one
             } else {
-                &parts
+                parts
             };
-            write_glb(w, list, opts.sets, &title, progress)
+            write_glb(w, list, opts.sets, title, progress)
         }
-    })
-    .with_context(|| format!("couldn't write {}", path.display()))
+    }
+}
+
+/// Writes the scene as one file for each build plate: `plates` lists, for each, which of the scene's objects (by their place in it) stand on it, and
+/// `shift` how far along x each plate is from the first, in the scene's unit, so every file has its plate where the first one's is. One plate is written
+/// to `path` itself, several to `name-plate-1.ext`, `name-plate-2.ext` and so on beside it. Returns the files.
+pub fn export_plates(path: &std::path::Path, kind: Kind, scene: &Scene, plates: &[Vec<usize>], shift: &[f32], opts: &Options, progress: &Progress) -> Result<Vec<std::path::PathBuf>> {
+    let placed = scene.any_placed().then(|| scene.placed());
+    let scene = placed.as_ref().unwrap_or(scene);
+    let parts = parts(scene, opts, progress)?;
+    let scale = opts.from.to(opts.to, 1.0);
+    let title = if scene.name.is_empty() { "Barro".to_string() } else { scene.name.clone() };
+    let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "plate".to_string());
+    let ext = path.extension().map(|s| s.to_string_lossy().into_owned());
+    let mut files = Vec::new();
+    for (k, group) in plates.iter().enumerate() {
+        let mut list: Vec<Part> = group.iter().filter_map(|&i| parts.get(i)).cloned().collect();
+        if list.iter().all(|p| p.tris.is_empty()) {
+            continue;
+        }
+        let dx = shift.get(k).copied().unwrap_or(0.0) * scale;
+        for p in &mut list {
+            for v in &mut p.pos {
+                v.x -= dx;
+            }
+        }
+        let file = if plates.len() == 1 {
+            path.to_path_buf()
+        } else {
+            path.with_file_name(match &ext {
+                Some(e) => format!("{stem}-plate-{}.{e}", k + 1),
+                None => format!("{stem}-plate-{}", k + 1),
+            })
+        };
+        let name = format!("{title} plate {}", k + 1);
+        super::atomic::write(&file, false, |w| write_kind(w, kind, &list, opts, &name, progress)).with_context(|| format!("couldn't write {}", file.display()))?;
+        files.push(file);
+    }
+    if files.is_empty() {
+        bail!("there is nothing to write: every triangle is hidden or left out");
+    }
+    Ok(files)
 }
 
 #[cfg(test)]
@@ -609,6 +653,38 @@ mod tests {
             }
         }
         assert!(used.iter().all(|u| *u));
+    }
+
+    /// One file for each build plate: the objects on each, and each plate's x taken back to the first plate's place.
+    #[test]
+    fn plates_are_a_file_each_with_their_own_objects_and_shifted_back() {
+        let mut a = sample();
+        let mut b = sample();
+        let mut c = sample();
+        b.props.transform = glam::Affine3A::from_translation(Vec3::new(10.0, 0.0, 0.0)).to_cols_array();
+        c.props.transform = glam::Affine3A::from_translation(Vec3::new(200.0, 0.0, 0.0)).to_cols_array();
+        let n = a.tris.len();
+        a.more = vec![b, c];
+        let dir = crate::io::tests::temp_dir("plates");
+        let path = dir.join("kit.stl");
+        let files = export_plates(&path, Kind::Stl, &a, &[vec![0, 1], vec![2]], &[0.0, 200.0], &Options::default(), &Progress::default()).unwrap();
+        assert_eq!(files.iter().map(|f| f.file_name().unwrap().to_string_lossy().into_owned()).collect::<Vec<_>>(), ["kit-plate-1.stl", "kit-plate-2.stl"]);
+        let read = |f: &std::path::Path| {
+            let bytes = std::fs::read(f).unwrap();
+            let count = u32::from_le_bytes(bytes[80..84].try_into().unwrap()) as usize;
+            let min_x = (0..count).flat_map(|t| (0..3).map(move |v| 84 + t * 50 + 12 + v * 12)).map(|at| f32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())).fold(f32::MAX, f32::min);
+            (count, min_x)
+        };
+        let (first, second) = (read(&files[0]), read(&files[1]));
+        assert_eq!((first.0, second.0), (2 * n, n));
+        // The third object stood 200 along; on its own plate it stands where the first object did.
+        let (_, home) = read(&files[0]);
+        assert!((second.1 - home).abs() < 0.5 + 10.0, "{} against {}", second.1, home);
+        assert!(second.1 < 0.0 && second.1 > -4.0, "{}", second.1);
+        // One plate goes to the file named, whole.
+        let one = export_plates(&dir.join("one.stl"), Kind::Stl, &a, &[vec![0, 1, 2]], &[0.0], &Options::default(), &Progress::default()).unwrap();
+        assert_eq!(one, [dir.join("one.stl")]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
