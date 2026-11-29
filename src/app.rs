@@ -1219,6 +1219,7 @@ impl BarroApp {
         // The gizmo takes a press that lands on one of its handles (or sets its pivot), before a stroke or the view can.
         let gizmo_took = pressed && resp.hovered() && hover.is_some_and(|p| self.gizmo_press(rect, p));
         let pressed = pressed && !gizmo_took;
+        self.pose_tick(&ctx);
         self.gizmo_frame(&ctx, rect);
         // Painting the mask with a box or lasso: Ctrl and the Mask menu's pick, or Ctrl+Shift for a box from anywhere.
         let masking = mods.ctrl || self.tool == Tool::Mask;
@@ -1423,6 +1424,11 @@ impl BarroApp {
             let aspect = rect.width() / rect.height().max(1.0);
             let view = self.cam.view();
             let mut globals = Globals::new(self.cam.projection(aspect) * view, view, [0.50, 0.40, 0.33], 0.8, &self.view).with_sets(tint);
+            if let Some((op, done)) = self.gizmo.on_card() {
+                globals = globals.with_pose(&op, done);
+            }
+            // A pose in hand: its weights go over once when it begins, and the card lets them go when it is done.
+            self.stats.upload_bytes += r.pose_weights(&rs.device, &rs.queue, self.gizmo.pose_weights());
             if let Some(size) = self.remesh.grid() {
                 globals = globals.with_grid(size);
             }
@@ -1496,7 +1502,7 @@ impl BarroApp {
         // The brush ring, lying on the clay where it would land, and a fainter one at each symmetry copy.
         let proj = surfring::Projector::new(&self.ocam(), rect);
         let toward = self.ocam().view().row(0).truncate();
-        let shown = hover.is_some() && (!self.gizmo.on || mods.ctrl || self.tool == Tool::Mask) && !(self.brushes.over || self.objpanel.over) && !self.camui.gizmo.over && !self.corner.over && self.nav.is_none() && !self.mask_tools.dragging() && !self.adjust.live() && self.tool != Tool::Cut;
+        let shown = hover.is_some() && (!self.gizmo.on || mods.ctrl || self.tool == Tool::Mask) && !self.gizmo.posing() && !(self.brushes.over || self.objpanel.over) && !self.camui.gizmo.over && !self.corner.over && self.nav.is_none() && !self.mask_tools.dragging() && !self.adjust.live() && self.tool != Tool::Cut;
         if self.tool == Tool::Cut && hover.is_some() && !(self.brushes.over || self.objpanel.over) && self.nav.is_none() {
             ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
         }

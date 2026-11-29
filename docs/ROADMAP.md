@@ -73,9 +73,9 @@ stack, its look and its lessons (`docs/LESSONS.md`).
   which the brush and picks can reach, which are exported; GPU-free
 - `src/gizmo.rs`: the gizmo's maths (handle places on the screen, which handle a point is on, what a drag on each asks for, snapping,
   the object's new placement, a pose change put in the object's own space); GPU-free, tested with plain numbers
-- `src/pose.rs`: posing through the mask: the points with something free taken hold of once, then turned, moved or stretched by their
-  own share (the mask's weight, eased) a frame at a time on every core, with normals, bounds and the pages for the card done for just
-  those; the undo step is the points as they began
+- `src/pose.rs`: posing through the mask: each point's share of the change (the mask's weight, eased) worked out once when the pointer goes
+  down and sent to the card, which moves the clay itself while the pointer is down; when it's let go the points go into the mesh a few
+  pages a frame, with normals, bounds and the pages for the card, and the undo step is the points as they began
 - `src/app/transform.rs`: the gizmo in the window (drawing, the press, the drag, the panel with the pivot and the numbers, the pivots)
 - `src/objpanel.rs`: the Objects panel, floating at the bottom right, folding like the brush panel
 - `src/app/scene.rs`: making another object active (a swap), adding, copying, deleting and bringing back, importing, picking across
@@ -415,15 +415,23 @@ near and a pen's tip can find it. With it on, a press off its handles turns the 
   scale for the whole object (the three boxes and the middle do the same). One undo step per drag, or per typed number (`Delta::place`, the old
   placement xor the new, 12 words, so undo and redo are exact and the window carries them out from `Dirty::place`).
 - **Pose:** a drag works the active object's points, each by `weight(1 - mask)` (eased with a smoothstep; hidden clay never moves): a point gets
-  that share of the angle, the move and the stretch, so a soft mask bends and a hard one hinges. `pose::Session::begin` takes hold of the free
-  points once, in pages on every core (about 12 ms on 2.6 million points), then each frame works the points out from where they began (so a drag
-  never drifts and a snapped number lands exactly), refreshes the normals of the moving points and the held ones beside them, refits the listed
-  pages and sends them. The undo step is the points as they began, packed like a stroke's. **Pose it** in the panel does the same by typing.
-- Measured at level 9 (2.6 million points, 5.2 million triangles, the lower part masked so 1.56 million move, quiet machine): a frame of a pose
-  turn is 19.8 ms median, 22.3 p95, 22.5 worst (the apply alone, points and normals and bounds, 10.4 ms); with nothing masked, so all 2.62
-  million move and 52 MB goes to the card each frame, 28 to 36 ms median and 32 to 49 worst. A busy machine (other jobs on the cores) doubles that.
+  that share of the angle, the move and the stretch, so a soft mask bends and a hard one hinges. `pose::Session::begin` works out every point's
+  share on every core (1 ms on 2.6 million points) and the card is sent them once (10 MB, `Renderer::pose_weights`, binding 3 of the globals'
+  group). From then on the mesh isn't touched: each frame is one set of numbers in the globals (`Globals::with_pose`) and `posed` in
+  `clay.wgsl` moves each point from where it began (the same maths as `Op::at`, so a drag never drifts and a snapped number lands exactly) and
+  turns its normal with it (the bend between held and free clay isn't in that normal, so it's a touch smoother than it will be). Because the
+  mesh stays put, the brush ring is left off while a pose is in hand and picking sees the clay as it began; the corner silhouette follows when
+  the pose lands. When the pointer is let go `Session::step` puts the points in the mesh about 2 ms of a frame at a time (positions, then
+  normals, bounds and the card's pages in order, then the picking boxes); the card goes on posing the pages it hasn't been sent yet (the
+  globals say how many points are done, `pose_n`), so nothing jumps, and sculpting, undo and a new drag wait (`swapping()`) for the
+  50 to 80 frames it takes at level 9. The undo step is the points as they began, packed like a stroke's. **Pose it** in the panel does the
+  whole of it in one go. Escape drops the pose and the mesh was never touched.
+- Measured at level 9 (2.6 million points, 5.2 million triangles, lower part masked so 1.56 million move; and with nothing masked so all move;
+  busy machine, load 10 or so): the press 28 (half) to 40 ms (all) before, under 1 ms now (the frame it lands in, with the weights sent, 2.8 ms). A frame of a turn,
+  window thread: 21.6 ms median (half) and 31.5 (all) before, 0.9 and 1.3 now; the card's own clock 0.71 ms for the posed model, the same as
+  the still one. The mesh takes the pose over 48 (half) to 81 (all) frames of about 3 ms median, 10 to 16 worst (a frame also draws and sends 3 to 5 MB).
   Brushes on a moved, turned and scaled object cost what they do unplaced: Draw 0.87 ms against 0.88 and 0.86 (symmetry off), 1.68 against
-  1.86 with Local mirror X, fast zigzags 5.3 against 5.6 and 5.7.
+  1.86 with Local mirror X, fast zigzags 5.3 against 5.6 and 5.7. The globals are 352 bytes now, so each draw's slot is 512.
 - Snapping with Ctrl: a round grid (a power of ten times 1, 2 or 5 near a quarter of an arrow), 15 degrees, tenths of scale.
 
 ## Undo

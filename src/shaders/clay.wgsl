@@ -16,11 +16,26 @@ struct Globals {
     sets: vec4<f32>,
     // x: drawn as a ghost (1), y: how much of it shows through
     ghost: vec4<f32>,
+    // A pose in hand (see `posed`), in the object's own space: xyz the pivot, w on (1);
+    pose_a: vec4<f32>,
+    // xyz the move, w the angle of the turn
+    pose_b: vec4<f32>,
+    // xyz the axis of the turn, w unused
+    pose_c: vec4<f32>,
+    // The columns of the basis the stretch is measured along, and then how much it stretches along each
+    pose_d0: vec4<f32>,
+    pose_d1: vec4<f32>,
+    pose_d2: vec4<f32>,
+    pose_e: vec4<f32>,
+    // x: how many points, from the first, are in the mesh as they now stand and sent (the rest are posed)
+    pose_n: vec4<u32>,
 };
 
 @group(0) @binding(0) var<uniform> g: Globals;
 @group(0) @binding(1) var matcaps: texture_2d_array<f32>;
 @group(0) @binding(2) var matcap_sampler: sampler;
+// How much of a pose in hand each point of the active object gets, by point (read only while a pose is in hand).
+@group(0) @binding(3) var<storage, read> pose_w: array<f32>;
 
 // The wireframe's draw reads the mesh itself (the vertices and triangles as raw words), so each
 // corner of a triangle knows which corner it is.
@@ -47,11 +62,50 @@ fn set_tint(slot: u32) -> vec4<f32> {
     return vec4<f32>(rgb, 1.0);
 }
 
+struct Posed {
+    p: vec3<f32>,
+    n: vec3<f32>,
+}
+
+// Turns `q` about the pose's axis by `angle` (Rodrigues' rotation).
+fn pose_turn(q: vec3<f32>, axis: vec3<f32>, c: f32, s: f32) -> vec3<f32> {
+    return q * c + cross(axis, q) * s + axis * (dot(axis, q) * (1.0 - c));
+}
+
+// A point of the clay while a pose is in hand: where the pose puts it, and the normal turned with it. The same maths as `pose::Op::at`,
+// with the point's share of the change from the weights the window sent (the ones it puts the points in the mesh by), so what is drawn
+// while the pointer is down is where the points land when it is let go. The normal follows the stretch and the turn but not the bend between held
+// and free clay, and is worked out again for good when the pose is put into the mesh.
+fn posed(pos: vec3<f32>, nrm: vec3<f32>, vid: u32) -> Posed {
+    var o: Posed;
+    o.p = pos;
+    o.n = nrm;
+    if g.pose_a.w < 0.5 || vid < g.pose_n.x {
+        return o;
+    }
+    let w = pose_w[vid];
+    if w <= 0.0 {
+        return o;
+    }
+    let basis = mat3x3<f32>(g.pose_d0.xyz, g.pose_d1.xyz, g.pose_d2.xyz);
+    let k = mix(vec3<f32>(1.0), g.pose_e.xyz, w);
+    let axis = g.pose_c.xyz;
+    let angle = g.pose_b.w * w;
+    let c = cos(angle);
+    let s = sin(angle);
+    let q = pose_turn(basis * ((transpose(basis) * (pos - g.pose_a.xyz)) * k), axis, c, s);
+    o.p = g.pose_a.xyz + q + g.pose_b.xyz * w;
+    o.n = normalize(pose_turn(basis * ((transpose(basis) * nrm) / k), axis, c, s));
+    return o;
+}
+
 @vertex
-fn vs_main(@location(0) pos: vec3<f32>, @location(1) nrm: vec4<f32>, @location(2) extra: vec2<u32>) -> VsOut {
+fn vs_main(@builtin(vertex_index) vid: u32, @location(0) pos_in: vec3<f32>, @location(1) nrm: vec4<f32>, @location(2) extra: vec2<u32>) -> VsOut {
     var o: VsOut;
+    let at = posed(pos_in, nrm.xyz, vid);
+    let pos = at.p;
     o.clip = g.view_proj * vec4<f32>(pos, 1.0);
-    o.n_view = (g.view * vec4<f32>(nrm.xyz, 0.0)).xyz;
+    o.n_view = (g.view * vec4<f32>(at.n, 0.0)).xyz;
     o.p_view = (g.view * vec4<f32>(pos, 1.0)).xyz;
     o.mask = f32(extra.y & 255u) / 255.0;
     o.p_world = pos;
@@ -186,16 +240,18 @@ struct WireOut {
 @vertex
 fn vs_wire(@builtin(vertex_index) vi: u32) -> WireOut {
     let b = tris[vi] * 5u;
-    let pos = vec3<f32>(bitcast<f32>(verts[b]), bitcast<f32>(verts[b + 1u]), bitcast<f32>(verts[b + 2u]));
+    let pos_in = vec3<f32>(bitcast<f32>(verts[b]), bitcast<f32>(verts[b + 1u]), bitcast<f32>(verts[b + 2u]));
     let nxy = unpack2x16snorm(verts[b + 3u]);
     let nz = unpack2x16snorm(verts[b + 4u]).x;
-    var o: WireOut;
-    o.clip = g.view_proj * vec4<f32>(pos, 1.0);
-    o.n_view = (g.view * vec4<f32>(nxy, nz, 0.0)).xyz;
-    o.p_view = (g.view * vec4<f32>(pos, 1.0)).xyz;
-    let corner = vi % 3u;
     // The word's high half is the mask in its low byte and the face set's palette slot in its high byte.
     let extra = verts[b + 4u] >> 16u;
+    let at = posed(pos_in, vec3<f32>(nxy, nz), tris[vi]);
+    let pos = at.p;
+    var o: WireOut;
+    o.clip = g.view_proj * vec4<f32>(pos, 1.0);
+    o.n_view = (g.view * vec4<f32>(at.n, 0.0)).xyz;
+    o.p_view = (g.view * vec4<f32>(pos, 1.0)).xyz;
+    let corner = vi % 3u;
     o.mask = f32(extra & 255u) / 255.0;
     let tint = set_tint(extra >> 8u);
     o.tinted = vec4<f32>(tint.rgb * tint.a, tint.a);

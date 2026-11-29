@@ -68,7 +68,7 @@ impl Pivot {
 /// A drag that has begun.
 enum Live {
     Object { drag: Drag, before: Affine3A, pivot: Vec3, gizmo: Gizmo },
-    Pose { drag: Drag, session: Session, gizmo: Gizmo, last: Op },
+    Pose { drag: Drag, gizmo: Gizmo, last: Op },
 }
 
 /// The numbers typed into the panel, kept between frames.
@@ -101,6 +101,9 @@ pub struct State {
     clay: Option<Vec3>,
     placed: Option<Vec3>,
     live: Option<Live>,
+    /// The pose in hand, from the press until the mesh holds it: the card draws it while the pointer is down, then the window puts it into
+    /// the mesh a few pages a frame (see `pose.rs`).
+    session: Option<Session>,
     /// The handle under the pointer, for it to light up.
     hover: Option<Handle>,
     /// Whether the pointer was over the panel, so a stroke and the ring stay off it.
@@ -155,9 +158,39 @@ impl State {
         self.live.is_none()
     }
 
+    /// Whether a pose is being put into the mesh after the pointer was let go: sculpting, undo and a new drag wait for it.
+    pub fn committing(&self) -> bool {
+        self.session.as_ref().is_some_and(Session::committing)
+    }
+
+    /// Whether a pose is in hand (dragged or settling), so the mesh isn't yet where the card draws it.
+    pub fn posing(&self) -> bool {
+        self.session.is_some()
+    }
+
+    /// The pose the card is to draw on the active object, and how many of its points are in the mesh already.
+    pub fn on_card(&self) -> Option<(Op, u32)> {
+        self.session.as_ref().map(Session::on_card)
+    }
+
+    /// How much of the pose in hand each point gets, for the card (see `Session::weights`).
+    pub fn pose_weights(&self) -> Option<(u64, &[f32])> {
+        self.session.as_ref().map(Session::weights)
+    }
+
+    pub fn session_mut(&mut self) -> Option<&mut Session> {
+        self.session.as_mut()
+    }
+
+    /// Hands a pose over to be shown by the card and put into the mesh (the bench's way in).
+    pub fn hold(&mut self, session: Session) {
+        self.session = Some(session);
+    }
+
     /// A new model or a file opened: nothing from the old one carries over.
     pub fn reset(&mut self) {
         self.live = None;
+        self.session = None;
         self.clay = None;
         self.placed = None;
         self.editing = None;
@@ -168,7 +201,7 @@ impl State {
 
 impl Default for State {
     fn default() -> State {
-        State { on: false, pose: false, local: false, pivot: Pivot::Bounds, arming: false, clay: None, placed: None, live: None, hover: None, over: false, centre: None, editing: None, nums: Numbers::default(), pose_ms: 0.0, log: false, logged: String::new(), no_panel: false }
+        State { on: false, pose: false, local: false, pivot: Pivot::Bounds, arming: false, clay: None, placed: None, live: None, session: None, hover: None, over: false, centre: None, editing: None, nums: Numbers::default(), pose_ms: 0.0, log: false, logged: String::new(), no_panel: false }
     }
 }
 
@@ -264,7 +297,8 @@ impl BarroApp {
                 Some(session) => {
                     self.gizmo.pose_ms = started.elapsed().as_secs_f32() * 1000.0;
                     let last = Op::none(Vec3::ZERO);
-                    self.gizmo.live = Some(Live::Pose { drag, session, gizmo: g, last });
+                    self.gizmo.session = Some(session);
+                    self.gizmo.live = Some(Live::Pose { drag, gizmo: g, last });
                 }
                 None => self.files.say("Everything is masked, so there's nothing free to pose. Clear the mask, or paint it away from the part to move (Ctrl and drag; Alt rubs it out)."),
             }
@@ -302,6 +336,24 @@ impl BarroApp {
         self.gizmo.arming = false;
     }
 
+    /// Every frame: a pose that was let go goes into the mesh a few pages at a time (about 2 ms of the window's frame), while the card goes
+    /// on drawing it from the old points until each page of the new ones is sent. Done, it is one undo step.
+    pub(super) fn pose_tick(&mut self, ctx: &Context) {
+        if !self.gizmo.committing() {
+            return;
+        }
+        let done = self.gizmo.session.as_mut().and_then(|s| s.step(&mut self.mesh, &mut self.dirty, std::time::Duration::from_micros(2000)));
+        match done {
+            Some(step) => {
+                self.gizmo.session = None;
+                self.keep_step(step);
+                self.history.label("Pose");
+            }
+            None => {}
+        }
+        ctx.request_repaint();
+    }
+
     /// Every frame with the gizmo on: carries a drag along, and lets it go (or puts it back) when it should.
     pub(super) fn gizmo_frame(&mut self, ctx: &Context, rect: Rect) {
         if !self.gizmo.on {
@@ -309,11 +361,14 @@ impl BarroApp {
             // Put away mid-drag: what's been done stays, as one step.
             match self.gizmo.live.take() {
                 Some(Live::Object { before, drag, .. }) if before != self.object => self.history.push_place(before, self.object, handle_name(drag.handle, false)),
-                Some(Live::Pose { session, last, .. }) if !last.is_none() => {
-                    let step = session.into_step();
-                    self.keep_step(step);
-                    self.history.label("Pose");
+                Some(Live::Pose { last, .. }) if !last.is_none() => {
+                    if let Some(session) = self.gizmo.session.take() {
+                        let step = session.finish(&mut self.mesh, &mut self.dirty);
+                        self.keep_step(step);
+                        self.history.label("Pose");
+                    }
                 }
+                Some(Live::Pose { .. }) => self.gizmo.session = None,
                 _ => {}
             }
             return;
@@ -344,10 +399,11 @@ impl BarroApp {
                     self.files.changed();
                 }
             }
-            Live::Pose { drag, mut session, gizmo, mut last } => {
+            Live::Pose { drag, gizmo, mut last } => {
                 let started = Instant::now();
                 if escape {
-                    session.apply(&mut self.mesh, &Op::none(gizmo.pivot), &mut self.dirty);
+                    // The mesh hasn't moved: letting go of the pose is all it takes.
+                    self.gizmo.session = None;
                     return;
                 }
                 if let Some(p) = pos {
@@ -355,18 +411,24 @@ impl BarroApp {
                     let delta = drag.solve(&space, p, snap);
                     let op = gizmo::pose_op(&gizmo, &delta, drag.handle, self.object);
                     if op != last {
-                        session.apply(&mut self.mesh, &op, &mut self.dirty);
+                        if let Some(session) = &mut self.gizmo.session {
+                            session.set(op);
+                        }
                         last = op;
                     }
                 }
                 self.gizmo.pose_ms = started.elapsed().as_secs_f32() * 1000.0;
                 if down {
-                    self.gizmo.live = Some(Live::Pose { drag, session, gizmo, last });
+                    self.gizmo.live = Some(Live::Pose { drag, gizmo, last });
                     ctx.request_repaint();
                 } else if !last.is_none() {
-                    let step = session.into_step();
-                    self.keep_step(step);
-                    self.history.label("Pose");
+                    // The card has been showing it; the points go into the mesh a few pages a frame from here.
+                    if let Some(session) = &mut self.gizmo.session {
+                        session.release(&self.mesh);
+                    }
+                    ctx.request_repaint();
+                } else {
+                    self.gizmo.session = None;
                 }
             }
         }
@@ -393,8 +455,8 @@ impl BarroApp {
             self.files.say("Everything is masked, so there's nothing free to pose.");
             return;
         };
-        session.apply(&mut self.mesh, &op, &mut self.dirty);
-        let step = session.into_step();
+        session.set(op);
+        let step = session.finish(&mut self.mesh, &mut self.dirty);
         self.keep_step(step);
         self.history.label("Pose");
         self.gizmo.nums = Numbers { scale: self.gizmo.nums.scale, ..Numbers::default() };

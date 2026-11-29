@@ -48,11 +48,38 @@ pub struct Globals {
     pub sets: [f32; 4],
     /// x: drawn as a ghost (1), y: how much of it shows through.
     pub ghost: [f32; 4],
+    /// A pose in hand, which the card applies to the active object's points as it draws them (see `posed` in `clay.wgsl` and `pose.rs`):
+    /// the pivot and 1 for on, the move and the angle, the axis, the three columns of the stretch's basis, how much it stretches along
+    /// each, and how many points from the first are already in the mesh as they now stand (the rest are posed).
+    pub pose_a: [f32; 4],
+    pub pose_b: [f32; 4],
+    pub pose_c: [f32; 4],
+    pub pose_d: [[f32; 4]; 3],
+    pub pose_e: [f32; 4],
+    pub pose_n: [u32; 4],
 }
 
 impl Globals {
     pub fn new(view_proj: Mat4, view: Mat4, clay: [f32; 3], cavity: f32, shown: &View) -> Globals {
-        Globals { view_proj: view_proj.to_cols_array_2d(), view: view.to_cols_array_2d(), clay: [clay[0], clay[1], clay[2], 1.0], look: [cavity, 0.6, 0.0, 0.0], show: shown.shader_numbers(), grid: [0.0; 4], sets: [0.0; 4], ghost: [0.0; 4] }
+        Globals { view_proj: view_proj.to_cols_array_2d(), view: view.to_cols_array_2d(), clay: [clay[0], clay[1], clay[2], 1.0], look: [cavity, 0.6, 0.0, 0.0], show: shown.shader_numbers(), grid: [0.0; 4], sets: [0.0; 4], ghost: [0.0; 4], pose_a: [0.0; 4], pose_b: [0.0; 4], pose_c: [0.0; 4], pose_d: [[0.0; 4]; 3], pose_e: [0.0; 4], pose_n: [0; 4] }
+    }
+
+    /// The same, with this pose in hand on the active object: the first `done` points are in the mesh already, the rest are drawn posed.
+    pub fn with_pose(mut self, op: &crate::pose::Op, done: u32) -> Globals {
+        let col = |v: glam::Vec3| [v.x, v.y, v.z, 0.0];
+        self.pose_a = [op.pivot.x, op.pivot.y, op.pivot.z, 1.0];
+        self.pose_b = [op.shift.x, op.shift.y, op.shift.z, op.angle];
+        self.pose_c = col(op.axis);
+        self.pose_d = [col(op.basis.x_axis), col(op.basis.y_axis), col(op.basis.z_axis)];
+        self.pose_e = col(op.stretch);
+        self.pose_n = [done, 0, 0, 0];
+        self
+    }
+
+    /// The same, with no pose in hand (what every object but the active one is drawn with).
+    fn without_pose(mut self) -> Globals {
+        self.pose_a = [0.0; 4];
+        self
     }
 
     /// The same, for an object placed by `model`: its points and normals are turned into the scene on the card.
@@ -214,10 +241,24 @@ pub struct Draw {
 }
 
 /// Each draw's globals sit one slot apart in one buffer (the bind group picks the slot with a dynamic offset), so every object
-/// carries its own transform through the same pass. The alignment the card asks for is at most 256.
-const SLOT: u64 = 256;
+/// carries its own transform through the same pass. The alignment the card asks for is at most 256, and the globals take 352 bytes.
+const SLOT: u64 = 512;
 /// The most objects one view draws.
 const MAX_DRAWS: usize = 128;
+
+/// The bind group the clay is drawn through: the globals, the matcaps, and the weights of a pose in hand (`weights`, or a stand-in).
+fn globals_group(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, globals: &wgpu::Buffer, matcaps: &wgpu::TextureView, sampler: &wgpu::Sampler, weights: &wgpu::Buffer) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("globals"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry { binding: 0, resource: slot_binding(globals) },
+            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(matcaps) },
+            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(sampler) },
+            wgpu::BindGroupEntry { binding: 3, resource: weights.as_entire_binding() },
+        ],
+    })
+}
 
 fn slot_binding(buffer: &wgpu::Buffer) -> wgpu::BindingResource<'_> {
     wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer, offset: 0, size: std::num::NonZeroU64::new(std::mem::size_of::<Globals>() as u64) })
@@ -227,6 +268,9 @@ fn slot_binding(buffer: &wgpu::Buffer) -> wgpu::BindingResource<'_> {
 fn write_slots(queue: &wgpu::Queue, buffer: &wgpu::Buffer, globals: &Globals, draws: &[Draw]) {
     for (k, d) in draws.iter().take(MAX_DRAWS).enumerate() {
         let mut g = globals.placed(d.model);
+        if d.id.is_some() {
+            g = g.without_pose();
+        }
         if d.ghost {
             g = g.as_ghost(GHOST_ALPHA);
         }
@@ -270,6 +314,13 @@ pub struct Renderer {
     wire_layout: wgpu::BindGroupLayout,
     globals: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
+    /// What `bind_group` is made of, to make it again with a pose's weights in it.
+    layout: wgpu::BindGroupLayout,
+    matcaps: wgpu::TextureView,
+    sampler: wgpu::Sampler,
+    no_weights: wgpu::Buffer,
+    /// The pose in hand the card has the weights of: which (`pose::Session::serial`) and the buffer, with the bind group that reads it.
+    pose_weights: Option<(u64, wgpu::Buffer)>,
     /// The active object's buffers, and the parked objects' by id.
     cur: Buffers,
     parked: Vec<(u64, Buffers)>,
@@ -378,6 +429,13 @@ impl Renderer {
                     count: None,
                 },
                 wgpu::BindGroupLayoutEntry { binding: 2, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
+                // How much of a pose in hand each point of the active object gets (read only while a pose is, so a stand-in the size of one number serves otherwise).
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                },
             ],
         });
         let storage = |binding| wgpu::BindGroupLayoutEntry {
@@ -395,25 +453,10 @@ impl Renderer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("globals"),
-            layout: &layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: slot_binding(&globals) },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&matcaps) },
-                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&sampler) },
-            ],
-        });
+        let no_weights = device.create_buffer(&wgpu::BufferDescriptor { label: Some("no pose"), size: 16, usage: wgpu::BufferUsages::STORAGE, mapped_at_creation: false });
+        let bind_group = globals_group(device, &layout, &globals, &matcaps, &sampler, &no_weights);
         let corner_globals = device.create_buffer(&wgpu::BufferDescriptor { label: Some("corner globals"), size: SLOT * MAX_DRAWS as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-        let corner_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("corner globals"),
-            layout: &layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: slot_binding(&corner_globals) },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&matcaps) },
-                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&sampler) },
-            ],
-        });
+        let corner_bind = globals_group(device, &layout, &corner_globals, &matcaps, &sampler, &no_weights);
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("clay layout"), bind_group_layouts: &[Some(&layout)], ..Default::default() });
         let wire_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("wire layout"), bind_group_layouts: &[Some(&layout), Some(&wire_layout)], ..Default::default() });
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -508,7 +551,7 @@ impl Renderer {
             multiview_mask: None,
             cache: None,
         });
-        Renderer { pipeline, ghost_pipeline, preview_pipeline, preview: None, wire_pipeline, wire_layout, globals, bind_group, cur: Buffers::default(), parked: Vec::new(), targets: None, scratch: Vec::new(), uploads: Uploads::new(device), gathered: Vec::new(), last_upload: 0, last_index_upload: 0, time_draws: false, last_draw_ms: 0.0, last_gpu_ms: None, timer: device.features().contains(wgpu::Features::TIMESTAMP_QUERY).then(|| GpuTimer::new(device, queue)), corner: None, corner_globals, corner_bind, corner_timer: device.features().contains(wgpu::Features::TIMESTAMP_QUERY).then(|| GpuTimer::new(device, queue)), last_corner_ms: None, thumb: None }
+        Renderer { pipeline, ghost_pipeline, preview_pipeline, preview: None, wire_pipeline, wire_layout, globals, bind_group, layout, matcaps, sampler, no_weights, pose_weights: None, cur: Buffers::default(), parked: Vec::new(), targets: None, scratch: Vec::new(), uploads: Uploads::new(device), gathered: Vec::new(), last_upload: 0, last_index_upload: 0, time_draws: false, last_draw_ms: 0.0, last_gpu_ms: None, timer: device.features().contains(wgpu::Features::TIMESTAMP_QUERY).then(|| GpuTimer::new(device, queue)), corner: None, corner_globals, corner_bind, corner_timer: device.features().contains(wgpu::Features::TIMESTAMP_QUERY).then(|| GpuTimer::new(device, queue)), last_corner_ms: None, thumb: None }
     }
 
     /// Fresh buffers for a mesh, and the bind group the wireframe reads them through. Nothing is sent yet.
@@ -845,6 +888,25 @@ impl Renderer {
             self.last_upload += bytes.len();
             i = j;
         }
+    }
+
+    /// Sends how much of the pose in hand each point gets (one number a point, in the mesh's order), once for each pose (`serial`); `None`
+    /// when no pose is in hand, which lets the card's copy go. Returns the bytes sent.
+    pub fn pose_weights(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, held: Option<(u64, &[f32])>) -> usize {
+        let Some((serial, weights)) = held else {
+            if self.pose_weights.take().is_some() {
+                self.bind_group = globals_group(device, &self.layout, &self.globals, &self.matcaps, &self.sampler, &self.no_weights);
+            }
+            return 0;
+        };
+        if self.pose_weights.as_ref().is_some_and(|(s, _)| *s == serial) {
+            return 0;
+        }
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor { label: Some("pose weights"), size: (weights.len() * 4).max(16) as u64, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        queue.write_buffer(&buffer, 0, bytemuck::cast_slice(weights));
+        self.bind_group = globals_group(device, &self.layout, &self.globals, &self.matcaps, &self.sampler, &buffer);
+        self.pose_weights = Some((serial, buffer));
+        weights.len() * 4
     }
 
     fn ensure_targets(&mut self, rs: &RenderState, size: [u32; 2]) {

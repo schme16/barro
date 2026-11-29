@@ -1,7 +1,8 @@
 //! `BARRO_BENCH=<level> BARRO_BENCH_POSE=<frames>`: before its strokes, the bench masks the lower part of the sphere (a soft
 //! band across the middle; `BARRO_BENCH_POSE_ALL=1` leaves nothing masked, so every point moves), takes hold of the free clay as a
-//! gizmo drag would, turns it a little more each frame for that many frames through the real frame (normals, bounds, the card), and
-//! says what the press cost and what the worst, median and p95 frames cost while it turned.
+//! gizmo drag would, turns it a little more each frame for that many frames through the real frame (the card poses the clay itself),
+//! lets go, and says what the press cost, what the worst, median and p95 frames cost while it turned (the window's own thread, and the
+//! card's draw both waited for and by its own clock), and what the frames cost while the mesh took the pose a few pages at a time.
 
 use std::time::Instant;
 
@@ -15,15 +16,19 @@ pub struct PoseBench {
     frames: usize,
     all: bool,
     phase: Phase,
-    session: Option<Session>,
     times: Vec<f32>,
-    apply: Vec<f32>,
+    waited: Vec<f32>,
+    card: Vec<f32>,
+    settle: Vec<f32>,
+    uploads: f32,
 }
 
 enum Phase {
     Mask,
     Settle(u32),
     Turn(usize),
+    /// The pose is let go and goes into the mesh; frames counted while it does.
+    Release,
 }
 
 fn pct(v: &mut [f32], p: f32) -> f32 {
@@ -37,7 +42,7 @@ fn pct(v: &mut [f32], p: f32) -> f32 {
 impl PoseBench {
     pub fn from_env() -> Option<PoseBench> {
         let frames: usize = std::env::var("BARRO_BENCH_POSE").ok()?.parse().ok()?;
-        (frames > 0).then(|| PoseBench { frames, all: std::env::var_os("BARRO_BENCH_POSE_ALL").is_some(), phase: Phase::Mask, session: None, times: Vec::new(), apply: Vec::new() })
+        (frames > 0).then(|| PoseBench { frames, all: std::env::var_os("BARRO_BENCH_POSE_ALL").is_some(), phase: Phase::Mask, times: Vec::new(), waited: Vec::new(), card: Vec::new(), settle: Vec::new(), uploads: 0.0 })
     }
 }
 
@@ -59,13 +64,14 @@ impl BarroApp {
                 b.phase = Phase::Settle(20);
             }
             Phase::Settle(0) => {
+                println!("pose: before it, the card draws the model in {:.2} ms (its own clock), {:.2} waited", self.stats.draw_gpu_ms.unwrap_or(0.0), self.stats.draw_ms);
                 let t = Instant::now();
                 let session = Session::begin(&self.mesh);
                 let ms = t.elapsed().as_secs_f32() * 1000.0;
                 match session {
                     Some(s) => {
-                        println!("pose: pressed on {} points of {}: taking hold cost {:.1} ms on the window", s.len(), self.mesh.pos.len(), ms);
-                        b.session = Some(s);
+                        println!("pose: pressed on a model of {} points: taking hold cost {:.2} ms on the window", self.mesh.pos.len(), ms);
+                        self.gizmo.hold(s);
                         b.phase = Phase::Turn(0);
                     }
                     None => {
@@ -76,38 +82,53 @@ impl BarroApp {
             }
             Phase::Settle(n) => b.phase = Phase::Settle(n - 1),
             Phase::Turn(k) => {
-                if k > 0 {
-                    // What the last frame cost the window's own thread, apply and all.
+                if k == 0 {
+                    println!("pose: the frame the pose was pressed in cost the window {:.2} ms, with {:.1} MB sent to the card", self.stats.work_ms, self.stats.upload_bytes as f32 / 1e6);
+                }
+                if k > 1 {
+                    // What the last frame cost the window's own thread, and the card.
                     b.times.push(self.stats.work_ms);
+                    b.waited.push(self.stats.draw_ms);
+                    b.card.push(self.stats.draw_gpu_ms.unwrap_or(0.0));
+                    b.uploads = b.uploads.max(self.stats.upload_bytes as f32 / 1e6);
                 }
                 if k >= b.frames {
-                    let session = b.session.take().unwrap();
-                    let (mut t, mut a) = (b.times.clone(), b.apply.clone());
+                    let (mut t, mut w, mut c) = (b.times.clone(), b.waited.clone(), b.card.clone());
                     println!(
-                        "pose: turned {} frames: frame median {:.1}, p95 {:.1}, worst {:.1} ms; the apply alone (points, normals, bounds) median {:.1}, worst {:.1} ms; upload last frame {:.1} MB",
+                        "pose: turned {} frames: window ms median {:.2}, p95 {:.2}, worst {:.2}; card ms (its own clock) median {:.2}, worst {:.2}; waited draw ms median {:.2}; most sent to the card in a frame {:.1} MB",
                         b.frames,
                         pct(&mut t, 0.5),
                         pct(&mut t, 0.95),
                         pct(&mut t, 1.0),
-                        pct(&mut a, 0.5),
-                        pct(&mut a, 1.0),
-                        self.stats.upload_bytes as f32 / 1e6
+                        pct(&mut c, 0.5),
+                        pct(&mut c, 1.0),
+                        pct(&mut w, 0.5),
+                        b.uploads
                     );
-                    let started = Instant::now();
-                    let step = session.into_step();
-                    self.keep_step(step);
-                    self.history.label("Pose");
-                    println!("pose: the undo step was handed over in {:.1} ms", started.elapsed().as_secs_f32() * 1000.0);
-                    println!("pose: done");
-                    return false;
+                    if let Some(s) = self.gizmo.session_mut() {
+                        s.release(&self.mesh);
+                    }
+                    b.phase = Phase::Release;
+                    self.pose_bench = Some(b);
+                    ctx.request_repaint();
+                    return true;
                 }
                 let angle = 1.2 * (k + 1) as f32 / b.frames as f32;
                 let op = Op { angle, axis: Vec3::Z, ..Op::none(Vec3::ZERO) };
-                let started = Instant::now();
-                let session = b.session.as_mut().unwrap();
-                session.apply(&mut self.mesh, &op, &mut self.dirty);
-                b.apply.push(started.elapsed().as_secs_f32() * 1000.0);
+                self.stats.upload_bytes = 0;
+                if let Some(s) = self.gizmo.session_mut() {
+                    s.set(op);
+                }
                 b.phase = Phase::Turn(k + 1);
+            }
+            Phase::Release => {
+                b.settle.push(self.stats.work_ms);
+                if !self.gizmo.posing() {
+                    let mut t = b.settle.clone();
+                    println!("pose: put into the mesh over {} frames: window ms median {:.2}, p95 {:.2}, worst {:.2}", t.len(), pct(&mut t, 0.5), pct(&mut t, 0.95), pct(&mut t, 1.0));
+                    println!("pose: done");
+                    return false;
+                }
             }
         }
         self.pose_bench = Some(b);

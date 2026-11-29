@@ -286,3 +286,50 @@ fn gpu_a_mesh_streamed_a_slice_a_frame_draws_the_same_picture_as_one_sent_whole(
     let b = draw_sphere(&rs, &cam, &mut streamed);
     assert_eq!(a, b, "the streamed mesh draws a different picture");
 }
+
+/// A pose the card draws while the pointer is down looks like the same pose in the mesh: the picture of the model posed by the card
+/// (the points untouched on it, the weights and the change sent) against the picture of the mesh the pose was put into and sent.
+#[test]
+fn gpu_a_pose_drawn_by_the_card_is_the_pose_put_in_the_mesh() {
+    let _one_at_a_time = GPU.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(rs) = card() else { return };
+    let mut mesh = SculptMesh::icosphere(5, 1.0);
+    mesh.mask.ensure(mesh.pos.len());
+    // A soft band across the middle: the lower half held, the upper free.
+    for v in 0..mesh.pos.len() {
+        mesh.mask.set(v, (0.5 - mesh.pos[v].y * 2.5).clamp(0.0, 1.0));
+    }
+    let mut r = Renderer::new(&rs.device, &rs.queue);
+    r.set_mesh(&rs.device, &rs.queue, &mesh);
+    let cam = framed(&mesh);
+    let view = cam.view();
+    let globals = Globals::new(cam.projection(SIZE[0] as f32 / SIZE[1] as f32) * view, view, [0.50, 0.40, 0.33], 0.8, &View::default());
+    let draws = [Draw { id: None, ghost: false, model: glam::Mat4::IDENTITY }];
+    let still = draw_sphere(&rs, &cam, &mut r);
+
+    let op = crate::pose::Op { angle: 0.9, axis: glam::Vec3::Z, shift: glam::Vec3::new(0.1, 0.05, 0.0), ..crate::pose::Op::none(glam::Vec3::new(0.0, 0.2, 0.0)) };
+    let mut session = crate::pose::Session::begin(&mesh).expect("free clay");
+    session.set(op);
+    // On the card: the weights and the change, and the mesh as it was.
+    r.pose_weights(&rs.device, &rs.queue, Some(session.weights()));
+    let (op, done) = session.on_card();
+    r.render(&rs, SIZE, &globals.with_pose(&op, done), GROUND, false, &draws);
+    let on_card = r.read_view(&rs);
+    assert_ne!(still, on_card, "the pose should show");
+
+    // In the mesh: the same pose put in, and the card sent the pages.
+    let mut dirty = Dirty::default();
+    dirty.begin(mesh.pos.len());
+    session.finish(&mut mesh, &mut dirty);
+    r.pose_weights(&rs.device, &rs.queue, None);
+    r.upload_pages(&rs.queue, &mesh, &dirty.pages);
+    let in_mesh = draw_sphere(&rs, &cam, &mut r);
+
+    // The same outline, and the same shading give or take the normals of the bend between held and free, which the card guesses until the
+    // mesh has them (the worst of it on this band is about a tenth of the range).
+    let ground = pixel(&in_mesh, 0, 0);
+    let outline = on_card.chunks_exact(4).zip(in_mesh.chunks_exact(4)).filter(|(a, b)| (*a == ground) != (*b == ground)).count();
+    let off = on_card.chunks_exact(4).zip(in_mesh.chunks_exact(4)).filter(|(a, b)| a.iter().zip(*b).any(|(x, y)| x.abs_diff(*y) > 40)).count();
+    assert!(outline < 20, "{outline} pixels are in the outline of one and not the other");
+    assert_eq!(off, 0, "{off} pixels are shaded very differently");
+}

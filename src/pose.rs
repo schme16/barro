@@ -5,7 +5,8 @@
 //! Work is by pages, like a brush: only the pages that hold clay with a weight are touched, the points are worked out on every core from
 //! where they began (so a drag never drifts and a snapped number lands exactly), and the card is sent only those pages. GPU-free.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use glam::{Mat3, Quat, Vec3};
 use rayon::prelude::*;
@@ -62,118 +63,195 @@ pub fn weight(free: f32) -> f32 {
 }
 
 /// What a point is held by below this isn't worth moving.
-const MIN_WEIGHT: f32 = 1e-3;
+pub const MIN_WEIGHT: f32 = 1e-3;
 
-/// A pose in hand: the points it moves with where each began and how much of the change it gets, the points whose normals follow, and
-/// the pages to refit and send. Made when the drag begins; every frame of the drag works from it.
+/// How much of the change point `v` gets: what the mask leaves free, eased, and nothing for hidden clay or a share too small to see.
+#[inline]
+fn share(mesh: &SculptMesh, v: usize) -> f32 {
+    if mesh.hide.vert(v) {
+        return 0.0;
+    }
+    let w = weight(mesh.mask.free(v));
+    if w > MIN_WEIGHT { w } else { 0.0 }
+}
+
+/// Pages a slice of work takes at a time.
+const SLICE: usize = 32;
+
+/// A pose in hand. While the pointer is down nothing is worked out on the window's thread: the card is sent each point's share once
+/// (`weights`) and told the change every frame (`on_card`), and moves the clay itself, so a press is one number a point and a frame is
+/// one set of numbers. When the pointer is let go the points are put where the card showed them, a few pages a frame (`step`), and the card's copy
+/// of each page takes over from the posed one as it is sent.
 pub struct Session {
+    op: Op,
+    /// Each point's share of the change (0 for the held, hidden and dead), in the mesh's order: what the card draws by and what the points
+    /// are put in the mesh by, so the two agree to the bit.
+    weights: Vec<f32>,
+    /// Tells this pose from the last, so the card is sent the weights once.
+    serial: u64,
+    commit: Option<Commit>,
+}
+
+/// The work of putting a pose into the mesh, in three stages, each a page or so at a time.
+struct Commit {
+    stage: Stage,
+    page: usize,
     verts: Vec<u32>,
     orig: Vec<Vec3>,
-    weight: Vec<f32>,
-    /// Every point whose normal changes: the moving ones and the held ones beside them (sorted).
-    around: Vec<u32>,
-    pages: Vec<usize>,
-    tri_pages: Vec<usize>,
-    scratch: Vec<Vec3>,
+    /// The picking pages of triangles that have a point that moved.
+    tri_flags: Vec<AtomicBool>,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Stage {
+    /// Every moving point goes where the change puts it (the card still shows it from the old copy).
+    Points,
+    /// Normals, bounds and the card's copy, page by page; the card stops posing a page once it holds the new one.
+    Settle,
+    /// The bounds of the picking pages of triangles.
+    Tris,
 }
 
 impl Session {
-    /// Finds the clay the pose will move: every point with something free and not hidden. `None` when there's none (all masked).
+    /// Takes hold of the clay the pose will move: works out each point's share, on every core (about a millisecond for 2.6 million points).
+    /// `None` when nothing is free (all masked or hidden).
     pub fn begin(mesh: &SculptMesh) -> Option<Session> {
         let n = mesh.pos.len();
-        let pages = n.div_ceil(PAGE);
-        let parts: Vec<Vec<(u32, f32)>> = (0..pages)
-            .into_par_iter()
-            .map(|p| {
-                mesh.page_range(p)
-                    .filter(|&v| mesh.alive(v))
-                    .filter_map(|v| {
-                        let w = weight(mesh.free(v));
-                        (w > MIN_WEIGHT).then_some((v as u32, w))
-                    })
-                    .collect()
-            })
-            .collect();
-        let total: usize = parts.iter().map(Vec::len).sum();
-        if total == 0 {
-            return None;
-        }
-        let mut verts = Vec::with_capacity(total);
-        let mut w = Vec::with_capacity(total);
-        for part in &parts {
-            for &(v, k) in part {
-                verts.push(v);
-                w.push(k);
+        let mut weights = vec![0.0f32; n];
+        let any = AtomicBool::new(false);
+        weights.par_chunks_mut(PAGE).enumerate().for_each(|(p, out)| {
+            let mut some = false;
+            for (k, w) in out.iter_mut().enumerate() {
+                *w = share(mesh, p * PAGE + k);
+                some |= *w > 0.0;
             }
-        }
-        drop(parts);
-        let orig: Vec<Vec3> = verts.par_iter().map(|&v| mesh.pos[v as usize]).collect();
-        // The held points beside moving ones: their normals follow too.
-        let ring_parts: Vec<Vec<u32>> = verts
-            .par_chunks(16384)
-            .map(|c| {
-                let mut out = Vec::new();
-                for &v in c {
-                    for &nb in mesh.neighbours(v) {
-                        if weight(mesh.free(nb as usize)) <= MIN_WEIGHT {
-                            out.push(nb);
-                        }
-                    }
-                }
-                out.sort_unstable();
-                out.dedup();
-                out
-            })
-            .collect();
-        let mut ring: Vec<u32> = ring_parts.into_iter().flatten().collect();
-        ring.sort_unstable();
-        ring.dedup();
-        let mut around = Vec::with_capacity(verts.len() + ring.len());
-        let (mut i, mut j) = (0, 0);
-        while i < verts.len() || j < ring.len() {
-            if j >= ring.len() || (i < verts.len() && verts[i] < ring[j]) {
-                around.push(verts[i]);
-                i += 1;
-            } else {
-                around.push(ring[j]);
-                j += 1;
-            }
-        }
-        let page_flags: Vec<AtomicBool> = (0..pages).map(|_| AtomicBool::new(false)).collect();
-        let tri_flags: Vec<AtomicBool> = (0..mesh.tri_pages.len()).map(|_| AtomicBool::new(false)).collect();
-        around.par_iter().for_each(|&v| {
-            page_flags[v as usize / PAGE].store(true, Ordering::Relaxed);
-            for &t in mesh.tris_of(v) {
-                tri_flags[t as usize / TRI_PAGE].store(true, Ordering::Relaxed);
+            if some {
+                any.store(true, Ordering::Relaxed);
             }
         });
-        let listed = |f: Vec<AtomicBool>| -> Vec<usize> { f.iter().enumerate().filter(|(_, b)| b.load(Ordering::Relaxed)).map(|(i, _)| i).collect() };
-        let scratch = vec![Vec3::ZERO; verts.len()];
-        Some(Session { verts, orig, weight: w, around, pages: listed(page_flags), tri_pages: listed(tri_flags), scratch })
+        static SERIAL: AtomicU64 = AtomicU64::new(1);
+        any.load(Ordering::Relaxed).then(|| Session { op: Op::none(Vec3::ZERO), weights, serial: SERIAL.fetch_add(1, Ordering::Relaxed), commit: None })
     }
 
-    /// How many points the pose moves.
-    pub fn len(&self) -> usize {
-        self.verts.len()
+    /// Each point's share of the change, for the card (one number a point), and which pose they are for.
+    pub fn weights(&self) -> (u64, &[f32]) {
+        (self.serial, &self.weights)
     }
 
-    /// Puts every moving point where `op` says (from where it began), refreshes the normals and bounds of what moved, and lists the pages
-    /// for the card in `dirty`.
-    pub fn apply(&mut self, mesh: &mut SculptMesh, op: &Op, dirty: &mut Dirty) {
-        let (orig, weight) = (&self.orig, &self.weight);
-        self.scratch.par_iter_mut().with_min_len(8192).enumerate().for_each(|(i, out)| *out = op.at(weight[i], orig[i]));
-        for (&v, &p) in self.verts.iter().zip(&self.scratch) {
-            mesh.pos[v as usize] = p;
+    /// The change the pointer has made so far.
+    pub fn set(&mut self, op: Op) {
+        self.op = op;
+    }
+
+    /// What the card is told to draw: the change, and the first point it is no longer to move (the ones before it are in the copy it has).
+    pub fn on_card(&self) -> (Op, u32) {
+        let done = match &self.commit {
+            Some(c) if c.stage == Stage::Settle => (c.page * PAGE) as u32,
+            Some(c) if c.stage == Stage::Tris => u32::MAX,
+            _ => 0,
+        };
+        (self.op, done)
+    }
+
+    /// Whether the pose has been let go and is still being put into the mesh.
+    pub fn committing(&self) -> bool {
+        self.commit.is_some()
+    }
+
+    /// The pointer is let go: the next `step`s put the pose into the mesh.
+    pub fn release(&mut self, mesh: &SculptMesh) {
+        if self.commit.is_none() {
+            let n = mesh.pos.len();
+            self.commit = Some(Commit { stage: Stage::Points, page: 0, verts: Vec::with_capacity(n), orig: Vec::with_capacity(n), tri_flags: (0..mesh.tri_pages.len()).map(|_| AtomicBool::new(false)).collect() });
         }
-        mesh.refresh_normals(&self.around);
-        mesh.refit_listed(&self.pages, &self.tri_pages);
-        dirty.pages.clear();
-        dirty.pages.extend_from_slice(&self.pages);
     }
 
-    /// The undo step for the pose: each point as it began.
-    pub fn into_step(self) -> Step {
-        Step { verts: self.verts, pos: self.orig, ..Step::default() }
+    /// Works for about `budget` (at least one slice). `Some` with the undo step once the mesh holds the pose; the pages to send are
+    /// added to `dirty`.
+    pub fn step(&mut self, mesh: &mut SculptMesh, dirty: &mut Dirty, budget: Duration) -> Option<Step> {
+        let started = Instant::now();
+        let (op, weights) = (self.op, &self.weights);
+        let c = self.commit.as_mut()?;
+        let pages = mesh.pos.len().div_ceil(PAGE);
+        loop {
+            let (from, to) = (c.page, (c.page + SLICE).min(pages));
+            match c.stage {
+                Stage::Points => {
+                    let moved: Vec<(Vec<u32>, Vec<Vec3>, Vec<Vec3>)> = (from..to)
+                        .into_par_iter()
+                        .map(|p| {
+                            let (mut vs, mut was, mut now) = (Vec::new(), Vec::new(), Vec::new());
+                            for v in mesh.page_range(p) {
+                                let w = weights[v];
+                                if w > 0.0 && mesh.alive(v) {
+                                    vs.push(v as u32);
+                                    was.push(mesh.pos[v]);
+                                    now.push(op.at(w, mesh.pos[v]));
+                                    for &t in mesh.tris_of(v as u32) {
+                                        c.tri_flags[t as usize / TRI_PAGE].store(true, Ordering::Relaxed);
+                                    }
+                                }
+                            }
+                            (vs, was, now)
+                        })
+                        .collect();
+                    for (vs, was, now) in moved {
+                        for (&v, &p) in vs.iter().zip(&now) {
+                            mesh.pos[v as usize] = p;
+                        }
+                        c.verts.extend(vs);
+                        c.orig.extend(was);
+                    }
+                    c.page = to;
+                    if to >= pages {
+                        c.stage = Stage::Settle;
+                        c.page = 0;
+                    }
+                }
+                Stage::Settle => {
+                    // Every point of these pages whose normal changes: the moving ones and the held ones beside them.
+                    let around: Vec<u32> = (from..to)
+                        .into_par_iter()
+                        .flat_map_iter(|p| {
+                            mesh.page_range(p).filter(|&v| mesh.alive(v) && (weights[v] > 0.0 || mesh.neighbours(v as u32).iter().any(|&nb| weights[nb as usize] > 0.0))).map(|v| v as u32)
+                        })
+                        .collect();
+                    mesh.refresh_normals(&around);
+                    let listed: Vec<usize> = (from..to).collect();
+                    mesh.refit_listed(&listed, &[]);
+                    dirty.pages.extend_from_slice(&listed);
+                    c.page = to;
+                    if to >= pages {
+                        c.stage = Stage::Tris;
+                        c.page = 0;
+                    }
+                }
+                Stage::Tris => {
+                    let all = mesh.tri_pages.len();
+                    let to = (from + SLICE * 4).min(all);
+                    let listed: Vec<usize> = (from..to).filter(|&p| c.tri_flags[p].load(Ordering::Relaxed)).collect();
+                    mesh.refit_listed(&[], &listed);
+                    c.page = to;
+                    if to >= all {
+                        let c = self.commit.take().unwrap();
+                        return Some(Step { verts: c.verts, pos: c.orig, ..Step::default() });
+                    }
+                }
+            }
+            if started.elapsed() >= budget {
+                return None;
+            }
+        }
+    }
+
+    /// The whole of it at once (typed numbers, or the gizmo put away mid-drag): the pose is in the mesh and the pages are in `dirty`.
+    pub fn finish(mut self, mesh: &mut SculptMesh, dirty: &mut Dirty) -> Step {
+        self.release(mesh);
+        loop {
+            if let Some(step) = self.step(mesh, dirty, Duration::MAX) {
+                return step;
+            }
+        }
     }
 }
 
@@ -200,7 +278,11 @@ mod tests {
     use super::*;
 
     fn arm() -> SculptMesh {
-        let mut m = SculptMesh::icosphere(4, 1.0);
+        arm_of(4)
+    }
+
+    fn arm_of(level: u32) -> SculptMesh {
+        let mut m = SculptMesh::icosphere(level, 1.0);
         m.mask.ensure(m.pos.len());
         // Hold the lower half, free the upper: a soft band across the middle.
         for v in 0..m.pos.len() {
@@ -223,7 +305,8 @@ mod tests {
         let was = m.pos.clone();
         let mut s = Session::begin(&m).expect("free clay");
         let op = Op { angle: 1.0, axis: Vec3::Z, ..Op::none(Vec3::ZERO) };
-        s.apply(&mut m, &op, &mut d);
+        s.set(op);
+        s.finish(&mut m, &mut d);
         for v in 0..m.pos.len() {
             let w = weight(m.free(v));
             if w == 0.0 {
@@ -272,7 +355,8 @@ mod tests {
         let was = m.pos.clone();
         let mut s = Session::begin(&m).unwrap();
         let op = Op { angle: 0.8, axis: Vec3::X, shift: Vec3::new(0.1, 0.0, 0.2), ..Op::none(Vec3::new(0.0, 0.2, 0.0)) };
-        s.apply(&mut m, &op, &mut d);
+        s.set(op);
+        let step = s.finish(&mut m, &mut d);
         // Normals are what a fresh pass would give, bounds hold every point of their page.
         let mut check = m.nrm.clone();
         let all: Vec<u32> = (0..m.pos.len() as u32).collect();
@@ -293,11 +377,73 @@ mod tests {
         let hit = m.raycast(from, (tip - from).normalize()).expect("a ray at the highest point hits");
         assert!((from + (tip - from).normalize() * hit.0).distance(tip) < 0.05);
         // Back it goes.
-        let step = s.into_step();
         for (v, p) in step.verts.iter().zip(&step.pos) {
             m.pos[*v as usize] = *p;
         }
         assert_eq!(m.pos, was);
+    }
+
+    #[test]
+    fn a_few_pages_a_frame_gives_the_same_clay_as_all_at_once_and_the_card_is_never_told_to_pose_what_it_holds_new() {
+        let (mut a, mut b) = (arm_of(6), arm_of(6));
+        let (mut da, mut db) = (Dirty::default(), Dirty::default());
+        da.begin(a.pos.len());
+        db.begin(b.pos.len());
+        let op = Op { angle: 0.7, axis: Vec3::Y, shift: Vec3::new(0.2, 0.1, 0.0), stretch: Vec3::new(1.0, 1.3, 1.0), ..Op::none(Vec3::new(0.0, 0.1, 0.0)) };
+        let mut s = Session::begin(&a).unwrap();
+        s.set(op);
+        let whole = s.finish(&mut a, &mut da);
+        let mut s = Session::begin(&b).unwrap();
+        s.set(op);
+        assert_eq!(s.on_card(), (op, 0));
+        s.release(&b);
+        let (mut frames, mut sent, mut step) = (0, Vec::new(), None);
+        while step.is_none() {
+            step = s.step(&mut b, &mut db, Duration::ZERO);
+            frames += 1;
+            assert!(frames < 10_000);
+            if step.is_none() {
+                // Everything the card was sent so far is before the point it stops posing at.
+                let (_, done) = s.on_card();
+                sent.extend(db.pages.drain(..));
+                assert!(sent.iter().all(|&p| (p + 1) * PAGE <= done as usize), "a page was sent that the card would still pose");
+            }
+        }
+        assert!(frames > 3, "the work should have taken a few steps");
+        assert_eq!(a.pos, b.pos);
+        assert_eq!(a.nrm, b.nrm);
+        assert_eq!(whole.verts, step.as_ref().unwrap().verts);
+        assert_eq!(whole.pos, step.unwrap().pos);
+    }
+
+    #[test]
+    fn normals_after_a_big_pose_are_what_a_fresh_pass_gives() {
+        let mut m = arm_of(6);
+        let mut d = Dirty::default();
+        d.begin(m.pos.len());
+        let mut s = Session::begin(&m).unwrap();
+        s.set(Op { angle: 1.1, axis: Vec3::X, shift: Vec3::new(0.1, 0.0, 0.2), ..Op::none(Vec3::new(0.0, 0.2, 0.0)) });
+        s.finish(&mut m, &mut d);
+        let check = m.nrm.clone();
+        let all: Vec<u32> = (0..m.pos.len() as u32).collect();
+        m.refresh_normals(&all);
+        let bad = (0..m.pos.len()).filter(|&v| check[v].distance(m.nrm[v]) > 1e-4).count();
+        assert_eq!(bad, 0, "normals out of date");
+    }
+
+    #[test]
+    fn the_card_is_sent_each_points_share_once_and_held_and_hidden_clay_get_none() {
+        let mut m = SculptMesh::icosphere(3, 1.0);
+        m.mask.ensure(m.pos.len());
+        m.mask.set(0, 0.3333);
+        m.mask.set(1, 1.0);
+        let s = Session::begin(&m).unwrap();
+        let (serial, w) = s.weights();
+        assert_eq!(w.len(), m.pos.len());
+        assert_eq!(w[0], weight(1.0 - 0.3333), "the share is not rounded to anything");
+        assert_eq!(w[1], 0.0);
+        assert_eq!(w[2], 1.0);
+        assert_ne!(Session::begin(&m).unwrap().weights().0, serial, "each pose is its own");
     }
 
     #[test]
@@ -314,9 +460,10 @@ mod tests {
         let was = m.pos.clone();
         let mut h = crate::history::History::new(64 << 20, || {});
         let mut s = Session::begin(&m).unwrap();
-        s.apply(&mut m, &Op { angle: 0.9, axis: Vec3::Z, ..Op::none(Vec3::new(0.0, 0.2, 0.0)) }, &mut d);
+        s.set(Op { angle: 0.9, axis: Vec3::Z, ..Op::none(Vec3::new(0.0, 0.2, 0.0)) });
+        let step = s.finish(&mut m, &mut d);
         let posed = m.pos.clone();
-        h.push(s.into_step(), &m);
+        h.push(step, &m);
         let settle = |h: &mut crate::history::History, m: &mut SculptMesh, d: &mut Dirty| {
             let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
             loop {
