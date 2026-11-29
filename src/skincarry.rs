@@ -136,6 +136,36 @@ pub fn keep_part<'a>(old: &'a Arc<Skin>, pos: &'a [Vec3], tris: &'a [[u32; 3]], 
     Ok(())
 }
 
+/// Gives `mesh`, a shell made from some of `old`'s triangles (extract: the triangles as they were on the outside, turned over on the inside, and a band between
+/// them), the painting they had. `from` are the old triangles it was made from, for how much of the maps it uses, and `corner[3k + j]` is the old corner (triangle
+/// times three plus its place) that corner `j` of the shell's triangle `k` stands on, which is where it takes its UV. A shell that uses most of the maps shares
+/// them, as a part does; a small one is baked onto a map of its own at the size it needs (`rebake.rs`).
+#[allow(clippy::too_many_arguments)]
+pub fn keep_shell<'a>(old: &'a Arc<Skin>, pos: &'a [Vec3], tris: &'a [[u32; 3]], from: &[u32], corner: &[u32], mesh: &mut SculptMesh, baker: &mut Option<Rebaker<'a>>, ctl: &Ctl) -> Result<(), Stop> {
+    let side = side_for(old, from);
+    if side >= old.side && corner.len() == mesh.tris.len() * 3 && corner.iter().all(|&c| (c as usize) < old.uv.len()) {
+        let mut uv = vec![[0.0f32; 2]; corner.len()];
+        uv.par_iter_mut().zip(corner.par_iter()).for_each(|(out, &c)| *out = old.uv[c as usize]);
+        let mat = if old.mat.is_empty() { Vec::new() } else { corner.par_chunks(3).map(|c| old.mat[c[0] as usize / 3]).collect() };
+        mesh.skin = Some(Arc::new(old.relaid(uv, mat, mesh.tris.clone())));
+        return Ok(());
+    }
+    if baker.is_none() {
+        *baker = Some(Rebaker::new(old, pos, tris)?);
+    }
+    let skin = baker.as_ref().expect("made above").bake_at(&mesh.pos, &mesh.tris, side.min(old.side), ctl)?;
+    mesh.skin = Some(Arc::new(skin));
+    Ok(())
+}
+
+/// Gives `mesh`, a part of a model that was cut up (split to fit: new triangles at the cuts, so no triangle of the part is the old one throughout), a painting baked
+/// from `baker`'s, on a map of the size the part needs (`Rebaker::side_for`).
+pub fn bake_piece(baker: &Rebaker, mesh: &mut SculptMesh, ctl: &Ctl) -> Result<(), Stop> {
+    let side = baker.side_for(&mesh.pos, &mesh.tris);
+    mesh.skin = Some(Arc::new(baker.bake_at(&mesh.pos, &mesh.tris, side, ctl)?));
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

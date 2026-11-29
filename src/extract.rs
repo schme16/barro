@@ -27,6 +27,7 @@ use crate::history::MeshData;
 use crate::layers::Layers;
 use crate::mesh::{SculptMesh, is_blank};
 use crate::remesh::{Ctl, Stop};
+use crate::skin::Skin;
 
 /// The most rows the band is cut into: a thick plate on a fine model has long thin side triangles rather than a million of them.
 pub const MAX_ROWS: usize = 24;
@@ -43,6 +44,8 @@ pub struct Source {
     pub mask: Vec<f32>,
     pub hidden: Arc<Vec<u64>>,
     pub sets: Arc<Vec<u16>>,
+    /// The painting the model has (`skin.rs`), when it is painted: a shell built `with_uv` says where each of its corners takes its UV from.
+    pub skin: Option<Arc<Skin>>,
 }
 
 /// Which way the thickness goes from the clay.
@@ -89,6 +92,10 @@ pub struct Shell {
     pub mask: Vec<f32>,
     /// How many of the model's triangles were taken.
     pub picked: usize,
+    /// For a painted model (built `with_uv`): the model's triangles that were taken, and for every corner of the shell (three to a triangle) the corner of the
+    /// model's triangles (its number times three, and its place) it stands on, which is where it takes its UV (`skincarry::keep_shell`). Empty otherwise.
+    pub taken: Vec<u32>,
+    pub corner: Vec<u32>,
     /// How many rows the band has, and how many triangles it has in all.
     pub rows: usize,
     #[cfg_attr(not(test), allow(dead_code))] // the tests count them
@@ -249,6 +256,12 @@ fn relax(pos: &mut Vec<Vec3>, vt_start: &[u32], vt: &[u32], tris: &[[u32; 3]], o
 
 /// Makes the shell. `Err(Stop::Failed)` says why when there's nothing to take.
 pub fn build(src: &Source, p: &Params, ctl: &Ctl) -> Result<Shell, Stop> {
+    build_with(src, p, false, ctl)
+}
+
+/// `build`, and with `with_uv` (and a painted model) the shell also says where each corner of it takes its UV from.
+pub fn build_with(src: &Source, p: &Params, with_uv: bool, ctl: &Ctl) -> Result<Shell, Stop> {
+    let with_uv = with_uv && src.skin.is_some();
     let say = |f: f32| (ctl.say)(f);
     say(0.0);
     let sel = pick(src, p.level);
@@ -335,10 +348,15 @@ pub fn build(src: &Source, p: &Params, ctl: &Ctl) -> Result<Shell, Stop> {
 
     // The rim: the half-edges with no picked triangle across, which loop round head to tail.
     let mut rim: Vec<(u32, u32)> = Vec::new();
+    // For a painted model, the old corners each end of a rim edge stands on (in the triangle that has the edge).
+    let mut rim_src: Vec<(u32, u32)> = Vec::new();
     for (k, t) in btris.iter().enumerate() {
         for j in 0..3 {
             if nb[k * 3 + j] == NONE {
                 rim.push((t[j], t[(j + 1) % 3]));
+                if with_uv {
+                    rim_src.push((sel[k] * 3 + j as u32, sel[k] * 3 + (j as u32 + 1) % 3));
+                }
             }
         }
     }
@@ -481,6 +499,23 @@ pub fn build(src: &Source, p: &Params, ctl: &Ctl) -> Result<Shell, Stop> {
             })
         })
         .collect();
+    // The band's corners take the UVs of the rim edge they hang from: a corner in the column of the edge's first point has that point's, the others the second's.
+    let corner: Vec<u32> = if with_uv {
+        let owner = |w: u32| -> u32 {
+            let (w, n) = (w as usize, nv);
+            if w < n { w as u32 } else if w < 2 * n { (w - n) as u32 } else { rim_pts[(w - 2 * n) / between] }
+        };
+        let mut c: Vec<u32> = Vec::with_capacity((m * 2 + band.len()) * 3);
+        c.extend(sel.iter().flat_map(|&t| [t * 3, t * 3 + 1, t * 3 + 2]));
+        c.extend(sel.iter().flat_map(|&t| [t * 3, t * 3 + 2, t * 3 + 1]));
+        c.extend(band.par_iter().enumerate().flat_map_iter(|(i, t)| {
+            let (a, (sa, sb)) = (rim[i / (rows * 2)].0, rim_src[i / (rows * 2)]);
+            t.map(|w| if owner(w) == a { sa } else { sb })
+        }).collect::<Vec<u32>>());
+        c
+    } else {
+        Vec::new()
+    };
     let mut tris: Vec<[u32; 3]> = Vec::with_capacity(m * 2 + band.len());
     tris.extend_from_slice(&btris);
     let n = nv as u32;
@@ -498,7 +533,7 @@ pub fn build(src: &Source, p: &Params, ctl: &Ctl) -> Result<Shell, Stop> {
     say(0.9);
     stopped(ctl)?;
     let mask: Vec<f32> = if p.keep_mask && !src.mask.is_empty() { from.par_iter().map(|&v| src.mask.get(v as usize).copied().unwrap_or(0.0)).collect() } else { Vec::new() };
-    Ok(Shell { pos: all, tris, sets, from, mask, picked: m, rows, band_tris, inside_set, rim_set })
+    Ok(Shell { pos: all, tris, sets, from, mask, picked: m, taken: if with_uv { sel } else { Vec::new() }, corner, rows, band_tris, inside_set, rim_set })
 }
 
 #[cfg(test)]
@@ -511,7 +546,7 @@ mod tests {
     pub fn capped(level: u32, cap: f32) -> Source {
         let m = SculptMesh::icosphere(level, 1.0);
         let mask = m.pos.iter().map(|p| if p.y > cap { 1.0 } else { 0.0 }).collect();
-        Source { pos: m.pos.clone(), tris: m.tris.clone(), mask, hidden: Arc::default(), sets: Arc::default() }
+        Source { pos: m.pos.clone(), tris: m.tris.clone(), mask, hidden: Arc::default(), sets: Arc::default(), skin: None }
     }
 
     fn make(src: &Source, p: &Params) -> Shell {
@@ -521,6 +556,88 @@ mod tests {
             Err(Stop::Failed(why)) => panic!("{why}"),
             Err(Stop::Cancelled) => panic!("cancelled"),
         }
+    }
+
+    /// A painted sphere with the cap above `y` masked (the painting is the gradient of `skinundo_tests::painted`).
+    fn painted_cap(level: u32, cap: f32) -> (Source, SculptMesh) {
+        let m = crate::skinundo_tests::painted(level);
+        let mut src = capped(level, cap);
+        src.skin = m.skin().cloned();
+        (src, m)
+    }
+
+    fn make_uv(src: &Source, p: &Params) -> Shell {
+        let (say, cancel) = (|_f: f32| {}, AtomicBool::new(false));
+        build_with(src, p, true, &Ctl { say: &say, cancel: &cancel }).unwrap_or_else(|_| panic!("the build stopped"))
+    }
+
+    #[test]
+    fn every_corner_of_a_painted_shell_stands_on_the_old_corner_of_its_own_point() {
+        let (src, _) = painted_cap(3, 0.3);
+        let old = src.skin.clone().unwrap();
+        for p in [Params::default(), Params { thickness: 0.2, side: Side::Both, rim: 3, shell: 2, ..Params::default() }, Params { thickness: 0.01, side: Side::In, ..Params::default() }] {
+            let s = make_uv(&src, &p);
+            assert_eq!(s.corner.len(), s.tris.len() * 3);
+            assert_eq!(s.taken.len(), s.picked);
+            for (t, tri) in s.tris.iter().enumerate() {
+                for j in 0..3 {
+                    let c = s.corner[t * 3 + j] as usize;
+                    // The corner is a corner of an old triangle that has the very point this one stands on.
+                    assert_eq!(src.tris[c / 3][c % 3], s.from[tri[j] as usize], "triangle {t} corner {j}");
+                    assert!(c < old.uv.len());
+                }
+            }
+            // The outside is the old triangles as they were, in order: same UVs, same corners.
+            for (k, &t) in s.taken.iter().enumerate() {
+                assert_eq!(&s.corner[k * 3..k * 3 + 3], &[t * 3, t * 3 + 1, t * 3 + 2]);
+            }
+        }
+        // Without asking, a shell says nothing of the painting.
+        let plain = make(&src, &Params::default());
+        assert!(plain.corner.is_empty() && plain.taken.is_empty());
+    }
+
+    #[test]
+    fn a_shell_carries_the_maps_and_its_triangles_take_the_uvs_they_stood_on() {
+        let (src, m) = painted_cap(3, 0.3);
+        let old = src.skin.clone().unwrap();
+        let s = make_uv(&src, &Params { thickness: 0.05, ..Params::default() });
+        let (taken, corner) = (s.taken.clone(), s.corner.clone());
+        let mut mesh = s.into_mesh(&Layers::default());
+        let (say, cancel) = (|_f: f32| {}, AtomicBool::new(false));
+        crate::skincarry::keep_shell(&old, &m.pos, &m.tris, &taken, &corner, &mut mesh, &mut None, &Ctl { say: &say, cancel: &cancel }).unwrap();
+        let skin = mesh.skin().expect("the shell is painted");
+        assert!(Arc::ptr_eq(&skin.maps, &old.maps), "a shell of a cap carries the maps, as the fixture's are at the least size");
+        assert_eq!(skin.uv.len(), mesh.tris.len() * 3);
+        for (k, &t) in taken.iter().enumerate() {
+            assert_eq!(skin.uv[k * 3..k * 3 + 3], old.uv[t as usize * 3..t as usize * 3 + 3], "the outside is the old triangle's UVs");
+        }
+        // The inside is the same UVs turned over, so it reads the same picture from behind.
+        let m_n = taken.len();
+        for (k, &t) in taken.iter().enumerate().step_by(5) {
+            let o = &old.uv[t as usize * 3..t as usize * 3 + 3];
+            assert_eq!(skin.uv[(m_n + k) * 3..(m_n + k) * 3 + 3], [o[0], o[2], o[1]]);
+        }
+        assert!(Arc::ptr_eq(&skin.tris, &mesh.tris));
+    }
+
+    #[test]
+    fn a_small_shell_is_baked_onto_a_map_of_its_own() {
+        let (mut src, m) = painted_cap(4, 0.93);
+        // Maps of a size a real painting has (the fixture's own are tiny, and nothing goes below 512).
+        let big = Arc::new(crate::skin::Skin::baked([vec![128u8; 2048 * 2048 * 4], vec![128u8; 2048 * 2048 * 4], vec![128u8; 2048 * 2048 * 4]], 2048, (*m.skin().unwrap().uv).clone(), m.tris.clone()).unwrap());
+        src.skin = Some(big.clone());
+        let s = make_uv(&src, &Params { thickness: 0.02, ..Params::default() });
+        let (taken, corner) = (s.taken.clone(), s.corner.clone());
+        assert!(!taken.is_empty() && taken.len() * 20 < m.tris.len(), "a small cap: {} of {}", taken.len(), m.tris.len());
+        let mut mesh = s.into_mesh(&Layers::default());
+        let (say, cancel) = (|_f: f32| {}, AtomicBool::new(false));
+        crate::skincarry::keep_shell(&big, &m.pos, &m.tris, &taken, &corner, &mut mesh, &mut None, &Ctl { say: &say, cancel: &cancel }).unwrap();
+        let skin = mesh.skin().expect("the shell is painted");
+        assert!(skin.side < big.side && skin.side >= 512, "side {} against {}", skin.side, big.side);
+        assert!(!Arc::ptr_eq(&skin.maps, &big.maps));
+        assert_eq!(skin.uv.len(), mesh.tris.len() * 3);
+        assert!(Arc::ptr_eq(&skin.tris, &mesh.tris));
     }
 
     #[test]
@@ -661,7 +778,7 @@ mod tests {
                 for k in 1..=3 {
             mask[id(k, k) as usize] = 1.0;
         }
-        let src = Source { pos, tris: Arc::new(tris), mask, hidden: Arc::default(), sets: Arc::default() };
+        let src = Source { pos, tris: Arc::new(tris), mask, hidden: Arc::default(), sets: Arc::default(), skin: None };
         let s = make(&src, &Params { thickness: 0.2, ..Params::default() });
         assert_closed(&s);
         assert_eq!(volume(&s).signum(), 1.0, "up is out");
@@ -729,7 +846,7 @@ mod tests {
         let level: u32 = std::env::var("BARRO_BENCH").ok().and_then(|v| v.parse().ok()).unwrap_or(8);
         let m = SculptMesh::icosphere(level, 1.0);
         let mask: Vec<f32> = m.pos.iter().map(|p| if p.x > 0.0 && p.y > 0.0 { 1.0 } else { 0.0 }).collect();
-        let src = Source { pos: m.pos.clone(), tris: m.tris.clone(), mask, hidden: Arc::default(), sets: Arc::default() };
+        let src = Source { pos: m.pos.clone(), tris: m.tris.clone(), mask, hidden: Arc::default(), sets: Arc::default(), skin: None };
         println!("level {level}: {} triangles, a quarter masked", src.tris.len());
         let pool = rayon::ThreadPoolBuilder::new().num_threads((std::thread::available_parallelism().map_or(4, |n| n.get()) / 2).max(2)).build().unwrap();
         let (say, cancel) = (|_f: f32| {}, AtomicBool::new(false));

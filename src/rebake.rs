@@ -401,6 +401,17 @@ impl<'a> Rebaker<'a> {
         Ok(Rebaker { old, pos, tris, bvh, nrm: vertex_normals(pos, tris), reach: (hi - lo).length() * 4.0 + 1.0, texels_per_area })
     }
 
+    /// The map side a part of the model needs to come out as sharp as the old painting was: the surface it has (cut faces, pegs and all) at the old texel density, with
+    /// room for the packing (about half is lost between charts), taken up to a power of two and never over the old side. A part that is most of the model gets the old side.
+    pub fn side_for(&self, pos: &[Vec3], tris: &[[u32; 3]]) -> u32 {
+        let area: f64 = tris
+            .par_iter()
+            .map(|tri| if is_blank(*tri) { 0.0 } else { let [a, b, c] = tri.map(|v| pos[v as usize]); ((b - a).cross(c - a).length() * 0.5) as f64 })
+            .sum();
+        let need = (area * self.texels_per_area as f64 * 2.0).max(0.0).sqrt();
+        (need.ceil() as u32).next_power_of_two().clamp(SIDE.0, self.old.side.clamp(SIDE.0, SIDE.1))
+    }
+
     /// Makes the painting for the model `pos` and `tris` (the triangles of a mesh, which the skin is then made for). `ctl.say` hears 0 to 1.
     pub fn bake(&self, pos: &[Vec3], tris: &Arc<Vec<[u32; 3]>>, ctl: &Ctl) -> Result<Skin, Stop> {
         self.bake_at(pos, tris, self.old.side, ctl)

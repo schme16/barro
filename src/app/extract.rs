@@ -158,7 +158,7 @@ fn bury<T: Send + 'static>(old: Option<T>) {
 }
 
 /// Runs a build on the worker's pool, and keeps a panic inside it from taking the window down.
-fn spawn_build(src: Arc<Source>, params: Params, layers: Option<Layers>, ctx: &Context) -> Job {
+fn spawn_build(src: Arc<Source>, params: Params, layers: Option<Layers>, paint: bool, ctx: &Context) -> Job {
     let progress = Progress::default();
     let cancel = Arc::new(AtomicBool::new(false));
     let (p, c, ctx2) = (progress.clone(), cancel.clone(), ctx.clone());
@@ -168,9 +168,15 @@ fn spawn_build(src: Arc<Source>, params: Params, layers: Option<Layers>, ctx: &C
             pool().install(|| {
                 let t = Instant::now();
                 let say = |f: f32| p.set(f * 0.8);
-                let shell = extract::build(&src, &params, &Ctl { say: &say, cancel: &c })?;
+                let mut shell = extract::build_with(&src, &params, paint, &Ctl { say: &say, cancel: &c })?;
                 let (picked, rows) = (shell.picked, shell.rows);
-                let mesh = shell.into_mesh(&layers.unwrap_or_default());
+                let (taken, corner) = (std::mem::take(&mut shell.taken), std::mem::take(&mut shell.corner));
+                let mut mesh = shell.into_mesh(&layers.unwrap_or_default());
+                // The model's painting goes with the shell: each corner takes the UV it stood on, and a small shell is baked onto a map of its own (`skincarry.rs`).
+                if let (true, Some(old)) = (paint, &src.skin) {
+                    let paint_say = |f: f32| p.set(0.8 + f * 0.15);
+                    crate::skincarry::keep_shell(old, &src.pos, &src.tris, &taken, &corner, &mut mesh, &mut None, &Ctl { say: &paint_say, cancel: &c })?;
+                }
                 p.set(0.95);
                 let pos_cache = PageCache::build(&mesh.pos);
                 p.set(1.0);
@@ -345,7 +351,7 @@ impl BarroApp {
         let params = self.extract.params();
         if self.extract.asked != Some(params) {
             let src = self.extract.source.clone().unwrap();
-            self.extract.job = Some(spawn_build(src, params, None, ctx));
+            self.extract.job = Some(spawn_build(src, params, None, false, ctx));
             self.extract.asked = Some(params);
         }
     }
@@ -353,6 +359,7 @@ impl BarroApp {
     /// Copies the active model flat on a worker, for the builds to start from.
     fn extract_prepare(&mut self, key: Key, ctx: &Context) {
         let snap = self.snapshot_active();
+        let skin = self.mesh.skin().cloned();
         self.extract.problem = None;
         let cancel = Arc::new(AtomicBool::new(false));
         let (c, ctx2) = (cancel.clone(), ctx.clone());
@@ -365,7 +372,9 @@ impl BarroApp {
                         return Err(Stop::Cancelled);
                     }
                     let mask: Vec<f32> = scene.layers.iter().find(|l| l.name == crate::mask::LAYER).map(|l| l.values.clone()).unwrap_or_default();
-                    Ok(Source { pos: scene.pos, tris: scene.tris, mask, hidden: scene.hidden, sets: scene.sets })
+                    // The painting only counts while it is laid on these very triangles.
+                    let skin = skin.filter(|s| s.uv.len() == scene.tris.len() * 3);
+                    Ok(Source { pos: scene.pos, tris: scene.tris, mask, hidden: scene.hidden, sets: scene.sets, skin })
                 })
             }));
             let done = done.unwrap_or_else(|_| Err(Stop::Failed("something went wrong inside Barro while doing this".to_string())));
@@ -382,7 +391,11 @@ impl BarroApp {
         }
         let params = self.extract.params();
         let layers = self.mesh.layers.clone();
+        let src = self.extract.source.clone().unwrap();
+        // A painted model's shell is built again with its painting on it (the preview is plain: it is only tinted clay on the screen).
+        let paint = src.skin.is_some();
         if layers.is_empty()
+            && !paint
             && self.extract.staged.is_none()
             && self.extract.ready.is_none()
             && let Some((_, b)) = self.extract.shown.take_if(|(_, b)| b.params == params)
@@ -390,8 +403,7 @@ impl BarroApp {
             self.extract_add(b);
             return;
         }
-        let src = self.extract.source.clone().unwrap();
-        self.extract.making = Some(spawn_build(src, params, Some(layers), ctx));
+        self.extract.making = Some(spawn_build(src, params, Some(layers), paint, ctx));
     }
 
     /// The shell joins the scene as an object after the one it was taken from. Taking it is a step of the model's own history that changes

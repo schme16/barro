@@ -20,6 +20,8 @@ pub enum Pending {
     Dyntopo,
     /// Splitting a face set off as an object of its own.
     Split(u16),
+    /// Cutting the model into parts that fit the printer.
+    SplitFit,
 }
 
 impl Pending {
@@ -29,6 +31,7 @@ impl Pending {
             Pending::Decimate => "Decimate",
             Pending::Dyntopo => "Dynamic topology",
             Pending::Split(_) => "Split off",
+            Pending::SplitFit => "Split to fit",
         }
     }
 
@@ -43,6 +46,7 @@ impl Pending {
             Pending::Decimate => "joins triangles together",
             Pending::Dyntopo => "adds and takes away triangles under the brush",
             Pending::Split(_) => "makes two meshes of the model",
+            Pending::SplitFit => "cuts the model into parts, each with cut faces and connectors of its own",
         }
     }
 }
@@ -101,6 +105,19 @@ impl BarroApp {
         }
     }
 
+    /// For the captures: the answer is Keep before the question is put, as it would be after a click on the button. `BARRO_PAINT_ANSWER=drop` answers Drop
+    /// instead, and `ask` leaves the question to be put and shot.
+    pub(super) fn painting_choose_for_bench(&mut self) {
+        if self.mesh.skin().is_none() {
+            return;
+        }
+        self.skinwork.choice = match std::env::var("BARRO_PAINT_ANSWER").as_deref() {
+            Ok("drop") => Some(Choice::Drop),
+            Ok("ask") => None,
+            _ => Some(Choice::Keep),
+        };
+    }
+
     /// The painting to lay on the new triangles, when the answer was to keep it (a step that makes new ones asks for it as it starts).
     pub(super) fn painting_kept(&mut self) -> Option<std::sync::Arc<crate::skin::Skin>> {
         let keep = self.skinwork.told.take() == Some(Choice::Keep);
@@ -125,6 +142,8 @@ impl BarroApp {
             ui.label(format!("This model came painted, and the painting is laid on the triangles it has now. {} {}.", what.name(), what.does()));
             if !what.can_keep() {
                 ui.label("Triangles change under every stroke, so there is nothing to lay the painting on, and the model goes on as plain clay.");
+            } else if what == Pending::SplitFit {
+                ui.label("Keep the painting bakes each part its own painting from the old one, onto a map the size it needs, so the parts look as the model did and a small part doesn't carry the whole model's maps. It takes a moment on a big model.");
             } else if matches!(what, Pending::Split(_)) {
                 ui.label("Keep the painting leaves each part the UVs it had, so the model looks as it did and the maps are shared. A small piece gets maps of its own, baked at the size it needs, so it doesn't carry the whole model's.");
             } else {
@@ -153,6 +172,7 @@ impl BarroApp {
                 Pending::Decimate => self.decimate_ask(ctx),
                 Pending::Dyntopo => self.dyntopo_set(true),
                 Pending::Split(set) => self.split_start(ctx, set),
+                Pending::SplitFit => self.splitfit_split(ctx),
             }
         }
     }

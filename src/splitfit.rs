@@ -778,6 +778,40 @@ pub(crate) mod tests {
         assert!((total - whole).abs() < whole * 0.02, "{total} against {whole}");
     }
 
+    #[test]
+    fn a_painted_model_split_to_fit_gives_each_part_a_painting_of_its_own_and_one_undo_has_the_whole() {
+        use crate::mesh::SculptMesh;
+        use std::sync::Arc;
+        use crate::skinundo_tests::{painted, undo_brings_the_painting_back};
+        // A painted ball with maps of a size a real painting has, cut into slices.
+        let m = painted(4);
+        let old = Arc::new(crate::skin::Skin::baked([vec![128u8; 2048 * 2048 * 4], vec![128u8; 2048 * 2048 * 4], vec![128u8; 2048 * 2048 * 4]], 2048, (*m.skin().unwrap().uv).clone(), m.tris.clone()).unwrap());
+        let (pos, tris): (Vec<Vec3>, Vec<[u32; 3]>) = (m.pos.iter().map(|p| *p * 20.0).collect(), m.tris.to_vec());
+        let o = opts(Vec3::new(45.0, 2.2, 45.0));
+        let plan = plan_of(&pos, &tris, &[], &o).unwrap();
+        assert!(plan.parts.len() >= 16, "{} parts", plan.parts.len());
+        let ex = Exec { key: None, label: None };
+        let cancel = AtomicBool::new(false);
+        let ctl = Ctl { say: &|_| {}, cancel: &cancel };
+        let done = execute(Part { pos: pos.clone(), tris: tris.clone(), ..Part::default() }, &plan, o.volume, o.turn, &ex, &ctl).unwrap();
+        let baker = crate::rebake::Rebaker::new(&old, &pos, &tris).unwrap();
+        let mut parts: Vec<SculptMesh> = done.parts.into_iter().map(|p| SculptMesh::from_shared(p.pos, Arc::new(p.tris))).collect();
+        for part in parts.iter_mut() {
+            crate::skincarry::bake_piece(&baker, part, &ctl).unwrap();
+            let skin = part.skin().expect("every part is painted");
+            assert_eq!(skin.uv.len(), part.tris.len() * 3);
+            assert!(skin.side >= 512 && skin.side <= old.side, "side {}", skin.side);
+            assert!(Arc::ptr_eq(&skin.tris, &part.tris));
+        }
+        assert!(parts.iter().any(|p| p.skin().unwrap().side < old.side), "a slice that is a small share of the model needs less than the whole of the maps");
+        assert!(parts.iter().map(|p| p.skin().unwrap().side).min().unwrap() <= old.side / 2, "a thin slice's map is at most half the side");
+        // The model in hand is the first part: one undo has the whole model and its painting, which the step kept on its own side.
+        let mut whole = SculptMesh::from_shared(m.pos.iter().map(|p| *p * 20.0).collect(), m.tris.clone());
+        whole.skin = Some(Arc::new(old.relaid((*old.uv).clone(), Vec::new(), whole.tris.clone())));
+        let first = parts.remove(0);
+        undo_brings_the_painting_back(whole, first);
+    }
+
     /// Cuts every triangle into four at its edges' middles, `times` times (the shape stays, and a triangle's set goes to its pieces).
     fn subdivided(pos: &mut Vec<Vec3>, tris: &mut Vec<[u32; 3]>, sets: &mut Vec<u16>, times: usize) {
         for _ in 0..times {

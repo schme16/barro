@@ -1111,7 +1111,7 @@ transforms, a second set of UVs, alpha cut-outs.
 - **In a project** (`io/barro.rs`, version 12): `skin` (JSON materials), `suvs`, `smat`, and a `simg` for each picture, after the object's other chunks.
 - **Asking first** (`app/skinwork.rs`): Remesh and Decimate ask **Keep the painting** (re-bake it onto the new triangles), **Drop the painting** or Cancel; turning
   on Dynamic topology can only drop it (its triangles change under every stroke), and does so as a step of its own. A cut keeps the painting without asking (on the
-  part left and on the piece), and so does a level step (below). **Split off** (a face set cut off as an object) asks the same question; anything else that makes new
+  part left and on the piece), and so does a level step (below). **Split off** (a face set cut off as an object) asks the same question, and so does **Split to fit** (task 119; below); anything else that makes new
   triangles and doesn't carry the painting drops it and the status line says so.
 - **Undo brings the painting back** (`history::MeshData::skin`): every whole-mesh step carries the skin it began with, so one undo gives back the clay and the
   painting exactly, and a redo and another undo again. The maps are shared by `Arc` (never copied; `Skin::on` lays the same skin on the copy of the triangles undo builds,
@@ -1131,6 +1131,12 @@ transforms, a second set of UVs, alpha cut-outs.
   step takes 1253 ms (a step down 1545, up 1717) with the worst frame 15 to 16 ms. **Split off** (a face set cut off as an object, `app/sets.rs`) asks Keep, Drop or Cancel
   and each part carries the UVs of the old triangles it has (`part`, `keep_part`): a part that lies on more than about an eighth of the old map shares the whole map, a smaller
   one is baked onto a map of its own at the smaller power of two it needs, so a piece doesn't hold the whole model's maps. One undo step either way (`adopt_mesh`).
+  **Split to fit** (`app/printsplit.rs`, task 119) asks the same question (`Pending::SplitFit`). Its cuts, connectors and numbers make triangles no old one is the same as, so
+  every part (the object in hand and each "part N" object; not the dowels) is baked from the old painting (`skincarry::bake_piece`, `fix_start_painted` in `printfix.rs`) onto a map of the
+  side its surface needs (`Rebaker::side_for`: the part's area at the old texel density, with room for packing, a power of two, never over the old side, 512 at the least).
+  **Extract as a shell** (`extract.rs`, `app/extract.rs`) needs no question (the model isn't touched): the shell says which old corner each of its corners stands on (`Shell::corner`: the outside
+  is the old triangles, the inside the same turned over, the band takes the UVs of the rim edge it hangs from), so it shares the maps, or is baked onto a smaller map of its own when it lies on
+  less than about half of them (`skincarry::keep_shell`). Make it builds the shell again with its painting (the preview stays plain clay); one undo takes the shell away.
   Task 116 also folded Send to Umber's own simple unwrap into `rebake::unwrap` (stretch at the 99th percentile 1.5 against 2.6, 27 ms against 63 ms on 327 thousand
   triangles; the re-bake's maps used to come out mirrored and now read the right way round).
 - **On the card** (`renderer/painted.rs`, `vs_paint` and `fs_paint`): the maps go over a slice a frame (2 MB and 2 ms at most) and the model is clay until

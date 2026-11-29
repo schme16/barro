@@ -275,16 +275,23 @@ impl BarroApp {
         }
         if self.splitfit.auto_go && self.splitfit.auto_plan.is_none() && self.splitfit.job.is_none() && self.splitfit.shown.is_some() && self.can_fix().is_ok() && !self.mesh_new {
             self.splitfit.auto_go = false;
+            self.painting_choose_for_bench();
             self.splitfit_split(ctx);
         }
         self.splitfit_panel(ctx);
     }
 
-    fn splitfit_split(&mut self, ctx: &Context) {
+    pub(super) fn splitfit_split(&mut self, ctx: &Context) {
         let Some(s) = &self.splitfit.shown else { return };
-        if s.plan.parts.len() < 2 {
+        if s.plan.parts.len() < 2 || self.can_fix().is_err() {
             return;
         }
+        // A painted model asks first: every part is baked its own painting from the old one (`skincarry::bake_piece`), or the painting goes.
+        if self.painting_ask(super::skinwork::Pending::SplitFit) {
+            return;
+        }
+        let keep = self.painting_kept();
+        let Some(s) = &self.splitfit.shown else { return };
         let plan = s.plan.clone();
         let mm = self.mm_per_unit();
         let o = self.fit_options(mm);
@@ -292,7 +299,7 @@ impl BarroApp {
         let (volume, turn) = (o.volume, o.turn);
         self.splitfit.spread_next = self.splitfit.spread;
         let parts = plan.parts.len();
-        self.fix_start(
+        self.fix_start_painted(
             ctx,
             "Split to fit the printer",
             "part",
@@ -328,6 +335,7 @@ impl BarroApp {
                 }
                 Ok(FixOut { main, piece: None, extras, say })
             }),
+            keep,
         );
     }
 

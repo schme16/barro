@@ -100,6 +100,13 @@ impl BarroApp {
 
     /// Starts `work` on a worker, over a copy of the object in hand. `piece` names the object a piece that comes off becomes.
     pub(super) fn fix_start(&mut self, ctx: &Context, label: &str, piece: &str, work: Work) {
+        self.fix_start_painted(ctx, label, piece, work, None);
+    }
+
+    /// The same, and with `keep` (the painting of a painted model, when it was to be kept) every part the work makes of the model, as the object in hand and as
+    /// the objects whose names start with "part", is baked a painting from it onto a map the size it needs (`skincarry::bake_piece`). The rest (dowels) are
+    /// plain. One undo gives back the model and its painting, as it does after a cut (`adopt_mesh`).
+    pub(super) fn fix_start_painted(&mut self, ctx: &Context, label: &str, piece: &str, work: Work, keep: Option<Arc<crate::skin::Skin>>) {
         if let Err(why) = self.can_fix() {
             self.files.say(why);
             return;
@@ -118,20 +125,35 @@ impl BarroApp {
                     let scene = snap.into_scene();
                     let mask: Vec<f32> = scene.layers.iter().find(|l| l.name == crate::mask::LAYER).map(|l| l.values.clone()).unwrap_or_default();
                     let before = MeshData { pos: scene.pos.clone(), tris: scene.tris.clone(), mask: mask.clone(), hidden: scene.hidden.clone(), sets: scene.sets.clone(), multi, layers: None, skin: None };
+                    // The work has the first half of the bar when the parts are to be painted after it, and all but a sliver when not.
+                    let share = if keep.is_some() { 0.5 } else { 0.95 };
                     let say = |f: f32| {
-                        p.set(f * 0.95);
+                        p.set(f * share);
                         ctx2.request_repaint();
                     };
                     let out = work(&Given { scene: &scene, mask: &mask }, &Ctl { say: &say, cancel: &c })?;
-                    let mesh = into_mesh(out.main);
+                    let mut mesh = into_mesh(out.main);
+                    let mut piece = out.piece.map(into_mesh);
+                    let mut extras: Vec<(String, SculptMesh)> = out.extras.into_iter().map(|(name, p)| (name, into_mesh(p))).collect();
+                    if let Some(old) = &keep {
+                        let baker = crate::rebake::Rebaker::new(old, &scene.pos, &scene.tris)?;
+                        let mut painted: Vec<&mut SculptMesh> = std::iter::once(&mut mesh).chain(piece.as_mut()).chain(extras.iter_mut().filter(|(n, _)| n.starts_with("part")).map(|(_, m)| m)).collect();
+                        let n = painted.len() as f32;
+                        for (i, m) in painted.iter_mut().enumerate() {
+                            let scaled = |f: f32| {
+                                p.set(0.5 + 0.45 * (i as f32 + f) / n);
+                                ctx2.request_repaint();
+                            };
+                            crate::skincarry::bake_piece(&baker, m, &Ctl { say: &scaled, cancel: &c })?;
+                        }
+                    }
                     let after = MeshData::of(&mesh);
                     let pos_cache = PageCache::build(&mesh.pos);
-                    let piece = out.piece.map(into_mesh).map(|m| {
+                    let piece = piece.map(|m| {
                         let cache = PageCache::build(&m.pos);
                         (m, cache)
                     });
-                    let extras = out.extras.into_iter().map(|(name, p)| {
-                        let m = into_mesh(p);
+                    let extras = extras.into_iter().map(|(name, m)| {
                         let cache = PageCache::build(&m.pos);
                         (name, m, cache)
                     }).collect();
