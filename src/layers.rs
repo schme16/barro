@@ -34,6 +34,11 @@ impl Layers {
         self.list.len() - 1
     }
 
+    /// How many channels there are.
+    pub fn len(&self) -> usize {
+        self.list.len()
+    }
+
     pub fn channel(&self, i: usize) -> &Channel {
         &self.list[i]
     }

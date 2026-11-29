@@ -13,6 +13,7 @@ mod brush;
 mod io;
 #[allow(dead_code)]
 mod camera;
+mod extract;
 mod faceset;
 mod hide;
 mod layers;

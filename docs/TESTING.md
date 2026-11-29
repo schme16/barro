@@ -146,6 +146,8 @@ opens the **Pen** popover at start.
 Under Xvfb frames never come faster than about 32 ms (that's the hidden display's presenting),
 so read the brush and normals times there, not the frame rate.
 
+`BARRO_BENCH_EXTRACT=<thickness>,<thickness>,...` (with `BARRO_BENCH`) masks a quarter of the sphere, opens the extract panel and says what it cost: the copy of the model and the first preview from opening, then a drag of the thickness from the first number to the last in 240 frames (how many previews were built, their worker times, and the window's own thread time per frame while it followed), then **Make it** (the time to the new object, and the window's frames while it went in and was sent to the card). The thicknesses are shares of the radius (`0.02,0.12`). `BARRO_BENCH=9 cargo test --release extract_timing -- --ignored --nocapture` times the shell alone, no window, at three settings. `scripts/captures/extract.sh` masks a band, opens the panel and shoots the preview at two thicknesses, the made shell and its rim in wireframe.
+
 ## Captures
 
 Every screenshot, recording and scripted click runs on a hidden X display, never on the desktop

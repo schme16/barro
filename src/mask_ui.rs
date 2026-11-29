@@ -35,6 +35,8 @@ pub enum Ask {
     Shrink,
     Cavity,
     Peaks,
+    /// Opens the panel that makes the masked part a shell of its own (`app/extract.rs`).
+    Extract,
     /// Hiding (see `hide.rs`): these ask for the same kind of job the mask's do.
     HideMasked,
     HideUnmasked,
@@ -113,6 +115,7 @@ impl MaskTools {
                 (Ask::Sharpen, "Sharpen", "Firm up soft edges", idle && !mask_is_empty),
                 (Ask::Cavity, "By cavity", "Mask the hollows and creases", idle),
                 (Ask::Peaks, "By peaks", "Mask the ridges and bumps", idle),
+                (Ask::Extract, "Extract as a shell...", "Turn the masked part into a shell of its own, with a live preview of the thickness. For plates, capes, collars and boots. This model stays as it is", !mask_is_empty),
             ] {
                 if ui.add_enabled(enabled, egui::Button::new(name)).on_hover_text(tip).clicked() {
                     ask = Some(a);
@@ -215,7 +218,7 @@ impl MaskTools {
             }
             Ask::HideMasked | Ask::HideUnmasked | Ask::InvertHidden | Ask::GrowShown | Ask::ShrinkShown | Ask::ShowAll => return,
             Ask::Invert => Op::Invert,
-            Ask::Clear => return,
+            Ask::Clear | Ask::Extract => return,
             Ask::Blur => Op::Blur { passes: maskops::blur_passes_for(distance, edge) },
             Ask::Sharpen => Op::Sharpen { passes: 1 },
             Ask::Grow => Op::Grow { rings: maskops::rings_for(distance, edge) },

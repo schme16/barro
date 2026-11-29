@@ -158,6 +158,11 @@ fn voxel_grid(col: vec3<f32>, p_world: vec3<f32>) -> vec3<f32> {
 @fragment
 fn fs_main(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     let rgb = voxel_grid(shade(in.n_view, in.p_view, in.mask, in.tinted, front), in.p_world);
+    if g.ghost.x > 1.5 {
+        // The extract's preview: the shading with a cool tint over it, see-through (the inside of it a little more so).
+        let ink = vec3<f32>(0.20, 0.85, 0.80);
+        return vec4<f32>(mix(rgb, ink, 0.45), g.ghost.y * select(0.6, 1.0, front));
+    }
     if g.ghost.x > 0.0 {
         // A ghost: the same shading, drained of colour and see-through (the inside of it a little more so).
         let grey = dot(rgb, vec3<f32>(0.3, 0.59, 0.11));

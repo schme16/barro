@@ -76,6 +76,12 @@ impl Globals {
         self
     }
 
+    /// The same, for the extract's preview: tinted, and `strength` of it showing.
+    pub fn as_preview(mut self, strength: f32) -> Globals {
+        self.ghost = [2.0, strength, 0.0, 0.0];
+        self
+    }
+
     /// The same, with the voxel grid of this size drawn on the surface.
     pub fn with_grid(mut self, size: f32) -> Globals {
         self.grid = [size, 1.0, 0.0, 0.0];
@@ -158,6 +164,9 @@ fn write_slots(queue: &wgpu::Queue, buffer: &wgpu::Buffer, globals: &Globals, dr
 /// How much of a ghosted object shows through.
 pub const GHOST_ALPHA: f32 = 0.34;
 
+/// How much of the extract's preview shows through.
+pub const PREVIEW_ALPHA: f32 = 0.62;
+
 /// What one object has on the card: its points, the list of triangles to draw and the wireframe's view of both.
 /// The active object's are in `Renderer::cur`, every other object's are parked beside it (see `objects.rs`).
 #[derive(Default)]
@@ -179,6 +188,10 @@ pub struct Renderer {
     pipeline: wgpu::RenderPipeline,
     /// The same look blended over what's behind, for ghosted objects (they don't write depth, so ghosts show through each other).
     ghost_pipeline: wgpu::RenderPipeline,
+    /// The extract's preview: a parked mesh (by id), placed like the object it was taken from, drawn last, tinted and see-through and
+    /// tested against nothing, so a shell pushed in under the clay shows through it. It has the slot after the last draw's in the globals.
+    preview_pipeline: wgpu::RenderPipeline,
+    pub preview: Option<(u64, Mat4)>,
     /// The wireframe's pipeline: the same look, drawn from the mesh in storage (see `clay.wgsl`).
     wire_pipeline: wgpu::RenderPipeline,
     wire_layout: wgpu::BindGroupLayout,
@@ -303,7 +316,7 @@ impl Renderer {
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor { label: Some("matcap sampler"), mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, address_mode_u: wgpu::AddressMode::ClampToEdge, address_mode_v: wgpu::AddressMode::ClampToEdge, ..Default::default() });
         let globals = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("globals"),
-            size: SLOT * MAX_DRAWS as u64,
+            size: SLOT * (MAX_DRAWS as u64 + 1),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -364,9 +377,10 @@ impl Renderer {
             multiview_mask: None,
             cache: None,
         });
-        // The same shader, blended, and not writing depth: a ghost is seen through, and what's behind it is still drawn.
-        let ghost_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("clay ghost"),
+        // The same shader, blended, and not writing depth: a ghost is seen through, and what's behind it is still drawn. The preview is the
+        // same again but tested against nothing, so a shell pushed in under the clay shows through it.
+        let make_ghost = |label: &'static str, compare: wgpu::CompareFunction| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(label),
             layout: Some(&pipeline_layout),
             vertex: wgpu::VertexState {
                 module: &shader,
@@ -396,11 +410,13 @@ impl Renderer {
                 })],
             }),
             primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, cull_mode: None, ..Default::default() },
-            depth_stencil: Some(wgpu::DepthStencilState { format: DEPTH_FORMAT, depth_write_enabled: Some(false), depth_compare: Some(wgpu::CompareFunction::Less), stencil: Default::default(), bias: Default::default() }),
+            depth_stencil: Some(wgpu::DepthStencilState { format: DEPTH_FORMAT, depth_write_enabled: Some(false), depth_compare: Some(compare), stencil: Default::default(), bias: Default::default() }),
             multisample: wgpu::MultisampleState { count: SAMPLES, ..Default::default() },
             multiview_mask: None,
             cache: None,
         });
+        let ghost_pipeline = make_ghost("clay ghost", wgpu::CompareFunction::Less);
+        let preview_pipeline = make_ghost("clay preview", wgpu::CompareFunction::Always);
         let wire_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("clay wire"),
             layout: Some(&wire_pipeline_layout),
@@ -417,7 +433,7 @@ impl Renderer {
             multiview_mask: None,
             cache: None,
         });
-        Renderer { pipeline, ghost_pipeline, wire_pipeline, wire_layout, globals, bind_group, cur: Buffers::default(), parked: Vec::new(), targets: None, scratch: Vec::new(), gathered: Vec::new(), last_upload: 0, last_index_upload: 0, time_draws: false, last_draw_ms: 0.0, last_gpu_ms: None, timer: device.features().contains(wgpu::Features::TIMESTAMP_QUERY).then(|| GpuTimer::new(device, queue)), corner: None, corner_globals, corner_bind, corner_timer: device.features().contains(wgpu::Features::TIMESTAMP_QUERY).then(|| GpuTimer::new(device, queue)), last_corner_ms: None, thumb: None }
+        Renderer { pipeline, ghost_pipeline, preview_pipeline, preview: None, wire_pipeline, wire_layout, globals, bind_group, cur: Buffers::default(), parked: Vec::new(), targets: None, scratch: Vec::new(), gathered: Vec::new(), last_upload: 0, last_index_upload: 0, time_draws: false, last_draw_ms: 0.0, last_gpu_ms: None, timer: device.features().contains(wgpu::Features::TIMESTAMP_QUERY).then(|| GpuTimer::new(device, queue)), corner: None, corner_globals, corner_bind, corner_timer: device.features().contains(wgpu::Features::TIMESTAMP_QUERY).then(|| GpuTimer::new(device, queue)), last_corner_ms: None, thumb: None }
     }
 
     /// Fresh buffers for a mesh, and the bind group the wireframe reads them through. Nothing is sent yet.
@@ -791,6 +807,9 @@ impl Renderer {
         self.ensure_targets(rs, size);
         let t = self.targets.as_ref().unwrap();
         write_slots(&rs.queue, &self.globals, globals, draws);
+        if let Some((_, model)) = self.preview {
+            rs.queue.write_buffer(&self.globals, MAX_DRAWS as u64 * SLOT, bytemuck::bytes_of(&globals.placed(model).as_preview(PREVIEW_ALPHA)));
+        }
         let started = std::time::Instant::now();
         let timer = self.timer.as_ref().filter(|_| self.time_draws);
         let mut enc = rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("view") });
@@ -830,6 +849,15 @@ impl Renderer {
                     pass.draw(0..b.index_count, 0..1);
                 } else {
                     pass.set_pipeline(&self.pipeline);
+                    pass.set_vertex_buffer(0, v.slice(..));
+                    pass.set_index_buffer(i.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..b.index_count, 0, 0..1);
+                }
+            }
+            if let Some(b) = self.preview.and_then(|(id, _)| self.buffers(Some(id))) {
+                if let (Some(v), Some(i)) = (&b.vbuf, &b.ibuf) {
+                    pass.set_pipeline(&self.preview_pipeline);
+                    pass.set_bind_group(0, &self.bind_group, &[(MAX_DRAWS as u64 * SLOT) as u32]);
                     pass.set_vertex_buffer(0, v.slice(..));
                     pass.set_index_buffer(i.slice(..), wgpu::IndexFormat::Uint32);
                     pass.draw_indexed(0..b.index_count, 0, 0..1);

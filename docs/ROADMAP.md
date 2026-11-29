@@ -58,6 +58,9 @@ stack, its look and its lessons (`docs/LESSONS.md`).
 - `src/cap.rs`: capping a hole: the ring laid flat on its best-fit plane, ear clipping, Delaunay flips, and for the even option
   points inside it, relaxed; `src/cutparts.rs`: a whole trim, slice or split without a window (the parts, the rings, the caps)
 - `src/cuttool.rs`: the Cut tool's choices, the outline while it's dragged and its rows in the panel and menu
+- `src/extract.rs`: mask extract: the triangles masked from a level on, copied, pushed along smoothed normals by the thickness (out,
+  in or half each way) and joined by a band of side triangles, as one closed shell with a face set each for the outside, inside and
+  rim; GPU-free, on a worker
 - `src/mask.rs`: the per-vertex mask (0 free, 1 protected), allocated on the first mask stroke; brushes
   skip masked clay, and the vertex's fourth normal slot carries it to the shader
 - `src/hide.rs`: hidden triangles (a bit each, and a bit a point when all its triangles are), the hide operations as chunked
@@ -126,6 +129,9 @@ stack, its look and its lessons (`docs/LESSONS.md`).
 - `src/app/cut.rs`: the **Cut** menu, what a drag does with the Cut tool in hand, the worker, the pill with Cancel and the question
   about dropping levels, and the swap (one undo step named "Trim with a lasso"; a split adds its object the way a face set's does);
   `cut_bench.rs` is its bench (`BARRO_BENCH_CUT`)
+- `src/app/extract.rs`: **Extract as a shell...** in the **Masking** menu, its panel (level, thickness, side, smoothing), the copy and the
+  builds on the worker, the preview sent to the card as a parked mesh drawn last (`Renderer::preview`), and **Make it**;
+  `extract_bench.rs` is its bench (`BARRO_BENCH_EXTRACT`)
 - `src/app/dyntopo.rs`: the **Dynamic topology** switch and its detail in the **Remesh** menu, the pill, the question about
   levels, and the hook that starts a stroke with it
 - `src/app/files.rs`: the window's side of it: the **File** menu, Ctrl+O, Ctrl+S and
@@ -591,6 +597,27 @@ Takes triangles away and keeps the shape, for printing and game engines.
 - **For the exporter.** `decimate::decimate_copy(pos, tris, &Options, &Ctl)` works on slices and returns a new pair, leaving the
   scene alone.
 
+### Extract (`extract.rs`, `app/extract.rs`)
+
+Turns the masked part into a shell of its own: plates, capes, collars, boots.
+
+- **What is taken.** Triangles whose three points average the **Masked from** level or more (half to start with), not blank and not
+  hidden. A point where two picked patches touch only at that point is made into one point a side, so the rim is clean loops.
+- **The shell.** The picked triangles are the outside; a copy turned over is the inside; each rim edge becomes a strip of side
+  triangles between them, in as many rows as the thickness is edge lengths of the rim (up to 24), cut along the shorter diagonal. The
+  offset follows normals averaged with their neighbours three times, so a ridge doesn't push through itself. The result is closed
+  and consistently wound, which is what remesh, Loop levels and dynamic topology need.
+- **Smoothing.** Rim: Taubin steps along the outline only. Shell: Taubin steps over the points inside, the outline held.
+- **Sets and layers.** The outside keeps the sets it had; the inside and the rim each get one after the highest in use. Layers go
+  by point, so the inside and the band take the row of the point they stand on. The mask doesn't go, so the new object is free to sculpt.
+- **Live.** The model is flattened once on a worker when the panel opens (again if the model changes under it); each build starts from
+  that. The finished mesh is sent to the card a slice a frame as a parked mesh under one of two ids that take turns, and the renderer
+  draws it last, tinted, blended and tested against nothing (`Renderer::preview`), so a shell pushed in under the clay shows through
+  it. A slider moved mid-build doesn't stop the build; the next one starts from where the sliders are when it ends. **Make it** takes
+  the preview's own mesh when it's what the sliders ask for, else builds on a worker, and adds the object through the same parked-slot
+  path a split piece uses (`scene_upkeep` streams it), then makes it the one in hand.
+- **Not here yet.** No undo step on the model it came from (nothing of it changes); the new object has its own history, and deleting
+  it is how you undo the extract. It doesn't carry the mask, hidden triangles or levels.
 ## Cutting
 
 The **Cut** tool (**L**) trims, slices and splits the model along a lasso, a line or a box drawn in the view. The task asked for

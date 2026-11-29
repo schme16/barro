@@ -205,6 +205,28 @@ fn gpu_a_ghost_covers_the_same_pixels_but_shows_less_of_itself() {
 }
 
 #[test]
+fn gpu_the_extract_preview_is_drawn_over_what_covers_it_and_goes_when_unset() {
+    let _one_at_a_time = GPU.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(rs) = card() else { return };
+    let (mut r, cam, _a, _b) = two_balls(&rs);
+    let solid = [Draw { id: Some(7), ghost: false, model: glam::Mat4::IDENTITY }];
+    let plain = draw_objects(&rs, &cam, &mut r, &solid);
+    // The preview is the parked ball again, so it lies exactly on the solid one; a test against depth would hide it, and it shows tinted.
+    r.preview = Some((7, glam::Mat4::IDENTITY));
+    let over = draw_objects(&rs, &cam, &mut r, &solid);
+    let (x, y) = (SIZE[0] * 3 / 4, SIZE[1] / 2);
+    assert_ne!(pixel(&plain, x, y), pixel(&over, x, y), "the preview shows over the ball it lies on");
+    // On its own it covers the same pixels the solid ball does.
+    let alone = draw_objects(&rs, &cam, &mut r, &[]);
+    assert!(not_ground(&alone) > 500, "{}", not_ground(&alone));
+    // An id the card hasn't got draws nothing, and unset it's the plain picture again.
+    r.preview = Some((12345, glam::Mat4::IDENTITY));
+    assert_eq!(not_ground(&draw_objects(&rs, &cam, &mut r, &[])), 0);
+    r.preview = None;
+    assert_eq!(draw_objects(&rs, &cam, &mut r, &solid), plain);
+}
+
+#[test]
 fn gpu_a_thumbnail_is_drawn_apart_from_the_view_and_comes_back_without_anyone_waiting() {
     let _one_at_a_time = GPU.lock().unwrap_or_else(|e| e.into_inner());
     let Some(rs) = card() else { return };

@@ -42,6 +42,8 @@ mod cut;
 mod cut_bench;
 mod decimate;
 mod decimate_bench;
+mod extract;
+mod extract_bench;
 mod remesh;
 mod prewalk;
 mod recent;
@@ -140,9 +142,12 @@ pub struct BarroApp {
     decimate: decimate::Decimate,
     /// The Cut tool: what's chosen, the outline being drawn, and a cut under way on a worker (`app/cut.rs`).
     cut: cut::Cut,
+    /// Extract: the masked part as a shell of its own, with a live preview (`app/extract.rs`).
+    extract: extract::Extract,
     remesh_bench: Option<remesh_bench::RemeshBench>,
     decimate_bench: Option<decimate_bench::DecimateBench>,
     cut_bench: Option<cut_bench::CutBench>,
+    extract_bench: Option<extract_bench::ExtractBench>,
     open_bench: Option<open_bench::OpenBench>,
     cam: OrbitCamera,
     /// The axis gizmo, the saved views and the snap-while-turning aim (`app/cameraview.rs`).
@@ -312,9 +317,11 @@ impl BarroApp {
             remesh: Default::default(),
             decimate: Default::default(),
             cut: Default::default(),
+            extract: Default::default(),
             remesh_bench: None,
             decimate_bench: None,
             cut_bench: None,
+            extract_bench: None,
             open_bench: None,
             cam,
             camui: Default::default(),
@@ -399,6 +406,7 @@ impl BarroApp {
         app.remesh_bench = app.bench.as_ref().and_then(|_| remesh_bench::RemeshBench::from_env());
         app.decimate_bench = app.bench.as_ref().and_then(|_| decimate_bench::DecimateBench::from_env());
         app.cut_bench = app.bench.as_ref().and_then(|_| cut_bench::CutBench::from_env());
+        app.extract_bench = app.bench.as_ref().and_then(|_| extract_bench::ExtractBench::from_env());
         app.open_bench = app.bench.as_ref().and_then(|_| open_bench::OpenBench::from_env());
         app.files_start(&cc.egui_ctx);
         app.update_start(&cc.egui_ctx);
@@ -422,6 +430,7 @@ impl BarroApp {
         self.remesh.cancel();
         self.decimate.cancel();
         self.cut.cancel();
+        self.extract.close();
         self.dirty.begin(self.mesh.pos.len());
         self.history.clear();
         self.active = None;
@@ -829,6 +838,11 @@ impl BarroApp {
 
     /// Something from the Mask menu or a shortcut.
     fn mask_ask(&mut self, ask: Ask) {
+        // Nothing of this object changes, so it works on a locked one too.
+        if ask == Ask::Extract {
+            self.extract_toggle();
+            return;
+        }
         if self.history.busy() || self.swapping() {
             return;
         }
@@ -1325,6 +1339,7 @@ impl BarroApp {
         let tint = self.tint_sets() && self.any_sets();
         if let Some(rs) = frame.wgpu_render_state() {
             self.scene_upkeep(rs, &ctx);
+            self.extract_upkeep(rs, &ctx);
         }
         let draws = self.draws();
         let card = crate::corner::card(rect).filter(|_| self.view.corner);
@@ -1620,6 +1635,7 @@ impl eframe::App for BarroApp {
         self.remesh_frame(&ctx);
         self.decimate_frame(&ctx);
         self.cut_frame(&ctx);
+        self.extract_frame(&ctx);
         self.sets_frame(&ctx);
         self.dyntopo_frame(&ctx);
         let saving = Instant::now();
