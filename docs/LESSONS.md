@@ -39,6 +39,13 @@ normals are refreshed for the moved vertices and their neighbours only; only cha
 to the GPU, joined into runs (`src/renderer.rs`). A dab on 1.3 million triangles sends a few
 hundred KB, not 26 MB.
 
+The pages' bounds are refitted once a frame, in `Dirty::finish`. A brush whose dabs search the
+clay the dabs before them in the same frame carried away (Snake hook) finds stale bounds and
+misses it: a fast hook left clay behind and dynamic topology split round it, 470 folded edges
+and 1500 needles in a pull of eight radii. `Dirty::settle` refits just what each dab moved
+(0.8 ms more brush time a frame at level 9), and a hook step is kept to 0.35 of a radius, the
+hook falling behind the pointer and catching up rather than striding.
+
 ## 3. Keep what you built; update it, don't rebuild it
 
 A UV edit on a million triangles took 600 ms (1.7 s while marking seams) because it rebuilt the

@@ -430,3 +430,65 @@ fn a_press_that_was_walked_ahead_holds_what_one_that_walked_for_itself_does() {
         assert!(!walked.is_for(c, Stroke::grab_reach(tool, 0.4, false)));
     }
 }
+
+/// How badly a surface is torn: triangles far thinner than they are long (needles), and edges whose two triangles face nearly opposite ways (folds).
+fn torn(m: &SculptMesh) -> (usize, usize) {
+    let (mut needles, mut folds) = (0, 0);
+    let mut seen: std::collections::HashMap<(u32, u32), Vec3> = std::collections::HashMap::new();
+    for t in m.tris.iter().filter(|t| !crate::mesh::is_blank(**t)) {
+        let p = [m.pos[t[0] as usize], m.pos[t[1] as usize], m.pos[t[2] as usize]];
+        let n = (p[1] - p[0]).cross(p[2] - p[0]);
+        let long = [(p[1] - p[0]).length(), (p[2] - p[1]).length(), (p[0] - p[2]).length()].into_iter().fold(0.0, f32::max);
+        if n.length() < long * long * 0.05 {
+            needles += 1;
+        }
+        let n = n.normalize_or_zero();
+        for k in 0..3 {
+            let (a, b) = (t[k], t[(k + 1) % 3]);
+            match seen.get(&(a.min(b), a.max(b))) {
+                Some(o) if o.dot(n) < -0.5 => folds += 1,
+                Some(_) => {}
+                None => {
+                    seen.insert((a.min(b), a.max(b)), n);
+                }
+            }
+        }
+    }
+    (needles, folds)
+}
+
+/// A hook pulled fast with dynamic topology: eight radii in four frames of three dabs, as the window gives when dabs are slow.
+fn fast_hook() -> (SculptMesh, Stroke, Dirty) {
+    let (mut m, mut d) = fresh(6);
+    let (c, radius) = (Vec3::new(0.0, 0.0, 1.0), 0.25);
+    let mut s = Stroke::begin(Tool::SnakeHook, &m, Before::default());
+    s.dyntopo(crate::topo::Settings { on: true, ..Default::default() }, Box::default(), &mut m);
+    s.hook_begin(c, radius);
+    for i in 1..=4 {
+        s.hook_to(&mut m, c + Vec3::Z * (radius * 8.0 * i as f32 / 4.0), 1.0, &mut d, 3);
+        d.finish(&mut m);
+        d.begin(m.pos.len());
+    }
+    (m, s, d)
+}
+
+#[test]
+fn a_fast_hook_with_dynamic_topology_doesnt_tear_the_clay() {
+    // Taking the steps the frame's dabs allowed (0.67 radius each), each dab searching bounds the ones before it had left stale, left 470 folded
+    // edges and 1500 needles.
+    let (m, s, _) = fast_hook();
+    let (needles, folds) = torn(&m);
+    assert!(folds == 0 && needles < 100, "{needles} needles, {folds} folds");
+    assert!(s.hook_behind());
+}
+
+#[test]
+fn a_hook_left_behind_is_laid_the_rest_of_the_way_when_the_pen_lifts() {
+    let (mut m, mut s, mut d) = fast_hook();
+    assert!(highest(&m) < 1.0 + 0.25 * 8.0 * 0.6, "top at {}", highest(&m));
+    s.hook_catch_up(&mut m, &mut d);
+    assert!(!s.hook_behind());
+    assert!(highest(&m) > 1.0 + 0.25 * 8.0 * 0.6, "top at {}", highest(&m));
+    let (needles, folds) = torn(&m);
+    assert!(folds == 0 && needles < 200, "{needles} needles, {folds} folds");
+}

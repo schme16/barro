@@ -1042,6 +1042,10 @@ impl BarroApp {
                 if laid >= 4 {
                     self.dab_ms += (timed.elapsed().as_secs_f32() * 1000.0 / laid as f32 - self.dab_ms) * 0.3;
                 }
+                // Behind the pointer, it goes on catching up on the frames after even with the pen held still.
+                if a.stroke.hook_behind() {
+                    ctx.request_repaint();
+                }
             } else {
                 a.stroke.drag(&mut self.mesh, offset, &mut self.dirty);
             }
@@ -1094,7 +1098,14 @@ impl BarroApp {
     }
 
     /// With the stabiliser's catch-up on, the brush finishes the stroke to where the pen lifted.
+    /// A Snake hook a fast pull left behind the pointer is laid the rest of the way, whatever the stabiliser says.
     fn catch_up(&mut self, ctx: &egui::Context, rect: Rect) {
+        if let Some(a) = &mut self.active
+            && a.stroke.hook_behind()
+        {
+            a.stroke.hook_catch_up(&mut self.mesh, &mut self.dirty);
+            return;
+        }
         if !self.prefs.catch_up || self.prefs.reach().is_none() {
             return;
         }

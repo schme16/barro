@@ -182,6 +182,9 @@ pub struct Dirty {
     seen: Vec<u32>,
     stamp: u32,
     pub moved: Vec<u32>,
+    /// While a hook lays its dabs (`settling`), every point each dab moves, repeats and all, for `settle` to refit; empty otherwise.
+    recent: Vec<u32>,
+    settling: bool,
     pub pages: Vec<usize>,
     /// Pages whose mask changed: they need sending, but not new normals or bounds.
     mask_pages: Vec<usize>,
@@ -219,6 +222,7 @@ impl Dirty {
             self.stamp = 1;
         }
         self.moved.clear();
+        self.recent.clear();
         self.pages.clear();
         self.mask_pages.clear();
         self.hide_changed = false;
@@ -275,10 +279,33 @@ impl Dirty {
     }
 
     pub fn note(&mut self, v: u32) {
+        if self.settling {
+            self.recent.push(v);
+        }
         if self.seen[v as usize] != self.stamp {
             self.seen[v as usize] = self.stamp;
             self.moved.push(v);
         }
+    }
+
+    /// Bounds brought up to date mid-frame, for dabs that go on to search the clay the ones before them moved (a hook carries clay out of
+    /// its pages' old bounds, and the next dab's search and dynamic topology missed it). What moved since `settling` went on, or since the
+    /// last settle, is refitted; the normals wait for the frame's `finish`.
+    pub fn settle(&mut self, mesh: &mut SculptMesh) {
+        if self.recent.is_empty() {
+            return;
+        }
+        let mut pages: Vec<usize> = self.recent.iter().map(|&v| v as usize / crate::mesh::PAGE).collect();
+        pages.sort_unstable();
+        pages.dedup();
+        mesh.refit(&pages, &self.recent);
+        self.recent.clear();
+    }
+
+    /// Notes each dab's points for `settle` from now on (on), or stops (off).
+    pub fn settling(&mut self, on: bool) {
+        self.settling = on;
+        self.recent.clear();
     }
 
     /// Every page the frame has changed so far, listed or not yet: the ones `finish` will list, and the pages of the points moved since (an
@@ -488,10 +515,18 @@ struct Hook {
     limit: Option<f32>,
     /// The move the dab being laid makes, set before each.
     step: Vec3,
+    /// Where the pointer last asked it to go (within the limit), and how hard: a hook that fell behind is laid the rest of the way when the pen lifts.
+    goal: Vec3,
+    strength: f32,
 }
 
 /// How far, in brush radii, a hook may be taken with no new points being made for it: past that the clay is only stretched thin.
 pub const HOOK_LIMIT: f32 = 3.0;
+
+/// The longest step one hook dab takes, in brush radii. A longer one moves the clay further than dynamic topology's splits under it can follow,
+/// and a fast pull came apart in needles and folds (a hook taken 8 radii in 12 dabs: 470 folded edges at 0.67 radius a step, none at 0.35). A hook
+/// that can't keep up in a frame's dabs falls behind the pointer and catches up on the frames after.
+const HOOK_STEP: f32 = 0.35;
 
 /// One vertex a dab asks to change, kept as a change (not a place) so the copies of a dab that
 /// overlap can be merged into one. A mask stroke keeps its change to the mask in `d.x`.
@@ -987,14 +1022,14 @@ impl Stroke {
     /// makes the points a long pull needs, so it may go as far as the pointer does; without, it stops short of `HOOK_LIMIT` radii.
     pub fn hook_begin(&mut self, at: Vec3, radius: f32) {
         let limit = self.topo.is_none().then_some(radius * HOOK_LIMIT);
-        self.hook = Some(Hook { at, origin: at, radius, limit, step: Vec3::ZERO });
+        self.hook = Some(Hook { at, origin: at, radius, limit, step: Vec3::ZERO, goal: at, strength: 0.0 });
     }
 
-    /// Snake hook: carries the hook to `target` in dabs a quarter of its radius apart (or, to keep to `dabs`, further apart), each dab
-    /// moving the clay under it along the step it takes; so the clay at the middle goes with the hook, and what's round it is drawn after.
-    /// Returns how many dabs it laid.
+    /// Snake hook: carries the hook to `target` in dabs a quarter of its radius apart (or, to keep to `dabs`, further apart, up to `HOOK_STEP`
+    /// radii, and short of the target past that), each dab moving the clay under it along the step it takes; so the clay at the middle goes
+    /// with the hook, and what's round it is drawn after. Returns how many dabs it laid.
     pub fn hook_to(&mut self, mesh: &mut SculptMesh, target: Vec3, strength: f32, dirty: &mut Dirty, dabs: usize) -> usize {
-        let Some(h) = &self.hook else { return 0 };
+        let Some(h) = &mut self.hook else { return 0 };
         let mut goal = target;
         if let Some(limit) = h.limit {
             let out = goal - h.origin;
@@ -1002,24 +1037,42 @@ impl Stroke {
                 goal = h.origin + out.normalize() * limit;
             }
         }
+        h.goal = goal;
+        h.strength = strength;
         let way = goal - h.at;
         let radius = h.radius;
         if way.length() < radius * 0.02 {
             return 0;
         }
         let n = ((way.length() / (radius * 0.25)).ceil() as usize).clamp(1, dabs.max(1));
-        let step = way / n as f32;
+        let step = (way / n as f32).clamp_length_max(radius * HOOK_STEP);
+        dirty.settling(true);
         for _ in 0..n {
             let at = self.hook.as_ref().map_or(Vec3::ZERO, |h| h.at);
             if let Some(h) = &mut self.hook {
                 h.step = step;
             }
             self.dab_with(mesh, Dab { centre: at, radius, strength, invert: false }, dirty, Vec::new());
+            // The next dab searches where this one carried the clay to.
+            dirty.settle(mesh);
             if let Some(h) = &mut self.hook {
                 h.at += step;
             }
         }
+        dirty.settling(false);
         n
+    }
+
+    /// Whether the hook is short of where the pointer last took it (a fast pull outruns a frame's dabs).
+    pub fn hook_behind(&self) -> bool {
+        self.hook.as_ref().is_some_and(|h| h.goal.distance(h.at) >= h.radius * 0.02)
+    }
+
+    /// Lays the rest of the way to where the pointer last took the hook, however many dabs that is: the pen has lifted, and the pull ends where it did.
+    pub fn hook_catch_up(&mut self, mesh: &mut SculptMesh, dirty: &mut Dirty) -> usize {
+        let Some(h) = &self.hook else { return 0 };
+        let (goal, strength) = (h.goal, h.strength);
+        self.hook_to(mesh, goal, strength, dirty, usize::MAX)
     }
 
     /// Grab: move what it holds by `offset` from where the stroke began (each copy's own way).
@@ -3021,3 +3074,7 @@ mod tests {
         assert!(((was.x - 0.3) - (now.x + 0.4)).abs() < 0.04, "leaned {} then {}", was.x - 0.3, now.x + 0.4);
     }
 }
+
+#[cfg(test)]
+#[path = "brush_shape_tests.rs"]
+mod shape_tests;
