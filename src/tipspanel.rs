@@ -104,11 +104,11 @@ impl TipsPanel {
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let result = match kind {
-                Kind::Tip => match rfd::FileDialog::new().set_title("Bring in a picture for a tip").add_filter("Greyscale pictures (PNG, EXR, TIFF)", &["png", "exr", "tif", "tiff"]).pick_file() {
+                Kind::Tip => match crate::dialog::file().set_title("Bring in a picture for a tip").add_filter("Greyscale pictures (PNG, EXR, TIFF)", &["png", "exr", "tif", "tiff"]).pick_file() {
                     Some(path) => crate::tips::read_tip_file(&path).map_or_else(|e| Imported::Failed(format!("{e:#}")), |(s, n)| Imported::Tip(s, n)),
                     None => Imported::Nothing,
                 },
-                Kind::Stamp => match rfd::FileDialog::new().set_title("Bring in a stamp").add_filter("Stamps (EXR with offsets in red, green and blue, or Barro's own)", &["exr", "bvdm"]).pick_file() {
+                Kind::Stamp => match crate::dialog::file().set_title("Bring in a stamp").add_filter("Stamps (EXR with offsets in red, green and blue, or Barro's own)", &["exr", "bvdm"]).pick_file() {
                     Some(path) => crate::tips::read_stamp_file(&path).map_or_else(|e| Imported::Failed(format!("{e:#}")), |(v, n)| Imported::Stamp(v, n)),
                     None => Imported::Nothing,
                 },
@@ -127,7 +127,7 @@ impl TipsPanel {
             Ok(d) => d,
             Err(e) => return Some(format!("{e:#}")),
         };
-        let picked = rfd::FileDialog::new().set_title("Save the stamp as an EXR").set_file_name(format!("{name}.exr")).add_filter("EXR", &["exr"]).save_file()?;
+        let picked = crate::dialog::file().set_title("Save the stamp as an EXR").set_file_name(format!("{name}.exr")).add_filter("EXR", &["exr"]).save_file()?;
         Some(match data.save_exr(&picked) {
             Ok(()) => format!("Saved {name} as {}", picked.display()),
             Err(e) => format!("{e:#}"),

@@ -744,7 +744,7 @@ impl BarroApp {
         let (tx, rx) = channel();
         let (ctx2, dir) = (ctx.clone(), self.files.dir.clone());
         std::thread::spawn(move || {
-            let mut d = rfd::FileDialog::new().set_title("Export rigged model").add_filter("glTF", &["glb"]).set_file_name(format!("{name}.glb"));
+            let mut d = crate::dialog::file().set_title("Export rigged model").add_filter("glTF", &["glb"]).set_file_name(format!("{name}.glb"));
             if let Some(dir) = dir {
                 d = d.set_directory(dir);
             }

@@ -604,7 +604,7 @@ impl BarroApp {
         let (tx, rx) = channel();
         let ctx2 = ctx.clone();
         std::thread::spawn(move || {
-            let mut d = rfd::FileDialog::new();
+            let mut d = crate::dialog::file();
             if let Some(dir) = dir {
                 d = d.set_directory(dir);
             }

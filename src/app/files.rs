@@ -691,7 +691,7 @@ impl BarroApp {
         let import = matches!(purpose, Purpose::Import);
         let export = if let Purpose::Export(f) = &purpose { Some(*f) } else { None };
         std::thread::spawn(move || {
-            let mut d = rfd::FileDialog::new();
+            let mut d = crate::dialog::file();
             if let Some(dir) = dir {
                 d = d.set_directory(dir);
             }

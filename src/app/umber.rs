@@ -315,7 +315,7 @@ impl BarroApp {
         let (tx, rx) = channel();
         let ctx2 = ctx.clone();
         std::thread::spawn(move || {
-            let mut d = rfd::FileDialog::new().set_title("Bring back a model painted in Umber").add_filter("glTF", &["glb", "gltf"]);
+            let mut d = crate::dialog::file().set_title("Bring back a model painted in Umber").add_filter("glTF", &["glb", "gltf"]);
             if let Some(dir) = dir.filter(|d| d.is_dir()) {
                 d = d.set_directory(dir);
             }
@@ -458,7 +458,7 @@ impl BarroApp {
             let (tx, rx) = channel();
             let ctx2 = ctx.clone();
             std::thread::spawn(move || {
-                let _ = tx.send(rfd::FileDialog::new().set_title("Where is Umber?").pick_file());
+                let _ = tx.send(crate::dialog::file().set_title("Where is Umber?").pick_file());
                 ctx2.request_repaint();
             });
             self.umber.choosing = Some(rx);

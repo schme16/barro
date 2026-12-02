@@ -2400,6 +2400,7 @@ impl eframe::App for BarroApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let frame_start = Instant::now();
+        crate::dialog::remember_window(frame);
         self.pen.attach_window(&*frame);
         self.pen.pump();
         let ctx = ui.ctx().clone();

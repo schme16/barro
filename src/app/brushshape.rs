@@ -176,7 +176,7 @@ impl Shapes {
         }
         let (tx, rx) = channel();
         std::thread::spawn(move || {
-            let picked = rfd::FileDialog::new().set_title("Pick a picture for the tip").add_filter("PNG picture", &["png"]).pick_file();
+            let picked = crate::dialog::file().set_title("Pick a picture for the tip").add_filter("PNG picture", &["png"]).pick_file();
             let _ = tx.send(match picked {
                 Some(path) => Tip::load(TipId::File(path)).map(Some),
                 None => Ok(None),

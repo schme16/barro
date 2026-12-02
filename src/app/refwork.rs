@@ -313,7 +313,7 @@ impl BarroApp {
                         let (tx, rx) = channel();
                         let ctx2 = ctx.clone();
                         std::thread::spawn(move || {
-                            let picked = rfd::FileDialog::new().set_title("Add reference pictures").add_filter("PNG and JPEG pictures", &["png", "jpg", "jpeg"]).pick_files().unwrap_or_default();
+                            let picked = crate::dialog::file().set_title("Add reference pictures").add_filter("PNG and JPEG pictures", &["png", "jpg", "jpeg"]).pick_files().unwrap_or_default();
                             let _ = tx.send(picked);
                             ctx2.request_repaint();
                         });
