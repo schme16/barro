@@ -1,6 +1,7 @@
 //! The quick menu and the screen settings, as the app uses them: what a pick does, what the ring is told each frame and the View menu's
 //! **Screen and pen** (`radial.rs` is the ring itself, `layout.rs` the layout).
 
+use crate::theme::Menus as _;
 use std::time::{Duration, Instant};
 
 use egui::{Color32, Context, Id, LayerId, Order, Rect, Vec2};
@@ -124,7 +125,7 @@ impl BarroApp {
 
     /// **View > Screen and pen**: the scale, the hand, compact, large targets, and the quick menu's settings.
     pub(super) fn screen_menu(&mut self, ui: &mut egui::Ui) {
-        let menu = ui.menu_button("Screen and pen", |ui| {
+        let menu = ui.menu("Screen and pen", |ui| {
             ui.set_min_width(260.0);
             self.screen.menu(ui);
             ui.separator();

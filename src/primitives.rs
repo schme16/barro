@@ -10,6 +10,7 @@
 //! Sizes are in the model's own units (the sphere Barro starts with has a radius of 1). Every shape is made centred on the origin;
 //! where it stands in the scene is the object's own placement.
 
+use crate::theme::Menus as _;
 use glam::Vec3;
 
 use crate::mesh::SculptMesh;
@@ -239,7 +240,7 @@ pub fn shape_menu(ui: &mut egui::Ui, chosen: &mut Option<(Kind, bool)>) {
             ui.close();
         }
     }
-    ui.menu_button("Starter figures", |ui| {
+    ui.menu("Starter figures", |ui| {
         for kind in Kind::STARTERS {
             if ui.button(kind.name()).on_hover_text(kind.hint()).clicked() {
                 *chosen = Some((kind, false));
@@ -248,7 +249,7 @@ pub fn shape_menu(ui: &mut egui::Ui, chosen: &mut Option<(Kind, bool)>) {
         }
     });
     ui.separator();
-    ui.menu_button("Replace the object in hand with", |ui| {
+    ui.menu("Replace the object in hand with", |ui| {
         for kind in Kind::ALL.into_iter().chain(Kind::STARTERS) {
             if ui.button(kind.name()).on_hover_text(kind.hint()).clicked() {
                 *chosen = Some((kind, true));

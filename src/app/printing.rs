@@ -6,6 +6,7 @@
 //! brush stroke for next to nothing. The figures (`figures.rs`) are meshes the card holds under ids no object has, drawn as ghosts through
 //! the same pass as the objects, and placed beside the model by a matrix each frame, so a change of unit or size costs no upload.
 
+use crate::theme::Menus as _;
 use egui::{Align2, Context, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use glam::Vec3;
 
@@ -191,7 +192,7 @@ impl BarroApp {
 
     /// What View > Size and units holds.
     pub(super) fn units_menu(&mut self, ui: &mut egui::Ui) {
-        ui.menu_button("Size and units", |ui| {
+        ui.menu("Size and units", |ui| {
             ui.label(RichText::new("The model's unit (what a 1 is)").font(theme::medium(11.5)).color(pal().text_3));
             for u in Unit::ALL {
                 if ui.selectable_label(self.print.unit == u, u.name()).on_hover_text("Only what the sizes are called changes: no point moves. Set size changes the model itself").clicked() && self.print.unit != u {

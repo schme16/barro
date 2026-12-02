@@ -6,6 +6,7 @@
 //! The object in hand is the first and the one picked is the second. The result is made in the first's own space and takes its place;
 //! the second is used up (undo brings it back, with its own history), unless you keep it.
 
+use crate::theme::Menus as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
@@ -591,7 +592,7 @@ impl BarroApp {
 
     /// The **Boolean** menu in the top bar.
     pub(super) fn boolean_menu(&mut self, ui: &mut egui::Ui) {
-        let menu = ui.menu_button(if self.boolean.busy() { "Boolean \u{2022}" } else { "Boolean" }, |ui| {
+        let menu = ui.menu(if self.boolean.busy() { "Boolean \u{2022}" } else { "Boolean" }, |ui| {
             self.boolean_rows(ui);
             if !self.others().is_empty() && ui.button("Keep this panel open").clicked() {
                 self.boolean.open = true;

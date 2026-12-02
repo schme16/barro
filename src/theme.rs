@@ -283,3 +283,40 @@ pub fn semibold(size: f32) -> FontId {
 pub fn mono(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name(MONO.into()))
 }
+
+/// How much room a button has round its words inside a menu. egui's own menus squeeze it to 2 by 0 points, which runs
+/// the X, Y and Z of a row of toggles into each other; this is the app's own, a little less than outside a menu.
+pub const MENU_BUTTON_PADDING: egui::Vec2 = egui::vec2(8.0, 4.0);
+
+/// egui's menu look (no outlines, no fill until hovered) with the app's room round each button.
+pub fn menu_style(style: &mut egui::Style) {
+    egui::containers::menu::menu_style(style);
+    style.spacing.button_padding = MENU_BUTTON_PADDING;
+}
+
+fn menu_config() -> egui::containers::menu::MenuConfig {
+    egui::containers::menu::MenuConfig::new().style(menu_style)
+}
+
+/// `menu` and `context_menu` with the app's menu style: use these in place of egui's `menu_button` and `context_menu`.
+pub trait Menus {
+    fn menu<'a, R>(&mut self, atoms: impl egui::IntoAtoms<'a>, add_contents: impl FnOnce(&mut egui::Ui) -> R) -> egui::InnerResponse<Option<R>>;
+}
+
+impl Menus for egui::Ui {
+    fn menu<'a, R>(&mut self, atoms: impl egui::IntoAtoms<'a>, add_contents: impl FnOnce(&mut egui::Ui) -> R) -> egui::InnerResponse<Option<R>> {
+        use egui::containers::menu::{MenuButton, SubMenuButton, is_in_menu};
+        let (response, inner) = if is_in_menu(self) { SubMenuButton::new(atoms).config(menu_config()).ui(self, add_contents) } else { MenuButton::new(atoms).config(menu_config()).ui(self, add_contents) };
+        egui::InnerResponse::new(inner.map(|i| i.inner), response)
+    }
+}
+
+pub trait ContextMenus {
+    fn context_menu_padded(&self, add_contents: impl FnOnce(&mut egui::Ui)) -> Option<egui::InnerResponse<()>>;
+}
+
+impl ContextMenus for egui::Response {
+    fn context_menu_padded(&self, add_contents: impl FnOnce(&mut egui::Ui)) -> Option<egui::InnerResponse<()>> {
+        egui::Popup::context_menu(self).style(menu_style).show(add_contents)
+    }
+}

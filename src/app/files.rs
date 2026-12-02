@@ -5,6 +5,7 @@
 //! only copies the mesh when a save starts (a few milliseconds even at five million triangles),
 //! hands the copy over, and shows how far along the worker is.
 
+use crate::theme::Menus as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -1069,7 +1070,7 @@ impl BarroApp {
         }
         let ctx = ui.ctx().clone();
         let idle = !self.files.busy();
-        ui.menu_button("File", |ui| {
+        ui.menu("File", |ui| {
             ui.set_min_width(190.0);
             if ui.add_enabled(idle, egui::Button::new("Open...").shortcut_text(crate::keymap::hint(Action::Open).unwrap_or_default())).clicked() {
                 self.replace_with(&ctx, After::Open);
@@ -1097,8 +1098,8 @@ impl BarroApp {
             }
             ui.add_enabled_ui(idle, |ui| {
                 let label = super::LEVELS.iter().find(|l| l.0 == self.level).map_or("?", |l| l.1);
-                ui.menu_button("New", |ui| {
-                    ui.menu_button(if self.level == 0 { "Sphere".to_string() } else { format!("Sphere ({label})") }, |ui| {
+                ui.menu("New", |ui| {
+                    ui.menu(if self.level == 0 { "Sphere".to_string() } else { format!("Sphere ({label})") }, |ui| {
                         for (level, name) in super::LEVELS {
                             if ui.selectable_label(level == self.level, format!("{name} triangles")).clicked() {
                                 self.replace_with(&ctx, After::NewSphere(level));
@@ -1112,7 +1113,7 @@ impl BarroApp {
                             ui.close();
                         }
                     }
-                    ui.menu_button("Starter figures", |ui| {
+                    ui.menu("Starter figures", |ui| {
                         for kind in crate::primitives::Kind::STARTERS {
                             if ui.button(kind.name()).on_hover_text(kind.hint()).clicked() {
                                 self.replace_with(&ctx, After::NewShape(kind));
@@ -1122,7 +1123,7 @@ impl BarroApp {
                     });
                 });
                 self.umber_menu(ui, idle);
-                ui.menu_button("Export", |ui| {
+                ui.menu("Export", |ui| {
                     for (f, label, tip) in [
                         (Format::Gltf, "glTF (.glb)\u{2026}", "For game engines and viewers, in metres; asks about the unit, up, hidden parts, thinning and face sets first"),
                         (Format::Obj, "OBJ\u{2026}", "For other 3D programs; asks about size, up, hidden parts and face sets first"),

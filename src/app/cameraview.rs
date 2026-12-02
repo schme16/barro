@@ -2,6 +2,7 @@
 //! to look from in **View**, saved views, the gizmo in the corner, and holding A while turning to
 //! settle on the nearest side. The maths is in `camera.rs` and `camviews.rs`.
 
+use crate::theme::Menus as _;
 use egui::containers::menu::{MenuConfig, SubMenuButton};
 use egui::{Context, PopupCloseBehavior, Vec2};
 use glam::Vec3;
@@ -42,7 +43,7 @@ impl BarroApp {
         ui.separator();
         let current = if self.cam.ortho { None } else { preset_for_fov(self.cam.fov_y) };
         let title = if self.cam.ortho { "Lens (orthographic)".to_string() } else { format!("Lens ({:.0} mm)", focal_for_fov(self.cam.fov_y)) };
-        ui.menu_button(title, |ui| {
+        ui.menu(title, |ui| {
             for mm in FOCAL_PRESETS {
                 if ui.selectable_label(current == Some(mm), format!("{mm:.0} mm")).on_hover_text(lens_note(mm)).clicked() {
                     // Out of orthographic first (the model keeps its size at the target), then the lens eases in.
@@ -58,7 +59,7 @@ impl BarroApp {
         .response
         .on_hover_text("How much perspective the view has: a short lens is wide and bold, a long one is flat");
         ui.separator();
-        ui.menu_button("Look from", |ui| {
+        ui.menu("Look from", |ui| {
             for s in Snap::ALL {
                 if ui.selectable_label(self.cam.snapped() == Some(s), s.name()).clicked() {
                     self.cam.snap_to(s, now);

@@ -1,6 +1,7 @@
 //! Undo and redo in the window: asking for them, collecting what the history worker finished,
 //! swapping a rebuilt mesh in, and the quiet account of the memory they hold.
 
+use crate::theme::ContextMenus as _;
 use std::time::Instant;
 
 use super::BarroApp;
@@ -276,7 +277,7 @@ impl BarroApp {
             self.undo(true);
         }
         for r in [&undo, &redo] {
-            r.context_menu(|ui| self.undo_memory_menu(ui));
+            r.context_menu_padded(|ui| self.undo_memory_menu(ui));
         }
     }
 

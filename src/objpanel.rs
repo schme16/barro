@@ -4,6 +4,8 @@
 //! a double click or a right click renames it. Nothing here changes the scene: it fills in what happened and the
 //! window does it (`app/scene.rs`), so a switch that has to wait for a rebuild can say so.
 
+use crate::theme::Menus as _;
+use crate::theme::ContextMenus as _;
 use egui::{Align2, Area, Color32, Id, Order, Pos2, Rect, Response, Sense, Stroke, Vec2};
 
 use crate::objects::{Objects, Row, Show};
@@ -311,7 +313,7 @@ impl Panel {
                     }
                     let mut shape = None;
                     ui.add_enabled_ui(busy.is_none(), |ui| {
-                        ui.menu_button("Add", |ui| crate::primitives::shape_menu(ui, &mut shape)).response.on_hover_text(busy.unwrap_or("Add a sphere, a rounded cube, a capsule, a cylinder, a torus, a plane or a starter figure (man, woman, child, dog, cat, bird) as a new object (Shift+A in the view puts it where the pointer is)"));
+                        ui.menu("Add", |ui| crate::primitives::shape_menu(ui, &mut shape)).response.on_hover_text(busy.unwrap_or("Add a sphere, a rounded cube, a capsule, a cylinder, a torus, a plane or a starter figure (man, woman, child, dog, cat, bird) as a new object (Shift+A in the view puts it where the pointer is)"));
                     });
                     if let Some((kind, replace)) = shape {
                         out.push(Action::Shape(kind, replace));
@@ -334,7 +336,7 @@ impl Panel {
                     ui.add_space(2.0);
                     let a = objs.active;
                     ui.add_enabled_ui(gates.compose.is_none(), |ui| {
-                        ui.menu_button("Mirror", |ui| mirror_menu(ui, a, &mut out)).response.on_hover_text(gates.compose.unwrap_or("A mirror copy of the object in hand, as a new object, with its subdivision levels: across the scene's X, Y or Z plane (Ctrl+Shift+X, Y or Z), or the object's own (add Alt)")).on_disabled_hover_text(gates.compose.unwrap_or(""));
+                        ui.menu("Mirror", |ui| mirror_menu(ui, a, &mut out)).response.on_hover_text(gates.compose.unwrap_or("A mirror copy of the object in hand, as a new object, with its subdivision levels: across the scene's X, Y or Z plane (Ctrl+Shift+X, Y or Z), or the object's own (add Alt)")).on_disabled_hover_text(gates.compose.unwrap_or(""));
                     });
                     let picked = objs.selected.len();
                     let merge_tip = gates.merge.map(str::to_string).unwrap_or_else(|| format!("Join the {picked} picked objects into one mesh, keeping masks, hidden triangles, subdivision levels they share and a face set for each one (Ctrl+Shift+M)"));
@@ -458,7 +460,7 @@ impl Panel {
                     out.push(Action::Activate(i));
                 }
             }
-            r.context_menu(|ui| {
+            r.context_menu_padded(|ui| {
                 if ui.button("Rename").clicked() {
                     self.editing = objs.list[i].name.clone();
                     self.fresh = true;
@@ -470,7 +472,7 @@ impl Panel {
                     ui.close();
                 }
                 ui.add_enabled_ui(gates.compose.is_none(), |ui| {
-                    ui.menu_button("Mirror", |ui| mirror_menu(ui, i, out)).response.on_disabled_hover_text(gates.compose.unwrap_or(""));
+                    ui.menu("Mirror", |ui| mirror_menu(ui, i, out)).response.on_disabled_hover_text(gates.compose.unwrap_or(""));
                 });
                 if ui.add_enabled(gates.merge.is_none(), egui::Button::new("Merge the picked objects")).on_disabled_hover_text(gates.merge.unwrap_or("")).clicked() {
                     out.push(Action::Merge);
@@ -619,7 +621,7 @@ impl Panel {
                 }
                 changed = true;
             }
-            r.context_menu(|ui| {
+            r.context_menu_padded(|ui| {
                 if ui.button("Rename").clicked() {
                     self.editing = fo.name.clone();
                     self.fresh = true;

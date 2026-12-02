@@ -2,6 +2,7 @@
 //! makes the cut (`cutparts.rs`), the pill that says how far along it is, and the swap of the result into the window (the same
 //! swap a remesh uses, so it undoes in one step and the card gets it a slice a frame).
 
+use crate::theme::Menus as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
@@ -385,7 +386,7 @@ impl BarroApp {
     /// The **Cut** menu: what to do, what to draw, and what goes over the hole.
     pub(super) fn cut_menu(&mut self, ui: &mut egui::Ui) {
         let on = self.tool == Tool::Cut;
-        let menu = ui.menu_button(if on { "Cut \u{2022}" } else { "Cut" }, |ui| {
+        let menu = ui.menu(if on { "Cut \u{2022}" } else { "Cut" }, |ui| {
             ui.label(RichText::new("Cut through the model along the way you look").color(pal().text_2));
             let t = &mut self.cut.tool;
             ui.horizontal(|ui| {

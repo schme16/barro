@@ -2,6 +2,7 @@
 //! gone and with a cross to take it off. What a row shows is read on a worker when the menu opens (`recent::peek`), so the menu
 //! never waits on a slow drive; until it answers a row shows its name alone.
 
+use crate::theme::Menus as _;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, channel};
@@ -98,7 +99,7 @@ impl BarroApp {
     pub(super) fn recent_menu(&mut self, ui: &mut egui::Ui, idle: bool) {
         let ctx = ui.ctx().clone();
         let empty = self.files.recent.list.is_empty();
-        let r = ui.add_enabled_ui(!empty, |ui| ui.menu_button("Open recent", |ui| self.recent_rows(ui, &ctx, idle)));
+        let r = ui.add_enabled_ui(!empty, |ui| ui.menu("Open recent", |ui| self.recent_rows(ui, &ctx, idle)));
         if empty {
             r.response.on_disabled_hover_text("Files you open or save are listed here, the last ten");
         }

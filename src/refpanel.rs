@@ -4,6 +4,7 @@
 //! Nothing here reads a file or touches the card: what needs doing (add, paste, remove, move in the view) is handed back as an [`Action`]
 //! and the window does it (`app/refwork.rs`), so the panel is only ever a way of asking.
 
+use crate::theme::ContextMenus as _;
 use std::collections::HashMap;
 
 use egui::{Align2, Area, Color32, Id, Order, Pos2, Rect, Sense, Stroke, TextureHandle, TextureOptions, Vec2};
@@ -271,7 +272,7 @@ impl Panel {
         if r.clicked() {
             self.look_at(id);
         }
-        r.context_menu(|ui| {
+        r.context_menu_padded(|ui| {
             if ui.button("Look at it large").clicked() {
                 self.look_at(id);
                 ui.close();

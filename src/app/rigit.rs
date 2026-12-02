@@ -4,6 +4,7 @@
 //! The maths is `rig.rs` (what it is, where the joints go), `rigik.rs` (what a drag does) and `rigpose.rs` (the pose library); the skin and the clay
 //! are the skeleton's own (`skeleton.rs`, `pose.rs`), so a pose is one undo step and the card poses the clay while the pointer is down.
 
+use crate::theme::Menus as _;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};
 use std::time::Instant;
@@ -640,7 +641,7 @@ impl BarroApp {
     pub(super) fn rig_menu(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let on = self.rigged();
-        let menu = ui.menu_button(if on { "Rig \u{2022}" } else { "Rig" }, |ui| {
+        let menu = ui.menu(if on { "Rig \u{2022}" } else { "Rig" }, |ui| {
             ui.set_min_width(240.0);
             self.rig_controls(ui, &ctx, true);
         });

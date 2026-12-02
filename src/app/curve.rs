@@ -9,6 +9,7 @@
 //! so the old one stays on screen until the new one is whole. A change that comes while a build is under way waits for it, and the next
 //! build starts from the curve as it is by then.
 
+use crate::theme::Menus as _;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
@@ -847,7 +848,7 @@ impl BarroApp {
     pub(super) fn curve_menu(&mut self, ui: &mut egui::Ui) {
         let kind = self.curve_kind();
         let ctx = ui.ctx().clone();
-        let menu = ui.menu_button(if kind.is_some() { "Curves \u{2022}" } else { "Curves" }, |ui| {
+        let menu = ui.menu(if kind.is_some() { "Curves \u{2022}" } else { "Curves" }, |ui| {
             for (tool, tip) in [
                 (Tool::Tube, "Draw a curve on the model or in the air and build a tube along it, with a radius and a profile for each point"),
                 (Tool::Lathe, "Draw a side outline and spin it into a vase, column or helmet"),

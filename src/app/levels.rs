@@ -11,6 +11,7 @@
 //! remembers, so there is no mesh to swap or send: the worker makes the two sides for undo and the
 //! window just takes the shorter stack.
 
+use crate::theme::Menus as _;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -384,7 +385,7 @@ impl BarroApp {
     pub(super) fn levels_menu(&mut self, ui: &mut egui::Ui) {
         let (now, top) = self.level_now();
         let leveled = self.mesh.multi.is_some();
-        let menu = ui.menu_button(if leveled { "Levels \u{2022}" } else { "Levels" }, |ui| {
+        let menu = ui.menu(if leveled { "Levels \u{2022}" } else { "Levels" }, |ui| {
             ui.label(RichText::new(format!("Level {now} of {top}, {} triangles", short_count(self.mesh.tris.len()))).color(pal().text_2));
             ui.separator();
             let after = short_count(self.mesh.tris.len() * 4);

@@ -6,6 +6,7 @@
 //! While the size is being set (the slider held, or V held) the voxel grid is drawn on the clay by the shader,
 //! lined up with the lattice the remesh samples, so what you see is what the cells will be.
 
+use crate::theme::Menus as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
@@ -268,7 +269,7 @@ impl BarroApp {
 
     /// The **Remesh** menu in the top bar.
     pub(super) fn remesh_menu(&mut self, ui: &mut egui::Ui) {
-        let menu = ui.menu_button(if self.remesh.busy() || self.decimate.busy() || self.dyntopo.settings.on { "Remesh \u{2022}" } else { "Remesh" }, |ui| {
+        let menu = ui.menu(if self.remesh.busy() || self.decimate.busy() || self.dyntopo.settings.on { "Remesh \u{2022}" } else { "Remesh" }, |ui| {
             self.remesh_area();
             let (finest, widest) = self.remesh_range();
             ui.set_min_width(280.0);

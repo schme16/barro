@@ -3,6 +3,8 @@
 //! Stamp brush lays, with a way to cut a new one from the model. It folds to its title and opens by itself when you pick the Stamp brush.
 //! It draws and asks (`Act`); `app/tips.rs` does what is asked.
 
+use crate::theme::Menus as _;
+use crate::theme::ContextMenus as _;
 use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, channel};
 
@@ -436,13 +438,13 @@ impl TipsPanel {
             }
         }
         let id = e.id.clone();
-        r.context_menu(|ui| {
+        r.context_menu_padded(|ui| {
             if ui.button(if fav { "Take off favourites" } else { "Favourite" }).clicked() {
                 self.lib.toggle_favourite(&id);
                 ui.close();
             }
             if e.is_yours() {
-                ui.menu_button("Move to", |ui| {
+                ui.menu("Move to", |ui| {
                     for c in Category::ALL {
                         if ui.selectable_label(e.category == c, c.name()).clicked() {
                             self.lib.set_category(&id, c);

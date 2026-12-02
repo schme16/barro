@@ -5,6 +5,7 @@
 //!
 //! A split by a lasso, a line or a box is the Cut tool's, and it keys its split too when **Key the Cut tool's splits** is ticked here.
 
+use crate::theme::Menus as _;
 use egui::{Align2, Color32, Context, Pos2, Rect, RichText, Stroke};
 use glam::{Quat, Vec3, Vec4};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
@@ -455,7 +456,7 @@ impl BarroApp {
 
     /// The Print menu: the check, the cut and key panel, hollowing, and the size the model is shown in.
     pub(super) fn print_menu(&mut self, ui: &mut egui::Ui) {
-        let menu = ui.menu_button(if self.check.busy() || self.fixes.busy() { "Print \u{2022}" } else { "Print" }, |ui| {
+        let menu = ui.menu(if self.check.busy() || self.fixes.busy() { "Print \u{2022}" } else { "Print" }, |ui| {
             if ui.button("Print check\u{2026}").on_hover_text("Holes, edges that don't close, flipped and crossing triangles and thin walls, painted on the model with fixes where they're safe").clicked() {
                 self.check.open = true;
                 ui.close();

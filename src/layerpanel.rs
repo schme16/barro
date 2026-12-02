@@ -4,6 +4,7 @@
 //! mark at 100; the base sits at the bottom as the row strokes land on when no layer is wanted. Nothing here changes the model: it
 //! says what was asked and the window does it (`app/layerwork.rs`), so a change that has to wait can say why.
 
+use crate::theme::ContextMenus as _;
 use egui::{Align2, Area, Color32, Id, Order, Pos2, Rect, Sense, Stroke, Vec2};
 
 use crate::objpanel::{button, chevron, eye};
@@ -222,7 +223,7 @@ impl Panel {
             } else if r.clicked() && !on {
                 out.push(Action::Select(Some(i)));
             }
-            r.context_menu(|ui| {
+            r.context_menu_padded(|ui| {
                 if ui.button("Rename").clicked() {
                     self.editing = l.name.clone();
                     self.fresh = true;

@@ -1,5 +1,7 @@
 //! The window: a full-bleed sculpting view under a slim top bar.
 
+use crate::theme::Menus as _;
+use crate::theme::ContextMenus as _;
 use std::time::{Duration, Instant};
 
 use egui::{Color32, Margin, Pos2, Rect, Sense, Stroke as Line, Vec2};
@@ -777,8 +779,8 @@ impl BarroApp {
         }
         let mut chosen = None;
         // (Not on the slider itself: a right click there moves the handle.)
-        label.context_menu(|ui| size_menu(ui, world, &mut chosen));
-        button.context_menu(|ui| size_menu(ui, world, &mut chosen));
+        label.context_menu_padded(|ui| size_menu(ui, world, &mut chosen));
+        button.context_menu_padded(|ui| size_menu(ui, world, &mut chosen));
         if let Some(on) = chosen {
             self.set_world_size(on);
         }
@@ -1381,7 +1383,7 @@ impl BarroApp {
                 ui.label(egui::RichText::new("Barro").font(theme::semibold(16.0)).color(pal().text));
                 self.top_menus(ui);
             } else {
-                let menu = ui.menu_button("Menu", |ui| self.top_menus(ui));
+                let menu = ui.menu("Menu", |ui| self.top_menus(ui));
                 menu.response.on_hover_text("File, Masking, Auto-mask, Levels, Remesh, Cut, Curves, Boolean, Print, View and Help");
             }
             ui.add_space(16.0);
@@ -1396,7 +1398,7 @@ impl BarroApp {
             pen.clone().on_hover_text("Pen settings: pressure curves, tilt, the stabiliser, and a check that your pen is working");
             self.pen_button = pen.rect;
             ui.add_space(8.0);
-            let sym = ui.menu_button(if self.sym.is_on() { "Symmetry \u{2022}" } else { "Symmetry" }, |ui| sym_ui::menu(ui, &mut self.sym));
+            let sym = ui.menu(if self.sym.is_on() { "Symmetry \u{2022}" } else { "Symmetry" }, |ui| sym_ui::menu(ui, &mut self.sym));
             sym.response.on_hover_text("Sculpt more than one place at once: mirror across X, Y or Z, or copy round an axis (X mirrors)");
             ui.add_space(8.0);
             let tf_label = if self.gizmo.on { "Gizmo \u{2022}" } else { "Gizmo" };
@@ -1416,7 +1418,7 @@ impl BarroApp {
         self.file_menu(ui);
         let masked = !self.mesh.mask.is_empty();
         let hidden = self.mesh.hide.any();
-        let menu = ui.menu_button(if masked || hidden || self.mesh.sets.any() || self.mask_tools.busy() { "Masking \u{2022}" } else { "Masking" }, |ui| {
+        let menu = ui.menu(if masked || hidden || self.mesh.sets.any() || self.mask_tools.busy() { "Masking \u{2022}" } else { "Masking" }, |ui| {
             if let Some(ask) = self.mask_tools.menu(ui, !masked, hidden) {
                 self.mask_ask(ask);
                 ui.close();
@@ -1424,7 +1426,7 @@ impl BarroApp {
             self.sets_menu(ui);
         });
         menu.response.on_hover_text("Protect parts of the model from the brushes (invert, grow, blur, box and lasso), hide parts of it, or divide it into face sets to work on one part at a time");
-        let auto = ui.menu_button(if self.auto.is_on() { "Auto-mask \u{2022}" } else { "Auto-mask" }, |ui| self.auto_menu(ui));
+        let auto = ui.menu(if self.auto.is_on() { "Auto-mask \u{2022}" } else { "Auto-mask" }, |ui| self.auto_menu(ui));
         auto.response.on_hover_text("Let each stroke protect what it shouldn't touch, without painting the mask");
         self.levels_menu(ui);
         self.remesh_menu(ui);
@@ -1439,7 +1441,7 @@ impl BarroApp {
 
     /// The **Help** menu: for now the credits for the models Barro ships that others made.
     fn help_menu(&mut self, ui: &mut egui::Ui) {
-        let menu = ui.menu_button("Help", |ui| {
+        let menu = ui.menu("Help", |ui| {
             if ui.button("Credits...").on_hover_text("Who made the starter models, where they came from and the licence each comes under").clicked() {
                 self.credits.open = true;
                 ui.close();
@@ -1533,7 +1535,7 @@ impl BarroApp {
     /// The **View** menu: the look, and the silhouette, wireframe and corner toggles. A dot says one of those is on.
     fn view_menu(&mut self, ui: &mut egui::Ui) {
         let on = self.view.silhouette || self.view.wire || self.view.corner;
-        let menu = ui.menu_button(if on { "View \u{2022}" } else { "View" }, |ui| {
+        let menu = ui.menu(if on { "View \u{2022}" } else { "View" }, |ui| {
             ui.set_min_width(170.0);
             ui.label(egui::RichText::new(format!("Look ({}, {} for the one before)", crate::keymap::hints(Action::LookNext), crate::keymap::hints(Action::LookPrev))).font(theme::medium(11.5)).color(pal().text_3));
             for look in Look::ALL {
@@ -1652,7 +1654,7 @@ impl BarroApp {
             }
         }
         if !quick_busy {
-            resp.context_menu(|ui| self.sets_context(ui));
+            resp.context_menu_padded(|ui| self.sets_context(ui));
         }
 
         // Start: sculpt on the model, move the view off it (so a pen alone can do both).
