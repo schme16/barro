@@ -85,7 +85,7 @@ pub fn build(pts: &[CurvePt], p: &Params) -> Result<Solid, String> {
         let ring = if smp.radius * p.profile.perimeter() < edge * 0.25 {
             Ring::pole(&mut s, smp.p)
         } else {
-            let count = rings::count_for(p.profile.perimeter() * smp.radius, edge, p.profile.least());
+            let count = rings::count_for(p.profile.perimeter() * smp.radius, edge, p.profile.least_ring());
             let twist = smp.twist - turned * i as f32 / n as f32;
             rings::profile_ring(&mut s, p.profile, count, smp.p, *across, *up, smp.radius, twist)
         };
@@ -313,6 +313,16 @@ mod tests {
         assert_eq!(euler(&s), 0);
         let (_, longest) = edges(&s);
         assert!(longest < 4.5, "an edge {longest} times the mean: the seam has a step");
+    }
+
+    #[test]
+    fn a_thin_stretch_of_a_round_tube_stays_round() {
+        // Thick at one end and a twentieth of that at the other, left open: the last ring still has eight points round it, not three.
+        let pts = [CurvePt::at(Vec3::ZERO, 0.1), CurvePt::at(Vec3::X, 0.005)];
+        let s = build(&pts, &Params { start: End::Open, end: End::Open, ..Params::default() }).unwrap();
+        let last = s.pos.iter().map(|q| q.x).fold(f32::MIN, f32::max);
+        let ring = s.pos.iter().filter(|q| q.x > last - 1e-4).count();
+        assert_eq!(ring, 8);
     }
 
     #[test]

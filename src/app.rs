@@ -236,6 +236,8 @@ pub struct BarroApp {
     pen: PenInput,
     /// What the pen reported since the frame before, through the curves.
     readings: Vec<Reading>,
+    /// The pen's last reading while it touched: what a reading taken as it lifts is given, so the end of a stroke stays as the pen left it.
+    pen_last: Option<Reading>,
     /// The pen settings (curves, tilt, stabiliser), and the pen check's last few seconds.
     prefs: PenPrefs,
     meter: Meter,
@@ -488,6 +490,7 @@ impl BarroApp {
             quick_ask: false,
             pen: PenInput::start(cc.egui_ctx.clone()),
             readings: Vec::new(),
+            pen_last: None,
             prefs: PenPrefs::from_env(bench.is_some()),
             meter: Meter::default(),
             pen_open: std::env::var_os("BARRO_PEN_OPEN").is_some(),
@@ -794,10 +797,17 @@ impl BarroApp {
         }
     }
 
-    /// What the pen is doing now, through the curves (a mouse, or a pen in the air, is plain).
+    /// What the pen is doing now, through the curves (a mouse is plain). A pen lifting off keeps what it last pressed, so the last
+    /// dabs of a stroke (and the end of a tube) aren't laid at full size and strength as it leaves.
     fn current(&self) -> Reading {
         let pen = self.pen.status();
-        if pen.active && pen.sample.touching { self.through_curves(pen.sample.pressure, pen.sample.tilt) } else { Reading::PLAIN }
+        if !pen.active {
+            Reading::PLAIN
+        } else if pen.sample.touching {
+            self.through_curves(pen.sample.pressure, pen.sample.tilt)
+        } else {
+            Reading { at: None, ..self.pen_last.unwrap_or(Reading::PLAIN) }
+        }
     }
 
     fn through_curves(&self, pressure: f32, tilt: [f32; 2]) -> Reading {
@@ -810,10 +820,16 @@ impl BarroApp {
         let pen_on = self.pen.status().active;
         let raw = self.pen.take_readings();
         self.meter.feed(&raw, Instant::now());
-        self.readings = raw
-            .into_iter()
-            .map(|r| if pen_on && r.touching { Reading { at: r.at.map(|a| Pos2::new(a[0], a[1])), ..self.through_curves(r.pressure, r.tilt) } } else { Reading::PLAIN })
-            .collect();
+        if !pen_on {
+            self.pen_last = None;
+        }
+        let mut readings = Vec::with_capacity(raw.len());
+        for r in raw {
+            let at = r.at.map(|a| Pos2::new(a[0], a[1]));
+            let fresh = (pen_on && r.touching).then(|| self.through_curves(r.pressure, r.tilt));
+            readings.push(strokepath::held(&mut self.pen_last, pen_on, fresh, at));
+        }
+        self.readings = readings;
     }
 
     /// The pretend pen: presses and eases off, leans round in a circle, and once in a while its

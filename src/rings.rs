@@ -110,6 +110,10 @@ pub fn stitch(s: &mut Solid, a: &Ring, b: &Ring, flip: bool) {
     }
 }
 
+/// The fewest points round a profile with no corners (a round or flat tube): with fewer, a thin stretch of a tube drawn with a light touch
+/// shows as a triangle or a square.
+const ROUND_LEAST: usize = 8;
+
 /// The shape of a tube's cross section, at a radius of one.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Profile {
@@ -165,6 +169,11 @@ impl Profile {
             None => TAU,
             Some(c) => (0..c.len()).map(|k| (c[(k + 1) % c.len()] - c[k]).length()).sum(),
         }
+    }
+
+    /// The fewest points a tube's ring of it is given: a profile with no corners stays round when the tube runs thin.
+    pub fn least_ring(self) -> usize {
+        self.corners().map_or(ROUND_LEAST, |c| c.len())
     }
 
     /// The fewest points a ring of it can have.

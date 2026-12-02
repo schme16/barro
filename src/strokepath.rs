@@ -116,6 +116,19 @@ const AGREE: f32 = 24.0;
 /// and not position, the same number of readings as moves go together one to one, and any other
 /// number are stretched along the moves, so a frame's last move always gets its last reading.
 /// No readings gives `fallback` throughout.
+/// A pen's reading as a stroke takes it: `fresh` is it through the curves while the pen touches. One taken as the pen lifts off
+/// keeps the last that touched (`last`), so the end of a stroke isn't laid at full size and strength as it leaves; a mouse is plain.
+pub fn held(last: &mut Option<Reading>, pen_on: bool, fresh: Option<Reading>, at: Option<Pos2>) -> Reading {
+    if !pen_on {
+        *last = None;
+        return Reading::PLAIN;
+    }
+    if let Some(r) = fresh {
+        *last = Some(r);
+    }
+    Reading { at, ..last.unwrap_or(Reading::PLAIN) }
+}
+
 pub fn spots(moves: &[Pos2], readings: &[Reading], fallback: Reading) -> Vec<Spot> {
     let own: Vec<Spot> = readings.iter().filter_map(|r| r.at.map(|at| r.spot(at))).collect();
     if own.len() == readings.len()
@@ -148,6 +161,20 @@ mod tests {
 
     fn spot(x: f32, y: f32, pressure: f32) -> Spot {
         Spot { at: Pos2::new(x, y), pressure, size: 1.0, tilt: [0.0, 0.0] }
+    }
+
+    #[test]
+    fn a_pen_lifting_off_keeps_its_last_pressure_and_a_mouse_is_plain() {
+        let mut last = None;
+        let light = Reading { strength: 0.2, size: 0.3, ..Reading::PLAIN };
+        let at = Some(Pos2::new(5.0, 6.0));
+        assert_eq!(held(&mut last, true, Some(light), at), Reading { at, ..light });
+        // The pen leaves the tablet: not full size and strength, but what it last pressed, where it is now.
+        let lifting = held(&mut last, true, None, Some(Pos2::new(7.0, 6.0)));
+        assert_eq!((lifting.strength, lifting.size, lifting.at), (0.2, 0.3, Some(Pos2::new(7.0, 6.0))));
+        // A mouse forgets the pen.
+        assert_eq!(held(&mut last, false, None, at), Reading::PLAIN);
+        assert_eq!(held(&mut last, true, None, None), Reading::PLAIN);
     }
 
     fn reading(strength: f32) -> Reading {
