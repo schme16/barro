@@ -1,6 +1,6 @@
 //! The History panel: the steps undo keeps, as a timeline you can scrub, and the pin the History brush paints back from.
 //!
-//! It sits at the foot of the view, folds down to one line, and lists the steps with a short name each. Dragging the
+//! It is the last card down the Layers side panel (in compact, a flyout at the foot of the view), folds down to one line, and lists the steps with a short name each. Dragging the
 //! scrubber (or clicking a step) walks the model to that place, undoing or redoing a few steps a frame as they're
 //! unpacked on the history worker, so the window shows whatever is ready and never waits (`History::goto`); a big step is
 //! taken a slice of its points a frame. A topology step on the way (a remesh, a level) is rebuilt on the worker and streamed
@@ -15,6 +15,7 @@ use crate::brush::Tool;
 use crate::history::{PIN_MAX, size_text};
 use crate::theme::{self, pal};
 
+/// Its width as a flyout at the foot of the view, in compact; down the side panel it's a card's.
 const WIDTH: f32 = 380.0;
 const ROW: f32 = 22.0;
 /// Rows shown at once before the list scrolls.
@@ -66,8 +67,9 @@ impl BarroApp {
         self.active.is_none() && !self.swapping() && !self.mask_tools.busy() && !self.sets.busy()
     }
 
-    /// Once a frame: the panel at the foot of the view, and the words over it when there are some.
-    pub(super) fn timeline_ui(&mut self, ctx: &egui::Context) {
+    /// Once a frame: the card at the foot of the side panel's stack (or the flyout at the foot of the view), and the words over the
+    /// view when there are some.
+    pub(super) fn timeline_ui(&mut self, ctx: &egui::Context, vp: Rect) {
         let free = self.timeline_free();
         let busy = self.history.busy();
         let (len, at) = (self.history.len(), self.history.position());
@@ -85,12 +87,23 @@ impl BarroApp {
             true => crate::history::PinWhy::NoPin,
             false => self.history.pin_points(true, &self.mesh).err().unwrap_or(crate::history::PinWhy::Unwanted),
         });
-        let resp = Area::new(Id::NULL.with("history panel")).order(Order::Foreground).anchor(Align2::CENTER_BOTTOM, [crate::layout::dock(ctx).strip_dx_in(ctx), -34.0]).show(ctx, |ui| {
+        // Down the side panel, under the pictures; in compact, over the foot of the view, opening upward.
+        let side = crate::layout::side(ctx).is_some();
+        let width = if side { crate::layout::CARD_W } else { WIDTH };
+        let area = Area::new(Id::NULL.with("history panel")).order(Order::Foreground);
+        let area = if side {
+            let lift = 30.0 + self.objpanel.height + 10.0 + self.layers.panel.height + 10.0 + self.refs.panel.height + 10.0;
+            let (pivot, at) = crate::layout::stack_pos(ctx, vp, lift);
+            area.pivot(pivot).fixed_pos(at)
+        } else {
+            area.anchor(Align2::CENTER_BOTTOM, [crate::layout::dock(ctx).strip_dx_in(ctx), -34.0])
+        };
+        let resp = area.show(ctx, |ui| {
             theme::panel_frame().show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
-                ui.set_width(WIDTH);
+                ui.set_width(width);
                 // The header: its name and how far along, and a fold.
-                let (head, r) = ui.allocate_exact_size(Vec2::new(WIDTH, 26.0), Sense::click());
+                let (head, r) = ui.allocate_exact_size(Vec2::new(width, 26.0), Sense::click());
                 let r = r.on_hover_text(if folded { "Show the history: scrub back through your steps" } else { "Fold the history away" }).on_hover_cursor(egui::CursorIcon::PointingHand);
                 let p = ui.painter();
                 if r.hovered() {
@@ -100,9 +113,9 @@ impl BarroApp {
                 let words = if len == 0 { "no steps yet".to_string() } else if at == len { format!("{len} steps") } else { format!("step {at} of {len}") };
                 p.text(head.right_center() - Vec2::new(30.0, 0.0), Align2::RIGHT_CENTER, words, theme::mono(11.0), if at < len { pal().accent } else { pal().text_3 });
                 let tip = head.right_center() - Vec2::new(12.0, 0.0);
-                let (dx, dy) = (4.5, if folded { 2.5 } else { -2.5 });
+                let (dx, dy) = (4.5, if folded != side { 2.5 } else { -2.5 });
                 let s = Stroke::new(1.5, pal().text_2);
-                // Open, the chevron points down (fold it); folded, it points up.
+                // At the foot of the view: open, the chevron points down (fold it), folded, up. Down the side panel, the other way.
                 p.line_segment([tip + Vec2::new(-dx, dy), tip + Vec2::new(0.0, -dy)], s);
                 p.line_segment([tip + Vec2::new(0.0, -dy), tip + Vec2::new(dx, dy)], s);
                 if r.clicked() {
@@ -114,9 +127,9 @@ impl BarroApp {
                 ui.add_space(4.0);
                 // The scrubber: a tick for each step (when they are not too many), the pin, and a thumb at the place the
                 // model is at (a ring where it is being taken, while it walks there).
-                let (track, r) = ui.allocate_exact_size(Vec2::new(WIDTH, 28.0), Sense::click_and_drag());
+                let (track, r) = ui.allocate_exact_size(Vec2::new(width, 28.0), Sense::click_and_drag());
                 let r = r.on_hover_text("Drag to undo and redo step by step. The model follows as fast as it can unpack the steps");
-                let line = Rect::from_center_size(track.center(), Vec2::new(WIDTH - 20.0, 4.0));
+                let line = Rect::from_center_size(track.center(), Vec2::new(width - 20.0, 4.0));
                 let (rail, p) = (line, ui.painter());
                 p.rect_filled(rail, 2.0, pal().track);
                 if len > 0 {
@@ -163,7 +176,7 @@ impl BarroApp {
                 area.show_rows(ui, ROW, rows, |ui, range| {
                     ui.spacing_mut().item_spacing.y = 0.0;
                     for place in range {
-                        let (rect, r) = ui.allocate_exact_size(Vec2::new(WIDTH - 12.0, ROW), Sense::click());
+                        let (rect, r) = ui.allocate_exact_size(Vec2::new(width - 12.0, ROW), Sense::click());
                         let on = place == at;
                         let p = ui.painter();
                         if on {
@@ -187,7 +200,7 @@ impl BarroApp {
                     }
                 });
                 ui.add_space(6.0);
-                let (rule, _) = ui.allocate_exact_size(Vec2::new(WIDTH, 1.0), Sense::hover());
+                let (rule, _) = ui.allocate_exact_size(Vec2::new(width, 1.0), Sense::hover());
                 ui.painter().rect_filled(rule, 0.0, pal().panel_line);
                 ui.add_space(4.0);
                 // The pins: one button to take another, and a row for each kept.
@@ -203,15 +216,16 @@ impl BarroApp {
                         ui.add_space(6.0);
                         let ink = if pin.fits { pal().text } else { pal().text_3 };
                         ui.label(egui::RichText::new(format!("pin {}", pin.number)).font(theme::mono(11.0)).color(if pin.selected { pal().accent } else { ink }));
-                        let shape = if pin.fits { "" } else { ", another shape" };
-                        ui.label(egui::RichText::new(format!("after step {}, {}{shape}", pin.place, size_text(pin.bytes))).font(theme::mono(11.0)).color(pal().text_3));
+                        // Short enough for a card's width: the step and its size, or that the model has changed shape since.
+                        let (what, why) = if pin.fits { (format!("step {}, {}", pin.place, size_text(pin.bytes)), "Pinned after this step, and the memory it takes") } else { (format!("step {}, old shape", pin.place), "The mesh is not the one this pin was taken from (a remesh or a level since), so the History brush can't paint from it here") };
+                        ui.label(egui::RichText::new(what).font(theme::mono(11.0)).color(pal().text_3)).on_hover_text(why);
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.add_enabled(free, egui::Button::new("Unpin").small()).on_hover_text("Let go of this pin and its memory").clicked() {
                                 unpin = Some(pin.id);
                             }
                             if pin.selected {
-                                ui.label(egui::RichText::new("painting from").font(theme::mono(10.5)).color(pal().accent));
-                            } else if ui.add_enabled(pin.fits, egui::Button::new("Paint from").small()).on_hover_text("The History brush paints from this pin").clicked() {
+                                ui.label(egui::RichText::new("in use").font(theme::mono(10.5)).color(pal().accent)).on_hover_text("The History brush paints from this pin");
+                            } else if ui.add_enabled(pin.fits, egui::Button::new("Use").small()).on_hover_text("The History brush paints from this pin").clicked() {
                                 choose = Some(pin.id);
                             }
                         });

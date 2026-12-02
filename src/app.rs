@@ -2255,15 +2255,6 @@ impl BarroApp {
                 self.screen.flyout = Some(Flyout::Tips);
             }
         }
-        if self.screen.shows(Flyout::History) {
-            if dock.compact {
-                self.timeline.folded = false;
-            }
-            self.timeline_ui(&ctx);
-        } else {
-            self.timeline.over = false;
-        }
-
         // The objects, layers and pictures in the stack beside the brushes, above the chords line.
         if self.screen.shows(Flyout::Objects) {
             if dock.compact {
@@ -2294,6 +2285,15 @@ impl BarroApp {
         } else {
             self.refs.panel.over = false;
             self.refs.panel.height = 0.0;
+        }
+        // History last down the stack, folded to its one line until it's wanted.
+        if self.screen.shows(Flyout::History) {
+            if dock.compact {
+                self.timeline.folded = false;
+            }
+            self.timeline_ui(&ctx, rect);
+        } else {
+            self.timeline.over = false;
         }
         if self.screen.shows(Flyout::Tips) {
             if dock.compact {
