@@ -1289,7 +1289,7 @@ impl BarroApp {
                 ctx.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Key { key: k, .. } if *k == key)));
             }
         }
-        if ctx.egui_wants_keyboard_input() || listening {
+        if ctx.egui_wants_keyboard_input() || listening || crate::modal::is_open(ctx) {
             return;
         }
         if self.keys.fired(ctx, Action::Keys) {
@@ -1644,7 +1644,9 @@ impl BarroApp {
         self.view_rect = rect;
         let resp = ui.allocate_rect(rect, Sense::click_and_drag());
         let ctx = ui.ctx().clone();
-        let hover = ctx.input(|i| i.pointer.hover_pos()).filter(|p| rect.contains(*p));
+        // A question or message up over everything holds the clay and the view still until it's answered.
+        let blocked = crate::modal::is_open(&ctx);
+        let hover = ctx.input(|i| i.pointer.hover_pos()).filter(|p| rect.contains(*p) && !blocked);
         // A right click on the model picks the set it's on and opens what can be done with it; a right drag still turns the view.
         let quick_busy = self.quick.busy(Instant::now());
         if resp.secondary_clicked() && !quick_busy && !(self.brushes.over || (self.objpanel.over || self.layers.panel.over)) {
@@ -1665,7 +1667,7 @@ impl BarroApp {
         self.touch.update(&ctx);
         let device = if self.touch.any() { Device::Touch } else if self.pen.status().active { Device::Pen } else { Device::Mouse };
         let gesture = ctx.input(|i| i.multi_touch()).is_some_and(|m| rect.contains(m.center_pos));
-        let (pressed, down) = (pressed && !gesture, down && !gesture);
+        let (pressed, down) = (pressed && !gesture && !blocked, down && !gesture);
         let kmods = crate::keymap::Mods::of(&mods);
         let preset = self.nav_preset();
         // Hold Q and move: size across, strength up and down. The stroke and the view's turning stand aside while it's held.
@@ -2311,7 +2313,10 @@ impl BarroApp {
 
         self.credits.show(&ctx);
 
-        // The pen popover, hung from the top bar's Pen button.
+        // The pen popover, hung from the top bar's Pen button. Put away when a question comes up over everything.
+        if crate::modal::is_open(&ctx) {
+            self.pen_open = false;
+        }
         if self.pen_open {
             let changes = penprefs::popover(&ctx, self.pen_button, &mut self.pen_open, &mut self.prefs, &self.pen.status(), &mut self.meter);
             // Saved when the pointer lets go, so a drag along a curve writes the file once.

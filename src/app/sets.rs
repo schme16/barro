@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
-use egui::{Align2, Color32, Context, RichText};
+use egui::{Color32, Context, RichText};
 use glam::Vec3;
 
 use super::BarroApp;
@@ -443,7 +443,7 @@ impl BarroApp {
         if let Some(set) = self.sets.confirm {
             let levels = self.mesh.multi.as_ref().map_or(0, |m| m.top() + 1);
             let mut answer = None;
-            egui::Window::new("Splitting drops the levels").collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+            crate::modal::Modal::new("Splitting drops the levels").show(ctx, |ui| {
                 ui.label(format!("This model has {levels} subdivision levels. A split makes a new mesh, so the levels go and what's on screen is all that's left."));
                 ui.label(RichText::new("Undo brings them back.").color(pal().text_2));
                 ui.add_space(6.0);

@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::{Duration, Instant, SystemTime};
 
-use egui::{Align2, Context, RichText};
+use egui::{Context, RichText};
 use glam::Vec3;
 
 use super::BarroApp;
@@ -399,7 +399,7 @@ impl BarroApp {
         let mut send = false;
         let mut stop = false;
         let mut choose = false;
-        egui::Window::new("Send to Umber").collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+        crate::modal::Modal::new("Send to Umber").show(ctx, |ui| {
             ui.set_max_width(400.0);
             if let Some(job) = &self.umber.send {
                 ui.label(format!("{}: {:.0}%", job.what, job.progress.get() * 100.0));

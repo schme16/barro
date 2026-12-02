@@ -6,7 +6,7 @@
 //! without asking, and so does a level step: it is the same surface cut finer or joined again, so the UVs come across and the maps are the same maps
 //! (`skincarry.rs`). Whatever else makes new triangles, a note says it let the painting go.
 
-use egui::{Align2, Context, RichText};
+use egui::{Context, RichText};
 
 use super::BarroApp;
 use crate::renderer::painted::Painted;
@@ -137,7 +137,7 @@ impl BarroApp {
         self.skinwork.seen = now;
         let Some(what) = self.skinwork.asking else { return };
         let mut answer: Option<Option<Choice>> = None;
-        egui::Window::new(format!("{} and the painting", what.name())).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+        crate::modal::Modal::new(format!("{} and the painting", what.name())).show(ctx, |ui| {
             ui.set_max_width(400.0);
             ui.label(format!("This model came painted, and the painting is laid on the triangles it has now. {} {}.", what.name(), what.does()));
             if !what.can_keep() {

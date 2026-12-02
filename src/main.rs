@@ -5,6 +5,7 @@
 
 mod adjust;
 mod dialog;
+mod modal;
 mod layout;
 mod radial;
 mod app;

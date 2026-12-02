@@ -80,7 +80,7 @@ impl Panel {
             return;
         }
         let mut open = true;
-        egui::Window::new("Credits").open(&mut open).collapsible(false).resizable(false).default_width(560.0).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+        crate::modal::Modal::new("Credits").open(&mut open).default_width(560.0).show(ctx, |ui| {
             ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
             ui.label(RichText::new("Barro's starter models were made by other people. The ones whose licence asks for a credit come first.").font(theme::medium(11.5)).color(pal().text_2));
             for c in CREDITS.iter() {

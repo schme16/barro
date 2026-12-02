@@ -2,7 +2,7 @@
 //! says it's on, the question about subdivision levels, and the hook that starts each stroke with it.
 //! The work itself is in `topo.rs`.
 
-use egui::{Align2, RichText};
+use egui::{RichText};
 
 use super::BarroApp;
 use crate::brush::{Stroke, Tool};
@@ -198,7 +198,7 @@ impl BarroApp {
         }
         let levels = self.mesh.multi.as_ref().map_or(0, |m| m.top() + 1);
         let mut answer = None;
-        egui::Window::new("Dynamic topology drops the levels").collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+        crate::modal::Modal::new("Dynamic topology drops the levels").show(ctx, |ui| {
             ui.label(format!("This model has {levels} subdivision levels. Adding and taking away triangles under the brush makes them one mesh, so the levels go and what's on screen is all that's left."));
             ui.label(RichText::new("Undo brings them back.").color(pal().text_2));
             ui.add_space(6.0);

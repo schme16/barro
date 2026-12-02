@@ -637,7 +637,7 @@ impl BarroApp {
         if self.boolean.confirm {
             let levels = self.mesh.multi.as_ref().map_or(0, |m| m.top() + 1);
             let mut answer = None;
-            egui::Window::new("This drops the levels").collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+            crate::modal::Modal::new("This drops the levels").show(ctx, |ui| {
                 ui.label(format!("The object in hand has {levels} subdivision levels. A boolean makes a new mesh, so the levels go and what's on screen is all that's left."));
                 ui.label(RichText::new("Undo brings them back.").color(p.text_2));
                 ui.add_space(6.0);

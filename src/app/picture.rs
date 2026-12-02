@@ -501,7 +501,7 @@ impl BarroApp {
         let (mut save, mut cancel) = (false, false);
         let ffmpeg = self.picture.ffmpeg();
         let title = if kind == Kind::Still { "Save a picture" } else { "Save a turntable" };
-        egui::Window::new(title).id(egui::Id::new("picture dialog")).open(&mut open).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+        crate::modal::Modal::new(title).id(egui::Id::new("picture dialog")).open(&mut open).show(ctx, |ui| {
             ui.set_width(360.0);
             let s = &mut self.picture.settings;
             ui.label(RichText::new(if kind == Kind::Still { "The view as it is now: its look, lens and angle." } else { "The view as it is now, turned once round the up axis." }).size(11.5).color(p.text_3));

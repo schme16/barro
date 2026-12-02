@@ -212,7 +212,7 @@ impl BarroApp {
             let text = text.clone();
             let page = self.updater.latest.as_ref().map_or(update::RELEASES_PAGE.to_string(), |r| r.page.clone());
             let mut close = false;
-            egui::Window::new("The update didn't work").collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+            crate::modal::Modal::new("The update didn't work").show(ctx, |ui| {
                 ui.set_max_width(460.0);
                 ui.label(text);
                 ui.add_space(4.0);

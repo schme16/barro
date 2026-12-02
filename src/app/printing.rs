@@ -7,7 +7,7 @@
 //! the same pass as the objects, and placed beside the model by a matrix each frame, so a change of unit or size costs no upload.
 
 use crate::theme::Menus as _;
-use egui::{Align2, Context, Pos2, Rect, RichText, Sense, Stroke, Vec2};
+use egui::{Context, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use glam::Vec3;
 
 use super::{BarroApp, scene};
@@ -259,7 +259,7 @@ impl BarroApp {
             ask.fresh = false;
         }
         let (mut open, mut apply, mut cancel) = (true, false, false);
-        egui::Window::new("Set size").open(&mut open).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+        crate::modal::Modal::new("Set size").open(&mut open).show(ctx, |ui| {
             ui.set_min_width(300.0);
             ui.label(RichText::new(format!("Scale {name} until one side is the length you type.")).color(pal().text_2));
             ui.add_space(4.0);
@@ -417,7 +417,7 @@ impl BarroApp {
         };
         let picking = self.picking_a_file();
         let (mut open, mut go) = (true, false);
-        egui::Window::new(title).open(&mut open).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+        crate::modal::Modal::new(title).open(&mut open).show(ctx, |ui| {
             ui.set_min_width(340.0);
             let o = &mut ask.opts;
             ui.horizontal(|ui| {

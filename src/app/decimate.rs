@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
-use egui::{Align2, Context, RichText};
+use egui::{Context, RichText};
 use glam::Vec3;
 
 use super::BarroApp;
@@ -310,7 +310,7 @@ impl BarroApp {
         if self.decimate.confirm {
             let levels = self.mesh.multi.as_ref().map_or(0, |m| m.top() + 1);
             let mut answer = None;
-            egui::Window::new("Decimate drops the levels").collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+            crate::modal::Modal::new("Decimate drops the levels").show(ctx, |ui| {
                 ui.label(format!("This model has {levels} subdivision levels. Decimating makes one new mesh, so the levels go and what's on screen is all that's left."));
                 ui.label(RichText::new("Undo brings them back.").color(p.text_2));
                 ui.add_space(6.0);

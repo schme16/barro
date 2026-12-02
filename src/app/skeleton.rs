@@ -272,7 +272,7 @@ impl BarroApp {
             return;
         }
         let mut answer = None;
-        egui::Window::new("Make the skin again?").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+        crate::modal::Modal::new("Make the skin again?").show(ctx, |ui| {
             ui.set_max_width(340.0);
             ui.label("You've painted weights on this skin. A new skin would replace them with the ones worked out from the joints.");
             ui.label("Keeping them lays what you painted over the new skin, point by point (it only fits when the joints are the same bones). Either way, Ctrl+Z gives the old skin back.");

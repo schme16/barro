@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
-use egui::{Align2, Context, RichText};
+use egui::{Context, RichText};
 use glam::{Quat, Vec3};
 
 use super::BarroApp;
@@ -892,7 +892,7 @@ impl BarroApp {
         }
         self.poll_files(ctx);
 
-        if !ctx.egui_wants_keyboard_input() && self.files.ask.is_none() && self.files.offer.is_empty() {
+        if !ctx.egui_wants_keyboard_input() && !crate::modal::is_open(ctx) && self.files.ask.is_none() && self.files.offer.is_empty() {
             let (save_as, open, save) = (self.keys.fired(ctx, Action::SaveAs), self.keys.fired(ctx, Action::Open), self.keys.fired(ctx, Action::Save));
             if !self.files.busy() {
                 if open {
@@ -949,7 +949,7 @@ impl BarroApp {
             let mut restore = None;
             let mut discard = None;
             let mut later = false;
-            egui::Window::new("Barro found work that wasn't saved").collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+            crate::modal::Modal::new("Barro found work that wasn't saved").show(ctx, |ui| {
                 ui.label("Barro closed before this was saved. You can get it back now.");
                 ui.add_space(8.0);
                 for r in &self.files.offer {
@@ -991,7 +991,7 @@ impl BarroApp {
                 After::Open | After::OpenPath(_) => "opening another file",
             };
             let mut choice = None;
-            egui::Window::new(format!("Save {} first?", self.files.name)).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+            crate::modal::Modal::new(format!("Save {} first?", self.files.name)).show(ctx, |ui| {
                 ui.label(format!("You have changes that aren't saved. Save them before {verb}, or they're gone."));
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
@@ -1023,7 +1023,7 @@ impl BarroApp {
         // Something went wrong: said plainly, and stays until you've read it.
         if let Some(text) = self.files.problem.clone() {
             let mut ok = false;
-            egui::Window::new("That didn't work").collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+            crate::modal::Modal::new("That didn't work").show(ctx, |ui| {
                 ui.set_max_width(460.0);
                 ui.label(text);
                 ui.add_space(8.0);
