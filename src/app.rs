@@ -289,6 +289,9 @@ pub struct BarroApp {
     /// Face sets: the one in hand, the menus and a split under way (`app/sets.rs`).
     sets: sets::Sets,
     active: Option<Active>,
+    /// A stroke on the card still owed its last pages when the pen came down again: they land in its before picture, and its undo step is
+    /// kept once they are in, while the new stroke goes on (see `GpuBrush::waiting`).
+    finishing: Option<Active>,
     nav: Option<Nav>,
     dirty: Dirty,
     spare: Before,
@@ -526,6 +529,7 @@ impl BarroApp {
             mask_tools: MaskTools::default(),
             sets: Default::default(),
             active: None,
+            finishing: None,
             nav: None,
             dirty,
             spare: Before::default(),
@@ -655,6 +659,7 @@ impl BarroApp {
         self.dirty.begin(self.mesh.pos.len());
         self.history.clear();
         self.active = None;
+        self.finishing = None;
         if let Some(g) = &mut self.gpu {
             g.cancel();
         }
@@ -910,16 +915,26 @@ impl BarroApp {
     }
 
     fn begin_stroke(&mut self, ctx: &egui::Context, rect: Rect, p: Pos2) {
-        // A stroke on the card that is still waiting for its last pages to come back (the pen was lifted and put down again within a few frames) is
-        // finished first: its pages go into its own before picture, and its undo step is kept. (It was dropped, steps and all, when the press came first.)
+        let tool = self.stroke_tool(ctx);
+        // A stroke on the card that is still waiting for its last pages to come back (the pen was lifted and put down again within a few frames)
+        // is set to one side: its pages go into its own before picture as they come, and its undo step is kept once they are in. A new stroke on
+        // the card waits on the card for them, so the press doesn't (it waited 20 to 60 ms at 21 million triangles); one that can't be there
+        // waits here. (Any stroke still finishing from before that is finished first: one waits at most.)
+        self.finish_now();
         if self.active.as_ref().is_some_and(|a| a.gpu) {
-            if let (Some(g), Some(a)) = (&mut self.gpu, &mut self.active) {
-                g.flush_blocking(&mut self.mesh, Some(&mut a.stroke.before));
+            if self.gpu.as_ref().is_some_and(|g| g.clean()) {
+                self.end_stroke();
+            } else if crate::gpubrush::supports(tool) {
+                self.finishing = self.active.take();
+                self.tips.drag = None;
+            } else {
+                if let (Some(g), Some(a)) = (&mut self.gpu, &mut self.active) {
+                    g.flush_blocking(&mut self.mesh, Some(&mut a.stroke.before));
+                }
+                self.end_stroke();
             }
-            self.end_stroke();
         }
         self.prim_commit();
-        let tool = self.stroke_tool(ctx);
         if !self.layers_allow_stroke(tool) {
             return;
         }
@@ -952,13 +967,16 @@ impl BarroApp {
         }
         // Big enough models sculpt on the card where they can (`gpubrush.rs`), and take no dynamic topology there.
         let mut on_card = self.gpu_stroke_ok(&stroke, tool);
+        if !on_card {
+            self.finish_now();
+        }
         if on_card {
             let shape = self.shapes.of(tool).clone();
             if tool == Tool::Mask {
                 self.mesh.mask.ensure(self.mesh.pos.len());
             }
             if let Some(g) = &mut self.gpu {
-                g.begin_stroke(&mut self.mesh, None, tool, &shape.falloff, shape.stamp());
+                g.begin_stroke(&self.mesh, tool, &shape.falloff, shape.stamp());
             }
             self.dab_ms = 0.05;
         } else {
@@ -978,7 +996,9 @@ impl BarroApp {
                     g.push(job);
                 }
             } else {
+                // A grab too big for the card works here, so the last stroke's pages are all in first.
                 on_card = false;
+                self.finish_now();
                 let ahead = self.rest.take(self.rev, self.objs.active);
                 stroke.grab_with(&self.mesh, Dab { centre, radius, strength: 1.0, invert: false }, ahead.as_ref());
             }
@@ -1137,13 +1157,27 @@ impl BarroApp {
         // A stroke on the card is over once the card has sent back every page it changed (a few frames; the frames go on meanwhile).
         if self.active.as_ref().is_some_and(|a| a.gpu) {
             let Some(g) = &mut self.gpu else { return };
-            if !g.clean() {
+            if !g.clean() || self.finishing.is_some() {
                 return;
             }
             // The card made every one of these points and normals itself, so they aren't sent again (a long stroke's pages went over in one frame, 244 ms at 21 million triangles).
         }
         let Some(a) = self.active.take() else { return };
         self.tips.drag = None;
+        self.close_stroke(a);
+    }
+
+    /// The stroke set to one side by a press (see `finishing`), finished now: whatever pages it is still owed are waited for.
+    fn finish_now(&mut self) {
+        let Some(mut f) = self.finishing.take() else { return };
+        if let Some(g) = &mut self.gpu {
+            g.flush_blocking(&mut self.mesh, Some(&mut f.stroke.before));
+        }
+        self.close_stroke(f);
+    }
+
+    /// Keeps a finished stroke's undo step.
+    fn close_stroke(&mut self, a: Active) {
         let tool = a.stroke.tool;
         let mut stroke = a.stroke;
         let topo = stroke.take_topo();
@@ -1224,7 +1258,7 @@ impl BarroApp {
 
     /// Whether the model can take an undo or redo now.
     pub(super) fn undo_free(&self) -> bool {
-        self.active.is_none() && self.gizmo.live_is_none() && !self.swapping() && !self.layers.busy() && !self.mask_tools.busy()
+        self.active.is_none() && self.finishing.is_none() && self.gizmo.live_is_none() && !self.swapping() && !self.layers.busy() && !self.mask_tools.busy()
     }
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
@@ -1848,6 +1882,7 @@ impl BarroApp {
         let card = crate::corner::card(rect, self.screen.dock.gizmo_left()).filter(|_| self.view.corner);
         self.right_stack = crate::corner::stack_bottom(rect, card.is_some());
         let weight_view_on = self.skel_shown() && !self.gizmo.posing();
+        let mut finished = false;
         if let (Some(rs), Some(r)) = (frame.wgpu_render_state(), self.renderer.as_mut()) {
             // The paint of the painted models goes over a slice a frame; what is drawn changes when one is whole, or a triangle is hidden or shown.
             if r.painted_sync(rs, &painted) {
@@ -1921,7 +1956,7 @@ impl BarroApp {
                 let big = self.mesh.tris.len() >= crate::gpubrush::threshold();
                 match r.vertex_buffer().cloned() {
                     Some(vb) if big => {
-                        if self.active.is_none() && !r.streaming() && !g.prepare(&self.mesh, &vb) {
+                        if self.active.is_none() && self.finishing.is_none() && !r.streaming() && !g.prepare(&self.mesh, &vb) {
                             ctx.request_repaint();
                         }
                     }
@@ -1931,8 +1966,13 @@ impl BarroApp {
                 g.time = r.time_draws;
                 let on_card = self.active.as_ref().is_some_and(|a| a.gpu);
                 let timed = Instant::now();
-                let before = self.active.as_mut().filter(|a| a.gpu).map(|a| &mut a.stroke.before);
+                // Reads land in the stroke set to one side while there is one: they are all its own until the new stroke goes.
+                let before = match &mut self.finishing {
+                    Some(f) => Some(&mut f.stroke.before),
+                    None => self.active.as_mut().filter(|a| a.gpu).map(|a| &mut a.stroke.before),
+                };
                 let landed = g.frame(&mut self.mesh, before);
+                finished = self.finishing.is_some() && if self.active.as_ref().is_some_and(|a| a.gpu) { !g.waiting() } else { g.clean() };
                 if on_card || !landed.is_empty() {
                     self.stats.finish_ms += (timed.elapsed().as_secs_f32() * 1000.0 - g.last_ms).max(0.0);
                     self.stats.brush_ms += g.last_ms;
@@ -2067,6 +2107,11 @@ impl BarroApp {
                 }
                 None => self.corner.put_away(),
             }
+        }
+        if finished
+            && let Some(f) = self.finishing.take()
+        {
+            self.close_stroke(f);
         }
 
         // The brush ring, lying on the clay where it would land, and a fainter one at each symmetry copy.

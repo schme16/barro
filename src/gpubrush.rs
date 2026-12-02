@@ -211,6 +211,12 @@ struct Staging {
     done: usize,
 }
 
+/// What a stroke that is waiting for the last one gives the card once it goes (see `GpuBrush::next`).
+struct Next {
+    tool: Tool,
+    tables: Vec<f32>,
+}
+
 struct Pipes {
     group0: wgpu::BindGroupLayout,
     group1: wgpu::BindGroupLayout,
@@ -236,6 +242,10 @@ pub struct GpuBrush {
     tool: Option<Tool>,
     /// Grab: where each copy began and how big it is, for each drag.
     grab: Option<(Vec<CopyJob>, f32)>,
+    /// A stroke begun while the last was still owed pages: it waits here, its dabs held in `jobs` after the last stroke's first `held`, until
+    /// those pages are in (a frame or a few), so each read lands in the before picture of the stroke that made it and the press doesn't wait.
+    next: Option<Next>,
+    held: usize,
     /// Wait for the card after each frame's passes and time them (the bench turns this on).
     pub time: bool,
     /// How long a frame may spend putting reads into the window's copy before it leaves the rest for the next (the one it began, at least).
@@ -278,7 +288,7 @@ impl GpuBrush {
         let staging = (0..STAGINGS)
             .map(|_| Staging { buf: device.create_buffer(&wgpu::BufferDescriptor { label: Some("brush read"), size: (OUT_WORDS * 4) as u64, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }), ready: Arc::new(AtomicBool::new(false)), busy: false, epoch: 0, done: 0 })
             .collect();
-        Some(GpuBrush { device, queue, pipes: Pipes { group0, group1, p }, uniform, uniform_bind, res: None, jobs: Vec::new(), staging, inflight: VecDeque::new(), epoch: 0, clean_epoch: 0, stamp: 0, stroke: 0, tool: None, grab: None, time: false, land_ms: LAND_MS, last_ms: 0.0, last_submit_ms: 0.0, last_read: 0 })
+        Some(GpuBrush { device, queue, pipes: Pipes { group0, group1, p }, uniform, uniform_bind, res: None, jobs: Vec::new(), staging, inflight: VecDeque::new(), epoch: 0, clean_epoch: 0, stamp: 0, stroke: 0, tool: None, grab: None, next: None, held: 0, time: false, land_ms: LAND_MS, last_ms: 0.0, last_submit_ms: 0.0, last_read: 0 })
     }
 
     fn key_of(mesh: &SculptMesh, verts: &wgpu::Buffer) -> Key {
@@ -385,19 +395,9 @@ impl GpuBrush {
     }
 
     /// Gives the card what a stroke of `tool` works from: the bounds of every page as they are now, the falloff and the tip, and a copy of the
-    /// points where the brush needs one. Waits (a few milliseconds at most) for the last stroke's pages to be read if they aren't yet.
-    pub fn begin_stroke(&mut self, mesh: &mut SculptMesh, mut before: Option<&mut Before>, tool: Tool, falloff: &Falloff, stamp: Option<&Stamp>) {
-        self.flush_blocking(mesh, before.as_deref_mut());
-        let Some(res) = &mut self.res else { return };
-        self.stroke += 1;
-        self.tool = Some(tool);
-        self.grab = None;
-        let mut b: Vec<[f32; 4]> = Vec::with_capacity(res.n_pages * 2);
-        for p in &mesh.pages {
-            b.push([p.min.x, p.min.y, p.min.z, 0.0]);
-            b.push([p.max.x, p.max.y, p.max.z, 0.0]);
-        }
-        self.queue.write_buffer(&res.bounds, 0, bytemuck::cast_slice(&b));
+    /// points where the brush needs one. When the last stroke is still owed pages it doesn't wait for them: the stroke waits (see `next`) and
+    /// its dabs are held until they are in. `waiting` says when that is over.
+    pub fn begin_stroke(&mut self, mesh: &SculptMesh, tool: Tool, falloff: &Falloff, stamp: Option<&Stamp>) {
         let mut t: Vec<f32> = vec![0.0; 260];
         t[0] = stamp.map_or(0.0, |s| (s.weights().len() as f32).sqrt().round());
         for i in 0..=256 {
@@ -406,8 +406,35 @@ impl GpuBrush {
         if let Some(s) = stamp {
             t.extend_from_slice(s.weights());
         }
-        self.queue.write_buffer(&res.tables, 0, bytemuck::cast_slice(&t));
-        if (indexed(tool) || tool == Tool::Grab) && res.start.is_none() {
+        let next = Next { tool, tables: t };
+        if self.clean() {
+            self.start(mesh, next);
+        } else {
+            // One stroke waits at most: the window finishes the last before a third begins.
+            debug_assert!(self.next.is_none(), "a stroke began while another was waiting");
+            self.held = self.jobs.len();
+            self.next = Some(next);
+        }
+    }
+
+    /// Whether a stroke begun with the last one still owed pages is waiting for them.
+    pub fn waiting(&self) -> bool {
+        self.next.is_some()
+    }
+
+    fn start(&mut self, mesh: &SculptMesh, next: Next) {
+        let Some(res) = &mut self.res else { return };
+        self.stroke += 1;
+        self.tool = Some(next.tool);
+        self.grab = None;
+        let mut b: Vec<[f32; 4]> = Vec::with_capacity(res.n_pages * 2);
+        for p in &mesh.pages {
+            b.push([p.min.x, p.min.y, p.min.z, 0.0]);
+            b.push([p.max.x, p.max.y, p.max.z, 0.0]);
+        }
+        self.queue.write_buffer(&res.bounds, 0, bytemuck::cast_slice(&b));
+        self.queue.write_buffer(&res.tables, 0, bytemuck::cast_slice(&next.tables));
+        if (indexed(next.tool) || next.tool == Tool::Grab) && res.start.is_none() {
             let start = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("brush stroke start"), size: (res.n_verts * 16).max(16) as u64, usage: wgpu::BufferUsages::STORAGE, mapped_at_creation: false });
             res.bind = bind_group(&self.device, &self.pipes.group0, [&res.verts, &res.ctl, &res.bounds, &res.tris, &res.adj, &res.vt, &res.vn, &start, &res.scratch, &res.tables, &res.out]);
             res.start = Some(start);
@@ -415,12 +442,14 @@ impl GpuBrush {
     }
 
     pub fn push(&mut self, job: Job) {
-        if let Job::Grab { copies, radius, .. } = &job {
-            self.grab = Some((copies.clone(), *radius));
-        }
         if let Job::Drag(_) = &job {
-            // Only the last drag of a frame matters: each is where the stroke is from where it began.
-            self.jobs.retain(|j| !matches!(j, Job::Drag(_)));
+            // Only the last drag of a frame matters: each is where the stroke is from where it began. (The last stroke's held ahead of a waiting one stay.)
+            let from = if self.next.is_some() { self.held } else { 0 };
+            let mut k = 0;
+            self.jobs.retain(|j| {
+                k += 1;
+                k <= from || !matches!(j, Job::Drag(_))
+            });
         }
         self.jobs.push(job);
     }
@@ -428,6 +457,8 @@ impl GpuBrush {
     /// Lets go of whatever is waiting or on its way, for a stroke that is called off (a new model replaced the one it worked on).
     pub fn cancel(&mut self) {
         self.jobs.clear();
+        self.next = None;
+        self.held = 0;
         if !self.inflight.is_empty() {
             let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
         }
@@ -450,7 +481,7 @@ impl GpuBrush {
 
     /// Whether everything the stroke did is on the window's copy: nothing waiting to go, nothing on its way back, and a read since that found nothing left.
     pub fn clean(&self) -> bool {
-        self.jobs.is_empty() && self.inflight.is_empty() && self.clean_epoch == self.epoch
+        self.next.is_none() && self.jobs.is_empty() && self.inflight.is_empty() && self.clean_epoch == self.epoch
     }
 
     fn uniform_for(&self, res: &Resident, tool: u32, flags: u32, r: f32, strength: f32, reach: f32, layer: f32, search: f32, sign: f32, offset: Vec3, copies: &[CopyJob], stamp: u32) -> Vec<u8> {
@@ -477,14 +508,26 @@ impl GpuBrush {
         let landed = self.land_ready(mesh, before.as_deref_mut());
         if self.res.as_ref().is_none_or(|r| r.stage < 4) {
             self.jobs.clear();
+            self.next = None;
             return landed;
         }
+        // A waiting stroke goes once the last one's pages are all in (they landed just now, in its before picture); until then only the
+        // last one's own dabs go, and reads for what it still owes.
+        if self.next.is_some() && self.held == 0 && self.inflight.is_empty() && self.clean_epoch == self.epoch {
+            let next = self.next.take().expect("a stroke is waiting");
+            self.start(mesh, next);
+        }
         let owed = self.epoch != self.clean_epoch;
-        if self.jobs.is_empty() && !owed {
+        let jobs: Vec<Job> = if self.next.is_some() {
+            let held = std::mem::take(&mut self.held);
+            self.jobs.drain(..held).collect()
+        } else {
+            std::mem::take(&mut self.jobs)
+        };
+        if jobs.is_empty() && !owed {
             return landed;
         }
         let started = Instant::now();
-        let jobs = std::mem::take(&mut self.jobs);
         let mut chunks: Vec<&[Job]> = jobs.chunks(SLOTS - 1).collect();
         if chunks.is_empty() {
             chunks.push(&[]);
@@ -513,6 +556,9 @@ impl GpuBrush {
         for job in jobs {
             self.stamp = self.stamp.wrapping_add(1).max(1);
             stamps.push(self.stamp);
+            if let Job::Grab { copies, radius, .. } = job {
+                self.grab = Some((copies.clone(), *radius));
+            }
             match job {
                 Job::Dab(d) => {
                     let (t, flags) = tool_flags(d);
@@ -731,12 +777,14 @@ impl GpuBrush {
         left
     }
 
-    /// Waits for the card to finish and every page to come back (end of a stroke, a test); the window uses `frame` and looks at `clean`.
+    /// Waits for the card to finish and every page of one stroke to come back (a test, or a stroke that can't wait); the window uses `frame` and
+    /// looks at `clean` and `waiting`. With a stroke waiting this is the last stroke's pages, and the waiting one is let go (not finished).
     pub fn flush_blocking(&mut self, mesh: &mut SculptMesh, mut before: Option<&mut Before>) {
         // Everything comes back before this returns, whatever it takes a frame.
         self.land_ms = f32::INFINITY;
+        let was_waiting = self.waiting();
         for _ in 0..10_000 {
-            if self.clean() {
+            if if was_waiting { !self.waiting() } else { self.clean() } {
                 break;
             }
             self.frame(mesh, before.as_deref_mut());
@@ -843,7 +891,7 @@ mod tests {
         s.symmetry(copies);
         s.shaped(shape.clone(), Vec3::X);
         assert!(s.gpu_ok());
-        g.begin_stroke(&mut gpu, None, tool, &shape.falloff, shape.stamp());
+        g.begin_stroke(&gpu, tool, &shape.falloff, shape.stamp());
         if let Some(offset) = drag {
             g.push(s.gpu_grab(&gpu, dabs[0]).expect("few enough pages"));
             g.flush_blocking(&mut gpu, Some(&mut s.before));
@@ -940,8 +988,8 @@ mod tests {
         assert!(worst < 2e-3, "a point is {worst} from where the processor put it");
     }
 
-    /// Many quick strokes one on the heels of another (each press finishes the last, as the window does), some of them called off half way (as a new model does), the
-    /// reads always behind: no read names a page the model lacks, and what the card holds at the end is what the window's copy holds.
+    /// Many quick strokes one on the heels of another (each press sets the last to one side to finish, as the window does), some of them called off half way (as a new
+    /// model does), the reads always behind: no read names a page the model lacks, and what the card holds at the end is what the window's copy holds.
     #[test]
     fn gpu_brush_many_quick_strokes_and_call_offs_leave_no_bad_read() {
         let _one_at_a_time = GPU.lock().unwrap_or_else(|e| e.into_inner());
@@ -958,21 +1006,38 @@ mod tests {
             assert!(spins < 10_000, "the model never got onto the card");
         }
         let shape = Shape::default();
-        let mut last = None;
+        let mut last: Option<Stroke> = None;
+        let mut finishing: Option<Stroke> = None;
+        // The window's frame: reads land in the stroke set to one side until the new one goes.
+        let frame = |g: &mut GpuBrush, mesh: &mut SculptMesh, s: &mut Stroke, finishing: &mut Option<Stroke>| {
+            g.frame(mesh, Some(&mut finishing.as_mut().unwrap_or(s).before));
+            if !g.waiting() {
+                *finishing = None;
+            }
+        };
         for k in 0..24u32 {
             let mut s = Stroke::begin(Tool::Draw, &mesh, Before::default());
             s.shaped(shape.clone(), Vec3::X);
-            // The press finishes the stroke before it (it was waiting for its last pages).
-            g.begin_stroke(&mut mesh, last.as_mut().map(|s: &mut Stroke| &mut s.before), Tool::Draw, &shape.falloff, shape.stamp());
+            // A stroke still finishing from before is finished now, and the last is set to one side if it is owed pages.
+            if let Some(mut f) = finishing.take() {
+                g.flush_blocking(&mut mesh, Some(&mut f.before));
+            }
+            if !g.clean() {
+                finishing = last.take();
+            }
+            g.begin_stroke(&mesh, Tool::Draw, &shape.falloff, shape.stamp());
             for i in 0..(3 + k % 4) {
                 let at = Vec3::new(0.3 * (k % 5) as f32, 1.0, 0.2 * i as f32).normalize();
                 g.push(s.gpu_dab(Dab { centre: at, radius: if k % 2 == 0 || i % 2 == 0 { 2.5 } else { 0.4 }, strength: 0.1, invert: k % 3 == 2 }));
                 if k % 2 == 0 || i % 2 == 1 {
-                    g.frame(&mut mesh, Some(&mut s.before));
+                    frame(&mut g, &mut mesh, &mut s, &mut finishing);
                 }
             }
-            g.frame(&mut mesh, Some(&mut s.before));
+            frame(&mut g, &mut mesh, &mut s, &mut finishing);
             if k == 11 {
+                if let Some(mut f) = finishing.take() {
+                    g.flush_blocking(&mut mesh, Some(&mut f.before));
+                }
                 // Before any is called off the card and the window's copy are the same: the card's bounds are the bounds of the window's points.
                 g.flush_blocking(&mut mesh, Some(&mut s.before));
                 let bounds = g.read_bounds();
@@ -983,11 +1048,135 @@ mod tests {
             }
             if k > 11 && k % 4 == 3 {
                 g.cancel();
+                finishing = None;
             }
             last = Some(s);
         }
+        if let Some(mut f) = finishing.take() {
+            g.flush_blocking(&mut mesh, Some(&mut f.before));
+        }
         g.flush_blocking(&mut mesh, last.as_mut().map(|s| &mut s.before));
         assert_eq!(crate::mesh::rejected_pages(), before, "a read named a page the model doesn't have");
+    }
+
+    /// A press that comes while the last stroke is owed pages doesn't wait for them: the new stroke waits on the card, each read lands in the
+    /// before picture of the stroke that made it, and undoing the two in turn gives back the model after the first and then the model as it was.
+    #[test]
+    fn gpu_brush_a_stroke_begun_before_the_last_is_in_keeps_each_undo_its_own() {
+        let _one_at_a_time = GPU.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(rs) = card() else { return };
+        let shape = Shape::default();
+        let dab = |i: usize, invert: bool| Dab { centre: Vec3::new(0.1 * i as f32, 1.0, 0.0).normalize(), radius: 0.5, strength: 0.6, invert };
+        // Two strokes over the same clay, the second begun with the first's last dabs still on the card (`quick`), or after it is all in.
+        let run = |quick: bool| {
+            let mut mesh = bumpy_at(7);
+            let mut r = Renderer::new(&rs.device, &rs.queue);
+            r.set_mesh(&rs.device, &rs.queue, &mesh);
+            let verts = r.vertex_buffer().expect("the points are on the card").clone();
+            let mut g = GpuBrush::new(rs.device.clone(), rs.queue.clone()).expect("the card binds enough buffers");
+            let mut spins = 0;
+            while !g.prepare(&mesh, &verts) {
+                spins += 1;
+                assert!(spins < 10_000, "the model never got onto the card");
+            }
+            let mut one = Stroke::begin(Tool::Draw, &mesh, Before::default());
+            one.shaped(shape.clone(), Vec3::X);
+            g.begin_stroke(&mesh, Tool::Draw, &shape.falloff, shape.stamp());
+            for i in 0..6 {
+                g.push(one.gpu_dab(dab(i, false)));
+                g.frame(&mut mesh, Some(&mut one.before));
+            }
+            if !quick {
+                g.flush_blocking(&mut mesh, Some(&mut one.before));
+            }
+            let mut two = Stroke::begin(Tool::Draw, &mesh, Before::default());
+            two.shaped(shape.clone(), Vec3::X);
+            g.begin_stroke(&mesh, Tool::Draw, &shape.falloff, shape.stamp());
+            assert_eq!(g.waiting(), quick, "a stroke waits on the card only when the last is owed pages");
+            let mut finishing = quick;
+            for i in 0..6 {
+                g.push(two.gpu_dab(dab(5 - i, true)));
+                g.frame(&mut mesh, Some(if finishing { &mut one.before } else { &mut two.before }));
+                finishing &= g.waiting();
+            }
+            if finishing {
+                g.flush_blocking(&mut mesh, Some(&mut one.before));
+            }
+            g.flush_blocking(&mut mesh, Some(&mut two.before));
+            assert!(g.clean());
+            let both = mesh.pos.clone();
+            for (k, &v) in two.before.verts.iter().enumerate() {
+                mesh.pos[v as usize] = two.before.pos[k];
+            }
+            let first = mesh.pos.clone();
+            for (k, &v) in one.before.verts.iter().enumerate() {
+                mesh.pos[v as usize] = one.before.pos[k];
+            }
+            (both, first, mesh.pos.clone())
+        };
+        let (Some(quick), Some(slow)) = (Some(run(true)), Some(run(false))) else { return };
+        let untouched = bumpy_at(7).pos;
+        let worst = |a: &[Vec3], b: &[Vec3]| a.iter().zip(b).map(|(p, q)| p.distance(*q)).fold(0.0f32, f32::max);
+        assert!(worst(&slow.0, &untouched) > 1e-3, "the strokes moved the clay");
+        assert!(worst(&quick.0, &slow.0) < 1e-5, "both strokes: {} from the strokes one after the other", worst(&quick.0, &slow.0));
+        assert!(worst(&quick.1, &slow.1) < 1e-5, "the second undone: {} from the first stroke alone", worst(&quick.1, &slow.1));
+        assert!(worst(&quick.2, &untouched) < 1e-6, "both undone: {} from the model as it was", worst(&quick.2, &untouched));
+        assert!(worst(&slow.2, &untouched) < 1e-6);
+    }
+
+    /// What a press right after a lift costs the window at `GPU_PRESS_LEVEL` (10 by default, 21 million triangles): a frame of a fast stroke
+    /// (16 wide dabs) goes, then the pen comes down again. Waiting for the last stroke's pages (as the press did) against the stroke waiting
+    /// on the card. `cargo test --release gpu_brush_press_timing -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn gpu_brush_press_timing() {
+        let _one_at_a_time = GPU.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(rs) = card() else { return };
+        let level = std::env::var("GPU_PRESS_LEVEL").ok().and_then(|v| v.parse().ok()).unwrap_or(10);
+        let mut mesh = SculptMesh::icosphere(level, 1.0);
+        let mut r = Renderer::new(&rs.device, &rs.queue);
+        r.set_mesh(&rs.device, &rs.queue, &mesh);
+        let verts = r.vertex_buffer().expect("the points are on the card").clone();
+        let mut g = GpuBrush::new(rs.device.clone(), rs.queue.clone()).expect("the card binds enough buffers");
+        while !g.prepare(&mesh, &verts) {}
+        let shape = Shape::default();
+        let ms = |t: Instant| t.elapsed().as_secs_f32() * 1000.0;
+        // 0: the pen stays up (the last stroke's pages land over the next frames, for what those frames cost on their own); 1: the press waits; 2: it doesn't.
+        for mode in [0, 1, 2, 0, 1, 2, 0, 1, 2] {
+            let wait = mode == 1;
+            let mut one = Stroke::begin(Tool::Draw, &mesh, Before::default());
+            one.shaped(shape.clone(), Vec3::X);
+            g.begin_stroke(&mesh, Tool::Draw, &shape.falloff, shape.stamp());
+            for i in 0..16 {
+                let a = i as f32 * 0.2;
+                g.push(one.gpu_dab(Dab { centre: Vec3::new(a.cos(), 0.3, a.sin()).normalize(), radius: 0.35, strength: 0.5, invert: false }));
+            }
+            g.frame(&mut mesh, Some(&mut one.before));
+            // (The window reuses a before picture, so making one isn't timed.)
+            let mut two = Stroke::begin(Tool::Draw, &mesh, Before::default());
+            two.shaped(shape.clone(), Vec3::X);
+            let t = Instant::now();
+            if wait {
+                g.flush_blocking(&mut mesh, Some(&mut one.before));
+            }
+            if mode > 0 {
+                g.begin_stroke(&mesh, Tool::Draw, &shape.falloff, shape.stamp());
+            }
+            let press = ms(t);
+            // The frames after it, as the window would run them (each lands at most a few milliseconds of reads).
+            let mut worst: f32 = 0.0;
+            let mut frames = 0;
+            let mut finishing = mode != 1;
+            while !g.clean() && frames < 500 {
+                let t = Instant::now();
+                g.frame(&mut mesh, Some(if finishing { &mut one.before } else { &mut two.before }));
+                finishing &= g.waiting();
+                worst = worst.max(ms(t));
+                frames += 1;
+                std::thread::sleep(std::time::Duration::from_millis(4));
+            }
+            println!("{:28}: the press {press:6.2} ms, then {frames} frames to finish, the worst {worst:5.2} ms", ["no press", "waiting for the last stroke", "the stroke waits on the card"][mode]);
+        }
     }
 
     #[test]

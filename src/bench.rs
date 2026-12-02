@@ -68,6 +68,8 @@ struct Samples {
     save: Vec<f32>,
     /// Brush plus normals time of the frame each stroke's first dab lands in.
     starts: Vec<f32>,
+    /// The same for the fast zigzags, each pressed the frame after the last lifted (with that stroke's last pages still on the card).
+    fast_starts: Vec<f32>,
     /// After the strokes, five undos then five redos, a few frames apart: each frame's time, what
     /// undo or redo took on the window's thread, and the normals that followed it.
     undo_frames: Vec<f32>,
@@ -205,6 +207,9 @@ impl Bench {
             }
             self.now.fast_brush.push(s.brush_ms);
             self.now.fast_finish.push(s.finish_ms);
+            if (f - fast_from) % FAST_FRAMES == 1 {
+                self.now.fast_starts.push(s.brush_ms + s.finish_ms);
+            }
         } else if f > self.warm_up {
             if let Some(last) = self.last {
                 self.now.frames.push((now - last).as_secs_f32() * 1000.0);
@@ -397,6 +402,7 @@ impl Bench {
         println!("    normals ms      {}", line(&a.fast_finish));
         println!("    frame ms        {}", line(&a.fast_frames));
         println!("  stroke starts ms {}", a.starts.iter().map(|v| format!("{v:.1}")).collect::<Vec<_>>().join(" "));
+        println!("  fast starts ms   {}", a.fast_starts.iter().map(|v| format!("{v:.1}")).collect::<Vec<_>>().join(" "));
         println!("  undo and redo     {UNDOS} each, {UNDO_GAP} frames apart:");
         println!("    frame ms        {}", line(&a.undo_frames));
         // The frames that did the undoing and redoing are the dearest in undo ms; the rest cost a hair for the check.
@@ -446,6 +452,7 @@ impl Samples {
         self.corner.extend(o.corner);
         self.save.extend(o.save);
         self.starts.extend(o.starts);
+        self.fast_starts.extend(o.fast_starts);
         self.undo_frames.extend(o.undo_frames);
         self.undo_swap.extend(o.undo_swap);
         self.undo_finish.extend(o.undo_finish);

@@ -31,6 +31,9 @@ pub(crate) fn card() -> Option<RenderState> {
         setup.device_descriptor = std::sync::Arc::new(move |adapter| {
             let mut desc = base(adapter);
             crate::gpubrush::want_limits(&adapter.limits(), &mut desc.required_limits);
+            // As the window asks, so a test can hold a dense model (21 million triangles is past the 256 MB default).
+            desc.required_limits.max_buffer_size = adapter.limits().max_buffer_size;
+            desc.required_limits.max_storage_buffer_binding_size = adapter.limits().max_storage_buffer_binding_size;
             desc
         });
     }
