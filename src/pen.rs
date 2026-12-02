@@ -548,6 +548,8 @@ mod xinput2 {
         let get = |axis: &Axis| pen.values.get(&axis.number).map(|v| axis.unit(*v));
         let pressure = get(&pen.pressure).unwrap_or(0.0);
         let tilt = pen.tilt.map(|a| a.and_then(|a| get(&a)).map_or(0.0, |u| u * 2.0 - 1.0));
+        // X11's Abs Tilt X grows as the pen's top leans left, the other way to Barro's lean (which way the top points), so it's turned round.
+        let tilt = [-tilt[0], tilt[1]];
 
         let mut s = shared.lock().unwrap();
         if s.device.as_deref() != Some(pen.name.as_str()) {
