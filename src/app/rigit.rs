@@ -631,7 +631,7 @@ impl BarroApp {
         if self.tool != Tool::Rig {
             return;
         }
-        egui::Window::new("Rig").collapsible(false).resizable(false).anchor(Align2::RIGHT_TOP, [-16.0, 64.0]).show(ctx, |ui| {
+        egui::Window::new("Rig").collapsible(false).resizable(false).anchor(Align2::RIGHT_TOP, [-16.0 - crate::layout::right_in(ctx), 64.0]).show(ctx, |ui| {
             ui.set_width(250.0);
             self.rig_controls(ui, ctx, false);
         });

@@ -147,11 +147,41 @@ pub const COMPACT_BELOW: Vec2 = Vec2::new(1000.0, 640.0);
 
 /// How wide the brush panel and its frame are, and the stack of Objects, Layers and Pictures.
 pub const TOOLS_W: f32 = 182.0;
-pub const STACK_W: f32 = 300.0;
 const GAP: f32 = 12.0;
 const EDGE: f32 = 16.0;
 /// The rail's width in compact.
 pub const RAIL_W: f32 = 64.0;
+/// The width inside a card of the Objects, Layers and Pictures stack (room for its row of buttons).
+pub const CARD_W: f32 = 278.0;
+/// The Layers side panel's width (out of compact): a card and its frame, and room round it.
+pub const SIDE_W: f32 = CARD_W + 18.0 + 2.0 * SIDE_PAD;
+/// The room round the cards in the side panel.
+const SIDE_PAD: f32 = 10.0;
+
+/// The Layers side panel's place this frame, docked down the side the brushes leave (the pen hand's), when it is shown: set by the
+/// app as it draws it, read by the Objects, Layers and Pictures panels to stack down it.
+pub fn set_side(ctx: &Context, side: Option<Rect>) {
+    ctx.data_mut(|d| d.insert_temp(Id::NULL.with("layers side"), side));
+}
+
+pub fn side(ctx: &Context) -> Option<Rect> {
+    ctx.data(|d| d.get_temp::<Option<Rect>>(Id::NULL.with("layers side"))).flatten()
+}
+
+/// Where a panel of the Objects, Layers and Pictures stack goes, with `lift` the stack before it (30 points and the panels above it,
+/// with their gaps): down the Layers side panel from its top, or, in compact, its flyout beside the rail.
+pub fn stack_pos(ctx: &Context, vp: Rect, lift: f32) -> (Align2, Pos2) {
+    match side(ctx) {
+        Some(r) => (Align2::LEFT_TOP, Pos2::new(r.min.x + SIDE_PAD, r.min.y + SIDE_PAD + (lift - 30.0).max(0.0))),
+        None => dock(ctx).stack_pos(vp, lift),
+    }
+}
+
+/// How far in from the window's right edge something anchored there has to sit to stay clear of the Layers side panel.
+pub fn right_in(ctx: &Context) -> f32 {
+    let d = dock(ctx);
+    if side(ctx).is_some() && d.left { SIDE_W } else { 0.0 }
+}
 
 /// Where the panels dock. Copied into egui's memory each frame (`Screen::begin`) and read by every panel through `dock(ctx)`.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -203,12 +233,6 @@ impl Dock {
         self.at(vp, EDGE + self.rail(), Some(EDGE + below), None)
     }
 
-    /// Where the Falloff and tip panel goes when it doesn't fit under the brushes: at the top of the stack's column, below the pills.
-    pub fn beside_pos(&self, vp: Rect) -> (Align2, Pos2) {
-        let x = EDGE + self.rail() + if self.compact { 0.0 } else { TOOLS_W + GAP };
-        self.at(vp, x, Some(EDGE + 36.0), None)
-    }
-
     /// The Objects, Layers and Pictures stack's place: the second column (the only one in compact), `lift` clear of the bottom.
     pub fn stack_pos(&self, vp: Rect, lift: f32) -> (Align2, Pos2) {
         let x = EDGE + self.rail() + if self.compact { 0.0 } else { TOOLS_W + GAP };
@@ -217,7 +241,7 @@ impl Dock {
 
     /// How far in from the docked edge everything docked reaches, and so where the pills and the history strip start.
     pub fn reach(&self) -> f32 {
-        EDGE + self.rail() + if self.compact { 0.0 } else { TOOLS_W + GAP + STACK_W + GAP }
+        EDGE + self.rail() + if self.compact { 0.0 } else { TOOLS_W + GAP }
     }
 
     /// Puts a bottom note (a pill, a line of what happened) beside the stack and clear of it, `dy` up from the bottom (negative).
@@ -227,6 +251,12 @@ impl Dock {
     }
 
     /// The history strip's offset from the middle of the view: toward the free side, so it sits in the middle of what the panels leave.
+    pub fn strip_dx_in(&self, ctx: &Context) -> f32 {
+        // The Layers side panel takes its width from one side of the window, so the middle of the view moves by half of it.
+        let side = if side(ctx).is_some() { SIDE_W / 2.0 } else { 0.0 };
+        self.strip_dx() + if self.left { -side } else { side }
+    }
+
     pub fn strip_dx(&self) -> f32 {
         let d = self.reach() / 2.0;
         if self.left { d } else { -d }
@@ -566,16 +596,19 @@ mod tests {
     }
 
     #[test]
-    fn the_columns_do_not_overlap_in_either_layout() {
-        for left in [true, false] {
-            let d = Dock { left, compact: false, large: false };
-            let (_, tools) = d.tools_pos(vp());
-            let (_, stack) = d.stack_pos(vp(), 30.0);
-            let (_, beside) = d.beside_pos(vp());
-            let gap = if left { stack.x - tools.x } else { tools.x - stack.x };
-            assert!(gap >= TOOLS_W, "{gap}");
-            assert_eq!(beside.x, stack.x, "the falloff panel sits at the top of the stack's column");
-        }
+    fn the_stack_goes_down_the_side_panel_and_anything_at_the_right_edge_moves_in() {
+        let ctx = Context::default();
+        let side = Rect::from_min_size(Pos2::new(1280.0 - SIDE_W, 92.0), Vec2::new(SIDE_W, 700.0));
+        set_side(&ctx, Some(side));
+        let (pivot, top) = stack_pos(&ctx, vp(), 30.0);
+        let (_, next) = stack_pos(&ctx, vp(), 30.0 + 120.0 + 10.0);
+        assert_eq!(pivot, Align2::LEFT_TOP);
+        assert!(side.contains(top) && top.x + CARD_W + 18.0 <= side.max.x + 0.5);
+        assert_eq!(next.y - top.y, 130.0);
+        ctx.data_mut(|d| d.insert_temp(Id::NULL.with("dock"), Dock::default()));
+        assert_eq!(right_in(&ctx), SIDE_W);
+        set_side(&ctx, None);
+        assert_eq!(right_in(&ctx), 0.0);
     }
 
     #[test]

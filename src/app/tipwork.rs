@@ -102,10 +102,12 @@ impl TipsState {
 }
 
 impl BarroApp {
-    /// The panel, in the stack above the pictures; and what it asks for.
+    /// The panel, and what it asks for.
     pub(super) fn tips_panel(&mut self, ctx: &Context, vp: Rect) {
         let tool = self.tool;
-        let lift = 30.0 + self.objpanel.height + 10.0 + self.layers.panel.height + 10.0 + self.refs.panel.height + 10.0;
+        // Out of compact it hangs from the bar along the top; in compact it is the rail's flyout.
+        let lift = 30.0;
+        self.tips.panel.place = (!self.screen.dock.compact).then(|| super::toolbar::Drops::under(self.drops.tips));
         let picked = self.shapes.tip_of(tool).map(|t| t.id.clone()).or_else(|| (!tool.takes_tip()).then(|| self.shapes.tip_of(Tool::Draw).map(|t| t.id.clone())).flatten());
         let acts = self.tips.panel.show(ctx, vp, lift, picked.as_ref(), tool.name(), tool.takes_tip(), self.tips.cutting);
         for a in acts {

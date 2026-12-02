@@ -209,7 +209,7 @@ impl BarroApp {
         let mut make = false;
         let foot = self.bases.foot.as_ref().map(|f| f.2);
         let tall = (ctx.content_rect().height() - 330.0).max(240.0);
-        egui::Window::new("Base").open(&mut open).collapsible(false).resizable(false).vscroll(true).max_height(tall).anchor(Align2::RIGHT_TOP, [if self.printcut.open { -372.0 } else { -16.0 }, 64.0]).show(ctx, |ui| {
+        egui::Window::new("Base").open(&mut open).collapsible(false).resizable(false).vscroll(true).max_height(tall).anchor(Align2::RIGHT_TOP, [-crate::layout::right_in(ctx) + if self.printcut.open { -372.0 } else { -16.0 }, 64.0]).show(ctx, |ui| {
             ui.set_min_width(330.0);
             let b = &mut self.bases;
             ui.label(RichText::new("A base for a miniature, under the figure's feet, with a bevel and a label. The figure goes into it or stands on a peg.").color(p.text_2));

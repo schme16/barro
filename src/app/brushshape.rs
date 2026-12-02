@@ -188,20 +188,20 @@ impl Shapes {
 }
 
 impl BarroApp {
-    /// The brush's falloff and tip, in a panel under the brush panel (or beside it when the window is short).
+    /// The brush's falloff and tip: a drop-down from the bar along the top, or in compact the rail's flyout.
     pub(super) fn shape_panel(&mut self, ctx: &egui::Context, vp: Rect) {
         self.shapes.poll();
+        let dock = crate::layout::dock(ctx);
+        if !dock.compact && !self.shapes.open {
+            return;
+        }
         let tool = self.tool;
         let stamps = self.shapes.tip_of(tool).is_some();
         let mut changed = false;
         let mut choose = false;
         let mut browse = false;
         let (open, summary) = (self.shapes.open, shape_summary(self.shapes.of(tool), tool));
-        let tall = 34.0 + if open { 40.0 + if tool.takes_falloff() { 215.0 } else { 24.0 } + if tool.takes_tip() { 100.0 } else { 0.0 } } else { 0.0 };
-        let dock = crate::layout::dock(ctx);
-        let below = vp.min.y + 16.0 + self.brushes.bottom + 8.0;
-        // Under the brushes when there is room, else in a column of its own beside the stack (in compact, the panel is alone and sits where the brushes do).
-        let (pivot, pos) = if dock.compact || below + tall <= vp.max.y - 8.0 { dock.tools_pos_below(vp, if dock.compact { 0.0 } else { self.brushes.bottom + 8.0 }) } else { dock.beside_pos(vp) };
+        let (pivot, pos) = if dock.compact { dock.tools_pos_below(vp, 0.0) } else { super::toolbar::Drops::under(self.drops.falloff) };
         let note = self.shapes.note.clone();
         let busy = self.shapes.pending.is_some();
         let resp = Area::new(Id::NULL.with("brush shape panel")).order(Order::Foreground).pivot(pivot).fixed_pos(pos).show(ctx, |ui| {
@@ -306,7 +306,7 @@ impl BarroApp {
 }
 
 /// "Smooth, no tip": the folded panel's one line.
-fn shape_summary(shape: &Shape, tool: Tool) -> String {
+pub(super) fn shape_summary(shape: &Shape, tool: Tool) -> String {
     let fall = if !tool.takes_falloff() { "Own shape".to_string() } else { shape.falloff.profile().map_or("Custom falloff", Profile::name).to_string() };
     match (&shape.tip, tool.takes_tip()) {
         (Some(t), true) => format!("{fall}, {}", t.id.name()),

@@ -11,7 +11,7 @@ use crate::objpanel::{button, chevron, eye};
 use crate::sculptlayers::{MAX_LAYERS, MAX_STRENGTH, Stack};
 use crate::theme::{self, pal};
 
-const WIDTH: f32 = 248.0;
+const WIDTH: f32 = crate::layout::CARD_W;
 const ROW: f32 = 27.0;
 const ROWS_SHOWN: usize = 8;
 /// A drag this close to 100 per cent lands on it.
@@ -55,7 +55,7 @@ pub struct Panel {
 
 impl Default for Panel {
     fn default() -> Panel {
-        Panel { folded: true, over: false, height: 0.0, renaming: None, editing: String::new(), fresh: false }
+        Panel { folded: false, over: false, height: 0.0, renaming: None, editing: String::new(), fresh: false }
     }
 }
 
@@ -72,7 +72,7 @@ impl Panel {
         let st = stack.unwrap_or(&empty);
         let n = st.list.len();
         let folded = self.folded;
-        let (pivot, at) = crate::layout::dock(ctx).stack_pos(vp, lift);
+        let (pivot, at) = crate::layout::stack_pos(ctx, vp, lift);
         let area = Area::new(Id::NULL.with("layers panel")).order(Order::Foreground).pivot(pivot).fixed_pos(at);
         let resp = area.show(ctx, |ui| {
             theme::panel_frame().show(ui, |ui| {

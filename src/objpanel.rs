@@ -11,7 +11,7 @@ use egui::{Align2, Area, Color32, Id, Order, Pos2, Rect, Response, Sense, Stroke
 use crate::objects::{Objects, Row, Show};
 use crate::theme::{self, pal};
 
-const WIDTH: f32 = 248.0;
+const WIDTH: f32 = crate::layout::CARD_W;
 const ROW: f32 = 27.0;
 const ICON: f32 = 24.0;
 /// How far each folder an object is in sets it in.
@@ -163,7 +163,7 @@ pub struct Panel {
 
 impl Default for Panel {
     fn default() -> Panel {
-        Panel { folded: true, seen: 1, over: false, editing: String::new(), fresh: false, height: 0.0, anchor: None, editing_for: None, drag: None }
+        Panel { folded: false, seen: 1, over: false, editing: String::new(), fresh: false, height: 0.0, anchor: None, editing_for: None, drag: None }
     }
 }
 
@@ -260,7 +260,7 @@ impl Panel {
         }
         self.seen = n;
         let folded = self.folded;
-        let (pivot, at) = crate::layout::dock(ctx).stack_pos(vp, lift);
+        let (pivot, at) = crate::layout::stack_pos(ctx, vp, lift);
         let area = Area::new(Id::NULL.with("objects panel")).order(Order::Foreground).pivot(pivot).fixed_pos(at);
         let resp = area.show(ctx, |ui| {
             theme::panel_frame().show(ui, |ui| {

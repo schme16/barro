@@ -33,6 +33,7 @@ use crate::theme::{self, pal};
 use crate::view::{Look, SILHOUETTE_GROUND, View};
 
 mod bench_step;
+mod toolbar;
 mod blender;
 mod umber;
 mod brushshape;
@@ -246,6 +247,8 @@ pub struct BarroApp {
     pen_open: bool,
     /// Where the top bar's Pen button was last drawn, for the popover to hang from.
     pen_button: Rect,
+    /// Where the bar for the brush in hand put its drop-down buttons, for the drop-downs to hang from.
+    drops: toolbar::Drops,
     /// A pen setting changed and is waiting to be saved.
     prefs_dirty: bool,
     /// `BARRO_PEN_DEMO`: a pretend pen that sweeps its pressure and lean, for captures of the pen check.
@@ -497,6 +500,7 @@ impl BarroApp {
             meter: Meter::default(),
             pen_open: std::env::var_os("BARRO_PEN_OPEN").is_some(),
             pen_button: Rect::from_min_size(Pos2::new(640.0, 8.0), Vec2::new(40.0, 32.0)),
+            drops: toolbar::Drops::default(),
             prefs_dirty: false,
             pen_demo: std::env::var_os("BARRO_PEN_DEMO").is_some(),
             gpu,
@@ -1369,7 +1373,7 @@ impl BarroApp {
         }
     }
 
-    /// The top bar holds the menus and what you reach for mid-stroke; the brushes are in their own panel over the view (`toolpanel.rs`), so adding a brush or a menu entry never widens it.
+    /// The top bar holds the menus, the pen, symmetry, the gizmo and undo; the brush in hand's settings are in the bar under it (`app/toolbar.rs`) and the brushes in their own panel over the view (`toolpanel.rs`), so adding a brush or a menu entry never widens it.
     fn top_bar(&mut self, ui: &mut egui::Ui) {
         // The menus run out of room before anything else does: when the bar drawn in full is wider than the window (as it is under about 1500 points, and always on a small pen display) they fold under one Menu.
         let full = self.screen.bar_fits(ui.available_width());
@@ -1387,11 +1391,6 @@ impl BarroApp {
                 menu.response.on_hover_text("File, Masking, Auto-mask, Levels, Remesh, Cut, Curves, Boolean, Print, View and Help");
             }
             ui.add_space(16.0);
-            let size_label = ui.add(egui::Label::new("Size").sense(Sense::click()));
-            self.size_switch(ui, size_label);
-            ui.label("Strength");
-            let own = format!("How hard {} works. Every brush keeps its own strength. Hold {} and drag up and down on the model to change it.", self.tool.name(), crate::keymap::hints(Action::Adjust));
-            ui.add(egui::Slider::new(&mut self.strengths[self.tool as usize], 0.0..=1.0).show_value(false)).on_hover_text(own);
             // Pen settings: pressure curves, tilt, the stabiliser, and a check that the pen works. The dot says something is set.
             let set = self.prefs != PenPrefs::default();
             let pen = ui.toggle_value(&mut self.pen_open, if set { "Pen \u{2022}" } else { "Pen" });
@@ -2225,12 +2224,11 @@ impl BarroApp {
         let before = self.tool;
         let ask_quick = self.screen.rail(&ctx, rect, self.curve_kind().is_none(), true) | std::mem::take(&mut self.quick_ask);
         // The brushes; the pills sit clear of them (from last frame's width).
-        let mut in_hand = crate::toolpanel::SetInHand { current: self.sets.current, new: false };
         if self.screen.shows(Flyout::Brushes) {
             if dock.compact {
                 self.brushes.folded = false;
             }
-            self.brushes.show(&ctx, rect, &mut self.tool, &mut self.strengths[Tool::Smooth as usize], &mut self.lock_plane, &mut in_hand, &mut self.cut.tool);
+            self.brushes.show(&ctx, rect, &mut self.tool);
             // Taking a brush from the flyout puts it away, so the view is clear to use it.
             if dock.compact && self.tool != before {
                 self.screen.flyout = None;
@@ -2249,6 +2247,7 @@ impl BarroApp {
         // "Browse the library..." in the tip list opens the Tips and stamps panel (in compact, its flyout).
         if std::mem::take(&mut self.shapes.browse) {
             self.tips.panel.show_tips();
+            self.shapes.open = false;
             if dock.compact {
                 self.screen.flyout = Some(Flyout::Tips);
             }
@@ -2260,9 +2259,6 @@ impl BarroApp {
             self.timeline_ui(&ctx);
         } else {
             self.timeline.over = false;
-        }
-        if in_hand.new {
-            self.sets.current = self.next_set();
         }
 
         // The objects, layers and pictures in the stack beside the brushes, above the chords line.
@@ -2365,7 +2361,11 @@ impl BarroApp {
                 self.stats.upload_bytes as f32 / 1024.0,
                 self.undo_line()
             );
-            ui.painter().text(rect.left_bottom() + Vec2::new(14.0, -12.0), egui::Align2::LEFT_BOTTOM, text, theme::mono(11.0), pal().text_3);
+            // A line above the chords when the view is too narrow for both on one.
+            let galley = ui.painter().layout_no_wrap(text, theme::mono(11.0), pal().text_3);
+            let lift = if rect.left() + 14.0 + galley.size().x + 14.0 > at.x { -28.0 } else { -12.0 };
+            let pos = rect.left_bottom() + Vec2::new(14.0, lift - galley.size().y);
+            ui.painter().galley(pos, galley, pal().text_3);
         }
     }
 }
@@ -2456,6 +2456,20 @@ impl eframe::App for BarroApp {
             .resizable(false)
             .frame(egui::Frame::new().fill(pal().topbar).inner_margin(Margin::symmetric(16, 0)))
             .show(ui, |ui| self.top_bar(ui));
+        egui::Panel::top("tool_bar")
+            .exact_size(toolbar::HEIGHT)
+            .resizable(false)
+            .frame(egui::Frame::new().fill(pal().panel).stroke(egui::Stroke::new(1.0, pal().panel_line)).inner_margin(Margin::symmetric(16, 0)))
+            .show(ui, |ui| self.tool_bar(ui));
+        self.drops_close(&ctx);
+        // The Layers side panel: the objects, their layers and the pictures, docked down the side the brushes leave (like an image
+        // editor's), so the view narrows to make room and nothing floats over another. In compact they're flyouts from the rail.
+        let dock = self.screen.dock;
+        let side = (!dock.compact).then(|| {
+            let panel = if dock.left { egui::Panel::right("layers side") } else { egui::Panel::left("layers side") };
+            panel.exact_size(crate::layout::SIDE_W).resizable(false).frame(egui::Frame::new().fill(pal().topbar)).show(ui, |ui| ui.max_rect()).inner
+        });
+        crate::layout::set_side(&ctx, side);
         let rect = egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(pal().viewport))
             .show(ui, |ui| {

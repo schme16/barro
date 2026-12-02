@@ -184,7 +184,7 @@ impl BarroApp {
         let [w, h] = r.size;
         let texture = r.texture;
         let (mut stop, mut cancel) = (false, false);
-        egui::Window::new("Ray-traced picture").id(egui::Id::new("trace popover")).collapsible(false).resizable(false).anchor(Align2::RIGHT_TOP, [-16.0, 60.0]).show(ctx, |ui| {
+        egui::Window::new("Ray-traced picture").id(egui::Id::new("trace popover")).collapsible(false).resizable(false).anchor(Align2::RIGHT_TOP, [-16.0 - crate::layout::right_in(ctx), 60.0]).show(ctx, |ui| {
             let wide = 560.0f32.min(w as f32);
             let high = wide * h as f32 / w.max(1) as f32;
             match texture {

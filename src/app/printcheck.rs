@@ -454,7 +454,7 @@ impl BarroApp {
         let progress = self.check.job.as_ref().map(|j| (j.progress.get(), j.retint));
         let stale = self.check.done.as_ref().is_some_and(|d| d.edits != self.files.edits.count());
         let can_fix = self.can_fix().is_ok() && self.check.done.is_some();
-        egui::Window::new("Print check").open(&mut open).collapsible(false).resizable(false).anchor(Align2::RIGHT_TOP, [-16.0, 64.0]).show(ctx, |ui| {
+        egui::Window::new("Print check").open(&mut open).collapsible(false).resizable(false).anchor(Align2::RIGHT_TOP, [-16.0 - crate::layout::right_in(ctx), 64.0]).show(ctx, |ui| {
             ui.set_min_width(380.0);
             ui.label(RichText::new("What would stop this model printing, found and painted on the clay.").color(p.text_2));
             ui.add_space(4.0);

@@ -1,4 +1,4 @@
-//! The Tips and stamps panel: the library (`tips.rs`) in the stack beside the brushes. Thumbnails you click to put a tip on the
+//! The Tips and stamps panel: the library (`tips.rs`), dropping down from the bar along the top (in compact, the rail's flyout). Thumbnails you click to put a tip on the
 //! brush in hand, a search box, groups, favourites, your own pictures and stamps (import, rename, move, delete), and the stamps the
 //! Stamp brush lays, with a way to cut a new one from the model. It folds to its title and opens by itself when you pick the Stamp brush.
 //! It draws and asks (`Act`); `app/tips.rs` does what is asked.
@@ -65,6 +65,8 @@ pub struct TipsPanel {
     renaming: Option<(String, String)>,
     thumbs: HashMap<String, TextureHandle>,
     pending: Option<Receiver<Imported>>,
+    /// Hung from the bar along the top (out of compact): where, and the panel isn't drawn at all while folded.
+    pub place: Option<(Align2, Pos2)>,
     /// The last thing said, in the foot of the panel.
     pub note: Option<String>,
     /// How tall the body was last frame, to know when it needs to scroll.
@@ -79,7 +81,7 @@ impl Default for TipsPanel {
 
 impl TipsPanel {
     pub fn new(lib: Library) -> TipsPanel {
-        TipsPanel { folded: true, over: false, height: 0.0, lib, kind: Kind::Tip, filter: Filter::All, search: String::new(), renaming: None, thumbs: HashMap::new(), pending: None, note: None, content: 0.0 }
+        TipsPanel { folded: true, over: false, height: 0.0, lib, kind: Kind::Tip, filter: Filter::All, search: String::new(), place: None, renaming: None, thumbs: HashMap::new(), pending: None, note: None, content: 0.0 }
     }
 
     /// Opens the panel on the stamps (the Stamp brush with none picked sends you here).
@@ -208,9 +210,14 @@ impl TipsPanel {
     /// `tool_takes` whether the brush in hand takes a tip, and `cutting` whether a square of the model is being picked.
     pub fn show(&mut self, ctx: &egui::Context, vp: Rect, lift: f32, picked: Option<&TipId>, brush: &str, tool_takes: bool, cutting: bool) -> Vec<Act> {
         let mut out = self.poll();
+        if self.place.is_some() && self.folded {
+            self.over = false;
+            self.height = 0.0;
+            return out;
+        }
         let folded = self.folded;
         let room = (vp.height() - lift - 150.0).max(170.0);
-        let (pivot, at) = crate::layout::dock(ctx).stack_pos(vp, lift);
+        let (pivot, at) = self.place.unwrap_or_else(|| crate::layout::dock(ctx).stack_pos(vp, lift));
         let summary = self.summary(picked);
         let resp = Area::new(Id::NULL.with("tips panel")).order(Order::Foreground).pivot(pivot).fixed_pos(at).show(ctx, |ui| {
             theme::panel_frame().show(ui, |ui| {
@@ -252,7 +259,7 @@ impl TipsPanel {
     }
 
     /// The folded panel's one line.
-    fn summary(&self, picked: Option<&TipId>) -> String {
+    pub fn summary(&self, picked: Option<&TipId>) -> String {
         match self.kind {
             Kind::Tip => picked.map_or_else(|| "round".to_string(), TipId::name),
             Kind::Stamp => self.lib.stamp.as_deref().and_then(|id| self.lib.get(id)).map_or_else(|| "no stamp".to_string(), |e| e.name.clone()),

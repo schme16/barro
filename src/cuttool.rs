@@ -271,20 +271,15 @@ impl CutTool {
         }
     }
 
-    /// The choices as rows of buttons, for the brush panel (or a menu): what to do, and what to draw.
-    pub fn rows(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.add_space(6.0);
-            for w in What::ALL {
-                ui.selectable_value(&mut self.what, w, w.name()).on_hover_text(w.tip());
-            }
-        });
-        ui.horizontal(|ui| {
-            ui.add_space(6.0);
-            for o in Outline::ALL {
-                ui.selectable_value(&mut self.outline, o, o.name()).on_hover_text(o.tip());
-            }
-        });
+    /// What to do and what to draw, on one line, for the bar along the top.
+    pub fn bar(&mut self, ui: &mut egui::Ui) {
+        for w in What::ALL {
+            ui.selectable_value(&mut self.what, w, w.name()).on_hover_text(w.tip());
+        }
+        ui.add_space(8.0);
+        for o in Outline::ALL {
+            ui.selectable_value(&mut self.outline, o, o.name()).on_hover_text(o.tip());
+        }
     }
 }
 

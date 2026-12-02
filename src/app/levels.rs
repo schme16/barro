@@ -454,7 +454,7 @@ impl BarroApp {
         if let Some(m) = &self.mesh.multi {
             let text = format!("Level {} of {}", m.current + 1, m.top() + 1);
             let col = if m.can_raise() { p.accent } else { p.text_3 };
-            egui::Area::new(egui::Id::unique("levels badge")).anchor(Align2::RIGHT_BOTTOM, [-16.0, -40.0]).interactable(false).show(ctx, |ui| {
+            egui::Area::new(egui::Id::unique("levels badge")).anchor(Align2::RIGHT_BOTTOM, [-16.0 - crate::layout::right_in(ctx), -40.0]).interactable(false).show(ctx, |ui| {
                 ui.label(RichText::new(text).font(theme::mono(11.0)).color(col));
             });
         }

@@ -475,7 +475,7 @@ impl BarroApp {
         let calm = self.extract_calm();
         let can = self.can_extract();
         let mut open = true;
-        egui::Window::new("Extract as a shell").id(id).open(&mut open).collapsible(false).resizable(false).anchor(Align2::RIGHT_TOP, [-16.0, 190.0]).show(ctx, |ui| {
+        egui::Window::new("Extract as a shell").id(id).open(&mut open).collapsible(false).resizable(false).anchor(Align2::RIGHT_TOP, [-16.0 - crate::layout::right_in(ctx), 190.0]).show(ctx, |ui| {
             ui.set_width(300.0);
             ui.label(RichText::new("The masked part, made into an object of its own. The model isn't touched.").size(11.5).color(p.text_3));
             ui.add_space(6.0);

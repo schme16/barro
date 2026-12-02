@@ -665,7 +665,7 @@ impl BarroApp {
         let id = *self.curve.ids[kind as usize].get_or_insert_with(|| egui::Id::unique("curve panel"));
         let busy = self.curve.making.is_some();
         let (problem, last) = (self.curve.problem.clone(), self.curve.last);
-        let resp = egui::Window::new(title).id(id).collapsible(false).resizable(false).anchor(Align2::RIGHT_TOP, [-16.0, 190.0]).show(ctx, |ui| {
+        let resp = egui::Window::new(title).id(id).collapsible(false).resizable(false).anchor(Align2::RIGHT_TOP, [-16.0 - crate::layout::right_in(ctx), 190.0]).show(ctx, |ui| {
             ui.set_width(290.0);
             let cv = &mut self.curve;
             let empty = cv.edit(kind).is_empty();

@@ -550,7 +550,7 @@ impl BarroApp {
         let tool = self.tool == crate::brush::Tool::Cut;
         // Short enough to stay clear of the docks along the bottom right; the rest scrolls.
         let tall = (ctx.content_rect().height() - 330.0).max(240.0);
-        egui::Window::new("Cut and key").open(&mut open).collapsible(false).resizable(false).vscroll(true).max_height(tall).anchor(Align2::RIGHT_TOP, [-16.0, 64.0]).show(ctx, |ui| {
+        egui::Window::new("Cut and key").open(&mut open).collapsible(false).resizable(false).vscroll(true).max_height(tall).anchor(Align2::RIGHT_TOP, [-16.0 - crate::layout::right_in(ctx), 64.0]).show(ctx, |ui| {
             ui.set_min_width(320.0);
             let c = &mut self.printcut;
             ui.label(RichText::new("Split the print along a plane into two objects, with pegs and sockets that put it back together.").color(p.text_2));
@@ -895,7 +895,7 @@ impl BarroApp {
         let mut open = true;
         let mut go = auto;
         let mut lowest = std::mem::take(&mut self.printcut.auto_drains) && !self.mesh.pos.is_empty();
-        egui::Window::new("Hollow").open(&mut open).collapsible(false).resizable(false).anchor(Align2::RIGHT_TOP, [-16.0, 64.0]).show(ctx, |ui| {
+        egui::Window::new("Hollow").open(&mut open).collapsible(false).resizable(false).anchor(Align2::RIGHT_TOP, [-16.0 - crate::layout::right_in(ctx), 64.0]).show(ctx, |ui| {
             ui.set_min_width(320.0);
             let c = &mut self.printcut;
             ui.label(RichText::new("Make the model a shell of an even wall, and punch drain holes so the resin can get out.").color(p.text_2));

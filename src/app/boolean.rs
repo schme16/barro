@@ -453,7 +453,7 @@ impl BarroApp {
         }
         if self.boolean.open {
             let mut open = true;
-            egui::Window::new("Boolean").open(&mut open).collapsible(false).resizable(false).anchor(Align2::RIGHT_TOP, [-16.0, 64.0]).show(ctx, |ui| {
+            egui::Window::new("Boolean").open(&mut open).collapsible(false).resizable(false).anchor(Align2::RIGHT_TOP, [-16.0 - crate::layout::right_in(ctx), 64.0]).show(ctx, |ui| {
                 self.boolean_rows(ui);
             });
             self.boolean.open = open;

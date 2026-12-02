@@ -105,7 +105,7 @@ impl BarroApp {
         if matches!(self.updater.phase, Phase::Asking) && quiet {
             if let Some(release) = self.updater.latest.clone() {
                 let mut choice = None;
-                egui::Window::new(format!("Barro {} is out", release.version.text())).collapsible(false).resizable(false).anchor(Align2::RIGHT_TOP, [-16.0, self.right_stack + 8.0]).show(ctx, |ui| {
+                egui::Window::new(format!("Barro {} is out", release.version.text())).collapsible(false).resizable(false).anchor(Align2::RIGHT_TOP, [-16.0 - crate::layout::right_in(ctx), self.right_stack + 8.0]).show(ctx, |ui| {
                     ui.set_max_width(380.0);
                     ui.label(RichText::new(format!("You have {}.", current.text())).color(p.text_2));
                     if !release.notes.is_empty() {
@@ -168,7 +168,7 @@ impl BarroApp {
             };
             let cancellable = shared.cancellable();
             let mut cancel = false;
-            egui::Window::new(format!("Updating Barro to {version}")).collapsible(false).resizable(false).anchor(Align2::RIGHT_BOTTOM, [-16.0, -44.0]).show(ctx, |ui| {
+            egui::Window::new(format!("Updating Barro to {version}")).collapsible(false).resizable(false).anchor(Align2::RIGHT_BOTTOM, [-16.0 - crate::layout::right_in(ctx), -44.0]).show(ctx, |ui| {
                 ui.set_width(320.0);
                 ui.label(RichText::new(text).color(p.text));
                 ui.add_space(6.0);
@@ -185,7 +185,7 @@ impl BarroApp {
         if self.updater.installed_open && quiet {
             let version = self.updater.installed.as_ref().map_or(String::new(), |i| i.0.clone());
             let mut choice = None;
-            egui::Window::new(format!("Barro {version} is in place")).collapsible(false).resizable(false).anchor(Align2::RIGHT_BOTTOM, [-16.0, -44.0]).show(ctx, |ui| {
+            egui::Window::new(format!("Barro {version} is in place")).collapsible(false).resizable(false).anchor(Align2::RIGHT_BOTTOM, [-16.0 - crate::layout::right_in(ctx), -44.0]).show(ctx, |ui| {
                 ui.set_max_width(340.0);
                 ui.label(RichText::new("Restart to start using it. If you have changes that aren't saved, Barro asks about them first.").color(p.text));
                 ui.add_space(8.0);

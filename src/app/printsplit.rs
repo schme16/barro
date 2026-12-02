@@ -352,7 +352,7 @@ impl BarroApp {
         let (mut open, mut plan, mut split, mut clear, mut connectors) = (true, false, false, false, false);
         let summary = self.printcut.fit_summary();
         let tall = (ctx.content_rect().height() - 330.0).max(240.0);
-        egui::Window::new("Split to fit").open(&mut open).collapsible(false).resizable(false).vscroll(true).max_height(tall).anchor(Align2::RIGHT_TOP, [if self.printcut.open { -372.0 } else { -16.0 }, 64.0]).show(ctx, |ui| {
+        egui::Window::new("Split to fit").open(&mut open).collapsible(false).resizable(false).vscroll(true).max_height(tall).anchor(Align2::RIGHT_TOP, [-crate::layout::right_in(ctx) + if self.printcut.open { -372.0 } else { -16.0 }, 64.0]).show(ctx, |ui| {
             ui.set_min_width(340.0);
             let f = &mut self.splitfit;
             ui.label(RichText::new("Give your printer's build volume and Barro cuts the model into parts that each fit it, keyed so they go back together.").color(p.text_2));

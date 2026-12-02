@@ -3,7 +3,7 @@
 //! folds down to just its name when you want the room. The top bar keeps only what you reach for
 //! mid-stroke (size, strength, symmetry), so adding a brush never widens it.
 
-use egui::{Align2, Area, Id, Order, Rect, Sense, Slider, Stroke, Vec2};
+use egui::{Align2, Area, Id, Order, Rect, Sense, Stroke, Vec2};
 
 use crate::brush::Tool;
 use crate::theme::{self, pal};
@@ -79,13 +79,6 @@ impl Tool {
     }
 }
 
-/// The face set the brush paints with, shown in the panel while the Face set brush is in hand.
-pub struct SetInHand {
-    pub current: u16,
-    /// "New set" was clicked.
-    pub new: bool,
-}
-
 /// What the panel remembers between frames.
 pub struct Panel {
     /// Folded down to the brush in hand.
@@ -109,15 +102,14 @@ const WIDTH: f32 = 164.0;
 const TWO_ROW: f32 = 28.0;
 
 impl Panel {
-    /// Draws the panel at the top left of `vp`. `smooth` is Smooth's strength, which the panel
-    /// keeps handy because Shift uses it with every brush; `lock_plane` is Scrape's, shown beside it
-    /// while Scrape is in hand.
-    pub fn show(&mut self, ctx: &egui::Context, vp: Rect, tool: &mut Tool, smooth: &mut f32, lock_plane: &mut bool, set: &mut SetInHand, cut: &mut crate::cuttool::CutTool) {
+    /// Draws the panel at the top left of `vp`. What the brush in hand takes (Shift smooths, Lock plane, the cut's kind) is in the
+    /// bar along the top (`app/toolbar.rs`).
+    pub fn show(&mut self, ctx: &egui::Context, vp: Rect, tool: &mut Tool) {
         let dock = crate::layout::dock(ctx);
         let row_h = dock.row();
         // On a short window the group names go, and the panel is just the brushes; shorter still and the brushes go two to a row.
-        // What the panel measures when drawn: a row and its 2 points of spacing, a group's name and the room round it (22, or 6 with no names), the header, the frame, and the foot (the Shift smooths slider; the lock plane, set and cut rows add to it).
-        let extra = 28.0 + 20.0 + 80.0 + if *tool == Tool::Scrape || *tool == Tool::FaceSet { 30.0 } else { 0.0 } + if *tool == Tool::Cut { 40.0 } else { 0.0 };
+        // What the panel measures when drawn: a row and its 2 points of spacing, a group's name and the room round it (22, or 6 with no names), the header, the frame, and a little room at the foot.
+        let extra = 28.0 + 20.0 + 16.0;
         let rows = Tool::ALL.len() as f32 * (row_h + 2.0);
         let tall = extra + rows + Group::ALL.len() as f32 * 22.0;
         let labels = vp.height() - 32.0 >= tall;
@@ -194,56 +186,7 @@ impl Panel {
                         }
                     }
                 }
-                ui.add_space(8.0);
-                let (line, _) = ui.allocate_exact_size(Vec2::new(w, 1.0), Sense::hover());
-                ui.painter().rect_filled(line, 0.0, pal().panel_line);
                 ui.add_space(4.0);
-                if *tool == Tool::Scrape {
-                    ui.horizontal(|ui| {
-                        ui.add_space(6.0);
-                        ui.toggle_value(lock_plane, "Lock plane").on_hover_text("Hold the plane from where the stroke began, so a drag cuts one flat facet; off, the plane follows the surface under the brush");
-                    });
-                    ui.add_space(4.0);
-                }
-                if *tool == Tool::FaceSet {
-                    ui.horizontal(|ui| {
-                        ui.add_space(6.0);
-                        crate::app::swatch(ui, set.current, 18.0);
-                        let name = if set.current == 0 { "No set yet".to_string() } else { format!("Set {}", set.current) };
-                        ui.label(egui::RichText::new(name).font(theme::medium(12.0)).color(pal().text));
-                        if ui.small_button("New set").on_hover_text("Paint with a number nothing uses yet. Right click a patch to paint with its set instead").clicked() {
-                            set.new = true;
-                        }
-                    });
-                    ui.add_space(4.0);
-                }
-                if *tool == Tool::Cut {
-                    cut.rows(ui);
-                    ui.horizontal(|ui| {
-                        ui.add_space(6.0);
-                        ui.label(egui::RichText::new("Alt takes the other side. More in the Cut menu").font(theme::medium(11.0)).color(pal().text_3));
-                    });
-                } else if matches!(*tool, Tool::Tube | Tool::Lathe | Tool::Rig) {
-                    ui.horizontal(|ui| {
-                        ui.add_space(6.0);
-                        ui.label(egui::RichText::new(if *tool == Tool::Rig { "Its panel is at the right" } else { "Its settings are in the panel at the right" }).font(theme::medium(11.0)).color(pal().text_3));
-                    });
-                } else if *tool != Tool::Smooth {
-                    ui.horizontal(|ui| {
-                        ui.add_space(6.0);
-                        ui.label(egui::RichText::new("Shift smooths").font(theme::medium(11.5)).color(pal().text_2));
-                    });
-                    ui.spacing_mut().slider_width = w - 12.0;
-                    ui.horizontal(|ui| {
-                        ui.add_space(6.0);
-                        ui.add(Slider::new(smooth, 0.0..=1.0).show_value(false)).on_hover_text("How hard Smooth works, including when you hold Shift with any brush");
-                    });
-                } else {
-                    ui.horizontal(|ui| {
-                        ui.add_space(6.0);
-                        ui.label(egui::RichText::new("Hold Shift with any brush to smooth").font(theme::medium(11.5)).color(pal().text_3));
-                    });
-                }
             });
         });
         let rect = resp.response.rect;

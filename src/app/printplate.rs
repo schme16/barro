@@ -282,7 +282,7 @@ impl BarroApp {
         let (mut go, mut back, mut export) = (false, false, None);
         let can = self.can_fix().is_ok();
         let busy = self.plate.job.as_ref().map(|j| j.1.get());
-        egui::Window::new("Plate").open(&mut open).collapsible(false).resizable(false).anchor(Align2::RIGHT_TOP, [-16.0, 64.0]).show(ctx, |ui| {
+        egui::Window::new("Plate").open(&mut open).collapsible(false).resizable(false).anchor(Align2::RIGHT_TOP, [-16.0 - crate::layout::right_in(ctx), 64.0]).show(ctx, |ui| {
             ui.set_min_width(340.0);
             ui.label(RichText::new("Lay each part on a face and fit them on the build plate, ready to slice.").color(p.text_2));
             ui.add_space(4.0);

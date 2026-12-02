@@ -13,7 +13,7 @@ use crate::objpanel::chevron;
 use crate::refpics::{Book, Face, Picture};
 use crate::theme::{self, pal};
 
-const WIDTH: f32 = 248.0;
+const WIDTH: f32 = crate::layout::CARD_W;
 const GAP: f32 = 6.0;
 const TILE_H: f32 = 62.0;
 /// How wide a thumbnail's texture is made, in pixels: twice a tile, so it is sharp on a high-density screen.
@@ -74,7 +74,7 @@ pub struct Panel {
 
 impl Default for Panel {
     fn default() -> Panel {
-        Panel { folded: true, over: false, height: 0.0, selected: None, large: None, thumbs: HashMap::new(), seen: 0, content: 0.0 }
+        Panel { folded: false, over: false, height: 0.0, selected: None, large: None, thumbs: HashMap::new(), seen: 0, content: 0.0 }
     }
 }
 
@@ -133,7 +133,7 @@ impl Panel {
         let folded = self.folded;
         // Over the Layers and Objects panels at the bottom right; the gizmo and the corner card sit above, so it gets what room is between.
         let room = (vp.height() - lift - 210.0).max(150.0);
-        let (pivot, at) = crate::layout::dock(ctx).stack_pos(vp, lift);
+        let (pivot, at) = crate::layout::stack_pos(ctx, vp, lift);
         let area = Area::new(Id::NULL.with("pinboard")).order(Order::Foreground).pivot(pivot).fixed_pos(at);
         let resp = area.show(ctx, |ui| {
             theme::panel_frame().show(ui, |ui| {

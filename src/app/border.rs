@@ -310,7 +310,7 @@ impl BarroApp {
         let title = if self.sets.border.mode == Mode::Polish { "Polish the set's border" } else { "Crease the set's border" };
         let mirrored = self.sym.is_on();
         let wanted = (self.sets.border.params(), self.sym_key());
-        egui::Window::new(title).id(id).open(&mut open).collapsible(false).resizable(false).anchor(Align2::RIGHT_TOP, [-16.0, 190.0]).show(ctx, |ui| {
+        egui::Window::new(title).id(id).open(&mut open).collapsible(false).resizable(false).anchor(Align2::RIGHT_TOP, [-16.0 - crate::layout::right_in(ctx), 190.0]).show(ctx, |ui| {
             ui.set_width(300.0);
             let b = &mut self.sets.border;
             let empty = b.border.as_ref().is_some_and(|x| x.is_empty());
