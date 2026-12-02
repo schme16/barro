@@ -114,6 +114,8 @@ pub struct Objects {
     pub selected: Vec<u64>,
     /// The folder whose name is being typed.
     pub renaming_folder: Option<u64>,
+    /// The order things were done in across the objects, for the one undo of the whole scene.
+    pub journal: crate::journal::Journal,
 }
 
 impl Object {
@@ -125,7 +127,7 @@ impl Object {
 impl Objects {
     /// A scene of one object, which is the active one.
     pub fn new(name: &str) -> Objects {
-        Objects { list: vec![Object::new(1, name.to_string())], active: 0, next_id: 2, trash: None, renaming: None, folders: Vec::new(), selected: Vec::new(), renaming_folder: None }
+        Objects { list: vec![Object::new(1, name.to_string())], active: 0, next_id: 2, trash: None, renaming: None, folders: Vec::new(), selected: Vec::new(), renaming_folder: None, journal: Default::default() }
     }
 
     /// Back to one object (a new sphere or a file opened).
@@ -138,6 +140,7 @@ impl Objects {
         self.folders.clear();
         self.selected.clear();
         self.renaming_folder = None;
+        self.journal.clear();
     }
 
     /// An object with a fresh id, not yet in the list.
@@ -157,6 +160,7 @@ impl Objects {
         self.folders.clear();
         self.selected.clear();
         self.renaming_folder = None;
+        self.journal.clear();
     }
 
     /// Sets up the folders a file had: each object by its place in `from`'s list of folders (a place that isn't there is no folder).

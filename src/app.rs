@@ -1241,19 +1241,12 @@ impl BarroApp {
         }
     }
 
-    /// Asks for an undo or a redo; `history_frame` does it this frame, or when the step is ready.
+    /// Asks for an undo or a redo of the whole scene's (see `journal.rs`); `history_frame` does it this frame, or when the model is free.
     fn undo(&mut self, redo: bool) {
         // A shape still being edited is made clay first, so undo takes it back rather than what was before it.
         self.prim_commit();
-        if !self.editable() {
-            return;
-        }
         // A press while the model is busy (a stroke in hand, a level or a remesh still going in, the card taking a big mesh) isn't lost: it waits and goes in when the model is free.
-        if self.undo_free() {
-            self.history.request(redo);
-        } else {
-            self.history.keep_press(redo);
-        }
+        self.objs.journal.press(redo);
     }
 
     /// Whether the model can take an undo or redo now.

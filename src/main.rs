@@ -8,6 +8,7 @@ mod layout;
 mod radial;
 mod app;
 mod automask;
+mod journal;
 mod geodesic;
 mod gizmo;
 mod bench;

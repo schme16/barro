@@ -6,6 +6,7 @@ use std::time::Instant;
 use super::BarroApp;
 use crate::keymap::Action;
 use crate::history::{self, Built, MB};
+use crate::journal::{self, Mark};
 
 /// The sizes the menu offers, in megabytes.
 const CHOICES: [u64; 7] = [256, 512, 1024, 2048, 4096, 8192, 16384];
@@ -25,6 +26,16 @@ impl BarroApp {
             if let Some(interval) = self.frame_clock.interval_ms() {
                 self.history.note_frame(interval, self.stats.work_ms - self.stats.draw_ms - ms - self.stats.finish_ms - self.stats.upload_ms);
             }
+        }
+        // The scene's undo notes what last frame did (a new step, a new pick), then carries out a press of Undo or Redo, one a frame,
+        // when the model is free; the window keeps drawing until they have all gone in.
+        let pick = self.pick_now();
+        self.objs.journal.watch(self.objs.current().id, self.history.newest(), pick);
+        if let Some(redo) = self.objs.journal.pressed() {
+            if self.undo_free() && self.history.ready() {
+                self.journal_press(redo);
+            }
+            ctx.request_repaint_after(std::time::Duration::from_millis(16));
         }
         // Presses of undo that came while the model was busy go in now it isn't, and the window keeps drawing until they have.
         if self.history.held() > 0 {
@@ -86,6 +97,76 @@ impl BarroApp {
         self.stats.undo_ms += started.elapsed().as_secs_f32() * 1000.0;
     }
 
+    /// Which object is in hand and which are picked in the panel, for the scene's undo.
+    pub(super) fn pick_now(&self) -> journal::Pick {
+        let mut selected = self.objs.selected.clone();
+        selected.sort_unstable();
+        journal::Pick { active: self.objs.current().id, selected }
+    }
+
+    /// Whether the scene's undo (or redo) has anything to do.
+    pub(super) fn can_undo(&self, redo: bool) -> bool {
+        self.objs.journal.can(redo) || if redo { self.history.can_redo() } else { self.history.can_undo() }
+    }
+
+    /// Carries out one press of the scene's Undo (or Redo): the newest mark, passing over any that can't be any more (its
+    /// object gone, or its step let go or already walked past in the History panel). The press waits while another object
+    /// can't be taken in hand yet.
+    fn journal_press(&mut self, redo: bool) {
+        loop {
+            let Some(mark) = self.objs.journal.take(redo) else {
+                // Nothing the journal saw: the object in hand's own history, as it was before there was a journal.
+                self.objs.journal.done_press();
+                if (if redo { self.history.can_redo() } else { self.history.can_undo() }) && self.editable() {
+                    self.history.request(redo);
+                }
+                return;
+            };
+            let object = match &mark {
+                Mark::Step { object, .. } => *object,
+                Mark::Pick { from, to } => if redo { to.active } else { from.active },
+            };
+            let Some(i) = self.objs.index_of(object) else { continue };
+            if let Mark::Step { step, .. } = &mark {
+                let history = if i == self.objs.active { &self.history } else { &self.objs.list[i].parked.as_ref().expect("an object that isn't active is parked").history };
+                if history.place(*step) != if redo { history::Place::Undone } else { history::Place::Done } {
+                    continue;
+                }
+            }
+            if i != self.objs.active {
+                if self.switch_blocked().is_some() {
+                    self.objs.journal.keep(redo, mark);
+                    return;
+                }
+                if !self.activate(i) {
+                    self.objs.journal.keep(redo, mark);
+                    self.objs.journal.done_press();
+                    return;
+                }
+            }
+            match &mark {
+                Mark::Pick { from, to } => {
+                    let want = if redo { to } else { from };
+                    self.objs.selected = want.selected.iter().copied().filter(|id| self.objs.index_of(*id).is_some()).collect();
+                }
+                Mark::Step { step, .. } => {
+                    // A locked or hidden object says why and keeps its step.
+                    if !self.editable() {
+                        self.objs.journal.keep(redo, mark);
+                        self.objs.journal.done_press();
+                        self.objs.journal.saw(self.pick_now());
+                        return;
+                    }
+                    self.history.walk_over(*step, redo);
+                }
+            }
+            self.objs.journal.went(redo, mark);
+            self.objs.journal.saw(self.pick_now());
+            self.objs.journal.done_press();
+            return;
+        }
+    }
+
     /// A mesh the worker rebuilt for a topology step takes the model's place, as a new sphere or an opened file does.
     fn install_built(&mut self, built: Built) {
         self.level = 0;
@@ -116,8 +197,8 @@ impl BarroApp {
         let s = self.undo_stats();
         let across = if self.objs.many() { format!(" across {} objects", self.objs.len()) } else { String::new() };
         let held = format!("{} steps held{across}, {} of {}", s.undo + s.redo, history::size_text(s.used), history::size_text(s.budget));
-        let undo = ui.add_enabled(self.history.can_undo(), egui::Button::new("Undo")).on_hover_text(format!("{}\n{held}\nRight-click to change how much memory undo may use", crate::keymap::hints(Action::Undo)));
-        let redo = ui.add_enabled(self.history.can_redo(), egui::Button::new("Redo")).on_hover_text(crate::keymap::hints(Action::Redo));
+        let undo = ui.add_enabled(self.can_undo(false), egui::Button::new("Undo")).on_hover_text(format!("{}\n{held}\nRight-click to change how much memory undo may use", crate::keymap::hints(Action::Undo)));
+        let redo = ui.add_enabled(self.can_undo(true), egui::Button::new("Redo")).on_hover_text(crate::keymap::hints(Action::Redo));
         if undo.clicked() {
             self.undo(false);
         }

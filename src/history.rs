@@ -1235,6 +1235,32 @@ impl History {
         self.undo.back().map(|e| e.id)
     }
 
+    /// Nothing asked for is still waiting or under way, so an undo or redo asked for now is the next to happen.
+    pub fn ready(&self) -> bool {
+        !self.busy() && self.queue.is_empty()
+    }
+
+    /// Undoes step `id` (and any done after it), or redoes it (and any undone before it), for the scene's undo. False when
+    /// it isn't there to be undone (or redone).
+    pub fn walk_over(&mut self, id: u64, redo: bool) -> bool {
+        let next = if redo { self.redo.back() } else { self.undo.back() };
+        if next.is_some_and(|e| e.id == id) {
+            self.request(redo);
+            return true;
+        }
+        if self.place(id) != if redo { Place::Undone } else { Place::Done } {
+            return false;
+        }
+        let at = self.timeline().position(|e| e.id == id);
+        match at {
+            Some(i) => {
+                self.goto(if redo { i + 1 } else { i });
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Where the step with this number is now.
     pub fn place(&self, id: u64) -> Place {
         if self.undo.iter().any(|e| e.id == id) {
