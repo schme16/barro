@@ -101,6 +101,9 @@ pub struct SkelState {
     remake: Option<bool>,
     /// The question was answered Cancel for the skin as it stood then, so it isn't asked again until something changes.
     declined: Option<Key>,
+    /// The skeleton as it was before an edit still in hand (a joint being dragged, a name being typed, a roll being dragged), and what its
+    /// undo step will be called. It goes into the history once nothing is held (`skel_edit_settle`).
+    edit: Option<(crate::rig::Snap, &'static str)>,
 }
 
 impl SkelState {
@@ -351,13 +354,41 @@ impl BarroApp {
         crate::rig::Snap { skel: s.skel.clone(), owner: s.owner, skin: s.bound.as_ref().map(|b| (b.skin.clone(), b.rest.clone())) }
     }
 
+    /// A joint edit begins: the skeleton as it stands is kept for its undo step. Only the first of a run is kept, so a drag or a name typed is one step.
+    fn skel_edit_begin(&mut self, label: &'static str) {
+        if self.gizmo.skel.edit.is_none() {
+            self.gizmo.skel.edit = Some((self.rig_snap(), label));
+        }
+    }
+
+    /// Once a frame, before the scene's undo looks for new steps: an edit in hand becomes its step once nothing is held.
+    pub(super) fn skel_edit_settle(&mut self, ctx: &egui::Context) {
+        if self.gizmo.skel.edit.is_none() || self.gizmo.skel.drag.is_some() || ctx.input(|i| i.pointer.any_down()) || ctx.memory(|m| m.focused().is_some()) {
+            return;
+        }
+        if let Some((before, label)) = self.gizmo.skel.edit.take() {
+            self.skel_push(before, label);
+        }
+    }
+
+    /// One undo step for an edit of the joints, with the skeleton as it was before (nothing when the edit changed nothing).
+    fn skel_push(&mut self, before: crate::rig::Snap, label: &str) {
+        let s = &self.gizmo.skel;
+        if before.skel.joints == s.skel.joints && before.skel.mirror == s.skel.mirror && before.owner == s.owner {
+            return;
+        }
+        self.history.push_rig(before, label);
+    }
+
     /// Puts a rig in the window's place and hands back the one it replaced (undo and redo of Rig it swap the two). A skin that was being worked out is let go.
     pub(super) fn rig_swap(&mut self, snap: crate::rig::Snap) -> crate::rig::Snap {
         let was = self.rig_snap();
         let s = &mut self.gizmo.skel;
         s.job = None;
         s.drag = None;
+        s.edit = None;
         s.skel = snap.skel;
+        s.skel.selected = s.skel.selected.filter(|&j| j < s.skel.joints.len());
         s.owner = snap.owner;
         s.bound = None;
         s.loaded = None;
@@ -418,9 +449,11 @@ impl BarroApp {
         };
         let eps = self.mesh.bounds().radius() * 0.01;
         let sel = self.gizmo.skel.skel.selected;
+        let before = self.rig_snap();
         match self.gizmo.skel.skel.add(at, sel, eps) {
             Some(_) => {
                 self.gizmo.skel.owner = Some(self.objs.current().id);
+                self.skel_push(before, "Add joint");
                 self.files.changed();
             }
             None => self.files.say(format!("That's as many bones as the card can pose ({}). Take a joint out first.", crate::pose::MAX_BONES)),
@@ -451,6 +484,7 @@ impl BarroApp {
                     return;
                 }
                 d.moved = true;
+                self.skel_edit_begin("Move joint");
             }
             if d.moved && !self.skel_holding() {
                 let (o, dir) = self.ray(rect, p);
@@ -663,12 +697,14 @@ impl BarroApp {
             ui.label("Name");
             let r = ui.add(egui::TextEdit::singleline(&mut name).hint_text(auto).desired_width(150.0)).on_hover_text("What this joint is called. Left empty it is named from where it sits (shoulder.L, knee.R); with Mirror on the twin gets the other side's name");
             if r.changed() {
+                self.skel_edit_begin("Rename joint");
                 self.gizmo.skel.skel.rename(j, &name);
                 self.files.changed();
             }
             let mut deg = self.gizmo.skel.skel.joints[j].roll.to_degrees();
             ui.label("Roll");
             if ui.add(egui::DragValue::new(&mut deg).speed(0.5).range(-180.0..=180.0).suffix("\u{b0}")).on_hover_text("Turns the joint's own frame about its bone: with Local on, its rings stand in that frame").changed() {
+                self.skel_edit_begin("Roll joint");
                 self.gizmo.skel.skel.set_roll(j, deg.to_radians());
                 self.files.changed();
             }
@@ -691,20 +727,29 @@ impl BarroApp {
             if ui.add_enabled(self.gizmo.skel.skel.selected.is_some() && mine, egui::Button::new("Take out")).on_hover_text("Take the lit joint out (and its twin, with Mirror on); the joints below it join the one above").clicked()
                 && let Some(j) = self.gizmo.skel.skel.selected
             {
+                let before = self.rig_snap();
                 self.gizmo.skel.skel.remove(j);
+                self.skel_push(before, "Take joint out");
                 self.files.changed();
             }
         });
         ui.horizontal(|ui| {
-            if ui.checkbox(&mut self.gizmo.skel.skel.mirror, "Mirror").on_hover_text("A joint left of the middle gets a twin on the right, and turning one turns the other the mirror way (across X)").changed() {
+            let mut mirror = self.gizmo.skel.skel.mirror;
+            if ui.checkbox(&mut mirror, "Mirror").on_hover_text("A joint left of the middle gets a twin on the right, and turning one turns the other the mirror way (across X)").changed() {
+                let before = self.rig_snap();
+                self.gizmo.skel.skel.mirror = mirror;
                 self.gizmo.skel.skel.shape_rev += 1;
+                self.skel_push(before, if mirror { "Mirror on" } else { "Mirror off" });
             }
             let posed = self.gizmo.skel.skel.posed();
             if ui.add_enabled(posed && mine, egui::Button::new("Rest pose")).on_hover_text("Put every joint, and the clay it moved, back as they were when the skin was made (one undo step)").clicked() {
                 self.skel_rest();
             }
             if ui.add_enabled(joints > 0, egui::Button::new("Clear")).on_hover_text("Take the whole skeleton away (the clay stays as posed)").clicked() {
+                let before = self.rig_snap();
                 self.gizmo.skel.reset();
+                self.skel_push(before, "Clear skeleton");
+                self.files.changed();
             }
         });
         ui.horizontal(|ui| {

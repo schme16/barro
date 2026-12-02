@@ -473,7 +473,8 @@ impl BarroApp {
     }
 
     /// After a split to fit: moves each part a little away from the middle of the kit (`parts` are object ids with the middle of each, in the object's
-    /// own space; the object in hand is the first, by its own transform).
+    /// own space; the object in hand is the first, by its own transform). The part in hand stays where it is and the others spread from it as
+    /// they would from the middle, so the split stays one undo step: the parts it made come and go with it, and the one in hand was never moved.
     pub(super) fn splitfit_spread(&mut self, parts: &[(Option<u64>, Vec3)]) {
         if parts.len() < 2 {
             return;
@@ -484,16 +485,12 @@ impl BarroApp {
             hi = hi.max(*c);
         }
         let middle = (lo + hi) * 0.5;
+        let mine = parts.iter().find(|(id, _)| id.is_none()).map_or(Vec3::ZERO, |(_, c)| (*c - middle) * 0.5);
         for (id, c) in parts {
-            let by = self.object.transform_vector3((*c - middle) * 0.5);
-            let shift = glam::Affine3A::from_translation(by);
-            match id {
-                None => self.object = shift * self.object,
-                Some(id) => {
-                    if let Some(o) = self.objs.list.iter_mut().find(|o| o.id == *id) {
-                        o.transform = shift * o.transform;
-                    }
-                }
+            let Some(id) = id else { continue };
+            let by = self.object.transform_vector3((*c - middle) * 0.5 - mine);
+            if let Some(o) = self.objs.list.iter_mut().find(|o| o.id == *id) {
+                o.transform = glam::Affine3A::from_translation(by) * o.transform;
             }
         }
         self.drawn = None;

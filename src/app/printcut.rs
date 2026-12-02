@@ -391,7 +391,10 @@ impl BarroApp {
         let side = (right - n * right.dot(n)).normalize_or_zero();
         let radius = self.mesh.bounds().radius() * self.object.matrix3.x_axis.length();
         let pre = glam::Affine3A::from_translation(c - side * radius * 2.4) * glam::Affine3A::from_axis_angle(side.cross(n).normalize_or_zero(), std::f32::consts::PI) * glam::Affine3A::from_translation(-c);
+        let old = self.object;
         self.object = pre * self.object;
+        // A step of its own after the cut's, so undo turns it back before it joins the pieces.
+        self.history.push_place(old, self.object, "Pull apart");
         self.cam.frame(c - side * radius * 1.2, radius * 2.4);
         if self.printcut.view_tilt != 0.0 {
             self.cam.rot = (Quat::from_axis_angle(right, self.printcut.view_tilt.to_radians()) * self.cam.rot).normalize();

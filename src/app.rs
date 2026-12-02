@@ -87,6 +87,7 @@ mod recent;
 mod refwork;
 mod remesh_bench;
 mod scene;
+mod sceneundo;
 mod border;
 mod picture;
 mod trace;
@@ -343,6 +344,8 @@ pub struct BarroApp {
     objs: Objects,
     /// Pieces split off an object, which go and come with the undo step that cut them (`splitlink.rs`).
     splits: crate::splitlink::Splits,
+    /// The scene's undo for what isn't a step on an object's history: the panel's eyes and names, the pictures, the plate.
+    scene_undo: sceneundo::SceneUndo,
     objpanel: crate::objpanel::Panel,
     /// The reference pictures: the pinboard, and those laid on the front, side and top views (`app/refwork.rs`).
     refs: refwork::Refs,
@@ -573,6 +576,7 @@ impl BarroApp {
             updater: updater::Updater::new(on),
             objs: Objects::new("Sphere"),
             splits: Default::default(),
+            scene_undo: Default::default(),
             objpanel: Default::default(),
             refs: refwork::Refs::from_env(),
             layers: Default::default(),

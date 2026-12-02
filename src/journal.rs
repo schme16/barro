@@ -28,6 +28,35 @@ pub enum Mark {
     Added { objects: Vec<u64>, before: Pick },
     /// This object was deleted, with the pick as it was before. Undo puts it back; redo deletes it again.
     Removed { object: u64, before: Pick },
+    /// Objects' or folders' eye, solo, lock, ghost or name changed: each as it was and as it became.
+    Looks { changes: Vec<(Key, Look, Look)> },
+    /// Something the window keeps beside the objects changed (the pinboard's pictures, where the parts stand on the plate). The window holds
+    /// the other side under `key`, and undo and redo swap the two, so one copy serves both ways.
+    Swap { what: Swap, key: u64 },
+}
+
+/// An object or a folder, by its number.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Key {
+    Object(u64),
+    Folder(u64),
+}
+
+/// What the Objects panel shows of an object or a folder and lets you change with a click or a rename.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Look {
+    pub name: String,
+    pub visible: bool,
+    pub solo: bool,
+    pub locked: bool,
+    pub ghost: bool,
+}
+
+/// What a [`Mark::Swap`] swaps.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Swap {
+    Pictures,
+    Plate,
 }
 
 /// Presses beyond this are ignored, as the histories ignore theirs.
@@ -45,6 +74,12 @@ pub struct Journal {
     presses: VecDeque<bool>,
     /// An object that came in or was put back and will be taken in hand once the card has it.
     expect: Option<u64>,
+    /// The keys of swaps that can't be carried out any more (new work ended what could be redone), for the window to let go of.
+    gone: Vec<u64>,
+    /// The last swap key given out.
+    next_key: u64,
+    /// How many times it has been cleared (a new or opened scene), so what the window watches knows to start afresh.
+    pub epoch: u64,
 }
 
 impl Journal {
@@ -55,6 +90,33 @@ impl Journal {
         self.seen = None;
         self.presses.clear();
         self.expect = None;
+        self.gone.clear();
+        self.epoch += 1;
+    }
+
+    /// New work: what could be redone goes, and the window is told which of its swaps went with it.
+    fn new_work(&mut self) {
+        for m in self.ahead.drain(..) {
+            if let Mark::Swap { key, .. } = m {
+                self.gone.push(key);
+            }
+        }
+    }
+
+    /// Swap keys the window can let go of.
+    pub fn take_gone(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.gone)
+    }
+
+    /// A key for a new [`Mark::Swap`].
+    pub fn swap_key(&mut self) -> u64 {
+        self.next_key += 1;
+        self.next_key
+    }
+
+    /// Whether there is nothing to undo or redo (so whatever the window keeps for swaps can go).
+    pub fn is_empty(&self) -> bool {
+        self.back.is_empty() && self.ahead.is_empty()
     }
 
     /// Notes what changed since the last look: a new step on the object in hand (`newest` is its history's newest step
@@ -65,7 +127,7 @@ impl Journal {
         {
             self.top = step;
             self.back.push(Mark::Step { object, step });
-            self.ahead.clear();
+            self.new_work();
         }
         match &self.seen {
             Some(old) if *old == pick => {}
@@ -76,7 +138,7 @@ impl Journal {
             }
             Some(old) => {
                 self.back.push(Mark::Pick { from: old.clone(), to: pick.clone() });
-                self.ahead.clear();
+                self.new_work();
                 self.seen = Some(pick);
             }
             None => self.seen = Some(pick),
@@ -87,7 +149,7 @@ impl Journal {
     /// pick that came with it isn't taken for one of its own.
     pub fn note(&mut self, mark: Mark, pick: Pick) {
         self.back.push(mark);
-        self.ahead.clear();
+        self.new_work();
         self.seen = Some(pick);
     }
 
@@ -197,6 +259,21 @@ mod tests {
         assert!(!j.can(true));
         j.watch(3, None, pick(3));
         assert_eq!(j.take(false), Some(Mark::Removed { object: 1, before: pick(1) }));
+    }
+
+    #[test]
+    fn a_swap_that_can_not_be_redone_any_more_is_handed_back_to_let_go_of() {
+        let mut j = Journal::default();
+        j.watch(1, None, pick(1));
+        let key = j.swap_key();
+        j.note(Mark::Swap { what: Swap::Pictures, key }, pick(1));
+        let m = j.take(false).unwrap();
+        j.went(false, m);
+        assert!(j.take_gone().is_empty());
+        // New work ends the redo, and the swap's other side can go.
+        j.watch(1, Some(4), pick(1));
+        assert_eq!(j.take_gone(), vec![key]);
+        assert_ne!(j.swap_key(), key);
     }
 
     #[test]

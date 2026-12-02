@@ -1,6 +1,6 @@
 //! The window's side of **Plate** (`printplate.rs` is the work): each part of a kit laid on its cut face (or its largest flat face, or one you pick),
 //! turned to the least room it takes, and packed onto the build plate of a printer from the Split to fit list, with a gap between parts and
-//! more plates if they don't all fit. The parts are moved where they land (one **Put back** undoes it), the plates are drawn on the floor, and
+//! more plates if they don't all fit. The parts are moved where they land (**Put back** or Undo takes them back, and both are undone in turn), the plates are drawn on the floor, and
 //! **Export plates** writes one STL or 3MF for each through the export dialog.
 
 use std::collections::HashMap;
@@ -17,7 +17,7 @@ use crate::printplate::{self, Item, Layout, Options, Rule};
 use crate::remesh::{Ctl, Stop};
 use crate::theme::{self, pal};
 
-struct Laid {
+pub(super) struct Laid {
     /// The objects laid out (by their ids, in the order of the layout), and their names.
     ids: Vec<u64>,
     names: Vec<String>,
@@ -25,6 +25,13 @@ struct Laid {
     /// The plate in the scene's units, and how far apart plates are along x.
     plate: [f32; 2],
     pitch: f32,
+}
+
+/// Where the parts stood and what the plate held, as an undo of laying out or putting back keeps it (`sceneundo.rs`); swapped with the window's.
+pub(super) struct PlateSide {
+    places: Vec<(u64, Affine3A)>,
+    laid: Option<Laid>,
+    before: Vec<(u64, Affine3A)>,
 }
 
 type Made = Result<(Vec<u64>, Vec<String>, Layout), Stop>;
@@ -167,9 +174,9 @@ impl BarroApp {
         self.plate.job = Some((rx, progress));
     }
 
-    /// Moves each object to where the layout put it, keeping where it stood to put it back.
-    fn plate_apply(&mut self) {
-        let Some(l) = &self.plate.laid else { return };
+    /// Moves each object to where the layout put it, keeping where it stood to put it back. Gives where each stood just before.
+    fn plate_apply(&mut self) -> Vec<(u64, Affine3A)> {
+        let Some(l) = &self.plate.laid else { return Vec::new() };
         self.objs.current_mut().transform = self.object;
         let mut before = Vec::new();
         let moves: Vec<(u64, Affine3A)> = l.ids.iter().copied().zip(l.layout.items.iter().map(|p| p.transform)).collect();
@@ -183,7 +190,7 @@ impl BarroApp {
         }
         let first = self.plate.before.is_empty();
         if first {
-            self.plate.before = before;
+            self.plate.before.clone_from(&before);
         }
         self.drawn = None;
         self.files.changed();
@@ -194,21 +201,43 @@ impl BarroApp {
             let right = self.cam.view().inverse().x_axis.truncate();
             self.cam.rot = (glam::Quat::from_axis_angle(right, -45f32.to_radians()) * self.cam.rot).normalize();
         }
+        before
     }
 
+    /// Sets the parts where they stood before the layout. One undo puts them on the plate again.
     fn plate_put_back(&mut self) {
+        self.objs.current_mut().transform = self.object;
         let before = std::mem::take(&mut self.plate.before);
-        for (id, t) in before {
+        let mut places = Vec::new();
+        for &(id, t) in &before {
             if let Some(i) = self.objs.index_of(id) {
+                places.push((id, self.objs.list[i].transform));
                 self.objs.list[i].transform = t;
                 if i == self.objs.active {
                     self.object = t;
                 }
             }
         }
-        self.plate.laid = None;
+        let laid = self.plate.laid.take();
+        self.scene_note(super::sceneundo::Side::Plate(PlateSide { places, laid, before }));
         self.drawn = None;
         self.files.changed();
+    }
+
+    /// Undo or redo of a layout or a Put back: the parts and the plate take what `side` holds, and it takes what they had.
+    pub(super) fn plate_swap(&mut self, side: &mut PlateSide) {
+        self.objs.current_mut().transform = self.object;
+        for (id, t) in &mut side.places {
+            if let Some(i) = self.objs.index_of(*id) {
+                std::mem::swap(&mut self.objs.list[i].transform, t);
+                if i == self.objs.active {
+                    self.object = self.objs.list[i].transform;
+                }
+            }
+        }
+        std::mem::swap(&mut side.laid, &mut self.plate.laid);
+        std::mem::swap(&mut side.before, &mut self.plate.before);
+        self.rev += 1;
     }
 
     /// The groups of objects in the export about to be written, by place in what it holds, and how far each plate is from the first.
@@ -251,8 +280,10 @@ impl BarroApp {
                                 if n == 1 { "plate" } else { "plates" },
                                 if big > 0 { format!("; {big} too big for a plate") } else { String::new() }
                             ));
+                            let was = (self.plate.laid.take(), self.plate.before.clone());
                             self.plate.laid = Some(Laid { ids, names, layout, plate, pitch: plate[0] * 1.25 });
-                            self.plate_apply();
+                            let places = self.plate_apply();
+                            self.scene_note(super::sceneundo::Side::Plate(PlateSide { places, laid: was.0, before: was.1 }));
                         }
                     }
                 }
@@ -331,7 +362,7 @@ impl BarroApp {
             });
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                if ui.add_enabled(can && busy.is_none(), egui::Button::new(if self.plate.laid.is_some() { "Lay out again" } else { "Lay out" })).on_hover_text("Moves each part (the dowels too) onto the plate. Works out where on a worker; Put back sets them as they were").clicked() {
+                if ui.add_enabled(can && busy.is_none(), egui::Button::new(if self.plate.laid.is_some() { "Lay out again" } else { "Lay out" })).on_hover_text("Moves each part (the dowels too) onto the plate. Works out where on a worker; Put back, or Undo, sets them as they were").clicked() {
                     go = true;
                 }
                 if ui.add_enabled(!self.plate.before.is_empty(), egui::Button::new("Put back")).clicked() {

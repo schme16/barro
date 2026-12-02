@@ -338,6 +338,7 @@ pub fn is_picture_name(path: &Path) -> bool {
 }
 
 /// One picture of the project.
+#[derive(Clone)]
 pub struct Picture {
     pub id: u32,
     pub name: String,
@@ -353,6 +354,16 @@ pub struct Picture {
 }
 
 impl Picture {
+    /// Whether the two are the same as far as undo is concerned: what it is and where it lies, not whether its pixels have been read yet.
+    pub fn same(&self, o: &Picture) -> bool {
+        let bytes = match (&self.bytes, &o.bytes) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        self.id == o.id && self.name == o.name && self.path == o.path && self.place == o.place && bytes
+    }
+
     pub fn aspect(&self) -> f32 {
         self.image.as_ref().map_or(1.0, |i| i.aspect())
     }

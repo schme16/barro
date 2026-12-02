@@ -627,7 +627,8 @@ impl Objects {
         self.folders.retain(|f| to.folders.iter().any(|(id, _, _)| *id == f.id));
         for (id, name, parent) in &to.folders {
             match self.folder_mut(*id) {
-                Some(f) => (f.name, f.parent) = (name.clone(), *parent),
+                // A folder still here keeps its name: a rename is its own undo (`sceneundo.rs`), not part of the move's.
+                Some(f) => f.parent = *parent,
                 None => {
                     let mut f = Folder::new(*id, name.clone());
                     f.parent = *parent;
@@ -956,6 +957,11 @@ mod tests {
         o.restore(&after);
         assert_eq!(o.layout(), after);
         assert_eq!(o.folders.len(), 1);
+        // A rename since isn't taken back by putting the layout back: it is an undo of its own.
+        let f = o.folders[0].id;
+        o.rename_folder(f, "Head");
+        o.restore(&after);
+        assert_eq!(o.folders[0].name, "Head");
     }
 
     #[test]

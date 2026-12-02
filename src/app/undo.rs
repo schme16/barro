@@ -30,8 +30,11 @@ impl BarroApp {
         }
         // The scene's undo notes what last frame did (a new step, a new pick), then carries out a press of Undo or Redo, one a frame,
         // when the model is free; the window keeps drawing until they have all gone in.
+        // A joint edit let go of goes into the history before the journal looks for new steps.
+        self.skel_edit_settle(ctx);
         let pick = self.pick_now();
         self.objs.journal.watch(self.objs.current().id, self.history.newest(), pick);
+        self.scene_watch(ctx);
         if let Some(redo) = self.objs.journal.pressed() {
             if self.undo_free() && self.history.ready() {
                 self.journal_press(redo);
@@ -189,12 +192,26 @@ impl BarroApp {
                     self.objs.journal.done_press();
                     return;
                 }
+                Mark::Looks { changes } => {
+                    self.scene_looks(changes, redo);
+                    self.objs.journal.went(redo, mark);
+                    self.objs.journal.done_press();
+                    return;
+                }
+                Mark::Swap { key, .. } => {
+                    if !self.scene_swap(*key) {
+                        continue;
+                    }
+                    self.objs.journal.went(redo, mark);
+                    self.objs.journal.done_press();
+                    return;
+                }
                 _ => {}
             }
             let object = match &mark {
                 Mark::Step { object, .. } => *object,
                 Mark::Pick { from, to } => if redo { to.active } else { from.active },
-                Mark::Added { .. } | Mark::Removed { .. } => unreachable!("carried out above"),
+                Mark::Added { .. } | Mark::Removed { .. } | Mark::Looks { .. } | Mark::Swap { .. } => unreachable!("carried out above"),
             };
             let Some(i) = self.objs.index_of(object) else { continue };
             if let Mark::Step { step, .. } = &mark {
@@ -229,7 +246,7 @@ impl BarroApp {
                     }
                     self.history.walk_over(*step, redo);
                 }
-                Mark::Added { .. } | Mark::Removed { .. } => unreachable!("carried out above"),
+                Mark::Added { .. } | Mark::Removed { .. } | Mark::Looks { .. } | Mark::Swap { .. } => unreachable!("carried out above"),
             }
             self.objs.journal.went(redo, mark);
             self.objs.journal.saw(self.pick_now());
