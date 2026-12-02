@@ -305,7 +305,11 @@ impl BarroApp {
         let lift = 30.0 + self.objpanel.height + 10.0 + self.layers.panel.height + 10.0;
         let state = refpanel::State { why_not_add: self.refs.book.full().then_some("The pinboard holds up to 12 pictures"), moving: self.refs.moving, reading: self.refs.reading.len() };
         let reach = self.scene_bounds().radius().max(1e-3);
-        let actions = self.refs.panel.show(ctx, vp, lift, &mut self.refs.book, reach, &state);
+        let mut actions = self.refs.panel.show(ctx, vp, lift, &mut self.refs.book, reach, &state);
+        // Asked for from the Objects panel's Add menu.
+        if std::mem::take(&mut self.refs_add) && state.why_not_add.is_none() {
+            actions.push(Action::Add);
+        }
         for a in actions {
             match a {
                 Action::Add => {

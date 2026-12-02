@@ -249,6 +249,8 @@ pub struct BarroApp {
     pen_button: Rect,
     /// Where the bar for the brush in hand put its drop-down buttons, for the drop-downs to hang from.
     drops: toolbar::Drops,
+    /// An image reference was asked for from the Objects panel's Add menu.
+    refs_add: bool,
     /// A pen setting changed and is waiting to be saved.
     prefs_dirty: bool,
     /// `BARRO_PEN_DEMO`: a pretend pen that sweeps its pressure and lean, for captures of the pen check.
@@ -501,6 +503,7 @@ impl BarroApp {
             pen_open: std::env::var_os("BARRO_PEN_OPEN").is_some(),
             pen_button: Rect::from_min_size(Pos2::new(640.0, 8.0), Vec2::new(40.0, 32.0)),
             drops: toolbar::Drops::default(),
+            refs_add: false,
             prefs_dirty: false,
             pen_demo: std::env::var_os("BARRO_PEN_DEMO").is_some(),
             gpu,

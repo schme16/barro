@@ -30,6 +30,8 @@ pub enum Action {
     Restore,
     /// Pick a model file to add.
     Import,
+    /// Pick reference pictures to add, as picture layers.
+    AddPicture,
     /// Make a shape: as a new object, or (true) in the place of the one in hand.
     Shape(crate::primitives::Kind, bool),
     /// Ctrl+click on a row: that object is the second of a boolean with the one in hand.
@@ -207,7 +209,7 @@ fn solo(p: &egui::Painter, c: Pos2, col: Color32) {
     p.circle_filled(c, 2.7 * S, col);
 }
 
-fn lock(p: &egui::Painter, c: Pos2, col: Color32, shut: bool) {
+pub(crate) fn lock(p: &egui::Painter, c: Pos2, col: Color32, shut: bool) {
     let s = Stroke::new(1.6, col);
     let body = Rect::from_center_size(c + Vec2::new(0.0, 2.8 * S), Vec2::new(10.0, 7.0) * S);
     p.rect_filled(body, 2.0, col);
@@ -313,7 +315,14 @@ impl Panel {
                     }
                     let mut shape = None;
                     ui.add_enabled_ui(busy.is_none(), |ui| {
-                        ui.menu("Add", |ui| crate::primitives::shape_menu(ui, &mut shape)).response.on_hover_text(busy.unwrap_or("Add a sphere, a rounded cube, a capsule, a cylinder, a torus, a plane or a starter figure (man, woman, child, dog, cat, bird) as a new object (Shift+A in the view puts it where the pointer is)"));
+                        ui.menu("Add", |ui| {
+                            crate::primitives::shape_menu(ui, &mut shape);
+                            ui.separator();
+                            if ui.button("Image reference...").on_hover_text("A picture to model against, as a layer under Pictures: lay it on the front, side or top view from its row").clicked() {
+                                out.push(Action::AddPicture);
+                                ui.close();
+                            }
+                        }).response.on_hover_text(busy.unwrap_or("Add a sphere, a rounded cube, a capsule, a cylinder, a torus, a plane or a starter figure (man, woman, child, dog, cat, bird) as a new object (Shift+A in the view puts it where the pointer is), or an image reference"));
                     });
                     if let Some((kind, replace)) = shape {
                         out.push(Action::Shape(kind, replace));

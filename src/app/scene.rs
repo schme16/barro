@@ -436,6 +436,7 @@ impl BarroApp {
                 }),
                 Action::Restore => self.restore_object(),
                 Action::Import => self.import_pick(ctx),
+                Action::AddPicture => self.refs_add = true,
                 Action::Shape(kind, replace) => self.prim_chosen(ctx, kind, replace, None),
                 Action::Boolean => self.boolean.open = true,
                 // Ctrl+click picks objects in the panel; while the Boolean panel is open it also names the second.

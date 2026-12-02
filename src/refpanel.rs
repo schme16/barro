@@ -1,13 +1,15 @@
-//! The pinboard: the project's reference pictures in a rounded panel floating at the bottom right of the view (above the Layers panel), in
-//! the same Graphite look and folding down the same way. A picture is a tile; a click looks at it large (zoom with the wheel, pan by
-//! dragging, a double click fits it), and the controls under the grid lay the picked one on the front, side or top view, or take it off.
+//! The pinboard: the project's reference pictures, a card in the Layers side panel under Objects and Layers (in compact, the rail's
+//! flyout), in the same Graphite look and folding down the same way. A picture is a layer's row: its eye and lock (once it's laid on a
+//! view), a thumbnail, its name and the view it's on. A click picks it and its settings show under the rows, to lay it on the front,
+//! side or top view or take it off; a double click looks at it large (zoom with the wheel, pan by dragging, a double click fits it).
+//! The Objects card's **Add > Image reference...** adds one too.
 //! Nothing here reads a file or touches the card: what needs doing (add, paste, remove, move in the view) is handed back as an [`Action`]
 //! and the window does it (`app/refwork.rs`), so the panel is only ever a way of asking.
 
 use crate::theme::ContextMenus as _;
 use std::collections::HashMap;
 
-use egui::{Align2, Area, Color32, Id, Order, Pos2, Rect, Sense, Stroke, TextureHandle, TextureOptions, Vec2};
+use egui::{Align2, Area, Color32, Id, Order, Pos2, Rect, Sense, TextureHandle, TextureOptions, Vec2};
 
 use crate::objpanel::chevron;
 use crate::refpics::{Book, Face, Picture};
@@ -15,7 +17,9 @@ use crate::theme::{self, pal};
 
 const WIDTH: f32 = crate::layout::CARD_W;
 const GAP: f32 = 6.0;
-const TILE_H: f32 = 62.0;
+/// A picture's row, and its thumbnail's width.
+const ROW_H: f32 = 34.0;
+const THUMB_W: f32 = 40.0;
 /// How wide a thumbnail's texture is made, in pixels: twice a tile, so it is sharp on a high-density screen.
 const THUMB_PX: u32 = 160;
 
@@ -132,7 +136,8 @@ impl Panel {
         }
         let folded = self.folded;
         // Over the Layers and Objects panels at the bottom right; the gizmo and the corner card sit above, so it gets what room is between.
-        let room = (vp.height() - lift - 210.0).max(150.0);
+        // In the side panel it has the rest of the panel's height under the cards above it.
+        let room = crate::layout::side(ctx).map_or(vp.height() - lift - 210.0, |side| side.height() - (lift - 30.0) - 80.0).max(150.0);
         let (pivot, at) = crate::layout::stack_pos(ctx, vp, lift);
         let area = Area::new(Id::NULL.with("pinboard")).order(Order::Foreground).pivot(pivot).fixed_pos(at);
         let resp = area.show(ctx, |ui| {
@@ -187,15 +192,10 @@ impl Panel {
             ui.label(egui::RichText::new("Drop PNG or JPEG pictures here, paste one (Ctrl+V), or press Add. Lay one on the front, side or top view and model against it.").font(theme::medium(11.5)).color(pal().text_3));
             ui.add_space(4.0);
         } else {
-            let tile_w = ((WIDTH - 2.0 * GAP) / 3.0).floor();
+            // One row a picture, like a layer: its eye, a thumbnail, its name, the view it's laid on and its lock.
             let ids: Vec<u32> = book.list.iter().map(|p| p.id).collect();
-            for row in ids.chunks(3) {
-                ui.horizontal(|ui| {
-                    for &id in row {
-                        let (rect, r) = ui.allocate_exact_size(Vec2::new(tile_w, TILE_H), Sense::click());
-                        self.tile(&ctx, ui, rect, r, book, id, out);
-                    }
-                });
+            for id in ids {
+                self.row(&ctx, ui, book, id, out);
             }
             ui.add_space(2.0);
         }
@@ -238,39 +238,68 @@ impl Panel {
         self.content = ui.min_rect().bottom() - top;
     }
 
-    fn tile(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, rect: Rect, r: egui::Response, book: &Book, id: u32, out: &mut Vec<Action>) {
-        let Some(pic) = book.get(id) else { return };
+    fn row(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, book: &mut Book, id: u32, out: &mut Vec<Action>) {
         let picked = self.selected == Some(id);
+        let (rect, r) = ui.allocate_exact_size(Vec2::new(WIDTH, ROW_H), Sense::click());
+        let Some(pic) = book.get(id) else { return };
         let tip = match (&pic.problem, &pic.image) {
             (Some(why), _) => format!("{}\nCan't show it: {why}", pic.name),
             (None, None) => format!("{}\nBeing read", pic.name),
-            _ => format!("{}\nClick to look at it large. Right click for more", pic.name),
+            _ => format!("{}\nClick for its settings, double-click to look at it large. Right click for more", pic.name),
         };
         let r = r.on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand);
         let tex = self.thumb(ctx, pic);
-        let p = ui.painter();
-        p.rect_filled(rect, 6.0, pal().well);
-        if let (Some(tex), Some(img)) = (tex, &pic.image) {
-            let inner = fit(rect.shrink(2.0), img.aspect());
-            p.image(tex, inner, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
-        } else if pic.problem.is_some() {
-            p.text(rect.center(), Align2::CENTER_CENTER, "Missing", theme::medium(11.5), pal().warn);
-        } else {
-            p.text(rect.center(), Align2::CENTER_CENTER, "...", theme::mono(12.0), pal().text_3);
-        }
+        let p = ui.painter().clone();
         if picked {
-            p.rect_stroke(rect, 6.0, Stroke::new(1.5, pal().accent), egui::StrokeKind::Inside);
+            p.rect_filled(rect, 6.0, pal().accent_soft_bg);
         } else if r.hovered() {
-            p.rect_stroke(rect, 6.0, Stroke::new(1.0, pal().accent_soft_line), egui::StrokeKind::Inside);
+            p.rect_filled(rect, 6.0, pal().hover);
         }
-        if let Some(place) = &pic.place {
-            let chip = Rect::from_min_size(rect.left_bottom() + Vec2::new(3.0, -17.0), Vec2::new(16.0, 14.0));
-            let on = place.shown;
-            p.rect_filled(chip, 4.0, if on { pal().accent } else { pal().raised });
-            p.text(chip.center(), Align2::CENTER_CENTER, face_letter(place.face), theme::semibold(10.0), if on { pal().on_accent } else { pal().text_3 });
+        // The eye and the lock work on the picture as laid on a view; one only on the pinboard has neither yet.
+        let laid = pic.place.as_ref().map(|pl| (pl.face, pl.shown, pl.locked));
+        let mut cell = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::left_to_right(egui::Align::Center)));
+        cell.spacing_mut().item_spacing.x = 4.0;
+        let eye_tip = if laid.is_some() { "Show or hide it on the view (it stays where it is)" } else { "It isn't laid on a view yet: right click it, or pick a view in its settings" };
+        if crate::objpanel::button(&mut cell, laid.is_some_and(|l| l.1), true, eye_tip, |p, c, col| crate::objpanel::eye(p, c, col, laid.is_some_and(|l| l.1))).clicked()
+            && let Some(pl) = book.get_mut(id).and_then(|p| p.place.as_mut())
+        {
+            pl.shown = !pl.shown;
+            out.push(Action::Edited);
         }
-        if r.clicked() {
+        let Some(pic) = book.get(id) else { return };
+        let (thumb, _) = cell.allocate_exact_size(Vec2::new(THUMB_W, ROW_H - 6.0), Sense::hover());
+        p.rect_filled(thumb, 4.0, pal().well);
+        if let (Some(tex), Some(img)) = (tex, &pic.image) {
+            p.image(tex, fit(thumb.shrink(1.0), img.aspect()), Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+        } else if pic.problem.is_some() {
+            p.text(thumb.center(), Align2::CENTER_CENTER, "!", theme::semibold(12.0), pal().warn);
+        } else {
+            p.text(thumb.center(), Align2::CENTER_CENTER, "...", theme::mono(11.0), pal().text_3);
+        }
+        // The name, then at the right the view it's laid on and the lock.
+        let right = 2.0 * 24.0 + 6.0;
+        let name_rect = Rect::from_min_max(Pos2::new(thumb.right() + 8.0, rect.top()), Pos2::new(rect.right() - right, rect.bottom()));
+        let col = if pic.problem.is_some() { pal().warn } else if picked { pal().accent_soft_text } else { pal().text };
+        p.with_clip_rect(name_rect).text(name_rect.left_center(), Align2::LEFT_CENTER, &pic.name, theme::medium(12.5), col);
+        let mut tail = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(Pos2::new(rect.right() - right, rect.top()), rect.max)).layout(egui::Layout::right_to_left(egui::Align::Center)));
+        tail.spacing_mut().item_spacing.x = 2.0;
+        let lock_tip = if laid.is_some() { "Keep it where it is: the sliders and the drag in the view leave it alone" } else { "Laid on a view, it can be locked where it is" };
+        if crate::objpanel::button(&mut tail, laid.is_some_and(|l| l.2), false, lock_tip, |p, c, col| crate::objpanel::lock(p, c, col, laid.is_some_and(|l| l.2))).clicked()
+            && let Some(pl) = book.get_mut(id).and_then(|p| p.place.as_mut())
+        {
+            pl.locked = !pl.locked;
+            out.push(Action::Edited);
+        }
+        let (chip, cr) = tail.allocate_exact_size(Vec2::new(22.0, 18.0), Sense::hover());
+        let (letter, on) = laid.map_or(("-", false), |l| (face_letter(l.0), l.1));
+        p.rect_filled(chip, 4.0, if on { pal().accent } else { pal().raised });
+        p.text(chip.center(), Align2::CENTER_CENTER, letter, theme::semibold(10.0), if on { pal().on_accent } else { pal().text_3 });
+        cr.on_hover_text(laid.map_or("On the pinboard only, not laid on a view".to_string(), |l| format!("Laid on the {} view", l.0.name().to_lowercase())));
+        let Some(pic) = book.get(id) else { return };
+        if r.double_clicked() {
             self.look_at(id);
+        } else if r.clicked() {
+            self.selected = if picked { None } else { Some(id) };
         }
         r.context_menu_padded(|ui| {
             if ui.button("Look at it large").clicked() {
