@@ -122,9 +122,78 @@ impl BarroApp {
                 }
                 return;
             };
+            match &mark {
+                Mark::Added { objects, before } => {
+                    if redo {
+                        // Those still held come back where they were, the first taken in hand once the card has it.
+                        let back: Vec<u64> = objects.iter().copied().filter(|id| self.unhold_object(*id)).collect();
+                        let Some(first) = back.first().copied() else { continue };
+                        self.pending = Some(first);
+                        self.objs.journal.expect(self.pending);
+                    } else {
+                        // They go out and are held; the pick goes back to what it was before they came.
+                        let here: Vec<u64> = objects.iter().copied().filter(|id| self.objs.index_of(*id).is_some()).collect();
+                        if here.is_empty() || here.len() >= self.objs.len() {
+                            continue;
+                        }
+                        if self.switch_blocked().is_some() {
+                            self.objs.journal.keep(redo, mark);
+                            return;
+                        }
+                        if here.contains(&self.objs.current().id)
+                            && let Some(i) = self.objs.index_of(before.active).or_else(|| (0..self.objs.len()).find(|&i| !here.contains(&self.objs.list[i].id)))
+                            && !self.activate(i)
+                        {
+                            self.objs.journal.keep(redo, mark);
+                            self.objs.journal.done_press();
+                            return;
+                        }
+                        for id in &here {
+                            self.hold_object(*id, false);
+                        }
+                        self.objs.selected = before.selected.iter().copied().filter(|id| self.objs.index_of(*id).is_some()).collect();
+                    }
+                    self.objs.journal.went(redo, mark);
+                    self.objs.journal.saw(self.pick_now());
+                    self.objs.journal.done_press();
+                    return;
+                }
+                Mark::Removed { object, before } => {
+                    if redo {
+                        if self.objs.index_of(*object).is_none() || self.objs.len() < 2 {
+                            continue;
+                        }
+                        if self.switch_blocked().is_some() {
+                            self.objs.journal.keep(redo, mark);
+                            return;
+                        }
+                        if !self.hold_object(*object, true) {
+                            self.objs.journal.keep(redo, mark);
+                            self.objs.journal.done_press();
+                            return;
+                        }
+                    } else {
+                        if !self.unhold_object(*object) {
+                            continue;
+                        }
+                        // Taken in hand again only if it was the one in hand.
+                        if before.active != *object {
+                            self.pending = None;
+                            self.objs.journal.expect(None);
+                        }
+                        self.objs.selected = before.selected.iter().copied().filter(|id| self.objs.index_of(*id).is_some()).collect();
+                    }
+                    self.objs.journal.went(redo, mark);
+                    self.objs.journal.saw(self.pick_now());
+                    self.objs.journal.done_press();
+                    return;
+                }
+                _ => {}
+            }
             let object = match &mark {
                 Mark::Step { object, .. } => *object,
                 Mark::Pick { from, to } => if redo { to.active } else { from.active },
+                Mark::Added { .. } | Mark::Removed { .. } => unreachable!("carried out above"),
             };
             let Some(i) = self.objs.index_of(object) else { continue };
             if let Mark::Step { step, .. } = &mark {
@@ -159,6 +228,7 @@ impl BarroApp {
                     }
                     self.history.walk_over(*step, redo);
                 }
+                Mark::Added { .. } | Mark::Removed { .. } => unreachable!("carried out above"),
             }
             self.objs.journal.went(redo, mark);
             self.objs.journal.saw(self.pick_now());

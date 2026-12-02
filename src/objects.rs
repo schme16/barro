@@ -95,17 +95,24 @@ pub enum Row {
     Object(usize),
 }
 
-/// A deleted object, kept until the next one is deleted so the Objects panel can bring it back.
+/// An object out of the scene, held so undo (or the Objects panel's **Bring back**) can put it back where it was:
+/// deleted, or come in and then undone.
 pub struct Deleted {
     pub at: usize,
     pub object: Object,
+    /// Deleted by hand (the panel offers it back), not taken out by an undo.
+    pub deleted: bool,
 }
+
+/// How many objects out of the scene are held at once; the oldest goes for good past it (its undo marks are passed over).
+pub const HELD_MAX: usize = 8;
 
 pub struct Objects {
     pub list: Vec<Object>,
     pub active: usize,
     next_id: u64,
-    pub trash: Option<Deleted>,
+    /// Objects out of the scene that undo can bring back, the newest last.
+    pub trash: Vec<Deleted>,
     /// The panel asked for this object to be renamed (its row shows a text box until it's done).
     pub renaming: Option<u64>,
     pub folders: Vec<Folder>,
@@ -127,7 +134,7 @@ impl Object {
 impl Objects {
     /// A scene of one object, which is the active one.
     pub fn new(name: &str) -> Objects {
-        Objects { list: vec![Object::new(1, name.to_string())], active: 0, next_id: 2, trash: None, renaming: None, folders: Vec::new(), selected: Vec::new(), renaming_folder: None, journal: Default::default() }
+        Objects { list: vec![Object::new(1, name.to_string())], active: 0, next_id: 2, trash: Vec::new(), renaming: None, folders: Vec::new(), selected: Vec::new(), renaming_folder: None, journal: Default::default() }
     }
 
     /// Back to one object (a new sphere or a file opened).
@@ -135,7 +142,7 @@ impl Objects {
         let id = self.take_id();
         self.list = vec![Object::new(id, name.to_string())];
         self.active = 0;
-        self.trash = None;
+        self.trash.clear();
         self.renaming = None;
         self.folders.clear();
         self.selected.clear();
@@ -155,7 +162,7 @@ impl Objects {
     pub fn set_all(&mut self, list: Vec<Object>, active: usize) {
         self.active = active.min(list.len().saturating_sub(1));
         self.list = list;
-        self.trash = None;
+        self.trash.clear();
         self.renaming = None;
         self.folders.clear();
         self.selected.clear();

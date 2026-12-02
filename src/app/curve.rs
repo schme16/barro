@@ -165,21 +165,13 @@ pub fn build(spec: Spec) -> Result<Built, String> {
 pub struct Curve {
     pub tube: Edit,
     pub lathe: Edit,
-    pub profile: Profile,
-    pub detail: u32,
-    pub start: End,
-    pub end: End,
-    /// A new point's radius, as a share of the model's size (so it means the same on any model).
-    pub radius: f32,
+    /// The Radius slider moves every point of the tube together (the pen's swell kept); off, a picked point has a radius of its own.
+    pub lock_radius: bool,
     /// How far off the clay a point put on it sits, in radii.
     pub lift: f32,
     /// Make the copies the symmetry would too.
     pub mirror: bool,
     pub axis: Axis,
-    pub segments: u32,
-    pub close_ends: bool,
-    /// How far round the lathe goes, in degrees (360 is a whole turn).
-    pub sweep: f32,
     /// A tube's radius follows how hard the pen presses while a curve is drawn.
     pub pen_radius: bool,
     /// **Make it clay** joins the new object to the one in hand (the Boolean tool's join) instead of leaving it beside it, and whether
@@ -208,17 +200,10 @@ impl Default for Curve {
         Curve {
             tube: Edit::default(),
             lathe: Edit::default(),
-            profile: Profile::Round,
-            detail: 24,
-            start: End::Round,
-            end: End::Round,
-            radius: 0.03,
+            lock_radius: true,
             lift: 0.0,
             mirror: false,
             axis: Axis::Y,
-            segments: 48,
-            close_ends: true,
-            sweep: 360.0,
             pen_radius: true,
             join: false,
             blend: false,
@@ -277,7 +262,7 @@ impl Curve {
 
     /// The tube a worker would build now, if there are points enough.
     pub fn tube_spec(&self, copies: Vec<Affine3A>, up: Vec3) -> Option<Spec> {
-        (self.tube.pts.len() >= 2).then(|| Spec::Tube { pts: self.tube.pts.clone(), params: tube::Params { profile: self.profile, detail: self.detail, start: self.start, end: self.end, up, closed: self.tube.closed() }, copies })
+        (self.tube.pts.len() >= 2).then(|| Spec::Tube { pts: self.tube.pts.clone(), params: tube::Params { profile: self.tube.look.profile, detail: self.tube.look.detail, start: self.tube.look.start, end: self.tube.look.end, up, closed: self.tube.closed() }, copies })
     }
 
     /// The lathe a worker would build now, if there are points enough.
@@ -285,7 +270,7 @@ impl Curve {
         let plane = self.plane?;
         (self.lathe.pts.len() >= 2).then(|| {
             let outline = self.lathe.pts.iter().map(|c| CurvePt { p: plane.local(c.p), radius: 0.0, twist: 0.0, ..*c }).collect();
-            Spec::Lathe { outline, params: lathe::Params { segments: self.segments, close_ends: self.close_ends, sweep: self.sweep.to_radians() }, plane }
+            Spec::Lathe { outline, params: lathe::Params { segments: self.lathe.look.segments, close_ends: self.lathe.look.close_ends, sweep: self.lathe.look.sweep.to_radians() }, plane }
         })
     }
 }
@@ -381,7 +366,7 @@ impl BarroApp {
             pivot: self.mesh.bounds().centre(),
             snap: &snap,
             plane: plane.map(|p| (p.origin, p.normal())),
-            radius: self.curve.radius * self.curve_scale(),
+            radius: self.curve.edit(kind).look.radius * self.curve_scale(),
             lift: self.curve.lift,
             size: if kind == Kind::Tube && self.curve.pen_radius { self.pen_share() } else { 1.0 },
         };
@@ -419,12 +404,12 @@ impl BarroApp {
         }
     }
 
-    /// A picked point's radius is the one new points get.
+    /// A picked point's radius is the one new points get (with the radius unlocked: locked, the slider is the whole tube's).
     fn sync_radius_to_pick(&mut self, kind: Kind) {
-        let scale = self.curve_scale();
-        let e = self.curve.edit(kind);
-        if kind == Kind::Tube && let Some(c) = e.sel.and_then(|i| e.pts.get(i)) {
-            self.curve.radius = (c.radius / scale).clamp(0.001, 0.5);
+        let (scale, lock) = (self.curve_scale(), self.curve.lock_radius);
+        let e = self.curve.edit_mut(kind);
+        if kind == Kind::Tube && !lock && let Some(r) = e.sel.and_then(|i| e.pts.get(i)).map(|c| c.radius) {
+            e.look.radius = (r / scale).clamp(0.001, 0.5);
         }
     }
 
@@ -593,6 +578,10 @@ impl BarroApp {
         let at = self.objs.add(name, slot);
         self.objs.list[at].transform = self.object;
         let id = self.objs.list[at].id;
+        // Its coming in is a step of the scene's undo; a join is a step of the model's after it, so undo takes the join back
+        // and then the tube.
+        let before = self.pick_now();
+        self.note_added(vec![id], before);
         let (join, blend) = (self.curve.join, self.curve.blend);
         let joined = if join { self.boolean_join_with(ctx, id, blend.then_some(reach)) } else { Err("") };
         match joined {
@@ -670,6 +659,7 @@ impl BarroApp {
         let mut make = false;
         let mut start_again = false;
         let mut new_axis: Option<Axis> = None;
+        let mut undo_press: Option<bool> = None;
         let title = if kind == Kind::Tube { "Tube" } else { "Lathe" };
         let id = *self.curve.ids[kind as usize].get_or_insert_with(|| egui::Id::unique("curve panel"));
         let busy = self.curve.making.is_some();
@@ -690,22 +680,35 @@ impl BarroApp {
             ui.label(RichText::new(hint).size(11.5).color(p.text_3));
             ui.add_space(6.0);
             let sel = cv.edit(kind).sel.filter(|&i| i < cv.edit(kind).pts.len());
+            // Whatever the panel changes is a step of the curve's undo (a slider held down is one step, however far it goes).
+            let before = cv.edit(kind).state();
             egui::Grid::new(if kind == Kind::Tube { "tube grid" } else { "lathe grid" }).num_columns(3).spacing([8.0, 6.0]).show(ui, |ui| {
                 if kind == Kind::Tube {
                     ui.label(RichText::new("Radius").color(p.text_2));
-                    let mut r = cv.radius;
-                    let tip = if sel.is_some() { "How thick the tube is at the picked point (new points take this too)" } else { "How thick the tube is, at every point; new points take it too. Pick a point to give it a radius of its own" };
+                    let mut r = cv.tube.look.radius;
+                    let tip = if cv.lock_radius {
+                        "How thick the tube is: every point together, new points too (a pen's swell is kept). Untick Every point to give a picked point a radius of its own"
+                    } else if sel.is_some() {
+                        "How thick the tube is at the picked point (new points take this too)"
+                    } else {
+                        "How thick the tube is, at every point; new points take it too. Pick a point to give it a radius of its own"
+                    };
                     let changed = ui.add(egui::Slider::new(&mut r, 0.001..=0.5).logarithmic(true).show_value(false)).on_hover_text(tip).changed();
                     ui.label(RichText::new(format!("{:.3}", r * scale)).font(theme::mono(12.0)).color(p.text));
                     ui.end_row();
                     if changed {
-                        cv.radius = r;
+                        let lock = cv.lock_radius;
                         let e = cv.edit_mut(kind);
-                        if sel.is_none() {
-                            e.checkpoint();
+                        let old = std::mem::replace(&mut e.look.radius, r);
+                        if lock {
+                            e.scale_radius(r / old.max(1e-6));
+                        } else {
+                            e.set_radius(r * scale);
                         }
-                        e.set_radius(r * scale);
                     }
+                    ui.label("");
+                    ui.checkbox(&mut cv.lock_radius, "Every point").on_hover_text("On, Radius makes the whole tube thicker or thinner, every point together. Off, it sets the picked point's radius alone");
+                    ui.end_row();
                     ui.label(RichText::new("Twist").color(p.text_2));
                     let mut w = sel.map_or(0.0, |i| cv.tube.pts[i].twist.to_degrees());
                     let turned = ui.add_enabled(sel.is_some(), egui::Slider::new(&mut w, -360.0..=360.0).show_value(false)).on_hover_text("Turns the profile about the curve at the picked point (a flat tube turns over)").changed();
@@ -715,10 +718,10 @@ impl BarroApp {
                         cv.tube.pts[i].twist = w.to_radians();
                     }
                     ui.label(RichText::new("Detail").color(p.text_2));
-                    let mut d = cv.detail as f32;
+                    let mut d = cv.tube.look.detail as f32;
                     ui.add(egui::Slider::new(&mut d, 8.0..=128.0).logarithmic(true).show_value(false)).on_hover_text("How many points go round the thickest part. The triangles are as big everywhere else");
-                    cv.detail = d.round() as u32;
-                    ui.label(RichText::new(format!("{}", cv.detail)).font(theme::mono(12.0)).color(p.text));
+                    cv.tube.look.detail = d.round() as u32;
+                    ui.label(RichText::new(format!("{}", cv.tube.look.detail)).font(theme::mono(12.0)).color(p.text));
                     ui.end_row();
                     ui.label(RichText::new("Lift").color(p.text_2));
                     ui.add(egui::Slider::new(&mut cv.lift, 0.0..=1.5).show_value(false)).on_hover_text("How far a point put on the clay sits above it, in radii: 0 half buries the tube, 1 lays it on top");
@@ -726,14 +729,14 @@ impl BarroApp {
                     ui.end_row();
                 } else {
                     ui.label(RichText::new("Segments").color(p.text_2));
-                    let mut d = cv.segments as f32;
+                    let mut d = cv.lathe.look.segments as f32;
                     ui.add(egui::Slider::new(&mut d, 6.0..=256.0).logarithmic(true).show_value(false)).on_hover_text("How many points go round the widest ring. Narrower rings have fewer, so the triangles are even");
-                    cv.segments = d.round() as u32;
-                    ui.label(RichText::new(format!("{}", cv.segments)).font(theme::mono(12.0)).color(p.text));
+                    cv.lathe.look.segments = d.round() as u32;
+                    ui.label(RichText::new(format!("{}", cv.lathe.look.segments)).font(theme::mono(12.0)).color(p.text));
                     ui.end_row();
                     ui.label(RichText::new("Turn").color(p.text_2));
-                    ui.add(egui::Slider::new(&mut cv.sweep, 15.0..=360.0).show_value(false)).on_hover_text("How far round it goes: 360 is a whole turn, less is a slice of one (a wedge, a quarter pipe) with a flat face at each side");
-                    ui.label(RichText::new(format!("{:.0}\u{b0}", cv.sweep)).font(theme::mono(12.0)).color(p.text));
+                    ui.add(egui::Slider::new(&mut cv.lathe.look.sweep, 15.0..=360.0).show_value(false)).on_hover_text("How far round it goes: 360 is a whole turn, less is a slice of one (a wedge, a quarter pipe) with a flat face at each side");
+                    ui.label(RichText::new(format!("{:.0}\u{b0}", cv.lathe.look.sweep)).font(theme::mono(12.0)).color(p.text));
                     ui.end_row();
                 }
             });
@@ -742,19 +745,19 @@ impl BarroApp {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new("Profile").color(p.text_2));
                     for pr in Profile::ALL {
-                        ui.selectable_value(&mut cv.profile, pr, pr.name()).on_hover_text(pr.tip());
+                        ui.selectable_value(&mut cv.tube.look.profile, pr, pr.name()).on_hover_text(pr.tip());
                     }
                 });
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Start").color(p.text_2));
                     for e in End::ALL {
-                        ui.selectable_value(&mut cv.start, e, e.name());
+                        ui.selectable_value(&mut cv.tube.look.start, e, e.name());
                     }
                 });
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("End").color(p.text_2));
                     for e in End::ALL {
-                        ui.selectable_value(&mut cv.end, e, e.name());
+                        ui.selectable_value(&mut cv.tube.look.end, e, e.name());
                     }
                 });
                 let ring_ok = cv.tube.pts.len() >= 3;
@@ -777,7 +780,7 @@ impl BarroApp {
                         }
                     }
                 });
-                ui.checkbox(&mut cv.close_ends, "Close the ends").on_hover_text("Cap an end that isn't on the axis with a flat disc; off, it stays open, like the mouth of a vase");
+                ui.checkbox(&mut cv.lathe.look.close_ends, "Close the ends").on_hover_text("Cap an end that isn't on the axis with a flat disc; off, it stays open, like the mouth of a vase");
                 let mut corner = sel.is_some_and(|i| cv.lathe.pts[i].sharp);
                 if ui.add_enabled(sel.is_some(), egui::Checkbox::new(&mut corner, "Corner at the picked point")).on_hover_text("A sharp turn in the outline (the edge of a flat top) instead of a smooth bend").changed() && let Some(i) = sel {
                     cv.lathe.pts[i].sharp = corner;
@@ -802,15 +805,29 @@ impl BarroApp {
                 let b = ui.add_enabled(can, egui::Button::new(if cv.join { "Make it clay and join" } else { "Make it clay" }));
                 make = (if can { b.on_hover_text(format!("Add it as a new object, next to this one, with its own undo{}. The clay you are sculpting isn't touched", crate::keymap::paren(Action::CurveMake))) } else { b.on_disabled_hover_text("Draw a curve first") }).clicked();
                 start_again = ui.add_enabled(!cv.edit(kind).is_empty(), egui::Button::new("Start again")).on_hover_text(format!("Throw the curve away and begin another{}", crate::keymap::hint(Action::Undo).map(|h| format!(" ({h} gets it back)")).unwrap_or_default())).clicked();
-                let e = cv.edit_mut(kind);
-                if ui.add_enabled(e.can_undo(), egui::Button::new("Undo")).on_hover_text(crate::keymap::with_key("Take the last change to the points back", Action::Undo)).clicked() {
-                    e.undo();
-                }
-                if ui.add_enabled(e.can_redo(), egui::Button::new("Redo")).clicked() {
-                    e.redo();
-                }
+                let e = cv.edit(kind);
+                let undo_tip = crate::keymap::with_key("Take the last change to the curve back", Action::Undo);
+                undo_press = if ui.add_enabled(e.can_undo(), egui::Button::new("Undo")).on_hover_text(undo_tip).clicked() {
+                    Some(false)
+                } else if ui.add_enabled(e.can_redo(), egui::Button::new("Redo")).clicked() {
+                    Some(true)
+                } else {
+                    None
+                };
             });
+            // What changed in the panel this frame is a step, unless it goes on with one a held slider began.
+            let down = ui.input(|i| i.pointer.primary_down());
+            let e = cv.edit_mut(kind);
+            let changed = before.differs(e);
+            if changed && !e.gesture {
+                e.keep(before);
+            }
+            e.gesture = down && (changed || e.gesture);
         });
+        if let Some(redo) = undo_press {
+            let e = self.curve.edit_mut(kind);
+            if redo { e.redo() } else { e.undo() };
+        }
         self.curve.over = resp.is_some_and(|r| ctx.input(|i| i.pointer.hover_pos()).is_some_and(|p| r.response.rect.contains(p)));
         if let Some(a) = new_axis {
             self.curve_new_axis(a);

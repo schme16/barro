@@ -353,7 +353,7 @@ impl Panel {
                         }
                     }
                 });
-                if let Some(d) = &objs.trash {
+                if let Some(d) = objs.trash.last().filter(|d| d.deleted) {
                     ui.add_space(2.0);
                     ui.horizontal(|ui| {
                         ui.add_space(4.0);

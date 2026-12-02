@@ -15,6 +15,7 @@ use egui::{Color32, Painter, Pos2, Rect, Stroke};
 use glam::{Vec2, Vec3};
 
 use crate::curve::{self, CurvePt};
+use crate::rings::{End, Profile};
 use crate::theme::pal;
 
 /// How near a press has to be to a point to take it, and to the curve to take that, in points of the view.
@@ -55,15 +56,58 @@ enum Drag {
     Pen { raw: Vec<Pos2>, placed: Vec<(Vec3, bool)>, sizes: Vec<f32>, on_clay: bool },
 }
 
+/// What a curve is made into besides its points: the tube's radius, profile, detail and ends, the lathe's segments, turn and
+/// caps. It goes in each undo step with the points, so changing one is a step too. (Each of the two editors has its
+/// own, and uses its half.)
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Look {
+    /// The Radius slider: a new point's radius at full pressure, as a share of the scene's size (so it means the same on any
+    /// model), and with the radius locked, the whole tube's.
+    pub radius: f32,
+    pub profile: Profile,
+    pub detail: u32,
+    pub start: End,
+    pub end: End,
+    pub segments: u32,
+    pub close_ends: bool,
+    /// How far round the lathe goes, in degrees (360 is a whole turn).
+    pub sweep: f32,
+}
+
+impl Default for Look {
+    fn default() -> Look {
+        Look { radius: 0.03, profile: Profile::Round, detail: 24, start: End::Round, end: End::Round, segments: 48, close_ends: true, sweep: 360.0 }
+    }
+}
+
+/// A curve as an undo step keeps it.
+#[derive(Clone, PartialEq, Debug)]
+pub struct State {
+    pts: Vec<CurvePt>,
+    sel: Option<usize>,
+    closed: bool,
+    look: Look,
+}
+
+impl State {
+    /// Whether the curve differs from this, the pick aside.
+    pub fn differs(&self, e: &Edit) -> bool {
+        self.pts != e.pts || self.closed != e.closed || self.look != e.look
+    }
+}
+
 #[derive(Default)]
 pub struct Edit {
     pub pts: Vec<CurvePt>,
     pub sel: Option<usize>,
     /// The curve goes on from the last point back to the first (a ring). It needs three points to be one.
     pub closed: bool,
+    pub look: Look,
+    /// A change in the panel is under way (a slider held down): what it goes on changing is the same step.
+    pub gesture: bool,
     drag: Option<Drag>,
-    undo: Vec<(Vec<CurvePt>, Option<usize>)>,
-    redo: Vec<(Vec<CurvePt>, Option<usize>)>,
+    undo: Vec<State>,
+    redo: Vec<State>,
 }
 
 /// The points of a stroke drawn on the view that keep its shape to within `fit` (Ramer-Douglas-Peucker); always the first and the last.
@@ -155,14 +199,33 @@ impl Edit {
         self.drag = None;
     }
 
-    /// Forgets everything, the undo as well (a new curve in a new place).
+    /// Forgets everything, the undo as well (a new curve in a new place). The look stays for the next one.
     pub fn reset(&mut self) {
-        *self = Edit::default();
+        *self = Edit { look: self.look, ..Edit::default() };
+    }
+
+    /// The curve as it is now, to come back to.
+    pub fn state(&self) -> State {
+        State { pts: self.pts.clone(), sel: self.sel, closed: self.closed, look: self.look }
+    }
+
+    fn put(&mut self, s: State) -> State {
+        let now = self.state();
+        (self.pts, self.sel, self.closed, self.look) = (s.pts, s.sel, s.closed, s.look);
+        self.drag = None;
+        self.gesture = false;
+        now
     }
 
     /// Keeps the points as they are, to come back to.
     pub fn checkpoint(&mut self) {
-        self.undo.push((self.pts.clone(), self.sel));
+        let s = self.state();
+        self.keep(s);
+    }
+
+    /// Keeps `before` as the step to come back to: the curve was that before a change made elsewhere (in the panel).
+    pub fn keep(&mut self, before: State) {
+        self.undo.push(before);
         if self.undo.len() > 200 {
             self.undo.remove(0);
         }
@@ -178,16 +241,16 @@ impl Edit {
     }
 
     pub fn undo(&mut self) -> bool {
-        let Some((pts, sel)) = self.undo.pop() else { return false };
-        self.redo.push((std::mem::replace(&mut self.pts, pts), std::mem::replace(&mut self.sel, sel)));
-        self.drag = None;
+        let Some(s) = self.undo.pop() else { return false };
+        let now = self.put(s);
+        self.redo.push(now);
         true
     }
 
     pub fn redo(&mut self) -> bool {
-        let Some((pts, sel)) = self.redo.pop() else { return false };
-        self.undo.push((std::mem::replace(&mut self.pts, pts), std::mem::replace(&mut self.sel, sel)));
-        self.drag = None;
+        let Some(s) = self.redo.pop() else { return false };
+        let now = self.put(s);
+        self.undo.push(now);
         true
     }
 
@@ -206,6 +269,11 @@ impl Edit {
             Some(i) => self.pts[i].radius = r,
             None => self.pts.iter_mut().for_each(|p| p.radius = r),
         }
+    }
+
+    /// Makes every point thicker or thinner together, by `by` (a pen's swell along the curve is kept).
+    pub fn scale_radius(&mut self, by: f32) {
+        self.pts.iter_mut().for_each(|p| p.radius *= by);
     }
 
     /// Where a point of the view goes: on the clay when `on_clay` and there is some there; else in the air at the depth of `reference`
@@ -332,7 +400,7 @@ impl Edit {
             Some(Drag::Point { moved, .. }) => {
                 if !moved {
                     // A press on a point that went nowhere changed nothing, so it isn't a step to undo.
-                    if self.undo.last().is_some_and(|(p, _)| *p == self.pts) {
+                    if self.undo.last().is_some_and(|s| s.pts == self.pts) {
                         self.undo.pop();
                     }
                     return false;
@@ -633,6 +701,9 @@ mod tests {
         e.sel = None;
         e.set_radius(0.2);
         assert!(e.pts.iter().all(|p| (p.radius - 0.2).abs() < 1e-6));
+        e.pts[0].radius = 0.1;
+        e.scale_radius(2.0);
+        assert!((e.pts[0].radius - 0.2).abs() < 1e-6 && (e.pts[1].radius - 0.4).abs() < 1e-6);
     }
 
     #[test]
@@ -670,6 +741,26 @@ mod tests {
         e.release(&h);
         assert_eq!(e.pts.len(), 4);
         assert_eq!(e.sel, Some(3));
+    }
+
+    #[test]
+    fn the_look_and_the_ring_go_back_with_the_points_and_a_reset_keeps_the_look() {
+        let h = hooks(&ray, &project, &nothing, &same);
+        let mut e = Edit::default();
+        for x in [100.0, 300.0, 500.0] {
+            click(&mut e, &h, Pos2::new(x, 300.0));
+        }
+        let before = e.state();
+        e.look.profile = Profile::Flat;
+        e.closed = true;
+        assert!(before.differs(&e));
+        e.keep(before);
+        assert!(e.undo());
+        assert_eq!((e.look.profile, e.closed), (Profile::Round, false));
+        assert!(e.redo());
+        assert_eq!((e.look.profile, e.closed), (Profile::Flat, true));
+        e.reset();
+        assert!(e.pts.is_empty() && !e.can_undo() && e.look.profile == Profile::Flat);
     }
 
     #[test]

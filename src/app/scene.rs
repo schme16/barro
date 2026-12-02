@@ -11,6 +11,7 @@ use glam::{Affine3A, Vec3};
 use super::BarroApp;
 use super::files::{Loaded, Placed};
 use crate::history::History;
+use crate::journal;
 use crate::io::snapshot::PageCache;
 use crate::io::Props;
 use crate::mesh::{Bounds, SculptMesh};
@@ -230,13 +231,17 @@ impl BarroApp {
         all.sort_by_key(|a| a.0);
         let base = self.objs.active + 1;
         let count = all.len();
+        let before = self.pick_now();
+        let mut ids = Vec::with_capacity(count);
         for (k, (_, name, props, mesh, pos_cache)) in all.into_iter().enumerate() {
             let slot = self.new_slot(mesh, pos_cache);
             let at = self.objs.add_at(base + k, &name, slot);
             // It comes in solid and unlocked, whatever the project it came from had; where it sits is its own.
             self.objs.list[at].transform = Affine3A::from_cols_array(&props.transform);
+            ids.push(self.objs.list[at].id);
         }
         self.pending = Some(self.objs.list[base].id);
+        self.note_added(ids, before);
         self.files.changed();
         count
     }
@@ -320,19 +325,33 @@ impl BarroApp {
         self.prim_copy(ctx, i, name, visible, ghost, transform);
     }
 
+    /// Deletes object `i`, as a step of the scene's undo; it is held so undo (or **Bring back**) can put it back.
     pub(super) fn delete_object(&mut self, i: usize) {
         if self.objs.len() < 2 || i >= self.objs.len() {
             return;
         }
+        let before = self.pick_now();
+        let id = self.objs.list[i].id;
+        if self.hold_object(id, true) {
+            self.objs.journal.note(journal::Mark::Removed { object: id, before }, self.pick_now());
+        }
+    }
+
+    /// Takes object `id` out of the scene and holds it (`deleted`: by hand, so the panel offers it back). The one in
+    /// hand hands over to a neighbour first. False if it can't go now (the last object, or one that can't be let go of yet).
+    pub(super) fn hold_object(&mut self, id: u64, deleted: bool) -> bool {
+        let Some(i) = self.objs.index_of(id) else { return false };
+        if self.objs.len() < 2 {
+            return false;
+        }
         if let Some(why) = self.switch_blocked() {
             self.files.say(why);
-            return;
+            return false;
         }
-        let id = self.objs.list[i].id;
         if i == self.objs.active && !self.activate(self.objs.neighbour(i)) {
-            return;
+            return false;
         }
-        let Some(at) = self.objs.index_of(id) else { return };
+        let Some(at) = self.objs.index_of(id) else { return false };
         let object = self.objs.list.remove(at);
         if self.objs.active > at {
             self.objs.active -= 1;
@@ -340,23 +359,55 @@ impl BarroApp {
         if let Some(r) = &mut self.renderer {
             r.forget(id);
         }
-        self.objs.trash = Some(Deleted { at, object });
+        self.objs.selected.retain(|s| *s != id);
+        if self.pending == Some(id) {
+            self.pending = None;
+        }
+        self.objs.trash.push(Deleted { at, object, deleted });
+        if self.objs.trash.len() > crate::objects::HELD_MAX {
+            self.objs.trash.remove(0);
+        }
         self.objs.normalise();
         self.drawn = None;
         self.files.changed();
+        true
     }
 
-    /// Puts back the object deleted last.
-    pub(super) fn restore_object(&mut self) {
-        let Some(Deleted { at, object }) = self.objs.trash.take() else { return };
+    /// Puts a held object back where it was; it is taken in hand once the card has it. False if it isn't held.
+    pub(super) fn unhold_object(&mut self, id: u64) -> bool {
+        let Some(k) = self.objs.trash.iter().rposition(|d| d.object.id == id) else { return false };
+        let Deleted { at, object, .. } = self.objs.trash.remove(k);
         let at = at.min(self.objs.len());
         self.pending = Some(object.id);
+        self.objs.journal.expect(self.pending);
         self.objs.list.insert(at, object);
         if self.objs.active >= at {
             self.objs.active += 1;
         }
         self.objs.normalise();
+        self.drawn = None;
         self.files.changed();
+        true
+    }
+
+    /// Objects came into the scene: one step of the scene's undo, which takes them out again. `before` is the pick as it
+    /// was before they came; the first of them is the one taken in hand.
+    pub(super) fn note_added(&mut self, objects: Vec<u64>, before: journal::Pick) {
+        if !objects.is_empty() {
+            // The first is taken in hand once the card has it (or soon after): that is part of its coming in.
+            let (now, first) = (self.pick_now(), objects[0]);
+            self.objs.journal.note(journal::Mark::Added { objects, before }, now);
+            self.objs.journal.expect(Some(first));
+        }
+    }
+
+    /// **Bring back**: puts back the object deleted last, as a step of the scene's undo.
+    pub(super) fn restore_object(&mut self) {
+        let Some(id) = self.objs.trash.iter().rev().find(|d| d.deleted).map(|d| d.object.id) else { return };
+        let before = self.pick_now();
+        if self.unhold_object(id) {
+            self.note_added(vec![id], before);
+        }
     }
 
     /// What the Objects panel asked for.

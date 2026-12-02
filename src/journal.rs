@@ -2,10 +2,11 @@
 //! alone; this is the order things were done in across them, so Undo and Redo go back and forth through the scene as
 //! it was worked: a stroke on one object, picking another, a stroke there, picking a few in the panel, and so on.
 //!
-//! It holds no steps, only marks: "object 3 made step 812" and "the pick went from this to that". The window looks
-//! once a frame for a step newer than any it has seen and for a change of pick (`watch`), so no tool has to tell it,
-//! and a press of Undo takes the newest mark and carries it out (`App::journal_press`). A mark whose step has gone
-//! (let go for the budget, or walked past in the History panel) or whose object has gone is passed over.
+//! It holds no steps, only marks: "object 3 made step 812", "the pick went from this to that", "objects 7 and 8 came
+//! in" and "object 5 was deleted". The window looks once a frame for a step newer than any it has seen and for a change
+//! of pick (`watch`), so no tool has to tell it; what adds or deletes an object says so (`note`). A press of Undo takes
+//! the newest mark and carries it out (`App::journal_press`). A mark whose step has gone (let go for the budget, or
+//! walked past in the History panel) or whose object has gone for good is passed over.
 
 use std::collections::VecDeque;
 
@@ -22,6 +23,11 @@ pub enum Mark {
     Step { object: u64, step: u64 },
     /// The pick changed from one to the other.
     Pick { from: Pick, to: Pick },
+    /// These objects came into the scene (made, opened, copied, brought back), with the pick as it was before. Undo
+    /// takes them out and holds them; redo puts them back.
+    Added { objects: Vec<u64>, before: Pick },
+    /// This object was deleted, with the pick as it was before. Undo puts it back; redo deletes it again.
+    Removed { object: u64, before: Pick },
 }
 
 /// Presses beyond this are ignored, as the histories ignore theirs.
@@ -37,6 +43,8 @@ pub struct Journal {
     top: u64,
     /// Undo (false) and redo (true) pressed and not yet carried out.
     presses: VecDeque<bool>,
+    /// An object that came in or was put back and will be taken in hand once the card has it.
+    expect: Option<u64>,
 }
 
 impl Journal {
@@ -46,6 +54,7 @@ impl Journal {
         self.ahead.clear();
         self.seen = None;
         self.presses.clear();
+        self.expect = None;
     }
 
     /// Notes what changed since the last look: a new step on the object in hand (`newest` is its history's newest step
@@ -60,6 +69,11 @@ impl Journal {
         }
         match &self.seen {
             Some(old) if *old == pick => {}
+            // An object that came in (or was put back) is taken in hand once the card has it: part of that, not a pick.
+            Some(_) if self.expect == Some(pick.active) => {
+                self.seen = Some(pick);
+                self.expect = None;
+            }
             Some(old) => {
                 self.back.push(Mark::Pick { from: old.clone(), to: pick.clone() });
                 self.ahead.clear();
@@ -67,6 +81,20 @@ impl Journal {
             }
             None => self.seen = Some(pick),
         }
+    }
+
+    /// Objects came in or went, which is new work: what could be redone goes. `pick` is the pick now, so the change of
+    /// pick that came with it isn't taken for one of its own.
+    pub fn note(&mut self, mark: Mark, pick: Pick) {
+        self.back.push(mark);
+        self.ahead.clear();
+        self.seen = Some(pick);
+    }
+
+    /// Object `id` will be taken in hand on its own once the card has it (it came in, or was put back): when it is, that
+    /// isn't a pick of its own.
+    pub fn expect(&mut self, id: Option<u64>) {
+        self.expect = id;
     }
 
     /// The pick is now this because the journal put it there, so it isn't new work.
@@ -150,6 +178,25 @@ mod tests {
         // A new pick is new work.
         j.watch(1, Some(10), pick(3));
         assert!(!j.can(true));
+    }
+
+    #[test]
+    fn an_object_coming_in_is_one_mark_and_taking_it_in_hand_is_not_another() {
+        let mut j = Journal::default();
+        j.watch(1, None, pick(1));
+        j.note(Mark::Added { objects: vec![2], before: pick(1) }, pick(1));
+        j.expect(Some(2));
+        // The card has it a few frames on and it is taken in hand: no pick mark of its own.
+        j.watch(1, None, pick(1));
+        j.watch(2, None, pick(2));
+        assert_eq!(j.take(false), Some(Mark::Added { objects: vec![2], before: pick(1) }));
+        assert_eq!(j.take(false), None);
+        // Deleting is new work too: the redo goes.
+        j.went(false, Mark::Added { objects: vec![2], before: pick(1) });
+        j.note(Mark::Removed { object: 1, before: pick(1) }, pick(3));
+        assert!(!j.can(true));
+        j.watch(3, None, pick(3));
+        assert_eq!(j.take(false), Some(Mark::Removed { object: 1, before: pick(1) }));
     }
 
     #[test]

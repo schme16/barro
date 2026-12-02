@@ -272,9 +272,12 @@ impl BarroApp {
             Intent::Copy { visible, ghost, transform } => {
                 let slot = self.new_slot(mesh, pos_cache);
                 let at = self.objs.add(&name, slot);
+                let before = self.pick_now();
                 let o = &mut self.objs.list[at];
                 (o.visible, o.ghost, o.transform) = (visible, ghost, transform);
-                self.pending = Some(o.id);
+                let id = o.id;
+                self.pending = Some(id);
+                self.note_added(vec![id], before);
                 self.files.changed();
                 ctx.request_repaint();
             }
@@ -283,6 +286,8 @@ impl BarroApp {
                 let at = self.objs.add(kind.name(), slot);
                 self.objs.list[at].transform = Affine3A::from_translation(place);
                 let id = self.objs.list[at].id;
+                let before = self.pick_now();
+                self.note_added(vec![id], before);
                 // Everything in the scene in view, so the new one is never off the screen (a starter comes in at its real size, which can be well bigger than the model it is added beside).
                 let b = self.scene_bounds();
                 self.cam.frame(b.centre(), b.radius());

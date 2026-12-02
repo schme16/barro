@@ -97,7 +97,7 @@ impl BarroApp {
                     }
                     Job::Lathe(segments) => {
                         self.tool = Tool::Lathe;
-                        self.curve.segments = segments;
+                        self.curve.lathe.look.segments = segments;
                         let pl = Plane::facing(Vec3::ZERO, Vec3::Y, Vec3::Z, Vec3::X, Vec3::Y);
                         self.curve.plane = Some(pl);
                         let outline = [(0.0, -1.2), (0.7, -1.15), (1.0, -0.6), (0.8, 0.0), (0.45, 0.4), (0.6, 0.9), (0.85, 1.2), (0.8, 1.25)];
