@@ -268,8 +268,9 @@ impl Panel {
             theme::panel_frame().show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 ui.set_width(WIDTH);
-                let (head, r) = ui.allocate_exact_size(Vec2::new(WIDTH, 26.0), Sense::click());
-                let r = r.on_hover_text(if folded { "The scene's objects: open the list. File > Import model adds another" } else { "Fold the panel down to the object in hand" }).on_hover_cursor(egui::CursorIcon::PointingHand);
+                let (head, r) = ui.allocate_exact_size(Vec2::new(WIDTH, 26.0), Sense::click_and_drag());
+                let r = r.on_hover_text(format!("{}{}", if folded { "The scene's objects: open the list. File > Import model adds another" } else { "Fold the panel down to the object in hand" }, crate::layout::move_hint(ui.ctx()))).on_hover_cursor(egui::CursorIcon::PointingHand);
+                crate::layout::card_drag(ui.ctx(), crate::layout::Card::Objects, &r);
                 let p = ui.painter();
                 if folded {
                     let chip = head.shrink2(Vec2::new(0.0, 1.0));

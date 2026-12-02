@@ -2255,14 +2255,17 @@ impl BarroApp {
                 self.screen.flyout = Some(Flyout::Tips);
             }
         }
-        // The objects, layers and pictures in the stack beside the brushes, above the chords line.
+        // The objects, layers, pictures and history down the side panel, in the order they've been dragged to (or one at a time
+        // from the rail, in compact).
+        let heights = [self.objpanel.height, self.layers.panel.height, self.refs.panel.height, self.timeline.height];
+        self.screen.stack(&ctx, heights);
         if self.screen.shows(Flyout::Objects) {
             if dock.compact {
                 self.objpanel.folded = false;
             }
             let gates = crate::objpanel::Gates { switch: self.switch_blocked(), compose: self.compose_blocked(), merge: self.merge_blocked() };
             let counts: Vec<usize> = (0..self.objs.len()).map(|i| self.tris_of_object(i)).collect();
-            let actions = self.objpanel.show(&ctx, rect, 30.0, &mut self.objs, gates, &|i| counts[i]);
+            let actions = self.objpanel.show(&ctx, rect, self.screen.lifts[crate::layout::Card::Objects as usize], &mut self.objs, gates, &|i| counts[i]);
             self.objects_actions(&ctx, actions);
         } else {
             self.objpanel.over = false;
@@ -2294,6 +2297,7 @@ impl BarroApp {
             self.timeline_ui(&ctx, rect);
         } else {
             self.timeline.over = false;
+            self.timeline.height = 0.0;
         }
         if self.screen.shows(Flyout::Tips) {
             if dock.compact {

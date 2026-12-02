@@ -184,7 +184,7 @@ impl BarroApp {
     /// The panel, over the view above the Objects panel, and what it asked for.
     pub(super) fn layers_panel(&mut self, ctx: &Context, vp: Rect) {
         let why = self.layers_why_not().map(|w| if self.layers.drag.is_some() { "" } else { w }).filter(|w| !w.is_empty());
-        let lift = 30.0 + self.objpanel.height + 10.0;
+        let lift = self.screen.lifts[crate::layout::Card::Layers as usize];
         let actions = self.layers.panel.show(ctx, vp, lift, sl::stack(&self.mesh), why);
         for a in actions {
             self.layers_action(a);

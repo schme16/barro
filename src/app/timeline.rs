@@ -28,6 +28,8 @@ pub struct Timeline {
     pub folded: bool,
     /// Whether the pointer was over it, so a stroke and the brush ring stay off it.
     pub over: bool,
+    /// Its height last frame, for the cards under it down the side panel.
+    pub height: f32,
     /// The scrubber is being dragged.
     dragging: bool,
     /// The place the list was last scrolled to follow, so it only follows when the place changes.
@@ -37,7 +39,7 @@ pub struct Timeline {
 
 impl Default for Timeline {
     fn default() -> Self {
-        Timeline { folded: true, over: false, dragging: false, followed: usize::MAX, note: None }
+        Timeline { folded: true, over: false, height: 0.0, dragging: false, followed: usize::MAX, note: None }
     }
 }
 
@@ -92,7 +94,7 @@ impl BarroApp {
         let width = if side { crate::layout::CARD_W } else { WIDTH };
         let area = Area::new(Id::NULL.with("history panel")).order(Order::Foreground);
         let area = if side {
-            let lift = 30.0 + self.objpanel.height + 10.0 + self.layers.panel.height + 10.0 + self.refs.panel.height + 10.0;
+            let lift = self.screen.lifts[crate::layout::Card::History as usize];
             let (pivot, at) = crate::layout::stack_pos(ctx, vp, lift);
             area.pivot(pivot).fixed_pos(at)
         } else {
@@ -103,8 +105,9 @@ impl BarroApp {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 ui.set_width(width);
                 // The header: its name and how far along, and a fold.
-                let (head, r) = ui.allocate_exact_size(Vec2::new(width, 26.0), Sense::click());
-                let r = r.on_hover_text(if folded { "Show the history: scrub back through your steps" } else { "Fold the history away" }).on_hover_cursor(egui::CursorIcon::PointingHand);
+                let (head, r) = ui.allocate_exact_size(Vec2::new(width, 26.0), Sense::click_and_drag());
+                let r = r.on_hover_text(format!("{}{}", if folded { "Show the history: scrub back through your steps" } else { "Fold the history away" }, crate::layout::move_hint(ui.ctx()))).on_hover_cursor(egui::CursorIcon::PointingHand);
+                crate::layout::card_drag(ui.ctx(), crate::layout::Card::History, &r);
                 let p = ui.painter();
                 if r.hovered() {
                     p.rect_filled(head, 6.0, pal().hover);
@@ -240,6 +243,7 @@ impl BarroApp {
             });
         });
         let rect = resp.response.rect;
+        self.timeline.height = if side { rect.height() } else { 0.0 };
         self.timeline.over = ctx.input(|i| i.pointer.hover_pos()).is_some_and(|p| rect.contains(p));
         self.brushes.over |= self.timeline.over;
         self.timeline.dragging = dragging;

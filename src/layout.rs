@@ -55,11 +55,13 @@ pub struct Layout {
     pub hand: Hand,
     pub compact: Auto,
     pub large: Auto,
+    /// The cards down the side panel, top to bottom, as you've dragged them.
+    pub cards: [Card; 4],
 }
 
 impl Default for Layout {
     fn default() -> Layout {
-        Layout { scale: 0.0, hand: Hand::Right, compact: Auto::Auto, large: Auto::Auto }
+        Layout { scale: 0.0, hand: Hand::Right, compact: Auto::Auto, large: Auto::Auto, cards: CARDS }
     }
 }
 
@@ -74,6 +76,9 @@ impl Layout {
     pub fn load() -> Layout {
         let mut l: Layout = Layout::file().and_then(|f| std::fs::read(f).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         l.scale = if l.scale == 0.0 { 0.0 } else { l.scale.clamp(0.75, 3.0) };
+        if !CARDS.iter().all(|c| l.cards.contains(c)) {
+            l.cards = CARDS;
+        }
         l
     }
 
@@ -175,6 +180,116 @@ pub fn stack_pos(ctx: &Context, vp: Rect, lift: f32) -> (Align2, Pos2) {
         Some(r) => (Align2::LEFT_TOP, Pos2::new(r.min.x + SIDE_PAD, r.min.y + SIDE_PAD + (lift - 30.0).max(0.0))),
         None => dock(ctx).stack_pos(vp, lift),
     }
+}
+
+/// A card of the stack down the side panel. Their order is yours: drag one by its header to move it.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Card {
+    Objects,
+    Layers,
+    Pictures,
+    History,
+}
+
+/// The cards as they first come, top to bottom.
+pub const CARDS: [Card; 4] = [Card::Objects, Card::Layers, Card::Pictures, Card::History];
+
+/// A card's header being dragged: the pointer's height where it was pressed and now, and whether it has let go.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CardDrag {
+    pub card: Card,
+    pub from: f32,
+    pub y: f32,
+    pub done: bool,
+}
+
+fn drag_id() -> Id {
+    Id::NULL.with("card drag")
+}
+
+/// Called by each card with its header's response, so a drag on a header down the side panel moves the card (a click still folds
+/// it). In compact there's one card at a time, so nothing to move.
+pub fn card_drag(ctx: &Context, card: Card, head: &egui::Response) {
+    if side(ctx).is_none() {
+        return;
+    }
+    let Some(y) = head.interact_pointer_pos().or(ctx.input(|i| i.pointer.latest_pos())).map(|p| p.y) else { return };
+    let now = ctx.data(|d| d.get_temp::<CardDrag>(drag_id()));
+    let drag = if head.drag_started() {
+        let from = ctx.input(|i| i.pointer.press_origin()).map_or(y, |p| p.y);
+        Some(CardDrag { card, from, y, done: false })
+    } else if head.dragged() {
+        now.filter(|d| d.card == card).map(|d| CardDrag { y, ..d })
+    } else if head.drag_stopped() {
+        now.filter(|d| d.card == card).map(|d| CardDrag { y, done: true, ..d })
+    } else {
+        return;
+    };
+    if head.dragged() {
+        ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+    }
+    ctx.data_mut(|d| match drag {
+        Some(dr) => {
+            d.insert_temp(drag_id(), dr);
+        }
+        None => d.remove::<CardDrag>(drag_id()),
+    });
+}
+
+/// Said after a card header's tooltip: down the side panel, that it can be dragged.
+pub fn move_hint(ctx: &Context) -> &'static str {
+    if side(ctx).is_some() { ". Drag the header up or down to move the card" } else { "" }
+}
+
+/// The drag under way (or just let go), for the app to lay the stack out by; `clear` once a let-go has been taken.
+pub fn card_drag_now(ctx: &Context) -> Option<CardDrag> {
+    ctx.data(|d| d.get_temp::<CardDrag>(drag_id()))
+}
+
+pub fn card_drag_clear(ctx: &Context) {
+    ctx.data_mut(|d| d.remove::<CardDrag>(drag_id()));
+}
+
+/// The space between cards.
+const CARD_GAP: f32 = 10.0;
+/// How far down a card its header's middle is (the frame's margin and half the header).
+const HEAD_MID: f32 = 22.0;
+
+/// Where each card goes down the stack (its lift: 30 and what's above it, as [`stack_pos`] takes), indexed by `Card as usize`, from
+/// the order, the cards' heights last frame (by card too; 0 for one not shown) and a drag under way (the card and the lift it has been
+/// dragged to). The dragged card follows the pointer and the others close up round the place it would drop into, which is the order
+/// returned with the lifts.
+pub fn stack_lifts(order: [Card; 4], heights: [f32; 4], drag: Option<(Card, f32)>) -> ([f32; 4], [Card; 4]) {
+    let mut order = order;
+    if let Some((card, lift)) = drag {
+        // Without the dragged card, the others packed; it goes before the first whose middle is below its header (what the pointer
+        // holds: its middle would put a tall card in the wrong place).
+        let middle = lift + HEAD_MID;
+        let rest: Vec<Card> = order.iter().copied().filter(|&c| c != card).collect();
+        let mut at = 30.0;
+        let mut slot = rest.len();
+        for (i, &c) in rest.iter().enumerate() {
+            let h = heights[c as usize];
+            if at + h / 2.0 > middle {
+                slot = i;
+                break;
+            }
+            at += h + CARD_GAP;
+        }
+        let mut new = rest;
+        new.insert(slot, card);
+        order = [new[0], new[1], new[2], new[3]];
+    }
+    let mut lifts = [0.0; 4];
+    let mut at = 30.0;
+    for c in order {
+        lifts[c as usize] = at;
+        at += heights[c as usize] + CARD_GAP;
+    }
+    if let Some((card, lift)) = drag {
+        lifts[card as usize] = lift.max(30.0);
+    }
+    (lifts, order)
 }
 
 /// How far in from the window's right edge something anchored there has to sit to stay clear of the Layers side panel.
@@ -335,11 +450,39 @@ pub struct Screen {
     /// The scale in force, for the menu to say what Auto came to.
     pub zoom: f32,
     auto_zoom: Option<f32>,
+    /// Where the cards down the side panel go this frame (`stack_lifts`), and where a dragged one was when the drag began.
+    pub lifts: [f32; 4],
+    lift0: Option<f32>,
 }
 
 impl Screen {
     pub fn new(prefs: Layout) -> Screen {
-        Screen { prefs, dock: Dock::default(), flyout: None, bar_need: 0.0, bar_folded: false, dirty: false, over: false, zoom: 1.0, auto_zoom: None }
+        Screen { prefs, dock: Dock::default(), flyout: None, bar_need: 0.0, bar_folded: false, dirty: false, over: false, zoom: 1.0, auto_zoom: None, lifts: [30.0; 4], lift0: None }
+    }
+
+    /// Once a frame, before the cards are drawn: where each goes down the stack, from the order and their `heights` last frame (by
+    /// card), with a card being dragged following the pointer. A let-go keeps the order it made.
+    pub fn stack(&mut self, ctx: &Context, heights: [f32; 4]) {
+        let drag = card_drag_now(ctx).filter(|_| side(ctx).is_some());
+        let moving = drag.map(|d| {
+            let lift0 = *self.lift0.get_or_insert(self.lifts[d.card as usize]);
+            (d.card, lift0 + d.y - d.from)
+        });
+        let (lifts, order) = stack_lifts(self.prefs.cards, heights, moving);
+        self.lifts = lifts;
+        match drag {
+            Some(d) if d.done => {
+                card_drag_clear(ctx);
+                self.lift0 = None;
+                if order != self.prefs.cards {
+                    self.prefs.cards = order;
+                    self.dirty = true;
+                }
+                self.lifts = stack_lifts(order, heights, None).0;
+            }
+            Some(_) => ctx.request_repaint(),
+            None => self.lift0 = None,
+        }
     }
 
     /// Once a frame, first: applies the scale, works out the dock for this window and makes it what every panel reads.
@@ -558,6 +701,33 @@ mod tests {
     }
 
     #[test]
+    fn a_dragged_card_drops_where_its_middle_is_and_the_rest_close_up() {
+        let h = [100.0, 60.0, 80.0, 30.0];
+        let (lifts, order) = stack_lifts(CARDS, h, None);
+        assert_eq!(order, CARDS);
+        assert_eq!(lifts, [30.0, 140.0, 210.0, 300.0]);
+        // History dragged to the top: it goes first and the others move down under it.
+        let (lifts, order) = stack_lifts(CARDS, h, Some((Card::History, 20.0)));
+        assert_eq!(order, [Card::History, Card::Objects, Card::Layers, Card::Pictures]);
+        assert_eq!(lifts[Card::History as usize], 30.0);
+        assert_eq!(lifts[Card::Objects as usize], 70.0);
+        // Objects dragged down past Layers' middle but not Pictures': it swaps with Layers.
+        let (_, order) = stack_lifts(CARDS, h, Some((Card::Objects, 60.0)));
+        assert_eq!(order, [Card::Layers, Card::Objects, Card::Pictures, Card::History]);
+        // Dragged past the end, it goes last.
+        let (_, order) = stack_lifts(CARDS, h, Some((Card::Objects, 900.0)));
+        assert_eq!(order, [Card::Layers, Card::Pictures, Card::History, Card::Objects]);
+    }
+
+    #[test]
+    fn a_saved_order_missing_a_card_goes_back_to_the_first() {
+        let l: Layout = serde_json::from_str(r#"{"cards":["Objects","Objects","Layers","History"]}"#).unwrap();
+        assert!(!CARDS.iter().all(|c| l.cards.contains(c)));
+        let l: Layout = serde_json::from_str(r#"{"scale":1.0}"#).unwrap();
+        assert_eq!(l.cards, CARDS);
+    }
+
+    #[test]
     fn a_dense_screen_the_system_does_not_scale_is_scaled_to_its_density() {
         assert_eq!(auto_scale(1.0, Some(96.0)), 1.0);
         assert_eq!(auto_scale(1.0, None), 1.0);
@@ -641,7 +811,7 @@ mod tests {
 
     #[test]
     fn the_settings_survive_a_round_trip_and_an_old_file_is_read() {
-        let l = Layout { scale: 1.5, hand: Hand::Left, compact: Auto::On, large: Auto::Off };
+        let l = Layout { scale: 1.5, hand: Hand::Left, compact: Auto::On, large: Auto::Off, cards: [Card::History, Card::Objects, Card::Layers, Card::Pictures] };
         let back: Layout = serde_json::from_slice(&serde_json::to_vec(&l).unwrap()).unwrap();
         assert_eq!(l, back);
         // A file with nothing in it, or only some of it, is the plain layout with that much changed.

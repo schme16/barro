@@ -302,7 +302,7 @@ impl BarroApp {
 
     /// The pinboard, bottom right above the Layers panel, and what it asks for.
     pub(super) fn refs_panel(&mut self, ctx: &Context, vp: Rect) {
-        let lift = 30.0 + self.objpanel.height + 10.0 + self.layers.panel.height + 10.0;
+        let lift = self.screen.lifts[crate::layout::Card::Pictures as usize];
         let state = refpanel::State { why_not_add: self.refs.book.full().then_some("The pinboard holds up to 12 pictures"), moving: self.refs.moving, reading: self.refs.reading.len() };
         let reach = self.scene_bounds().radius().max(1e-3);
         let mut actions = self.refs.panel.show(ctx, vp, lift, &mut self.refs.book, reach, &state);

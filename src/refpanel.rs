@@ -144,10 +144,11 @@ impl Panel {
             theme::panel_frame().show(ui, |ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(GAP, 2.0);
                 ui.set_width(WIDTH);
-                let (head, r) = ui.allocate_exact_size(Vec2::new(WIDTH, 26.0), Sense::click());
+                let (head, r) = ui.allocate_exact_size(Vec2::new(WIDTH, 26.0), Sense::click_and_drag());
                 let r = r
-                    .on_hover_text(if folded { "Reference pictures: a pinboard to keep them on, and a way to lay one on the front, side or top view to model against. Open it" } else { "Fold the pinboard down" })
+                    .on_hover_text(format!("{}{}", if folded { "Reference pictures: a pinboard to keep them on, and a way to lay one on the front, side or top view to model against. Open it" } else { "Fold the pinboard down" }, crate::layout::move_hint(ui.ctx())))
                     .on_hover_cursor(egui::CursorIcon::PointingHand);
+                crate::layout::card_drag(ui.ctx(), crate::layout::Card::Pictures, &r);
                 let p = ui.painter();
                 if folded {
                     let chip = head.shrink2(Vec2::new(0.0, 1.0));

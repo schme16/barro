@@ -78,8 +78,9 @@ impl Panel {
             theme::panel_frame().show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 ui.set_width(WIDTH);
-                let (head, r) = ui.allocate_exact_size(Vec2::new(WIDTH, 26.0), Sense::click());
-                let r = r.on_hover_text(if folded { "Sculpt layers: displacement you can turn up, down or off. Open the list" } else { "Fold the panel down" }).on_hover_cursor(egui::CursorIcon::PointingHand);
+                let (head, r) = ui.allocate_exact_size(Vec2::new(WIDTH, 26.0), Sense::click_and_drag());
+                let r = r.on_hover_text(format!("{}{}", if folded { "Sculpt layers: displacement you can turn up, down or off. Open the list" } else { "Fold the panel down" }, crate::layout::move_hint(ui.ctx()))).on_hover_cursor(egui::CursorIcon::PointingHand);
+                crate::layout::card_drag(ui.ctx(), crate::layout::Card::Layers, &r);
                 let p = ui.painter();
                 if folded {
                     let chip = head.shrink2(Vec2::new(0.0, 1.0));
