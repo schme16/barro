@@ -732,7 +732,7 @@ impl Work<'_> {
         if self.topo.unrelaxed || self.born.is_empty() {
             return;
         }
-        self.deadline = std::time::Instant::now() + RELAX_BUDGET;
+        self.deadline = std::time::Instant::now() + if self.topo.unlimited { std::time::Duration::from_secs(3600) } else { RELAX_BUDGET };
         let mut born = std::mem::take(&mut self.born);
         born.sort_unstable();
         born.dedup();

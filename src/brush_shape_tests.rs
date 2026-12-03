@@ -110,6 +110,14 @@ fn elastic_grab_leaves_masked_clay_where_it_is() {
     assert!((0..m.pos.len()).any(|v| m.pos[v] != start[v]));
 }
 
+/// Topology with no time limit: a dab's topology stops at its time, and on a machine busy with the rest of the suite that leaves
+/// a different mesh each run.
+fn off_the_clock() -> Box<crate::topo::Topo> {
+    let mut topo = Box::<crate::topo::Topo>::default();
+    topo.unlimited = true;
+    topo
+}
+
 /// A hook taken from the top of a ball up and out `length` radii, with dynamic topology on or off.
 fn hooked(level: u32, radius: f32, length: f32, topo: bool, mirror: bool) -> (SculptMesh, Vec<Vec3>, usize) {
     let (mut m, mut d) = fresh(level);
@@ -118,7 +126,7 @@ fn hooked(level: u32, radius: f32, length: f32, topo: bool, mirror: bool) -> (Sc
     let mut s = Stroke::begin(Tool::SnakeHook, &m, Before::default());
     s.symmetry(Symmetry { mirror: [mirror, false, false], ..Symmetry::default() }.copies(Affine3A::IDENTITY));
     if topo {
-        s.dyntopo(crate::topo::Settings { on: true, detail: 28.0, ..Default::default() }, Box::default(), &mut m);
+        s.dyntopo(crate::topo::Settings { on: true, detail: 28.0, ..Default::default() }, off_the_clock(), &mut m);
     }
     s.hook_begin(c, radius);
     let mut laid = 0;
@@ -462,7 +470,7 @@ fn fast_hook() -> (SculptMesh, Stroke, Dirty) {
     let (mut m, mut d) = fresh(6);
     let (c, radius) = (Vec3::new(0.0, 0.0, 1.0), 0.25);
     let mut s = Stroke::begin(Tool::SnakeHook, &m, Before::default());
-    s.dyntopo(crate::topo::Settings { on: true, ..Default::default() }, Box::default(), &mut m);
+    s.dyntopo(crate::topo::Settings { on: true, ..Default::default() }, off_the_clock(), &mut m);
     s.hook_begin(c, radius);
     for i in 1..=4 {
         s.hook_to(&mut m, c + Vec3::Z * (radius * 8.0 * i as f32 / 4.0), 1.0, &mut d, 3);
