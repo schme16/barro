@@ -117,6 +117,11 @@ fn code(tool: Tool) -> Option<u32> {
 }
 
 /// Whether this brush measures every point against where the stroke found it (Clay's height cap does).
+/// Whether a stroke of this brush on the card works from a copy of the points as it began (Clay's kind, and Grab).
+pub fn needs_start(tool: Tool) -> bool {
+    indexed(tool) || tool == Tool::Grab
+}
+
 pub fn indexed(tool: Tool) -> bool {
     tool == Tool::Clay
 }
@@ -183,7 +188,7 @@ struct Resident {
     scratch: wgpu::Buffer,
     tables: wgpu::Buffer,
     out: wgpu::Buffer,
-    /// Clay's and Grab's copy of the points as the stroke began: made when first asked for.
+    /// Clay's and Grab's copy of the points as the stroke began: made when a stroke asks for it, let go of when the window says (see `let_go_of_start`).
     start: Option<wgpu::Buffer>,
     dummy: wgpu::Buffer,
     bind: wgpu::BindGroup,
@@ -434,10 +439,22 @@ impl GpuBrush {
         }
         self.queue.write_buffer(&res.bounds, 0, bytemuck::cast_slice(&b));
         self.queue.write_buffer(&res.tables, 0, bytemuck::cast_slice(&next.tables));
-        if (indexed(next.tool) || next.tool == Tool::Grab) && res.start.is_none() {
+        if needs_start(next.tool) && res.start.is_none() {
             let start = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("brush stroke start"), size: (res.n_verts * 16).max(16) as u64, usage: wgpu::BufferUsages::STORAGE, mapped_at_creation: false });
             res.bind = bind_group(&self.device, &self.pipes.group0, [&res.verts, &res.ctl, &res.bounds, &res.tris, &res.adj, &res.vt, &res.vn, &start, &res.scratch, &res.tables, &res.out]);
             res.start = Some(start);
+        }
+    }
+
+    /// Lets go of Clay's and Grab's copy of the points as the stroke began, between strokes (the next that needs it makes another, 3.3 ms of the press at 21 million
+    /// triangles). Kept while anything of a stroke is still to go to the card.
+    pub fn let_go_of_start(&mut self) {
+        if !self.jobs.is_empty() || self.next.is_some() {
+            return;
+        }
+        let Some(res) = &mut self.res else { return };
+        if res.start.take().is_some() {
+            res.bind = bind_group(&self.device, &self.pipes.group0, [&res.verts, &res.ctl, &res.bounds, &res.tris, &res.adj, &res.vt, &res.vn, &res.dummy, &res.scratch, &res.tables, &res.out]);
         }
     }
 
@@ -1122,6 +1139,92 @@ mod tests {
         assert!(worst(&quick.1, &slow.1) < 1e-5, "the second undone: {} from the first stroke alone", worst(&quick.1, &slow.1));
         assert!(worst(&quick.2, &untouched) < 1e-6, "both undone: {} from the model as it was", worst(&quick.2, &untouched));
         assert!(worst(&slow.2, &untouched) < 1e-6);
+    }
+
+    #[test]
+    fn gpu_brush_clay_after_its_start_copy_is_let_go_of_matches_the_processor() {
+        let _one_at_a_time = GPU.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(rs) = card() else { return };
+        let shape = Shape::default();
+        let dab = |i: usize| Dab { centre: Vec3::new(0.3, 0.8, 0.4 + 0.03 * i as f32).normalize(), radius: 0.4, strength: 0.7, invert: false };
+        // Two Clay strokes over the same clay, the card's copy of the points as the stroke began let go of between them.
+        let mut cpu = bumpy_at(6);
+        let mut dirty = Dirty::default();
+        for _ in 0..2 {
+            let mut s = Stroke::begin(Tool::Clay, &cpu, Before::default());
+            s.shaped(shape.clone(), Vec3::X);
+            for i in 0..8 {
+                dirty.begin(cpu.pos.len());
+                s.dab(&mut cpu, dab(i), &mut dirty);
+                dirty.finish(&mut cpu);
+            }
+        }
+        let mut gpu = bumpy_at(6);
+        let mut r = Renderer::new(&rs.device, &rs.queue);
+        r.set_mesh(&rs.device, &rs.queue, &gpu);
+        let verts = r.vertex_buffer().expect("the points are on the card").clone();
+        let mut g = GpuBrush::new(rs.device.clone(), rs.queue.clone()).expect("the card binds enough buffers");
+        let mut spins = 0;
+        while !g.prepare(&gpu, &verts) {
+            spins += 1;
+            assert!(spins < 10_000, "the model never got onto the card");
+        }
+        let empty = g.bytes();
+        for _ in 0..2 {
+            let mut s = Stroke::begin(Tool::Clay, &gpu, Before::default());
+            s.shaped(shape.clone(), Vec3::X);
+            g.begin_stroke(&gpu, Tool::Clay, &shape.falloff, shape.stamp());
+            assert!(g.bytes() >= empty + gpu.pos.len() * 16, "a Clay stroke has its copy of the points");
+            for i in 0..8 {
+                g.push(s.gpu_dab(dab(i)));
+                g.frame(&mut gpu, Some(&mut s.before));
+            }
+            g.flush_blocking(&mut gpu, Some(&mut s.before));
+            g.let_go_of_start();
+            assert_eq!(g.bytes(), empty, "the copy goes with the stroke");
+        }
+        let worst = cpu.pos.iter().zip(&gpu.pos).map(|(p, q)| p.distance(*q)).fold(0.0f32, f32::max);
+        let moved = cpu.pos.iter().zip(&bumpy_at(6).pos).map(|(p, q)| p.distance(*q)).fold(0.0f32, f32::max);
+        assert!(moved > 0.001, "the strokes moved nothing");
+        assert!(worst < 2e-4, "a point is {worst} from where the processor put it");
+    }
+
+    /// What a Clay stroke's press costs when its copy of the points has to be made again (it was let go of after the stroke before) against kept, at
+    /// `GPU_PRESS_LEVEL` (10 by default): the press and its first frame, waited for on the card. `cargo test --release gpu_brush_start_copy_timing -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn gpu_brush_start_copy_timing() {
+        let _one_at_a_time = GPU.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(rs) = card() else { return };
+        let level = std::env::var("GPU_PRESS_LEVEL").ok().and_then(|v| v.parse().ok()).unwrap_or(10);
+        let mut mesh = SculptMesh::icosphere(level, 1.0);
+        let mut r = Renderer::new(&rs.device, &rs.queue);
+        r.set_mesh(&rs.device, &rs.queue, &mesh);
+        let verts = r.vertex_buffer().expect("the points are on the card").clone();
+        let mut g = GpuBrush::new(rs.device.clone(), rs.queue.clone()).expect("the card binds enough buffers");
+        while !g.prepare(&mesh, &verts) {}
+        let shape = Shape::default();
+        let ms = |t: Instant| t.elapsed().as_secs_f32() * 1000.0;
+        for let_go in [false, true, false, true, false, true, false, true] {
+            let mut s = Stroke::begin(Tool::Clay, &mesh, Before::default());
+            s.shaped(shape.clone(), Vec3::X);
+            let had = g.bytes();
+            let t = Instant::now();
+            g.begin_stroke(&mesh, Tool::Clay, &shape.falloff, shape.stamp());
+            let press = ms(t);
+            let made = g.bytes() > had;
+            g.push(s.gpu_dab(Dab { centre: Vec3::new(0.3, 0.8, 0.4).normalize(), radius: 0.2, strength: 0.5, invert: false }));
+            let t = Instant::now();
+            g.frame(&mut mesh, Some(&mut s.before));
+            let frame = ms(t);
+            let _ = rs.device.poll(wgpu::PollType::wait_indefinitely());
+            let card = ms(t);
+            g.flush_blocking(&mut mesh, Some(&mut s.before));
+            if let_go {
+                g.let_go_of_start();
+            }
+            println!("{:12}: the press {press:6.2} ms, its first frame {frame:6.2} ms, done on the card {card:6.2} ms, {} MB on the card after", if made { "copy made" } else { "copy kept" }, g.bytes() >> 20);
+        }
     }
 
     /// What a press right after a lift costs the window at `GPU_PRESS_LEVEL` (10 by default, 21 million triangles): a frame of a fast stroke

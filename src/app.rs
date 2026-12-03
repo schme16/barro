@@ -1984,6 +1984,11 @@ impl BarroApp {
                 }
                 g.time = r.time_draws;
                 let on_card = self.active.as_ref().is_some_and(|a| a.gpu);
+                // Clay's and Grab's copy of the points as the stroke began (168 MB at 21 million triangles) is kept while one of them is in hand, so their
+                // strokes don't each make it again (3.3 ms a press), and let go of once the brush in hand doesn't use it and no stroke on the card does.
+                if !on_card && self.finishing.is_none() && !crate::gpubrush::needs_start(self.tool) {
+                    g.let_go_of_start();
+                }
                 let timed = Instant::now();
                 // Reads land in the stroke set to one side while there is one: they are all its own until the new stroke goes.
                 let before = match &mut self.finishing {
