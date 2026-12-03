@@ -243,6 +243,16 @@ fn ghost(p: &egui::Painter, c: Pos2, col: Color32) {
     p.circle_filled(c + Vec2::new(2.2, -1.5) * S, 1.2, col);
 }
 
+/// A row that wraps at the card's width, every line of it `indent` in from the card's edge.
+fn wrapped_row(ui: &mut egui::Ui, indent: f32, add: impl FnOnce(&mut egui::Ui)) {
+    ui.horizontal(|ui| {
+        ui.add_space(indent);
+        ui.vertical(|ui| {
+            ui.horizontal_wrapped(add);
+        });
+    });
+}
+
 pub(crate) fn chevron(p: &egui::Painter, tip: Pos2, folded: bool, col: Color32) {
     let (dx, dy) = (4.5, if folded { 2.5 } else { -2.5 });
     let s = Stroke::new(1.5, col);
@@ -309,8 +319,8 @@ impl Panel {
                 let (line, _) = ui.allocate_exact_size(Vec2::new(WIDTH, 1.0), Sense::hover());
                 ui.painter().rect_filled(line, 0.0, pal().panel_line);
                 ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.add_space(2.0);
+                // The rows of buttons and words wrap at the card's width: one that ran on (Boolean... with two objects or more) pushed the card out over the view.
+                wrapped_row(ui, 2.0, |ui| {
                     if ui.small_button("Import...").on_hover_text("Add an OBJ, STL or glTF model to the scene as a new object (File > Import model)").clicked() {
                         out.push(Action::Import);
                     }
@@ -342,8 +352,7 @@ impl Panel {
                     }
                 });
                 ui.add_space(2.0);
-                ui.horizontal(|ui| {
-                    ui.add_space(2.0);
+                wrapped_row(ui, 2.0, |ui| {
                     let a = objs.active;
                     ui.add_enabled_ui(gates.compose.is_none(), |ui| {
                         ui.menu("Mirror", |ui| mirror_menu(ui, a, &mut out)).response.on_hover_text(gates.compose.unwrap_or("A mirror copy of the object in hand, as a new object, with its subdivision levels: across the scene's X, Y or Z plane (Ctrl+Shift+X, Y or Z), or the object's own (add Alt)")).on_disabled_hover_text(gates.compose.unwrap_or(""));
@@ -367,9 +376,8 @@ impl Panel {
                 });
                 if let Some(d) = objs.trash.last().filter(|d| d.deleted) {
                     ui.add_space(2.0);
-                    ui.horizontal(|ui| {
-                        ui.add_space(4.0);
-                        ui.label(egui::RichText::new(format!("Deleted {}", d.object.name)).font(theme::medium(11.5)).color(pal().text_3));
+                    wrapped_row(ui, 4.0, |ui| {
+                        ui.add(egui::Label::new(egui::RichText::new(format!("Deleted {}", d.object.name)).font(theme::medium(11.5)).color(pal().text_3)).truncate());
                         if ui.small_button("Bring back").clicked() {
                             out.push(Action::Restore);
                         }
@@ -377,8 +385,7 @@ impl Panel {
                 }
                 if n > 1 {
                     ui.add_space(2.0);
-                    ui.horizontal(|ui| {
-                        ui.add_space(4.0);
+                    egui::Frame::NONE.inner_margin(egui::Margin { left: 4, ..Default::default() }).show(ui, |ui| {
                         let hint = if objs.selected.len() > 1 { format!("{} picked: Merge, Mirror and Folder act on them", objs.selected.len()) } else { "Ctrl or Shift click picks several. Shift+Alt click works on one".to_string() };
                         ui.label(egui::RichText::new(hint).font(theme::medium(11.0)).color(pal().text_3));
                     });
