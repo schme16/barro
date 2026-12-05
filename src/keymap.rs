@@ -356,8 +356,8 @@ fn build() -> Vec<Def> {
     add(NavOrbit, "nav.orbit", "Turn the view (hold, then drag)", "Camera", vec![], Hold, "Hold it and drag anywhere to turn the view, even on the model: for a pen button, so a pen alone can move about", "orbit rotate pen button");
     add(NavPan, "nav.pan", "Slide the view (hold, then drag)", "Camera", vec![], Hold, "Hold it and drag anywhere to slide the view", "pan move pen button");
     add(NavZoom, "nav.zoom", "Zoom (hold, then drag)", "Camera", vec![], Hold, "Hold it and drag up or down anywhere to come closer or go back", "dolly pen button");
-    add(CurveDelete, "curve.delete", "Take the picked curve point away", "Curves", vec![k(Key::Delete), k(Key::Backspace)], Press, "With the Tube or the Lathe, removes the point you picked", "remove");
-    add(CurveMake, "curve.make", "Make the curve into clay", "Curves", vec![k(Key::Enter)], Press, "With the Tube or the Lathe, builds the object from the curve", "finish build confirm");
+    add(CurveDelete, "curve.delete", "Take the picked curve point away", "Curves", vec![k(Key::Delete), k(Key::Backspace)], Press, "With the Tube, the Lathe or Trace, removes the point you picked", "remove");
+    add(CurveMake, "curve.make", "Make the curve into clay", "Curves", vec![k(Key::Enter)], Press, "With the Tube, the Lathe or Trace, builds the object from the curve", "finish build confirm");
     out
 }
 

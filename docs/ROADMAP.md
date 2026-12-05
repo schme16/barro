@@ -922,11 +922,19 @@ Turns the masked part into a shell of its own: plates, capes, collars, boots.
   the object as a parked slot (`add_piece`, as a split's piece is). It's **one undo step**: a marker step on the model's history
   (`History::push_marker`: it changes nothing in the model) with the shell linked to it (`splitlink.rs`), so undo takes the shell away
   and redo brings it back with its own history. The model stays the one in hand, as after Split off; the shell is a click away in Objects.
-## Tube and Lathe (`curve.rs`, `rings.rs`, `tube.rs`, `lathe.rs`, `curvetool.rs`, `app/curve.rs`)
+## Tube, Lathe and Trace (`curve.rs`, `rings.rs`, `tube.rs`, `lathe.rs`, `trace.rs`, `curvetool.rs`, `app/curve.rs`)
 
-Two tools that make a new object from a curve drawn in the view. They share the curve, the editor, the preview and the commit; they
+Three tools that make a new object from a curve drawn in the view. They share the curve, the editor, the preview and the commit; they
 differ in where a point may go (a tube's on the clay or in the air, a lathe's in the plane of its outline, which holds the axis and is
-fixed once the first point is down) and in what is built from it.
+fixed once the first point is down, a trace's in a plane square to the view through the model's middle) and in what is built from it.
+
+- **Trace** (`trace.rs`) is for the shapes a lathe can't spin: an outline drawn round a picture on a view, always a ring, made a slab.
+  The outline is sampled Detail points round, an outline that crosses itself is refused (each piece against those whose boxes overlap
+  it), and the inside is filled by the cut's cap (`cap.rs`, even points and Delaunay flips). Any edge between two outline points that
+  aren't neighbours is split at its middle, so every triangle has a point inside and the top and bottom share only the outline. Each
+  point inside rises and drops by a quarter ellipse of its distance in from the outline (Rounding wide, half the Thickness high), flat
+  beyond. A 184 point pen trace at Detail 256: 12 thousand triangles, 9.5 to 9.9 ms on the worker with the mesh. A curve tool's press
+  goes through when the clay in hand is hidden, ghosted or locked (hiding it is how you see the picture behind it); only Join asks.
 
 - **Even triangles from rings.** A surface is rings of points one after another, and the strip between two rings is zipped by angle, so a
   ring of 64 and a ring of 40 meet in triangles of the same size. A ring has as many points as its length asks for (the edge is the

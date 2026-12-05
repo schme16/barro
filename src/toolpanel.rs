@@ -45,7 +45,7 @@ impl Tool {
             Tool::DamStandard | Tool::Crease | Tool::Stamp => Group::Carve,
             Tool::Grab | Tool::ElasticGrab | Tool::SnakeHook | Tool::Mask | Tool::FaceSet | Tool::History => Group::Move,
             Tool::Cut => Group::Cut,
-            Tool::Tube | Tool::Lathe => Group::Curves,
+            Tool::Tube | Tool::Lathe | Tool::Trace => Group::Curves,
             Tool::Rig => Group::Rig,
         }
     }
@@ -67,6 +67,7 @@ impl Tool {
             Tool::SnakeHook => "Pulls what's under the brush along as you go, drawing out a tendril: horns, tentacles, hair, branches. Best with Dynamic topology on, which makes the points a long pull needs; with it off the pull stops about three rings out",
             Tool::FaceSet => "Paints the current face set onto the triangles under the brush, to hide, mask or split them off as a part; hold Alt to take them out of any set. Right click a patch to pick its set",
             Tool::Tube => "Draws a curve on the model or in the air and builds a tube along it, with a radius and a profile for each point you can change afterwards: hair, ropes, hoses, jewellery, trim. Make it clay adds the tube as an object of its own",
+            Tool::Trace => "Draws an outline round something, a picture laid on a view most often, and makes it a slab of clay with a rounded edge, as thick as you like: a silhouette to sculpt from, for shapes a lathe can't spin. Make it clay adds it as an object of its own",
             Tool::Lathe => "Draws a side outline and spins it about an axis into a closed surface with even triangles: vases, columns, bowls, helmets. Make it clay adds it as an object of its own",
             Tool::Rig => "Poses the model like a puppet. Press Rig it in the panel at the right and it works out what this is (a person, an animal, a bird...), puts a skeleton in and skins it. Then drag a hand, a foot or the head and the arm, leg or neck follows; drag the hips to move the whole body with the feet planted. Nothing sculpts while it is in hand",
             Tool::Cut => "Draws a lasso, a line or a box through the model along the way you look, and trims what's inside, slices it in two or splits it off as an object of its own; the hole is capped. Alt takes the other side. Choose which in the Cut menu or below",

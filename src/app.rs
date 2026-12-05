@@ -1740,7 +1740,8 @@ impl BarroApp {
                 if let Some(i) = self.object_under(rect, p) {
                     self.activate(i);
                 }
-            } else if !space && self.editable() && self.printcut_press(rect, p) {
+            } else if !space && self.curve_kind().is_none() && self.editable() && self.printcut_press(rect, p) {
+                // (A curve tool's press is its own, and asking the clay in hand would say it is hidden when it is hidden to trace.)
                 // A peg or a drain hole is being placed by a click.
             } else if self.tool == Tool::Cut && !space && !self.gizmo.on {
                 // The Cut tool: the drag draws an outline to cut along, and nothing sculpts.
@@ -1754,10 +1755,9 @@ impl BarroApp {
                 self.nav = preset.off_model(device, kmods);
                 self.nav_alt = mods.alt;
             } else if self.curve_kind().is_some() && !space && !self.gizmo.on {
-                // The Tube and the Lathe: the drag draws or moves points of a curve, and nothing sculpts.
-                if self.editable() {
-                    self.curve_press(rect, p, mods.ctrl, mods.alt);
-                }
+                // The Tube, the Lathe and Trace: the drag draws or moves points of a curve, and nothing sculpts. What they make is an
+                // object of its own, so the one in hand may be hidden, ghosted or locked (hidden, most likely, to trace a picture behind it).
+                self.curve_press(rect, p, mods.ctrl, mods.alt);
             } else if self.tips.cutting && !space && !self.gizmo.on {
                 // Picking a square of the model to keep as a stamp: the press takes it, and nothing sculpts.
                 self.tips_cut_press(&ctx, rect, p);

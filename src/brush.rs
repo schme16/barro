@@ -60,6 +60,8 @@ pub enum Tool {
     Tube,
     /// Not a brush: draw a side outline and spin it into a vase, column or helmet, to make as an object of its own (see `lathe.rs`).
     Lathe,
+    /// Not a brush: draw an outline round something (a picture laid on a view) and it is made a slab of clay with a rounded edge, to make as an object of its own (see `trace.rs`).
+    Trace,
     /// Not a brush: grab a hand, a foot or the head of a rigged model and drag to pose it; Rig it in its panel puts the skeleton in (see `app/rigit.rs`).
     Rig,
 }
@@ -70,7 +72,7 @@ impl Tool {
         matches!(self, Tool::Clay | Tool::ClayBuildup)
     }
 
-    pub const ALL: [Tool; 22] = [Tool::Draw, Tool::Clay, Tool::ClayBuildup, Tool::Inflate, Tool::Smooth, Tool::Flatten, Tool::Scrape, Tool::Polish, Tool::Pinch, Tool::DamStandard, Tool::Crease, Tool::Stamp, Tool::Grab, Tool::ElasticGrab, Tool::SnakeHook, Tool::Mask, Tool::FaceSet, Tool::History, Tool::Cut, Tool::Tube, Tool::Lathe, Tool::Rig];
+    pub const ALL: [Tool; 23] = [Tool::Draw, Tool::Clay, Tool::ClayBuildup, Tool::Inflate, Tool::Smooth, Tool::Flatten, Tool::Scrape, Tool::Polish, Tool::Pinch, Tool::DamStandard, Tool::Crease, Tool::Stamp, Tool::Grab, Tool::ElasticGrab, Tool::SnakeHook, Tool::Mask, Tool::FaceSet, Tool::History, Tool::Cut, Tool::Tube, Tool::Lathe, Tool::Trace, Tool::Rig];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -95,6 +97,7 @@ impl Tool {
             Tool::Cut => "Cut",
             Tool::Tube => "Tube",
             Tool::Lathe => "Lathe",
+            Tool::Trace => "Trace",
             Tool::Rig => "Rig",
         }
     }
@@ -130,6 +133,8 @@ impl Tool {
             Tool::Cut => L,
             Tool::Tube => U,
             Tool::Lathe => J,
+            // Every letter is taken: it is in the Curves menu and the brush panel.
+            Tool::Trace => return None,
             // I, for impression (N and O are New and Open's, and Y is the Tips and stamps panel's).
             Tool::Stamp => I,
             Tool::Rig => Z,
@@ -1514,7 +1519,7 @@ impl Stroke {
                     Tool::Smooth => smooth_target(mesh, v as u32, pos, w * dab.strength.max(0.05)),
                     // The hook carries what's under it along the step this dab makes, the middle all of it and the rim none.
                     Tool::SnakeHook => pos + heading * (w * dab.strength),
-                    Tool::Grab | Tool::ElasticGrab | Tool::Mask | Tool::FaceSet | Tool::History | Tool::Stamp | Tool::Cut | Tool::Tube | Tool::Lathe | Tool::Rig => continue,
+                    Tool::Grab | Tool::ElasticGrab | Tool::Mask | Tool::FaceSet | Tool::History | Tool::Stamp | Tool::Cut | Tool::Tube | Tool::Lathe | Tool::Trace | Tool::Rig => continue,
                 };
                 out.push(Move { v: v as u32, d: new - pos, w_sum: w, w_max: w, fresh });
             }

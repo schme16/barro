@@ -1,4 +1,4 @@
-//! The window's side of the Tube and the Lathe: what a press, a drag and a let go in the view do while one is in hand, the panel with their
+//! The window's side of the Tube, the Lathe and Trace: what a press, a drag and a let go in the view do while one is in hand, the panel with their
 //! settings, the worker that builds the surface, the preview drawn over the model while the curve is edited, and the new object **Make it
 //! clay** adds.
 //!
@@ -29,6 +29,7 @@ use crate::renderer::STREAM_BYTES;
 use crate::rings::{End, Profile, Solid};
 use crate::symmetry::Axis;
 use crate::theme::{self, pal};
+use crate::trace;
 use crate::tube;
 
 /// The two ids the preview takes turns in on the card (the extract's are the two above these).
@@ -41,6 +42,7 @@ const SNAP_PX: f32 = 10.0;
 pub enum Kind {
     Tube,
     Lathe,
+    Trace,
 }
 
 /// Where the lathe's outline is drawn: the plane that holds the axis, in the object's own space. `radial` runs across the view,
@@ -91,6 +93,8 @@ impl Plane {
 pub enum Spec {
     Tube { pts: Vec<CurvePt>, params: tube::Params, copies: Vec<Affine3A> },
     Lathe { outline: Vec<CurvePt>, params: lathe::Params, plane: Plane },
+    /// The outline is in the plane's own `x` (across) and `y` (up); the slab is built about z = 0 and the plane's frame takes it there.
+    Trace { outline: Vec<CurvePt>, params: trace::Params, plane: Plane },
 }
 
 impl Spec {
@@ -98,16 +102,24 @@ impl Spec {
     pub fn solid(&self) -> Result<Solid, String> {
         match self {
             Spec::Tube { pts, params, copies } => Ok(tube::build(pts, params)?.with_copies(copies)),
-            Spec::Lathe { outline, params, plane } => {
-                let mut s = lathe::build(outline, params)?;
-                let m = plane.frame();
-                for p in &mut s.pos {
-                    *p = m.transform_point3(*p);
-                }
-                Ok(s)
-            }
+            Spec::Lathe { outline, params, plane } => Ok(placed(lathe::build(outline, params)?, plane)),
+            Spec::Trace { outline, params, plane } => Ok(placed(trace::build(outline, params)?, plane)),
         }
     }
+}
+
+/// How many points a curve of this kind needs before it is anything: a trace has to go round.
+fn least(kind: Kind) -> usize {
+    if kind == Kind::Trace { 3 } else { 2 }
+}
+
+/// A surface built about the origin, taken to `plane`.
+fn placed(mut s: Solid, plane: &Plane) -> Solid {
+    let m = plane.frame();
+    for p in &mut s.pos {
+        *p = m.transform_point3(*p);
+    }
+    s
 }
 
 /// A surface a worker built, as a mesh the card can take.
@@ -166,6 +178,10 @@ pub fn build(spec: Spec) -> Result<Built, String> {
 pub struct Curve {
     pub tube: Edit,
     pub lathe: Edit,
+    /// Trace's outline, always a ring. Its look's `radius` is the slab's thickness and `round` how far in its edge rounds over.
+    pub trace: Edit,
+    /// The plane Trace's outline is drawn in: square to the view as it was when the first point went down, through the model's middle.
+    pub trace_plane: Option<Plane>,
     /// The Radius slider moves every point of the tube together (the pen's swell kept); off, a picked point has a radius of its own.
     pub lock_radius: bool,
     /// How far off the clay a point put on it sits, in radii.
@@ -191,7 +207,7 @@ pub struct Curve {
     making: Option<Job>,
     /// Whether the panel is on the pointer, so a press on it isn't a point.
     pub over: bool,
-    ids: [Option<egui::Id>; 2],
+    ids: [Option<egui::Id>; 3],
     /// The object the points were drawn for (they are in its own space, so another object can't have them).
     owner: u64,
 }
@@ -201,6 +217,13 @@ impl Default for Curve {
         Curve {
             tube: Edit::default(),
             lathe: Edit::default(),
+            trace: {
+                let mut e = Edit::default();
+                e.closed = true;
+                e.look = crate::curvetool::Look { radius: 0.12, round: 0.04, detail: 256, ..Default::default() };
+                e
+            },
+            trace_plane: None,
             lock_radius: true,
             lift: 0.0,
             mirror: false,
@@ -218,7 +241,7 @@ impl Default for Curve {
             last: None,
             making: None,
             over: false,
-            ids: [None, None],
+            ids: [None; 3],
             owner: 0,
         }
     }
@@ -229,6 +252,7 @@ impl Curve {
         match tool {
             Tool::Tube => Some(Kind::Tube),
             Tool::Lathe => Some(Kind::Lathe),
+            Tool::Trace => Some(Kind::Trace),
             _ => None,
         }
     }
@@ -237,6 +261,7 @@ impl Curve {
         match kind {
             Kind::Tube => &self.tube,
             Kind::Lathe => &self.lathe,
+            Kind::Trace => &self.trace,
         }
     }
 
@@ -244,11 +269,12 @@ impl Curve {
         match kind {
             Kind::Tube => &mut self.tube,
             Kind::Lathe => &mut self.lathe,
+            Kind::Trace => &mut self.trace,
         }
     }
 
     pub fn dragging(&self) -> bool {
-        self.tube.dragging() || self.lathe.dragging()
+        self.tube.dragging() || self.lathe.dragging() || self.trace.dragging()
     }
 
     /// Puts the card's preview away (and the unfinished one with it).
@@ -273,6 +299,25 @@ impl Curve {
             let outline = self.lathe.pts.iter().map(|c| CurvePt { p: plane.local(c.p), radius: 0.0, twist: 0.0, ..*c }).collect();
             Spec::Lathe { outline, params: lathe::Params { segments: self.lathe.look.segments, close_ends: self.lathe.look.close_ends, sweep: self.lathe.look.sweep.to_radians() }, plane }
         })
+    }
+
+    /// The slab a worker would build now, if the outline goes round three points or more. `scale` is the scene's size (`curve_scale`).
+    pub fn trace_spec(&self, scale: f32) -> Option<Spec> {
+        let plane = self.trace_plane?;
+        (self.trace.pts.len() >= 3).then(|| {
+            let outline = self.trace.pts.iter().map(|c| CurvePt { p: plane.local(c.p), radius: 0.0, twist: 0.0, ..*c }).collect();
+            let look = &self.trace.look;
+            Spec::Trace { outline, params: trace::Params { thickness: look.radius * scale, round: look.round * scale, detail: look.detail }, plane }
+        })
+    }
+
+    /// Forgets the plane a curve of this kind was drawn in, so the next one is drawn square to the view as it is then.
+    pub fn forget_plane(&mut self, kind: Kind) {
+        match kind {
+            Kind::Lathe => self.plane = None,
+            Kind::Trace => self.trace_plane = None,
+            Kind::Tube => {}
+        }
     }
 }
 
@@ -302,6 +347,12 @@ impl BarroApp {
         let up = cam.rot * Vec3::Y;
         let origin = self.mesh.bounds().centre();
         Plane::facing(origin, self.curve.axis.dir(), -cam.forward(), right, up)
+    }
+
+    /// Trace's plane as the camera is now: square to the view through the middle of the model, across the view and up it.
+    fn trace_plane_now(&self) -> Plane {
+        let cam = self.ocam();
+        Plane { origin: self.mesh.bounds().centre(), axis: (cam.rot * Vec3::Y).normalize(), radial: (cam.rot * Vec3::X).normalize() }
     }
 
     /// Where the clay is under a point of the view, and which way it faces (towards the camera).
@@ -334,14 +385,26 @@ impl BarroApp {
         if kind == Kind::Lathe && (self.curve.plane.is_none() || self.curve.lathe.is_empty()) {
             self.curve.plane = Some(self.lathe_plane_now());
         }
+        if kind == Kind::Trace && (self.curve.trace_plane.is_none() || self.curve.trace.is_empty()) {
+            self.curve.trace_plane = Some(self.trace_plane_now());
+        }
         let mut edit = std::mem::take(self.curve.edit_mut(kind));
         let cam = self.ocam();
         let planes: Vec<(Axis, Vec3, Vec3)> = if kind == Kind::Tube { self.sym.planes_in(self.object) } else { Vec::new() };
-        let plane = self.curve.plane.filter(|_| kind == Kind::Lathe);
+        let plane = match kind {
+            Kind::Lathe => self.curve.plane,
+            Kind::Trace => self.curve.trace_plane,
+            Kind::Tube => None,
+        };
+        // Only the lathe's axis pulls points onto it: a trace goes where it is drawn.
+        let axis_snap = kind == Kind::Lathe;
         let per_px = |p: Vec3| cam.world_per_point(cam.depth_of(p), rect.height());
         let snap = |p: Vec3| -> Vec3 {
             let reach = SNAP_PX * per_px(p);
             if let Some(pl) = plane {
+                if !axis_snap {
+                    return p;
+                }
                 let across = (p - pl.origin).dot(pl.radial);
                 return if across.abs() < reach { p - pl.radial * across } else { p };
             }
@@ -461,6 +524,7 @@ impl BarroApp {
                 self.curve.tube_spec(copies, Vec3::Y)
             }
             Kind::Lathe => self.curve.lathe_spec(),
+            Kind::Trace => self.curve.trace_spec(self.curve_scale()),
         }
     }
 
@@ -472,7 +536,9 @@ impl BarroApp {
             if self.curve.owner != 0 {
                 self.curve.tube.reset();
                 self.curve.lathe.reset();
+                self.curve.trace.reset();
                 self.curve.plane = None;
+                self.curve.trace_plane = None;
             }
             self.curve.owner = owner;
         }
@@ -487,6 +553,8 @@ impl BarroApp {
         if self.extract.open {
             self.extract.close();
         }
+        // A trace is always a ring (a reset or an undo can't open it).
+        self.curve.trace.closed = true;
         self.curve_collect(ctx);
         let spec = self.curve_spec(kind);
         match spec {
@@ -569,12 +637,16 @@ impl BarroApp {
         let (name, kind) = match spec {
             Spec::Tube { .. } => ("Tube", Kind::Tube),
             Spec::Lathe { .. } => ("Lathe", Kind::Lathe),
+            Spec::Trace { .. } => ("Trace", Kind::Trace),
         };
         // How wide a smooth join's blend is: a little over half the thickest the tube gets (the lathe's, a twentieth of its reach).
         let reach = match &spec {
             Spec::Tube { pts, .. } => pts.iter().map(|c| c.radius).fold(0.0f32, f32::max) * 0.6,
             Spec::Lathe { outline, .. } => lathe::widest(outline) * 0.05,
+            Spec::Trace { params, .. } => params.thickness * 0.3,
         };
+        // Whether the clay in hand can be joined to, asked before the new object comes in.
+        let held = self.objs.why_not();
         let slot = self.new_slot(mesh, pos_cache);
         let at = self.objs.add(name, slot);
         self.objs.list[at].transform = self.object;
@@ -584,7 +656,12 @@ impl BarroApp {
         let before = self.pick_now();
         self.note_added(vec![id], before);
         let (join, blend) = (self.curve.join, self.curve.blend);
-        let joined = if join { self.boolean_join_with(ctx, id, blend.then_some(reach)) } else { Err("") };
+        // A join changes the clay in hand, so it has to be one that can be changed (it may have been hidden to trace a picture behind it).
+        let joined = match (join, held) {
+            (false, _) => Err(""),
+            (true, Some(why)) => Err(why),
+            (true, None) => self.boolean_join_with(ctx, id, blend.then_some(reach)),
+        };
         match joined {
             Ok(()) => self.files.say(format!("Made {} triangles and joining them to the model", short_count(tris))),
             Err(why) => {
@@ -598,7 +675,7 @@ impl BarroApp {
         }
         self.files.changed();
         self.curve.edit_mut(kind).reset();
-        self.curve.plane = None;
+        self.curve.forget_plane(kind);
         self.curve.put_away();
         self.tool = Tool::Draw;
     }
@@ -661,7 +738,11 @@ impl BarroApp {
         let mut start_again = false;
         let mut new_axis: Option<Axis> = None;
         let mut undo_press: Option<bool> = None;
-        let title = if kind == Kind::Tube { "Tube" } else { "Lathe" };
+        let title = match kind {
+            Kind::Tube => "Tube",
+            Kind::Lathe => "Lathe",
+            Kind::Trace => "Trace",
+        };
         let id = *self.curve.ids[kind as usize].get_or_insert_with(|| egui::Id::unique("curve panel"));
         let busy = self.curve.making.is_some();
         let (problem, last) = (self.curve.problem.clone(), self.curve.last);
@@ -669,7 +750,7 @@ impl BarroApp {
             ui.set_width(290.0);
             let cv = &mut self.curve;
             let empty = cv.edit(kind).is_empty();
-            let few = cv.edit(kind).pts.len() < 2;
+            let few = cv.edit(kind).pts.len() < least(kind);
             let hint = match (kind, empty, few) {
                 (Kind::Tube, true, _) => "Drag on the model to draw a curve on it, or off the model to draw in the air. Click to put down points.",
                 (Kind::Tube, false, true) => "Click or drag for the next point. A tube needs two.",
@@ -677,13 +758,16 @@ impl BarroApp {
                 (Kind::Lathe, true, _) => "Draw the side of it: one side, from one end to the other. A point on the dashed line is on the axis, a pole.",
                 (Kind::Lathe, false, true) => "Click or drag for the next point of the outline. It needs two.",
                 (Kind::Lathe, false, false) => "Drag a point to move it. Press on the outline to add one. Ctrl+click or Delete takes one away.",
+                (Kind::Trace, true, _) => "Draw round the shape, a picture laid on this view most often: drag to trace it, or click for each point. It closes on itself.",
+                (Kind::Trace, false, true) => "Go on round the shape: drag, or click for the next point. An outline needs three.",
+                (Kind::Trace, false, false) => "Drag a point to move it. Press on the outline to add one. Ctrl+click or Delete takes one away.",
             };
             ui.label(RichText::new(hint).size(11.5).color(p.text_3));
             ui.add_space(6.0);
             let sel = cv.edit(kind).sel.filter(|&i| i < cv.edit(kind).pts.len());
             // Whatever the panel changes is a step of the curve's undo (a slider held down is one step, however far it goes).
             let before = cv.edit(kind).state();
-            egui::Grid::new(if kind == Kind::Tube { "tube grid" } else { "lathe grid" }).num_columns(3).spacing([8.0, 6.0]).show(ui, |ui| {
+            egui::Grid::new(title).num_columns(3).spacing([8.0, 6.0]).show(ui, |ui| {
                 if kind == Kind::Tube {
                     ui.label(RichText::new("Radius").color(p.text_2));
                     let mut r = cv.tube.look.radius;
@@ -727,6 +811,22 @@ impl BarroApp {
                     ui.label(RichText::new("Lift").color(p.text_2));
                     ui.add(egui::Slider::new(&mut cv.lift, 0.0..=1.5).show_value(false)).on_hover_text("How far a point put on the clay sits above it, in radii: 0 half buries the tube, 1 lays it on top");
                     ui.label(RichText::new(format!("{:.2}", cv.lift)).font(theme::mono(12.0)).color(p.text));
+                    ui.end_row();
+                } else if kind == Kind::Trace {
+                    let look = &mut cv.trace.look;
+                    ui.label(RichText::new("Thickness").color(p.text_2));
+                    ui.add(egui::Slider::new(&mut look.radius, 0.005..=1.0).logarithmic(true).show_value(false)).on_hover_text("How thick the slab is, from its top to its bottom");
+                    ui.label(RichText::new(format!("{:.3}", look.radius * scale)).font(theme::mono(12.0)).color(p.text));
+                    ui.end_row();
+                    ui.label(RichText::new("Rounding").color(p.text_2));
+                    ui.add(egui::Slider::new(&mut look.round, 0.001..=1.0).logarithmic(true).show_value(false)).on_hover_text("How far in from the outline the edge rounds over before the top is flat. Small is a crisp edge; past half the shape's width it is a pillow");
+                    ui.label(RichText::new(format!("{:.3}", look.round * scale)).font(theme::mono(12.0)).color(p.text));
+                    ui.end_row();
+                    ui.label(RichText::new("Detail").color(p.text_2));
+                    let mut d = look.detail as f32;
+                    ui.add(egui::Slider::new(&mut d, 32.0..=1024.0).logarithmic(true).show_value(false)).on_hover_text("How many points go round the outline. The triangles inside are as big as the pieces between them");
+                    look.detail = d.round() as u32;
+                    ui.label(RichText::new(format!("{}", look.detail)).font(theme::mono(12.0)).color(p.text));
                     ui.end_row();
                 } else {
                     ui.label(RichText::new("Segments").color(p.text_2));
@@ -772,6 +872,11 @@ impl BarroApp {
                 if sym_on {
                     ui.checkbox(&mut cv.mirror, "Make the symmetry's copies too").on_hover_text("Builds a copy of the tube for each mirror or radial copy of the symmetry. Points close to a mirror plane snap onto it");
                 }
+            } else if kind == Kind::Trace {
+                let mut corner = sel.is_some_and(|i| cv.trace.pts[i].sharp);
+                if ui.add_enabled(sel.is_some(), egui::Checkbox::new(&mut corner, "Corner at the picked point")).on_hover_text("A sharp turn in the outline (the tip of a beak, a notch) instead of a smooth bend").changed() && let Some(i) = sel {
+                    cv.trace.pts[i].sharp = corner;
+                }
             } else {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Axis").color(p.text_2));
@@ -790,7 +895,7 @@ impl BarroApp {
             ui.add_space(6.0);
             if let Some(why) = &problem {
                 ui.label(RichText::new(why).color(p.text_2));
-            } else if let Some(t) = last.filter(|_| cv.edit(kind).pts.len() >= 2) {
+            } else if let Some(t) = last.filter(|_| cv.edit(kind).pts.len() >= least(kind)) {
                 ui.label(RichText::new(format!("{} triangles, built in {:.1} ms", short_count(t.tris), t.worker_ms)).color(p.text_2));
             } else {
                 ui.label(RichText::new(" ").color(p.text_2));
@@ -802,9 +907,9 @@ impl BarroApp {
             }
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                let can = cv.edit(kind).pts.len() >= 2 && problem.is_none() && !busy;
+                let can = cv.edit(kind).pts.len() >= least(kind) && problem.is_none() && !busy;
                 let b = ui.add_enabled(can, egui::Button::new(if cv.join { "Make it clay and join" } else { "Make it clay" }));
-                make = (if can { b.on_hover_text(format!("Add it as a new object, next to this one, with its own undo{}. The clay you are sculpting isn't touched", crate::keymap::paren(Action::CurveMake))) } else { b.on_disabled_hover_text("Draw a curve first") }).clicked();
+                make = (if can { b.on_hover_text(format!("Add it as a new object, next to this one, with its own undo{}. The clay you are sculpting isn't touched", crate::keymap::paren(Action::CurveMake))) } else { b.on_disabled_hover_text(if kind == Kind::Trace { "Draw an outline first" } else { "Draw a curve first" }) }).clicked();
                 start_again = ui.add_enabled(!cv.edit(kind).is_empty(), egui::Button::new("Start again")).on_hover_text(format!("Throw the curve away and begin another{}", crate::keymap::hint(Action::Undo).map(|h| format!(" ({h} gets it back)")).unwrap_or_default())).clicked();
                 let e = cv.edit(kind);
                 let undo_tip = crate::keymap::with_key("Take the last change to the curve back", Action::Undo);
@@ -835,9 +940,7 @@ impl BarroApp {
         }
         if start_again {
             self.curve.edit_mut(kind).clear();
-            if kind == Kind::Lathe {
-                self.curve.plane = None;
-            }
+            self.curve.forget_plane(kind);
         }
         if make {
             self.curve_make(ctx);
@@ -852,6 +955,7 @@ impl BarroApp {
             for (tool, tip) in [
                 (Tool::Tube, "Draw a curve on the model or in the air and build a tube along it, with a radius and a profile for each point"),
                 (Tool::Lathe, "Draw a side outline and spin it into a vase, column or helmet"),
+                (Tool::Trace, "Draw round a shape, a picture laid on a view most often, and make it a slab of clay with a rounded edge"),
             ] {
                 let label = match tool.key_label() {
                     Some(k) => format!("{} ({k})", tool.name()),
@@ -863,7 +967,7 @@ impl BarroApp {
                 }
             }
             ui.separator();
-            let can = kind.is_some_and(|k| self.curve.edit(k).pts.len() >= 2) && self.curve.problem.is_none();
+            let can = kind.is_some_and(|k| self.curve.edit(k).pts.len() >= least(k)) && self.curve.problem.is_none();
             if ui.add_enabled(can, egui::Button::new("Make it clay")).on_hover_text("Add what's drawn as a new object, with its own undo (Enter)").clicked() {
                 self.curve_make(&ctx);
                 ui.close();
@@ -871,14 +975,12 @@ impl BarroApp {
             if ui.add_enabled(kind.is_some_and(|k| !self.curve.edit(k).is_empty()), egui::Button::new("Start again")).on_hover_text("Throw the curve away").clicked() {
                 if let Some(k) = kind {
                     self.curve.edit_mut(k).clear();
-                    if k == Kind::Lathe {
-                        self.curve.plane = None;
-                    }
+                    self.curve.forget_plane(k);
                 }
                 ui.close();
             }
         });
-        menu.response.on_hover_text("Tube and Lathe: shapes made from a curve you draw, added as objects of their own");
+        menu.response.on_hover_text("Tube, Lathe and Trace: shapes made from a curve you draw, added as objects of their own");
     }
 
     /// Changes the axis the lathe spins about, keeping each point where it is in the outline (across the axis and along it).

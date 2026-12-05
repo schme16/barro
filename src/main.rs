@@ -125,6 +125,7 @@ mod refquad;
 mod refpanel;
 mod picture;
 mod raytrace;
+mod trace;
 mod tracer;
 mod stabiliser;
 mod starterfile;

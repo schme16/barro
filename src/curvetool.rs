@@ -72,11 +72,13 @@ pub struct Look {
     pub close_ends: bool,
     /// How far round the lathe goes, in degrees (360 is a whole turn).
     pub sweep: f32,
+    /// How far in a trace's edge rounds over, as a share of the scene's size (its thickness is `radius`, the same way).
+    pub round: f32,
 }
 
 impl Default for Look {
     fn default() -> Look {
-        Look { radius: 0.03, profile: Profile::Round, detail: 24, start: End::Round, end: End::Round, segments: 48, close_ends: true, sweep: 360.0 }
+        Look { radius: 0.03, profile: Profile::Round, detail: 24, start: End::Round, end: End::Round, segments: 48, close_ends: true, sweep: 360.0, round: 0.04 }
     }
 }
 
