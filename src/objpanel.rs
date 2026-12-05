@@ -417,15 +417,6 @@ impl Panel {
             ui.painter().rect_stroke(row_rect, 6.0, Stroke::new(1.0, pal().accent_soft_line), egui::StrokeKind::Inside);
         }
         let mut changed = false;
-        // The eye. Hidden by the solo of another object, or by its folder, is a different thing from hidden by hand, and the tip says which.
-        let o = &objs.list[i];
-        let by_folder = objs.hidden_by_folder(i);
-        let eye_tip = if by_folder { "A folder it is in is hidden: show that folder to see this object" } else if state == Show::Hidden { "Show this object" } else { "Hide this object" };
-        let shown = o.visible && !by_folder;
-        if button(&mut cell, shown, true, eye_tip, |p, c, col| eye(p, c, col, shown)).clicked() && !by_folder {
-            objs.list[i].visible = !o.visible;
-            changed = true;
-        }
         // The name.
         let name_w = WIDTH - indent - ICON * 4.0 - 4.0;
         if objs.renaming == Some(id) {
@@ -521,6 +512,15 @@ impl Panel {
                 }
             });
         }
+        // The eye, first of the switches on the right, where the eye looks for them. Hidden by the solo of another object, or by its folder, is a different thing from hidden by hand, and the tip says which.
+        let o = &objs.list[i];
+        let by_folder = objs.hidden_by_folder(i);
+        let eye_tip = if by_folder { "A folder it is in is hidden: show that folder to see this object" } else if state == Show::Hidden { "Show this object" } else { "Hide this object" };
+        let shown = o.visible && !by_folder;
+        if button(&mut cell, shown, true, eye_tip, |p, c, col| eye(p, c, col, shown)).clicked() && !by_folder {
+            objs.list[i].visible = !o.visible;
+            changed = true;
+        }
         let o = &objs.list[i];
         let is_solo = o.solo;
         let locked_by_folder = objs.locked_by_folder(i) && !o.locked;
@@ -564,14 +564,6 @@ impl Panel {
         let (hid, soloed, locked, ghosted) = (outer(&|x| !x.visible), outer(&|x| x.solo), outer(&|x| x.locked), outer(&|x| x.ghost));
         ui.painter().rect_filled(Rect::from_min_max(rect.min + Vec2::new(indent, 0.0), rect.max), 6.0, pal().hover.gamma_multiply(0.55));
         let mut changed = false;
-        let shown = fo.visible && !hid;
-        let eye_tip = if hid { "A folder around it is hidden: show that one to see what is in this one" } else if fo.visible { "Hide every object in this folder, and in the folders inside it" } else { "Show the folder's objects" };
-        if button(&mut cell, shown, true, eye_tip, |p, c, col| eye(p, c, col, shown)).clicked() && !hid {
-            if let Some(x) = objs.folder_mut(f) {
-                x.visible = !fo.visible;
-            }
-            changed = true;
-        }
         let name_w = WIDTH - indent - ICON * 4.0 - 4.0;
         if objs.renaming_folder == Some(f) {
             // A rename the window began (a folder just made) starts from the folder's name, selected so typing replaces it.
@@ -655,6 +647,14 @@ impl Panel {
                     ui.close();
                 }
             });
+        }
+        let shown = fo.visible && !hid;
+        let eye_tip = if hid { "A folder around it is hidden: show that one to see what is in this one" } else if fo.visible { "Hide every object in this folder, and in the folders inside it" } else { "Show the folder's objects" };
+        if button(&mut cell, shown, true, eye_tip, |p, c, col| eye(p, c, col, shown)).clicked() && !hid {
+            if let Some(x) = objs.folder_mut(f) {
+                x.visible = !fo.visible;
+            }
+            changed = true;
         }
         let solo_tip = if soloed { "A folder around it is soloed" } else if fo.solo { "Stop soloing the folder: show the others again" } else { "Solo the folder: show only its objects, the rest as ghosts" };
         if button(&mut cell, fo.solo || soloed, false, solo_tip, |p, c, col| solo(p, c, col)).clicked() && !soloed {
