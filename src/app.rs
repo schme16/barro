@@ -913,7 +913,10 @@ impl BarroApp {
         if let Some(a) = &mut self.active {
             let strength = self.strengths[a.stroke.tool as usize] * spot.pressure;
             // Dabs merged to keep the frame in budget press harder, so the stroke lays what it would have.
-            let dab = Dab { centre, radius, strength: (strength * boost).min(1.0).max(strength), invert };
+            // Clay and Clay buildup's strength is the layer's height, so they go further instead (see `Stroke::merged`).
+            let caps = a.stroke.tool.caps_height();
+            let dab = Dab { centre, radius, strength: if caps { strength } else { (strength * boost).min(1.0).max(strength) }, invert };
+            a.stroke.set_merged(if caps { boost } else { 1.0 });
             a.stroke.set_lean(lean);
             if a.gpu {
                 let job = a.stroke.gpu_dab(dab);

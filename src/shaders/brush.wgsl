@@ -53,7 +53,7 @@ struct DabU {
     h1: vec4<u32>,
     // radius, strength, how far a full dab moves, how thick a layer is
     h2: vec4<f32>,
-    // how far the search reaches, sign, 0, 0
+    // how far the search reaches, sign, how many dabs this one stands for (Stroke::merged), 0
     h3: vec4<f32>,
     // Grab's offset
     h4: vec4<f32>,
@@ -99,6 +99,22 @@ fn vnrm(v: u32) -> vec3<f32> {
     let xy = unpack2x16snorm(verts[b + 3u]);
     let z = unpack2x16snorm(verts[b + 4u]).x;
     return vec3<f32>(xy.x, xy.y, z);
+}
+// A unit normal as one float, for the start copy's spare slot: octahedral, 12 bits a side, as a whole number (under 2^24, so a float holds it exactly).
+fn oct_pack(n: vec3<f32>) -> f32 {
+    var o = n.xy / max(abs(n.x) + abs(n.y) + abs(n.z), 1e-20);
+    if n.z < 0.0 { o = (1.0 - abs(o.yx)) * select(vec2<f32>(-1.0), vec2<f32>(1.0), o >= vec2<f32>(0.0)); }
+    let q = vec2<u32>(round(clamp(o * 0.5 + 0.5, vec2<f32>(0.0), vec2<f32>(1.0)) * 4095.0));
+    return f32(q.x * 4096u + q.y);
+}
+fn oct_unpack(f: f32) -> vec3<f32> {
+    let k = u32(f);
+    let o = vec2<f32>(f32(k / 4096u), f32(k % 4096u)) / 4095.0 * 2.0 - 1.0;
+    var n = vec3<f32>(o, 1.0 - abs(o.x) - abs(o.y));
+    let t = max(-n.z, 0.0);
+    n.x += select(t, -t, n.x >= 0.0);
+    n.y += select(t, -t, n.y >= 0.0);
+    return normalize(n);
 }
 fn put_nrm(v: u32, n: vec3<f32>) {
     let b = v * 5u;
@@ -254,8 +270,16 @@ fn surf_a(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index
             let d = distance(pos, c);
             if d < r {
                 let w = falloff(d / r);
-                ns += vnrm(v) * w;
-                if indexed { ps += start[v].xyz * w; } else { ps += pos * w; }
+                // A stroke that keeps its points leans with their normals as they began too (brush.rs, `surface_sums`): a point it has moved
+                // takes the one kept as it first moved (see apply1), and one it hasn't, its own as it is now, as on the processor.
+                if indexed {
+                    let s0 = start[v];
+                    ns += select(vnrm(v), oct_unpack(s0.w), any(s0.xyz != pos)) * w;
+                    ps += s0.xyz * w;
+                } else {
+                    ns += vnrm(v) * w;
+                    ps += pos * w;
+                }
                 ws += w;
             }
         }
@@ -396,7 +420,10 @@ fn apply1(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index
                 let tgt = plane + normal * (layer * sg);
                 let h = dot(pos - tgt, normal);
                 if h * sg >= 0.0 { continue; }
-                nw = pos - normal * (h * w * 0.5);
+                // A merged dab goes as far as the dabs it stands for (brush::approach, the same sum).
+                let rate = clamp(w * 0.5, 0.0, 1.0);
+                let n = max(dab.h3.z, 1.0);
+                nw = pos - normal * (h * select(clamp(rate * n * (1.0 - rate * (n - 1.0) * 0.5), rate, 1.0), rate, n == 1.0));
                 let rise = dot(pos - base, normal) * sg;
                 let over = dot(nw - base, normal) * sg - max(layer, rise);
                 if over > 0.0 { nw = nw - normal * (over * sg); }
@@ -426,6 +453,8 @@ fn apply1(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index
             let delta = dsum * (wmax / wsum);
             var got = vec4<f32>(pos + delta, 1.0);
             if tool == T_MASK { got = vec4<f32>(pos, clamp(old_mask + delta.x, 0.0, 1.0)); }
+            // A kept point's normal is the one it had as it first moved (as `Before::keep` takes it on the processor), not as its page was reached.
+            if indexed && all(start[v].xyz == pos) { start[v].w = oct_pack(vnrm(v)); }
             if tool == T_SMOOTH { scratch[at] = got; } else { commit(v, got); }
         }
     }

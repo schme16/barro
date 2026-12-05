@@ -345,7 +345,7 @@ pub fn sync(mesh: &mut SculptMesh, moved: &[u32], mode: Mode, mut before: Option
             for (v, p) in again {
                 if mesh.pos[v as usize] != p {
                     if let Some(b) = before.as_deref_mut() {
-                        b.keep(v, mesh.pos[v as usize], &mesh.layers);
+                        b.keep(v, mesh.pos[v as usize], mesh.nrm[v as usize], &mesh.layers);
                     }
                     mesh.pos[v as usize] = p;
                     dirty.note(v);

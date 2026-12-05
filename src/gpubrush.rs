@@ -142,6 +142,8 @@ pub struct DabJob {
     pub dab: Dab,
     pub copies: Vec<CopyJob>,
     pub stamped: bool,
+    /// How many dabs this one stands for (see `Stroke::merged`).
+    pub merged: f32,
 }
 
 pub enum Job {
@@ -501,12 +503,12 @@ impl GpuBrush {
         self.next.is_none() && self.jobs.is_empty() && self.inflight.is_empty() && self.clean_epoch == self.epoch
     }
 
-    fn uniform_for(&self, res: &Resident, tool: u32, flags: u32, r: f32, strength: f32, reach: f32, layer: f32, search: f32, sign: f32, offset: Vec3, copies: &[CopyJob], stamp: u32) -> Vec<u8> {
+    fn uniform_for(&self, res: &Resident, tool: u32, flags: u32, r: f32, strength: f32, reach: f32, layer: f32, search: f32, sign: f32, merged: f32, offset: Vec3, copies: &[CopyJob], stamp: u32) -> Vec<u8> {
         let mut u = DabU::zeroed();
         u.h0 = [tool, copies.len().min(MAXC) as u32, stamp, flags];
         u.h1 = [res.n_verts as u32, res.n_pages as u32, TAKEMAX as u32, self.stroke];
         u.h2 = [r, strength, reach, layer];
-        u.h3 = [search, sign, 0.0, 0.0];
+        u.h3 = [search, sign, merged, 0.0];
         u.h4 = [offset.x, offset.y, offset.z, 0.0];
         for (k, c) in copies.iter().take(MAXC).enumerate() {
             let col = |v: glam::Vec3A| [v.x, v.y, v.z, 0.0];
@@ -583,18 +585,18 @@ impl GpuBrush {
                     let reach = r * 0.12 * d.dab.strength;
                     let layer = reach * if d.tool == Tool::Clay { 3.0 } else { 4.0 };
                     let search = r * if d.stamped { TIP_REACH } else { 1.0 };
-                    slots.extend(self.uniform_for(res, t, flags, r, d.dab.strength, reach, layer, search, if d.dab.invert { -1.0 } else { 1.0 }, Vec3::ZERO, &d.copies, self.stamp));
+                    slots.extend(self.uniform_for(res, t, flags, r, d.dab.strength, reach, layer, search, if d.dab.invert { -1.0 } else { 1.0 }, d.merged, Vec3::ZERO, &d.copies, self.stamp));
                 }
-                Job::Grab { copies, radius, .. } => slots.extend(self.uniform_for(res, 6, 4, *radius, 1.0, 0.0, 0.0, *radius, 1.0, Vec3::ZERO, copies, self.stamp)),
+                Job::Grab { copies, radius, .. } => slots.extend(self.uniform_for(res, 6, 4, *radius, 1.0, 0.0, 0.0, *radius, 1.0, 1.0, Vec3::ZERO, copies, self.stamp)),
                 Job::Drag(offset) => {
                     let (copies, radius) = self.grab.clone().unwrap_or((Vec::new(), 1.0));
-                    slots.extend(self.uniform_for(res, 6, 0, radius, 1.0, 0.0, 0.0, radius, 1.0, *offset, &copies, self.stamp));
+                    slots.extend(self.uniform_for(res, 6, 0, radius, 1.0, 0.0, 0.0, radius, 1.0, 1.0, *offset, &copies, self.stamp));
                 }
             }
         }
         let free = if extract { self.staging.iter().position(|s| !s.busy) } else { None };
         if free.is_some() {
-            slots.extend(self.uniform_for(res, 0, 0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0, Vec3::ZERO, &[], self.stamp));
+            slots.extend(self.uniform_for(res, 0, 0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, Vec3::ZERO, &[], self.stamp));
         }
         // A Grab's pages go where the passes will find them, before any of them runs.
         for job in jobs {
@@ -775,7 +777,7 @@ impl GpuBrush {
         for (page, places, normals, masks) in diffs {
             for (v, p) in places {
                 if let Some(b) = before.as_deref_mut() {
-                    b.keep(v, mesh.pos[v as usize], &mesh.layers);
+                    b.keep(v, mesh.pos[v as usize], mesh.nrm[v as usize], &mesh.layers);
                 }
                 mesh.pos[v as usize] = p;
                 moved.push(v);

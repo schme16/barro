@@ -65,6 +65,11 @@ pub enum Tool {
 }
 
 impl Tool {
+    /// Builds to a height its strength sets, so a merged dab mustn't press harder (see `Stroke::merged`).
+    pub fn caps_height(self) -> bool {
+        matches!(self, Tool::Clay | Tool::ClayBuildup)
+    }
+
     pub const ALL: [Tool; 22] = [Tool::Draw, Tool::Clay, Tool::ClayBuildup, Tool::Inflate, Tool::Smooth, Tool::Flatten, Tool::Scrape, Tool::Polish, Tool::Pinch, Tool::DamStandard, Tool::Crease, Tool::Stamp, Tool::Grab, Tool::ElasticGrab, Tool::SnakeHook, Tool::Mask, Tool::FaceSet, Tool::History, Tool::Cut, Tool::Tube, Tool::Lathe, Tool::Rig];
 
     pub fn name(self) -> &'static str {
@@ -377,6 +382,9 @@ pub struct Before {
     /// vertex) for strokes that ask for it.
     slot: Vec<u32>,
     indexed: bool,
+    /// An indexed stroke's kept points' normals as they began, beside `pos`: the plane a dab builds to leans with these, not with the normals each frame
+    /// brings up to date, or the strip would step at every frame (see `surface_sums`). Let go of as the stroke ends.
+    nrm: Vec<Vec3>,
     /// A stroke with cavity or peaks on keeps each vertex's curvature from the first dab that reached
     /// it (NaN until then); it lives here so strokes reuse the room.
     curve: Vec<f32>,
@@ -395,6 +403,7 @@ impl Before {
         self.stamp = self.stamp.wrapping_add(1).max(1);
         self.verts.clear();
         self.pos.clear();
+        self.nrm.clear();
         self.rows.clear();
         self.mask.clear();
         self.sets_tris.clear();
@@ -414,11 +423,12 @@ impl Before {
         }
     }
 
-    pub fn keep(&mut self, v: u32, p: Vec3, layers: &crate::layers::Layers) {
+    pub fn keep(&mut self, v: u32, p: Vec3, n: Vec3, layers: &crate::layers::Layers) {
         if self.seen[v as usize] != self.stamp {
             self.seen[v as usize] = self.stamp;
             if self.indexed {
                 self.slot[v as usize] = self.verts.len() as u32;
+                self.nrm.push(n);
             }
             self.verts.push(v);
             self.pos.push(p);
@@ -429,10 +439,11 @@ impl Before {
     }
 
     /// A vertex the stroke made (dynamic topology split an edge into it) has no place from before the stroke: what is kept for it is where it stands now.
-    pub(crate) fn born(&mut self, v: u32, p: Vec3) {
+    pub(crate) fn born(&mut self, v: u32, p: Vec3, n: Vec3) {
         // (Only a stroke that looks vertices up by number keeps it; the others never take their points back.)
         if self.indexed && self.seen[v as usize] == self.stamp {
             self.pos[self.slot[v as usize] as usize] = p;
+            self.nrm[self.slot[v as usize] as usize] = n;
         }
     }
 
@@ -440,6 +451,11 @@ impl Before {
     /// hasn't moved it yet. Needs an indexed stroke.
     fn start(&self, v: usize, now: Vec3) -> Vec3 {
         if self.seen[v] == self.stamp { self.pos[self.slot[v] as usize] } else { now }
+    }
+
+    /// Vertex `v`'s normal when the stroke began, as `start` is its place. Needs an indexed stroke.
+    fn start_normal(&self, v: usize, now: Vec3) -> Vec3 {
+        if self.seen[v] == self.stamp { self.nrm[self.slot[v] as usize] } else { now }
     }
 
     pub(crate) fn keep_mask(&mut self, v: u32, m: f32) {
@@ -454,6 +470,9 @@ impl Before {
 /// A stroke in progress.
 pub struct Stroke {
     pub tool: Tool,
+    /// How many dabs the one being laid stands for (more than one when a busy frame spread them out, see `strokepath::Walker`). Clay moves each point as
+    /// far as that many would have instead of pressing harder, since its strength is the layer's height (Clay buildup takes a point all the way at once).
+    merged: f32,
     pub before: Before,
     /// Grab: the vertices it holds, how a drag turns into each one's own movement, and where they started.
     grabbed: Vec<Vec<Held>>,
@@ -807,6 +826,20 @@ fn polish_target(mesh: &SculptMesh, first: &Shrunk, v: u32, pos: Vec3, amount: f
     pos.lerp(done, amount.min(1.0))
 }
 
+/// The share of the way to its goal a point goes under `n` dabs that each take it `rate` of what is left. A merged dab goes as far as the dabs it
+/// stands for: were it to take only `rate`, a point's height would hang on how many dabs happened to land near it, and the strip would ripple.
+/// The binomial's first two terms stand in for the power, a few products where `powf` (or roots) cost a merged frame of fast Clay at 1.3 million
+/// triangles nearly a millisecond: exact at two dabs, and within 8% of it at the widest a busy frame spreads them, which the height cap keeps from
+/// ever overshooting. It never goes less far than one dab would.
+#[inline]
+pub fn approach(rate: f32, n: f32) -> f32 {
+    if n == 1.0 {
+        return rate;
+    }
+    let r = rate.clamp(0.0, 1.0);
+    (r * n * (1.0 - r * (n - 1.0) * 0.5)).clamp(r, 1.0)
+}
+
 /// Smooth falloff: 1 at the centre, 0 at the rim, flat at both.
 fn falloff(d: f32, r: f32) -> f32 {
     let t = (d / r).min(1.0);
@@ -818,7 +851,7 @@ impl Stroke {
     pub fn begin(tool: Tool, mesh: &SculptMesh, before: Before) -> Stroke {
         let mut before = before;
         before.begin(mesh.pos.len(), matches!(tool, Tool::Clay | Tool::ClayBuildup | Tool::Scrape | Tool::Stamp));
-        Stroke { tool, before, grabbed: Vec::new(), grab_origin: Vec3::ZERO, heading: Vec3::ZERO, last_centre: None, lean: None, lock_plane: false, set_id: 0, locked: None, auto: Auto::default(), held: Vec::new(), size: 1.0, copies: vec![Affine3A::IDENTITY], pin: None, topo: None, shape: Shape::default(), view_way: None, hook: None, vdm: None, turn: None, sweep: None, laid: Vec::new(), sliced: false, refined: Vec::new(), stamp_normals: Vec::new() }
+        Stroke { tool, merged: 1.0, before, grabbed: Vec::new(), grab_origin: Vec3::ZERO, heading: Vec3::ZERO, last_centre: None, lean: None, lock_plane: false, set_id: 0, locked: None, auto: Auto::default(), held: Vec::new(), size: 1.0, copies: vec![Affine3A::IDENTITY], pin: None, topo: None, shape: Shape::default(), view_way: None, hook: None, vdm: None, turn: None, sweep: None, laid: Vec::new(), sliced: false, refined: Vec::new(), stamp_normals: Vec::new() }
     }
 
     /// Turns on dynamic topology for the stroke: under each dab (and each symmetry copy of it) edges are split or collapsed to the settings' detail. Set once, as the stroke begins.
@@ -1078,7 +1111,7 @@ impl Stroke {
     /// Grab: move what it holds by `offset` from where the stroke began (each copy's own way).
     pub fn drag(&mut self, mesh: &mut SculptMesh, offset: Vec3, dirty: &mut Dirty) {
         for h in self.grabbed.iter().flatten() {
-            self.before.keep(h.v, mesh.pos[h.v as usize], &mesh.layers);
+            self.before.keep(h.v, mesh.pos[h.v as usize], mesh.nrm[h.v as usize], &mesh.layers);
             mesh.pos[h.v as usize] = h.start + h.turn.mul_vec3(offset) * h.w_max;
             dirty.note(h.v);
         }
@@ -1092,6 +1125,11 @@ impl Stroke {
     /// Which way the pen leans from now on (none for a pen that doesn't, or with tilt off).
     pub fn set_lean(&mut self, lean: Option<Vec3>) {
         self.lean = lean;
+    }
+
+    /// How many dabs the next stands for (see `merged`).
+    pub fn set_merged(&mut self, merged: f32) {
+        self.merged = merged.max(1.0);
     }
 
     /// Which way the stroke is going, a little smoothed so the square tip doesn't twitch.
@@ -1150,7 +1188,7 @@ impl Stroke {
     pub fn gpu_dab(&mut self, dab: Dab) -> crate::gpubrush::Job {
         self.track_heading(dab);
         let way = self.tip_way();
-        crate::gpubrush::Job::Dab(crate::gpubrush::DabJob { tool: self.tool, dab, copies: self.gpu_copies(dab.centre, dab.radius, way), stamped: self.stamping() })
+        crate::gpubrush::Job::Dab(crate::gpubrush::DabJob { tool: self.tool, dab, copies: self.gpu_copies(dab.centre, dab.radius, way), stamped: self.stamping(), merged: self.merged })
     }
 
     /// Grab for the card: it takes hold of the pages under each copy of its first dab, and holds them as they stand. None when it would hold more pages than a pass lists.
@@ -1303,7 +1341,7 @@ impl Stroke {
                 mesh.mask.set(v, (old + d.x).clamp(0.0, 1.0));
                 dirty.note_mask(m.v);
             } else {
-                self.before.keep(m.v, mesh.pos[v], &mesh.layers);
+                self.before.keep(m.v, mesh.pos[v], mesh.nrm[v], &mesh.layers);
                 mesh.pos[v] += d;
                 dirty.note(m.v);
             }
@@ -1363,6 +1401,7 @@ impl Stroke {
         // How thick a layer is: Clay stops a vertex at this rise above where it began, and
         // buildup lays this much under the middle of its tip.
         let layer = reach * if tool == Tool::Clay { 3.0 } else { 4.0 };
+        let merged = self.merged;
         let polish = (tool == Tool::Polish).then(|| Shrunk::new(mesh, &pages));
         let (auto, size, cache) = (self.auto, self.size, &self.before.curve);
         let fall = &self.shape.falloff;
@@ -1435,17 +1474,17 @@ impl Stroke {
                         if h * sign >= 0.0 {
                             continue;
                         }
-                        let new = pos - normal * (h * w * 0.5);
+                        let new = pos - normal * (h * approach(w * 0.5, merged));
                         let rise = (pos - start).dot(normal) * sign;
                         let over = (new - start).dot(normal) * sign - layer.max(rise);
                         if over > 0.0 { new - normal * (over * sign) } else { new }
                     }
                     Tool::ClayBuildup => {
-                        // Each vertex climbs towards a rise shaped like the tip, so the stroke
-                        // lays an even strip and a vertex that has reached it stays put.
+                        // Each vertex goes to a rise shaped like the tip, so the stroke lays an even strip and a vertex that has reached it stays put. All
+                        // the way in one dab: going part of the way left each point short by however many dabs crossed it, and the strip rippled.
                         let rise = (pos - before.start(v, pos)).dot(normal) * sign;
                         let goal = layer * w;
-                        if rise >= goal { continue } else { pos + normal * (sign * (goal - rise) * 0.4) }
+                        if rise >= goal { continue } else { pos + normal * (sign * (goal - rise)) }
                     }
                     Tool::Flatten => {
                         let h = (pos - plane).dot(plane_normal);
@@ -1603,7 +1642,8 @@ impl Stroke {
                 let Some(d) = reach.map_or(Some(d), |reach| if d < r { reach.reach_of(v, d) } else { None }) else { continue };
                 if d < r && mesh.alive(v) {
                     let w = fall.at(d / r) * reference.map_or(1.0, |n| crate::automask::facing(mesh.nrm[v].dot(n)));
-                    acc.0 += mesh.nrm[v] * w;
+                    // A stroke that keeps its points takes their normals as they began too, so the plane doesn't jump as each frame's normals come in.
+                    acc.0 += if from_start { before.start_normal(v, mesh.nrm[v]) } else { mesh.nrm[v] } * w;
                     acc.1 += if from_start { before.start(v, mesh.pos[v]) } else { mesh.pos[v] } * w;
                     acc.2 += w;
                 }
@@ -1752,6 +1792,7 @@ pub struct Step {
 impl Step {
     /// A stroke's before picture: its points, and (with dynamic topology) the triangles and masks it changed.
     pub fn of(before: &mut Before, topo: Option<&crate::topo::Topo>, mesh: &SculptMesh) -> Step {
+        before.nrm = Vec::new();
         let mut step = Step { verts: std::mem::take(&mut before.verts), pos: std::mem::take(&mut before.pos), mask: std::mem::take(&mut before.mask), layers: std::mem::take(&mut before.rows), ..Step::default() };
         if let Some(t) = topo.filter(|t| !t.journal.is_empty()) {
             (step.tris, step.tri) = t.journal.tris();
@@ -3078,3 +3119,50 @@ mod tests {
 #[cfg(test)]
 #[path = "brush_shape_tests.rs"]
 mod shape_tests;
+
+#[cfg(test)]
+mod even_strips {
+    use super::*;
+    use crate::mesh::SculptMesh;
+
+    /// A straight stroke over a sphere, dabs `gap` radii apart (0.15 is the walker's own; a busy frame spreads them to 0.4 and says each stands for
+    /// several), the mesh brought up to date every `every` dabs as a frame would. Gives the rise along the middle of the strip and how far its worst
+    /// point is off that, as a share of it.
+    fn strip(tool: Tool, gap: f32, every: usize) -> (f32, f32) {
+        let mut m = SculptMesh::icosphere(7, 1.0);
+        let start = m.pos.clone();
+        let mut s = Stroke::begin(tool, &m, Before::default());
+        s.set_merged(gap / 0.15);
+        let mut dirty = Dirty::default();
+        dirty.begin(m.pos.len());
+        let (r, mut x, mut k) = (0.2, -0.5, 0);
+        while x <= 0.5 {
+            s.dab(&mut m, Dab { centre: Vec3::new(x, 0.0, (1.0 - x * x).sqrt()), radius: r, strength: 0.5, invert: false }, &mut dirty);
+            k += 1;
+            if k % every == 0 {
+                dirty.finish(&mut m);
+                dirty.begin(m.pos.len());
+            }
+            x += r * gap;
+        }
+        dirty.finish(&mut m);
+        let rises: Vec<f32> = (0..m.pos.len()).filter(|&i| start[i].y.abs() < 0.006 && start[i].z > 0.0 && start[i].x.abs() < 0.25).map(|i| m.pos[i].length() - 1.0).collect();
+        let mean = rises.iter().sum::<f32>() / rises.len() as f32;
+        (mean, rises.iter().map(|h| (h - mean).abs()).fold(0.0, f32::max) / mean)
+    }
+
+    #[test]
+    fn clay_strips_stay_even_when_a_busy_frame_spreads_the_dabs() {
+        // Merged dabs pressing harder rippled these strips 6 to 7% at the dabs' spacing, and the plane leaning with each frame's new normals stepped
+        // them at every frame; the merged strip also stood 60% taller than the same stroke laid at the usual spacing.
+        for tool in [Tool::Clay, Tool::ClayBuildup] {
+            let (usual, _) = strip(tool, 0.15, 1);
+            for (gap, every) in [(0.15, 8), (0.4, 1), (0.4, 8)] {
+                let (mean, off) = strip(tool, gap, every);
+                assert!(off < 0.02, "{tool:?} {gap} {every}: worst point {:.1}% off the strip's height", off * 100.0);
+                assert!((mean / usual - 1.0).abs() < 0.03, "{tool:?} {gap} {every}: {mean} against {usual}");
+            }
+        }
+    }
+}
+

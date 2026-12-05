@@ -211,7 +211,7 @@ impl Stroke {
                             continue;
                         }
                         let v = m.v as usize;
-                        self.before.keep(m.v, mesh.pos[v], &mesh.layers);
+                        self.before.keep(m.v, mesh.pos[v], mesh.nrm[v], &mesh.layers);
                         mesh.pos[v] += m.delta();
                         dirty.note(m.v);
                     }

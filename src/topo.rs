@@ -349,7 +349,7 @@ impl Topo {
             // A point born here has no place of its own from before the stroke (what its slot held is nothing): where it ends up is where it is "kept", so a stroke that
             // takes its points back and lays them again (the Stamp brush) doesn't take these to a slot's leftovers.
             for &v in &born {
-                w.before.born(v, w.mesh.pos[v as usize]);
+                w.before.born(v, w.mesh.pos[v as usize], w.mesh.nrm[v as usize]);
             }
         }
         changed
@@ -541,7 +541,7 @@ impl Work<'_> {
     /// Keeps vertex `v` as it is before its place or mask is written the first time this stroke.
     fn keep(&mut self, v: u32) {
         // The journal below keeps the layers' rows, so the stroke's own record doesn't.
-        self.before.keep(v, self.mesh.pos[v as usize], &crate::layers::Layers::default());
+        self.before.keep(v, self.mesh.pos[v as usize], self.mesh.nrm[v as usize], &crate::layers::Layers::default());
         if !self.mesh.mask.is_empty() {
             self.topo.journal.mask.entry(v).or_insert(self.mesh.mask.get(v as usize));
         }
