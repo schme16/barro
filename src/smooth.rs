@@ -2,7 +2,7 @@
 //!
 //! The clay is shaded from a normal at each point, the average of the faces round it. Across a crease that average points halfway between the two
 //! sides, so a cube looks pillowy and the walls of a printed digit bloom into blobs. Auto-smooth keeps the creases: faces that meet at more than the
-//! **smooth angle** (View > Smooth angle, 40 degrees to begin with) aren't blended.
+//! **smooth angle** (View > Smooth angle, Off to begin with; 40 degrees suits a printed part) aren't blended.
 //!
 //! Two halves, so it costs a frame nothing:
 //!
@@ -22,8 +22,10 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use glam::Vec3;
 use serde::{Deserialize, Serialize};
 
-/// The angle (degrees) auto-smooth starts at.
-pub const DEFAULT: f32 = 40.0;
+/// The angle (degrees) auto-smooth starts at: off. On sculpted clay it flat-shaded every triangle a Crease or Dam standard tilted past 10 to 24
+/// degrees off its points, from the slope across neighbouring pixels, which is noise where triangles are a pixel or smaller: a stippled, ticked line
+/// along each stroke. A hard-surface or printed model turns it on (40 degrees keeps a digit's walls crisp).
+pub const DEFAULT: f32 = OFF;
 /// The most a model can be set to; at this auto-smooth is off and every point is the average of its faces, as it was before there was a setting.
 pub const OFF: f32 = 180.0;
 
@@ -206,7 +208,8 @@ mod tests {
 
     #[test]
     fn off_leaves_every_point_the_plain_average() {
-        assert!(Limits::at(DEFAULT).is_some());
+        assert!(Limits::at(40.0).is_some());
         assert!(Limits::at(OFF).is_none());
+        assert!(Limits::at(DEFAULT).is_none(), "auto-smooth starts off");
     }
 }

@@ -1162,7 +1162,7 @@ transforms, a second set of UVs, alpha cut-outs.
 ## Auto-smooth (`smooth.rs`, `app/smoothwork.rs`)
 
 A point's normal is the average of the faces round it, which across a crease points halfway between the sides: a welded cube looks like a pillow, a
-printed digit's walls bloom, a coupon's edges glow. **View > Smooth angle** (40 degrees to begin with, Off at 180, kept in `shading.json`, `BARRO_SMOOTH=<degrees>`
+printed digit's walls bloom, a coupon's edges glow. **View > Smooth angle** (Off to begin with since the rough-strokes fix, 40 degrees for a printed part, Off at 180, kept in `shading.json`, `BARRO_SMOOTH=<degrees>`
 for the captures) keeps a crease sharp where faces meet at more than that. Two halves, so a frame pays almost nothing:
 
 - **At the points, when they are sent** (`SculptMesh::shading_normal`, used by the card's page upload and the ray tracer's scene read; `SculptMesh::nrm` is untouched, so
