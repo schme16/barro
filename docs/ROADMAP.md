@@ -933,7 +933,12 @@ fixed once the first point is down, a trace's in a plane square to the view thro
   it), and the inside is filled by the cut's cap (`cap.rs`, even points and Delaunay flips). Any edge between two outline points that
   aren't neighbours is split at its middle, so every triangle has a point inside and the top and bottom share only the outline. Each
   point inside rises and drops by a quarter ellipse of its distance in from the outline (Rounding wide, half the Thickness high), flat
-  beyond. A 184 point pen trace at Detail 256: 12 thousand triangles, 9.5 to 9.9 ms on the worker with the mesh. A curve tool's press
+  beyond. Puff blends that towards a balloon (`inflate`): a membrane held at nothing on the outline and pushed up evenly (Laplacian -4,
+  cotangent weights over the cap's triangles, negative ones dropped, conjugate gradients from a guess of d (2D - d)), its square root
+  the height, scaled to half the Thickness at its fullest. A circle becomes a ball, and there is no ridge along the middle as a Rounding
+  wider than the shape leaves (the distance in turns sharply there). A 184 point pen trace at Detail 256: 12 thousand triangles, 9.5 to
+  9.9 ms on the worker with the mesh. Puff adds the solve: a circle at Detail 256 33 to 115 ms, 512 161 to 331 ms, 1024 1.08 to 1.84 s
+  (`cargo test --release puff_timing -- --ignored --nocapture`). A curve tool's press
   goes through when the clay in hand is hidden, ghosted or locked (hiding it is how you see the picture behind it); only Join asks.
 
 - **Even triangles from rings.** A surface is rings of points one after another, and the strip between two rings is zipped by angle, so a

@@ -307,7 +307,7 @@ impl Curve {
         (self.trace.pts.len() >= 3).then(|| {
             let outline = self.trace.pts.iter().map(|c| CurvePt { p: plane.local(c.p), radius: 0.0, twist: 0.0, ..*c }).collect();
             let look = &self.trace.look;
-            Spec::Trace { outline, params: trace::Params { thickness: look.radius * scale, round: look.round * scale, detail: look.detail }, plane }
+            Spec::Trace { outline, params: trace::Params { thickness: look.radius * scale, round: look.round * scale, detail: look.detail, puff: look.puff }, plane }
         })
     }
 
@@ -821,6 +821,10 @@ impl BarroApp {
                     ui.label(RichText::new("Rounding").color(p.text_2));
                     ui.add(egui::Slider::new(&mut look.round, 0.001..=1.0).logarithmic(true).show_value(false)).on_hover_text("How far in from the outline the edge rounds over before the top is flat. Small is a crisp edge; past half the shape's width it is a pillow");
                     ui.label(RichText::new(format!("{:.3}", look.round * scale)).font(theme::mono(12.0)).color(p.text));
+                    ui.end_row();
+                    ui.label(RichText::new("Puff").color(p.text_2));
+                    ui.add(egui::Slider::new(&mut look.puff, 0.0..=1.0).show_value(false)).on_hover_text("Blows the shape up like a balloon: 0 is the slab Rounding makes, 1 makes each part as round as it is wide, a body fat and its legs thin. With Thickness about as wide as the shape, a full puff is round all over");
+                    ui.label(RichText::new(format!("{:.2}", look.puff)).font(theme::mono(12.0)).color(p.text));
                     ui.end_row();
                     ui.label(RichText::new("Detail").color(p.text_2));
                     let mut d = look.detail as f32;

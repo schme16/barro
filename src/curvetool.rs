@@ -74,11 +74,13 @@ pub struct Look {
     pub sweep: f32,
     /// How far in a trace's edge rounds over, as a share of the scene's size (its thickness is `radius`, the same way).
     pub round: f32,
+    /// How far a trace is blown up like a balloon, from 0 (a slab) to 1 (each part as round as it is wide).
+    pub puff: f32,
 }
 
 impl Default for Look {
     fn default() -> Look {
-        Look { radius: 0.03, profile: Profile::Round, detail: 24, start: End::Round, end: End::Round, segments: 48, close_ends: true, sweep: 360.0, round: 0.04 }
+        Look { radius: 0.03, profile: Profile::Round, detail: 24, start: End::Round, end: End::Round, segments: 48, close_ends: true, sweep: 360.0, round: 0.04, puff: 0.0 }
     }
 }
 

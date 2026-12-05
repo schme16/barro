@@ -2,6 +2,9 @@
 //! in a plane; inside it the plane is filled with even triangles (`cap.rs`), and each point inside is lifted off the plane and dropped below
 //! it by the same height, so the top and the bottom meet at the outline. The height rises from nothing at the outline to the whole thickness
 //! a little way in, along a quarter of an ellipse, so the edge is round and the middle flat; a wide rounding makes the whole of it a pillow.
+//! Puff blends that towards the outline blown up like a balloon (`inflate`): the height is the square root of a membrane pushed up evenly
+//! and held down at the outline, so a circle becomes a ball and every part of a shape is as round as it is wide, a body fat and its legs
+//! thin, with no crease along the middle as a rounding wider than the shape leaves.
 //! GPU-free. The slab is built in the plane z = 0, the outline's `x` and `y` as they are, and the caller moves it where it belongs.
 
 use std::collections::{HashMap, HashSet};
@@ -20,11 +23,13 @@ pub struct Params {
     pub round: f32,
     /// How many points go round the outline; the triangles inside are as big as the pieces of it.
     pub detail: u32,
+    /// From 0 (the slab as `round` makes it) to 1 (blown up like a balloon, as thick as `thickness` at its fullest).
+    pub puff: f32,
 }
 
 impl Default for Params {
     fn default() -> Params {
-        Params { thickness: 0.2, round: 0.1, detail: 256 }
+        Params { thickness: 0.2, round: 0.1, detail: 256, puff: 0.0 }
     }
 }
 
@@ -130,6 +135,94 @@ fn split_chords(pts: &mut Vec<Vec2>, tris: &mut Vec<[u32; 3]>, ring: usize) {
     }
 }
 
+/// The height of the outline blown up like a balloon at each point inside, as a share of its fullest. The membrane `u` is held at nothing
+/// on the outline and pushed up evenly inside (its Laplacian -4, so a circle of radius r gives r^2 less the distance from the middle
+/// squared), and the height is its square root: a circle makes a ball. Solved over the cap's own triangles with the cotangent weights
+/// (a weight under nothing, from a blunt triangle, is taken as nothing so the membrane can't dip), by conjugate gradients from a guess
+/// made of the distance in. `pts[..n]` are the outline's points, held at nothing; `d` is each inside point's distance in.
+fn inflate(pts: &[Vec2], tris: &[[u32; 3]], n: usize, d: &[f32]) -> Vec<f32> {
+    let m = pts.len() - n;
+    if m == 0 {
+        return Vec::new();
+    }
+    // The weights, each edge between two inside points once, and each inside point's own (the sum of its edges', the outline's too)
+    // and its share of the area.
+    let mut w: HashMap<(u32, u32), f32> = HashMap::with_capacity(tris.len() * 2);
+    let mut diag = vec![0.0f32; m];
+    let mut area = vec![0.0f32; m];
+    for t in tris {
+        let q = [pts[t[0] as usize], pts[t[1] as usize], pts[t[2] as usize]];
+        let a2 = (q[1] - q[0]).perp_dot(q[2] - q[0]).abs();
+        if !(a2 > 0.0) {
+            continue;
+        }
+        for k in 0..3 {
+            // The edge across from corner k, and the cotangent of the angle at k.
+            let (i, j) = (t[(k + 1) % 3], t[(k + 2) % 3]);
+            let (u, v) = (q[(k + 1) % 3] - q[k], q[(k + 2) % 3] - q[k]);
+            let c = 0.5 * u.dot(v) / a2;
+            for &x in &[i, j] {
+                if x as usize >= n {
+                    diag[x as usize - n] += c;
+                }
+            }
+            if i as usize >= n && j as usize >= n {
+                *w.entry((i.min(j), i.max(j))).or_insert(0.0) += c;
+            }
+            if t[k] as usize >= n {
+                area[t[k] as usize - n] += a2 / 6.0;
+            }
+        }
+    }
+    // Negative weights dropped, from the edge and from the points' own.
+    let mut adj: Vec<Vec<(u32, f32)>> = vec![Vec::new(); m];
+    for (&(i, j), &c) in &w {
+        if c < 0.0 {
+            diag[i as usize - n] -= c;
+            diag[j as usize - n] -= c;
+        } else {
+            adj[i as usize - n].push((j - n as u32, c));
+            adj[j as usize - n].push((i - n as u32, c));
+        }
+    }
+    for x in diag.iter_mut() {
+        *x = x.max(1e-12);
+    }
+    let mul = |x: &[f32], out: &mut [f32]| {
+        out.par_iter_mut().enumerate().for_each(|(i, o)| *o = diag[i] * x[i] - adj[i].iter().map(|&(j, c)| c * x[j as usize]).sum::<f32>());
+    };
+    let dot = |a: &[f32], b: &[f32]| a.par_iter().zip(b).map(|(x, y)| *x as f64 * *y as f64).sum::<f64>();
+    let b: Vec<f32> = area.iter().map(|a| 4.0 * a).collect();
+    // A guess: a circle's membrane, d (2 D - d) with D the deepest point's distance in.
+    let deep = d.iter().copied().fold(0.0f32, f32::max);
+    let mut x: Vec<f32> = d.iter().map(|&d| d * (2.0 * deep - d)).collect();
+    let mut r = vec![0.0f32; m];
+    mul(&x, &mut r);
+    r.iter_mut().zip(&b).for_each(|(r, b)| *r = b - *r);
+    let mut z: Vec<f32> = r.iter().zip(&diag).map(|(r, d)| r / d).collect();
+    let mut pdir = z.clone();
+    let mut ap = vec![0.0f32; m];
+    let mut rz = dot(&r, &z);
+    let stop = dot(&b, &b) * 1e-10;
+    for _ in 0..4 * m.max(64) {
+        if dot(&r, &r) <= stop {
+            break;
+        }
+        mul(&pdir, &mut ap);
+        let alpha = (rz / dot(&pdir, &ap).max(1e-300)) as f32;
+        x.par_iter_mut().zip(&pdir).for_each(|(x, p)| *x += alpha * p);
+        r.par_iter_mut().zip(&ap).for_each(|(r, a)| *r -= alpha * a);
+        z.par_iter_mut().zip(r.par_iter().zip(&diag)).for_each(|(z, (r, d))| *z = r / d);
+        let rz2 = dot(&r, &z);
+        let beta = (rz2 / rz.max(1e-300)) as f32;
+        rz = rz2;
+        pdir.par_iter_mut().zip(&z).for_each(|(p, z)| *p = z + beta * *p);
+    }
+    let h: Vec<f32> = x.iter().map(|u| u.max(0.0).sqrt()).collect();
+    let top = h.iter().copied().fold(0.0f32, f32::max).max(1e-12);
+    h.iter().map(|h| h / top).collect()
+}
+
 /// The slab for the closed outline through `outline` (its points' `x` and `y`; `z` is ignored), or why there isn't one.
 pub fn build(outline: &[CurvePt], p: &Params) -> Result<Solid, String> {
     if outline.len() < 3 {
@@ -181,7 +274,13 @@ pub fn build(outline: &[CurvePt], p: &Params) -> Result<Solid, String> {
         }
     }
     let half = p.thickness * 0.5;
-    let heights: Vec<f32> = pts[n..].par_iter().map(|&q| height(distance(&ring, q), p.round, half)).collect();
+    let dist: Vec<f32> = pts[n..].par_iter().map(|&q| distance(&ring, q)).collect();
+    let mut heights: Vec<f32> = dist.iter().map(|&d| height(d, p.round, half)).collect();
+    let puff = p.puff.clamp(0.0, 1.0);
+    if puff > 0.0 {
+        let full = inflate(&pts, &tris, n, &dist);
+        heights.iter_mut().zip(&full).for_each(|(h, f)| *h += (f * half - *h) * puff);
+    }
     let inner = pts.len() - n;
     let mut s = Solid { pos: Vec::with_capacity(n + inner * 2), tris: Vec::with_capacity(tris.len() * 2) };
     s.pos.extend(ring3);
@@ -211,7 +310,7 @@ mod tests {
     #[test]
     fn a_traced_outline_is_a_closed_slab_as_thick_as_asked_that_faces_out() {
         for pts in [c_shape(), c_shape().into_iter().rev().collect()] {
-            let s = build(&pts, &Params { thickness: 0.3, round: 0.1, detail: 200 }).unwrap();
+            let s = build(&pts, &Params { thickness: 0.3, round: 0.1, detail: 200, puff: 0.0 }).unwrap();
             assert!(is_closed(&s.tris), "every edge has two faces, one each way");
             assert!(s.volume() > 0.0, "it faces out");
             let (lo, hi) = (s.pos.iter().map(|p| p.z).fold(f32::MAX, f32::min), s.pos.iter().map(|p| p.z).fold(f32::MIN, f32::max));
@@ -227,8 +326,8 @@ mod tests {
     #[test]
     fn rounding_wider_than_the_slab_makes_a_pillow() {
         let square = outline(&[(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]);
-        let crisp = build(&square, &Params { thickness: 0.2, round: 0.02, detail: 160 }).unwrap();
-        let pillow = build(&square, &Params { thickness: 0.2, round: 0.5, detail: 160 }).unwrap();
+        let crisp = build(&square, &Params { thickness: 0.2, round: 0.02, detail: 160, puff: 0.0 }).unwrap();
+        let pillow = build(&square, &Params { thickness: 0.2, round: 0.5, detail: 160, puff: 0.0 }).unwrap();
         assert!(is_closed(&pillow.tris));
         assert!(pillow.volume() < crisp.volume() * 0.8, "{} against {}", pillow.volume(), crisp.volume());
         // The pillow is only its whole thickness in the very middle.
@@ -237,8 +336,60 @@ mod tests {
     }
 
     #[test]
+    fn a_circle_puffed_all_the_way_is_a_ball() {
+        let circle: Vec<CurvePt> = (0..64).map(|i| {
+            let a = i as f32 / 64.0 * std::f32::consts::TAU;
+            CurvePt::at(Vec3::new(a.cos(), a.sin(), 0.0), 0.0)
+        }).collect();
+        let s = build(&circle, &Params { thickness: 2.0, round: 0.1, detail: 256, puff: 1.0 }).unwrap();
+        assert!(is_closed(&s.tris));
+        // Every point a radius from the middle, give or take the sampling.
+        let worst = s.pos.iter().map(|p| (p.length() - 1.0).abs()).fold(0.0f32, f32::max);
+        assert!(worst < 0.03, "worst {worst}");
+        let ball = 4.0 / 3.0 * std::f64::consts::PI;
+        assert!((s.volume() / ball - 1.0).abs() < 0.02, "{} against {ball}", s.volume());
+    }
+
+    #[test]
+    fn puff_makes_each_part_as_round_as_it_is_wide_without_a_crease() {
+        // The C: its back 0.8 wide, its arms 0.6. Puffed, the arms stand lower than the back, and no point stands proud of its neighbours
+        // (a rounding wider than the shape leaves a ridge along the middle; a membrane can't).
+        let s = build(&c_shape(), &Params { thickness: 0.8, round: 2.0, detail: 300, puff: 1.0 }).unwrap();
+        assert!(is_closed(&s.tris));
+        let top = |x0: f32, x1: f32, y0: f32, y1: f32| s.pos.iter().filter(|p| p.x > x0 && p.x < x1 && p.y > y0 && p.y < y1).map(|p| p.z).fold(0.0f32, f32::max);
+        let (back, arm) = (top(0.0, 0.8, 0.6, 1.4), top(1.0, 2.0, 0.0, 0.6));
+        assert!(arm < back * 0.9 && arm > back * 0.5, "arm {arm} back {back}");
+        // A crease shows as a sharp turn in the slope across the middle of the back, along y = 1 (the rounding's ridge turns it by about
+        // 0.5 between neighbouring points; the membrane's curve, by under 0.2).
+        let mid: Vec<Vec3> = {
+            let mut m: Vec<Vec3> = s.pos.iter().filter(|p| p.z > 0.0 && (p.y - 1.0).abs() < 0.02 && p.x > 0.2 && p.x < 0.6).copied().collect();
+            m.sort_by(|a, b| a.x.total_cmp(&b.x));
+            m
+        };
+        let slopes: Vec<f32> = mid.windows(2).filter(|w| w[1].x - w[0].x > 0.01).map(|w| (w[1].z - w[0].z) / (w[1].x - w[0].x)).collect();
+        let jump = slopes.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0f32, f32::max);
+        assert!(slopes.len() > 4 && jump < 0.3, "slope jump {jump} over {} slopes", slopes.len());
+    }
+
+    #[test]
+    #[ignore]
+    fn puff_timing() {
+        let circle: Vec<CurvePt> = (0..64).map(|i| {
+            let a = i as f32 / 64.0 * std::f32::consts::TAU;
+            CurvePt::at(Vec3::new(a.cos(), a.sin(), 0.0), 0.0)
+        }).collect();
+        for detail in [256, 512, 1024] {
+            for puff in [0.0, 1.0] {
+                let t = std::time::Instant::now();
+                let s = build(&circle, &Params { thickness: 2.0, round: 0.1, detail, puff }).unwrap();
+                println!("detail {detail} puff {puff}: {} triangles in {:.1} ms", s.tris.len(), t.elapsed().as_secs_f64() * 1e3);
+            }
+        }
+    }
+
+    #[test]
     fn the_triangles_are_even_and_as_big_as_the_outlines_pieces() {
-        let s = build(&c_shape(), &Params { thickness: 0.3, round: 0.1, detail: 300 }).unwrap();
+        let s = build(&c_shape(), &Params { thickness: 0.3, round: 0.1, detail: 300, puff: 0.0 }).unwrap();
         let step = 9.6 / 300.0;
         let mut lens: Vec<f32> = s.tris.iter().flat_map(|t| (0..3).map(move |k| (t[k], t[(k + 1) % 3]))).map(|(a, b)| {
             let (a, b) = (s.pos[a as usize], s.pos[b as usize]);
@@ -266,7 +417,7 @@ mod tests {
             let r = 1.0 + 0.3 * (a * 3.0).sin();
             CurvePt::at(Vec3::new(r * a.cos(), r * a.sin(), 0.0), 0.0)
         }).collect();
-        let s = build(&pts, &Params { thickness: 0.2, round: 0.15, detail: 400 }).unwrap();
+        let s = build(&pts, &Params { thickness: 0.2, round: 0.15, detail: 400, puff: 0.0 }).unwrap();
         assert!(is_closed(&s.tris) && s.volume() > 0.0);
     }
 }
