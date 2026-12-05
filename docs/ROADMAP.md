@@ -124,6 +124,15 @@ stack, its look and its lessons (`docs/LESSONS.md`).
   matrices, JOINTS_0 and WEIGHTS_0), checked in Blender by `scripts/blender_check_rig.py`. `src/app/rigit.rs` is the Rig tool: its panel and menu (one list of controls, `rig_controls`), the press that
   takes hold of the part of the body under the pointer (the bone that holds the point most), the drag through the same session as the rings, and the guided clicks. Rig it, Remove rig and their undo
   go through `History::push_rig` (a step holding the skeleton and skin on the other side, swapped by `carry_out_rig`).
+- Snakes, worms and rigs made by hand: `Centreline::of` (in `rig.rs`) walks the biggest piece of the clay from end to end along its edges, cuts
+  it into 64 rings by how far along each point is and takes the middle of each, so the line follows a coil or an S. A body at least five times as
+  long as it is thick, round all along and with every ring in one piece (a hand's fingers or a dog's legs make rings of several pieces) is a
+  **long body** (`Kind::Long`): asked first when the model is much lower than it is wide (a snake on the floor touches it in patches that read as
+  feet), after the feet otherwise. `place_long` puts 6 to 16 joints down the line from the thin end to the thick one. A drag along a tail or a long
+  body bends the five bones up to the joint taken (`rigik::CHAIN_BONES`); a hand-placed joint bends its bone and the one above. Rig it's panel has
+  **Put joints in yourself** / **Edit joints**, which open the gizmo's Bones, where **Hang from** re-parents the lit joint (`Skeleton::reparent`,
+  never into a loop) and **Split bone** puts a joint halfway along its bone (`Skeleton::split`); a skeleton made by hand counts as rigged, so it
+  poses by grabbing and exports to `.glb` like Rig it's. `scripts/captures/rigsnake.sh` and `rigedit.sh` show them.
 - `src/sculptlayers.rs`: sculpt layers (task 39): the base and each layer's offsets (in the point's own frame, `multires::frame`, taken from the
   base) are channels of `layers.rs`, so a stroke's undo step carries their rows; `mesh.pos` stays what is shown, base + the sum of strength *
   offset. After a frame's dabs `sync` turns what moved into the active layer's offsets (so a stroke at 150% lands under the brush) or, on the

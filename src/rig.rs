@@ -24,6 +24,8 @@ pub enum Kind {
     Bird,
     /// Something Rig it can't read the shape of: a bendy spine along its longest way.
     Other,
+    /// A long body with no legs, a snake, a worm, an eel or a tentacle: a chain of joints along the middle of it, however it curls.
+    Long,
 }
 
 impl Kind {
@@ -37,6 +39,7 @@ impl Kind {
             2 => Kind::FourLegged,
             3 => Kind::Bird,
             4 => Kind::Other,
+            5 => Kind::Long,
             _ => Kind::None,
         }
     }
@@ -44,11 +47,12 @@ impl Kind {
     /// What it is called in a sentence: "Rigged as a person".
     pub fn label(self) -> &'static str {
         match self {
-            Kind::None => "nothing yet",
+            Kind::None => "joints you placed",
             Kind::Human => "a person",
             Kind::FourLegged => "a four-legged animal",
             Kind::Bird => "a bird",
             Kind::Other => "a bendy shape",
+            Kind::Long => "a long body (a snake or a worm)",
         }
     }
 }
@@ -366,9 +370,15 @@ impl Foot {
 /// What the model is, from the shape alone: two feet and tall is a person, two feet and not is a bird, four feet is a four-legged animal. Face sets
 /// the starters come with (people have 7, animals 4, birds 5) decide when the shape can't: legs together on a model with two feet missing.
 pub fn classify(probe: &Probe, mesh: &SculptMesh) -> Kind {
-    let feet = probe.feet();
     let depth = (probe.max.z - probe.min.z).max(1e-6);
     let h = probe.height();
+    // A snake lying on the floor, coiled or stretched out, touches it in patches that could be read as feet: a model much lower than it is
+    // wide or long is asked whether it is a long body first. (A person, an animal or a bird stands at least half as tall.)
+    let flat = h < 0.35 * depth.max(probe.max.x - probe.min.x);
+    if flat && Centreline::of(mesh).is_some_and(|c| c.is_long()) {
+        return Kind::Long;
+    }
+    let feet = probe.feet();
     let by_shape = match feet.len() {
         2 => {
             if h / depth > 1.6 {
@@ -388,14 +398,192 @@ pub fn classify(probe: &Probe, mesh: &SculptMesh) -> Kind {
         sets[s as usize] = true;
         any = true;
     }
-    if !any || !mesh.sets.any() {
-        return Kind::Other;
+    let by_sets = if !any || !mesh.sets.any() {
+        Kind::Other
+    } else {
+        match (sets[5] && sets[6], sets[3] && sets[4] && sets[5], probe.sets.iter().any(|&s| s == 5)) {
+            (true, ..) => Kind::Human,
+            (_, true, _) if depth > 0.8 * h => Kind::Bird,
+            _ if sets[1] && sets[2] && sets[3] && sets[4] && depth > 0.8 * h => Kind::FourLegged,
+            _ => Kind::Other,
+        }
+    };
+    if by_sets == Kind::Other && !flat && Centreline::of(mesh).is_some_and(|c| c.is_long()) {
+        return Kind::Long;
     }
-    match (sets[5] && sets[6], sets[3] && sets[4] && sets[5], probe.sets.iter().any(|&s| s == 5)) {
-        (true, ..) => Kind::Human,
-        (_, true, _) if depth > 0.8 * h => Kind::Bird,
-        _ if sets[1] && sets[2] && sets[3] && sets[4] && depth > 0.8 * h => Kind::FourLegged,
-        _ => Kind::Other,
+    by_sets
+}
+
+// -- a long body's middle line -------------------------------------------------------------------------------------------------------
+
+/// The line down the middle of a long body, however it curls: from one end of the clay to the other along the surface, the points cut into
+/// rings by how far along they are, and the middle of each ring.
+pub struct Centreline {
+    /// The middle of each ring, from one end to the other.
+    pub pts: Vec<Vec3>,
+    /// How far each ring's points are from its middle, on average.
+    pub radius: Vec<f32>,
+    /// How many rings are round (no point more than twice the average from the middle), as a share of them.
+    pub round: f32,
+    /// How many rings are in one piece, as a share of them: a tube's each go once round it, where a hand's across the fingers or a dog's across
+    /// the legs are in several.
+    pub single: f32,
+}
+
+/// How many rings a centreline cuts the body into.
+const RINGS: usize = 64;
+
+/// How far every point joined to `from` is along the surface (by the mesh's edges), with `f32::INFINITY` for the rest.
+fn walk(mesh: &SculptMesh, from: usize) -> Vec<f32> {
+    use std::cmp::Reverse;
+    use std::collections::BinaryHeap;
+    let mut d = vec![f32::INFINITY; mesh.pos.len()];
+    let mut heap = BinaryHeap::new();
+    d[from] = 0.0;
+    heap.push(Reverse((0u32, from as u32)));
+    while let Some(Reverse((bits, v))) = heap.pop() {
+        let dv = f32::from_bits(bits);
+        if dv > d[v as usize] {
+            continue;
+        }
+        let pv = mesh.pos[v as usize];
+        for &n in mesh.adj.neighbours(v) {
+            let nd = dv + (mesh.pos[n as usize] - pv).length();
+            if nd < d[n as usize] {
+                d[n as usize] = nd;
+                heap.push(Reverse((nd.to_bits(), n)));
+            }
+        }
+    }
+    d
+}
+
+impl Centreline {
+    /// The model's middle line, on its biggest piece (an eye or a spike that is a piece of its own is left out), or `None` for an empty model.
+    pub fn of(mesh: &SculptMesh) -> Option<Centreline> {
+        let n = mesh.pos.len();
+        let alive: Vec<usize> = (0..n).filter(|&v| mesh.alive(v) && !mesh.adj.neighbours(v as u32).is_empty()).collect();
+        if alive.len() < 8 {
+            return None;
+        }
+        // The biggest piece: walk from a point, and from one the walk didn't reach until one covers most of the model.
+        let mut best: Option<(usize, Vec<f32>)> = None;
+        let mut seen = vec![false; n];
+        for &v in &alive {
+            if seen[v] {
+                continue;
+            }
+            let d = walk(mesh, v);
+            let reached = d.iter().filter(|x| x.is_finite()).count();
+            for (k, x) in d.iter().enumerate() {
+                seen[k] |= x.is_finite();
+            }
+            if best.as_ref().is_none_or(|(r, _)| reached > *r) {
+                best = Some((reached, d));
+            }
+            if reached * 2 > alive.len() {
+                break;
+            }
+        }
+        let (_, d0) = best?;
+        let far = |d: &[f32]| (0..n).filter(|&v| d[v].is_finite()).max_by(|&a, &b| d[a].total_cmp(&d[b]));
+        let a = far(&d0)?;
+        let da = walk(mesh, a);
+        let b = far(&da)?;
+        let len = da[b];
+        if len <= 0.0 {
+            return None;
+        }
+        let mut sum = vec![(Vec3::ZERO, 0u32); RINGS];
+        let ring = |x: f32| ((x / len * RINGS as f32) as usize).min(RINGS - 1);
+        for v in 0..n {
+            if da[v].is_finite() {
+                let s = &mut sum[ring(da[v])];
+                s.0 += mesh.pos[v];
+                s.1 += 1;
+            }
+        }
+        let mid: Vec<Option<Vec3>> = sum.iter().map(|&(p, c)| (c > 0).then(|| p / c as f32)).collect();
+        let mut spread = vec![(0.0f32, 0.0f32); RINGS];
+        for v in 0..n {
+            if da[v].is_finite() {
+                let k = ring(da[v]);
+                if let Some(m) = mid[k] {
+                    let r = (mesh.pos[v] - m).length();
+                    spread[k].0 += r;
+                    spread[k].1 = spread[k].1.max(r);
+                }
+            }
+        }
+        // Each ring's pieces: points joined by an edge within the ring are one piece.
+        let mut root: Vec<u32> = (0..n as u32).collect();
+        fn find(root: &mut [u32], mut v: u32) -> u32 {
+            while root[v as usize] != v {
+                root[v as usize] = root[root[v as usize] as usize];
+                v = root[v as usize];
+            }
+            v
+        }
+        for v in 0..n {
+            if !da[v].is_finite() {
+                continue;
+            }
+            for &w in mesh.adj.neighbours(v as u32) {
+                if (w as usize) > v && ring(da[w as usize]) == ring(da[v]) {
+                    let (a, b) = (find(&mut root, v as u32), find(&mut root, w));
+                    root[a.max(b) as usize] = a.min(b);
+                }
+            }
+        }
+        let mut pieces = vec![0u32; RINGS];
+        for v in 0..n {
+            if da[v].is_finite() && find(&mut root, v as u32) == v as u32 {
+                pieces[ring(da[v])] += 1;
+            }
+        }
+        let (mut pts, mut radius, mut round, mut single) = (Vec::new(), Vec::new(), 0usize, 0usize);
+        for k in 0..RINGS {
+            let Some(m) = mid[k] else { continue };
+            let avg = spread[k].0 / sum[k].1 as f32;
+            pts.push(m);
+            radius.push(avg);
+            round += (spread[k].1 <= 2.0 * avg) as usize;
+            single += (pieces[k] == 1) as usize;
+        }
+        let rings = pts.len().max(1) as f32;
+        Some(Centreline { pts, radius, round: round as f32 / rings, single: single as f32 / rings })
+    }
+
+    /// How long the line is, end to end along it.
+    pub fn length(&self) -> f32 {
+        self.pts.windows(2).map(|w| (w[1] - w[0]).length()).sum()
+    }
+
+    /// How thick the body is through most of its length (twice the middle ring's radius, by size).
+    pub fn thickness(&self) -> f32 {
+        let mut r = self.radius.clone();
+        r.sort_by(f32::total_cmp);
+        2.0 * r.get(r.len() / 2).copied().unwrap_or(0.0)
+    }
+
+    /// Whether it is a long body: at least five times as long as it is thick, and round all along (one tube, not a hand's fingers side by side).
+    pub fn is_long(&self) -> bool {
+        let t = self.thickness();
+        t > 0.0 && self.length() >= 5.0 * t && self.round >= 0.85 && self.single >= 0.9
+    }
+
+    /// The point `t` of the way along the line (0 one end, 1 the other).
+    pub fn at(&self, t: f32) -> Vec3 {
+        let total = self.length();
+        let mut want = t.clamp(0.0, 1.0) * total;
+        for w in self.pts.windows(2) {
+            let l = (w[1] - w[0]).length();
+            if want <= l && l > 0.0 {
+                return w[0].lerp(w[1], want / l);
+            }
+            want -= l;
+        }
+        *self.pts.last().unwrap_or(&Vec3::ZERO)
     }
 }
 
@@ -806,6 +994,29 @@ pub fn place_bendy(mesh: &SculptMesh, probe: &Probe) -> Skeleton {
     finish(b, Kind::Other)
 }
 
+/// A long body's joints: a chain down the middle of it from its thinner end (the tail) to its thicker one (the head), one about every one and a
+/// half thicknesses, so a drag anywhere along it curls the body up to there.
+pub fn place_long(mesh: &SculptMesh) -> Option<Skeleton> {
+    let mut c = Centreline::of(mesh)?;
+    let ends = (c.radius.len() / 6).max(1);
+    let (tail, head): (f32, f32) = (c.radius[..ends].iter().sum(), c.radius[c.radius.len() - ends..].iter().sum());
+    if tail > head {
+        c.pts.reverse();
+        c.radius.reverse();
+    }
+    let count = (c.length() / (1.5 * c.thickness().max(1e-6))).round().clamp(6.0, 16.0) as usize;
+    // The end joints half a thickness in from the tips, where the body is still round about them.
+    let inset = (0.5 * c.thickness() / c.length().max(1e-6)).min(0.1);
+    let mut sk = Skeleton::default();
+    sk.mirror = false;
+    let mut b = Build { s: sk, mesh, eps: 0.0 };
+    let mut parent = None;
+    for k in 0..count {
+        parent = Some(b.put(Role::new(Part::Bend, k as u8), c.at(inset + (1.0 - 2.0 * inset) * k as f32 / (count - 1) as f32), parent)?);
+    }
+    Some(finish(b, Kind::Long))
+}
+
 /// Joints for a model of this kind, or `None` when its shape doesn't have what the kind needs (feet that can't be found).
 pub fn place(mesh: &SculptMesh, probe: &Probe, kind: Kind) -> Option<Skeleton> {
     match kind {
@@ -813,6 +1024,7 @@ pub fn place(mesh: &SculptMesh, probe: &Probe, kind: Kind) -> Option<Skeleton> {
         Kind::FourLegged => place_four_legged(mesh, probe),
         Kind::Bird => place_bird(mesh, probe),
         Kind::Other => Some(place_bendy(mesh, probe)),
+        Kind::Long => place_long(mesh),
         Kind::None => None,
     }
 }
@@ -928,6 +1140,9 @@ impl Structure {
             }
         }
         st.limbs.retain(|l| l.joints.len() >= 3);
+        // From the root out, however the joints are numbered (a bone split by hand adds its joint at the end).
+        let depth = |j: usize| (0..s.joints.len()).filter(|&k| s.below(j, k)).count();
+        st.tail.sort_by_key(|&j| depth(j));
         st
     }
 
@@ -988,6 +1203,124 @@ mod tests {
             let probe = Probe::of(&m);
             assert_eq!(classify(&probe, &m), kind, "{}", f.name());
         }
+    }
+
+    /// A closed tube of radius `r` along the curve `c` (0 to 1), capped at both ends.
+    fn tube(c: &dyn Fn(f32) -> Vec3, r: f32) -> SculptMesh {
+        let (along, around) = (240usize, 16usize);
+        let mut pos = Vec::new();
+        let mut tris = Vec::new();
+        for i in 0..=along {
+            let t = i as f32 / along as f32;
+            let p = c(t);
+            let d = (c((t + 1e-3).min(1.0)) - c((t - 1e-3).max(0.0))).normalize();
+            let a = d.any_orthonormal_vector();
+            let b = d.cross(a);
+            for k in 0..around {
+                let th = k as f32 / around as f32 * std::f32::consts::TAU;
+                pos.push(p + (a * th.cos() + b * th.sin()) * r);
+            }
+        }
+        let ring = |i: usize, k: usize| (i * around + k % around) as u32;
+        for i in 0..along {
+            for k in 0..around {
+                tris.push([ring(i, k), ring(i + 1, k), ring(i + 1, k + 1)]);
+                tris.push([ring(i, k), ring(i + 1, k + 1), ring(i, k + 1)]);
+            }
+        }
+        for (i, end) in [(0usize, 0.0f32), (along, 1.0)] {
+            let cap = pos.len() as u32;
+            let d = (c(end.max(1e-3).min(1.0)) - c((end - 1e-3).max(0.0).min(1.0 - 1e-3))).normalize();
+            pos.push(c(end) + d * if end == 0.0 { -r } else { r });
+            for k in 0..around {
+                tris.push(if end == 0.0 { [cap, ring(i, k + 1), ring(i, k)] } else { [cap, ring(i, k), ring(i, k + 1)] });
+            }
+        }
+        SculptMesh::new(pos, tris)
+    }
+
+    /// How far `p` is from the curve `c`, sampled finely.
+    fn off_curve(c: &dyn Fn(f32) -> Vec3, p: Vec3) -> f32 {
+        (0..=2000).map(|i| (c(i as f32 / 2000.0) - p).length()).fold(f32::MAX, f32::min)
+    }
+
+    #[test]
+    fn a_snake_is_a_long_body_with_its_joints_down_the_middle_however_it_curls() {
+        let straight = |t: f32| Vec3::new(0.0, 0.1, -1.0 + 2.0 * t);
+        let s_shape = |t: f32| Vec3::new(0.5 * (t * std::f32::consts::TAU).sin(), 0.1, -1.0 + 2.0 * t);
+        // Two and a half turns lying on the floor, coming in to the middle, the coils 0.08 apart.
+        let coil = |t: f32| {
+            let a = t * 5.0 * std::f32::consts::PI;
+            let rr = 0.9 - 0.6 * t;
+            Vec3::new(rr * a.cos(), 0.08, rr * a.sin())
+        };
+        let curves: [(&str, &dyn Fn(f32) -> Vec3); 3] = [("straight", &straight), ("S", &s_shape), ("coiled", &coil)];
+        for (name, c) in curves {
+            let m = tube(c, 0.07);
+            let probe = Probe::of(&m);
+            let line = Centreline::of(&m).unwrap();
+            assert!(line.is_long(), "{name}: {} long, {} thick, {} round, {} in one piece", line.length(), line.thickness(), line.round, line.single);
+            assert_eq!(classify(&probe, &m), Kind::Long, "{name}: {} feet", probe.feet().len());
+            let s = place(&m, &probe, Kind::Long).unwrap();
+            assert_eq!(s.kind, Kind::Long);
+            assert!(s.joints.len() >= 6 && s.joints.len() <= 16, "{name}: {} joints", s.joints.len());
+            assert_eq!(s.joints.iter().filter(|j| j.parent.is_none()).count(), 1, "{name}: one chain");
+            for j in &s.joints {
+                assert!(off_curve(c, j.pos) < 0.05, "{name}: {} is {} off the middle", j.name, off_curve(c, j.pos));
+            }
+            let st = Structure::of(&s);
+            assert_eq!(st.tail.len(), s.joints.len(), "{name}: every joint is on the chain");
+            // A drag partway along curls the body up to there, and the rest comes along.
+            let mid = st.tail[st.tail.len() / 2];
+            let Some(crate::rigik::Grab::Chain(c)) = crate::rigik::Grab::of(&s, &st, mid) else { panic!("{name}: the middle can't be taken") };
+            assert_eq!(c.last(), Some(&mid));
+            assert_eq!(c.len(), (st.tail.len() / 2 + 1).min(6), "{name}: five bones bend, the body behind them stays");
+        }
+    }
+
+    #[test]
+    fn a_long_body_rigs_from_its_thin_tail_to_its_thick_head() {
+        // A tadpole: thin at x = -1, a fat head at x = +1, made by swelling a straight tube's points.
+        let thin = tube(&|t: f32| Vec3::new(-1.0 + 2.0 * t, 0.2, 0.0), 0.06);
+        let pos = thin.pos.iter().map(|&p| {
+            let swell = 0.5 + 1.0 * (p.x + 1.0) / 2.0;
+            Vec3::new(p.x, 0.2 + (p.y - 0.2) * swell, p.z * swell)
+        });
+        let m = SculptMesh::new(pos.collect(), thin.tris.to_vec());
+        let s = place_long(&m).unwrap();
+        let st = Structure::of(&s);
+        assert!(s.joints[st.tail[0]].pos.x < s.joints[*st.tail.last().unwrap()].pos.x, "the root is at the thin end");
+    }
+
+    #[test]
+    fn a_rig_made_by_hand_bends_two_bones_after_the_pointer() {
+        let mut s = Skeleton::default();
+        s.mirror = false;
+        let mut p = None;
+        for k in 0..4 {
+            p = s.add(Vec3::new(0.0, k as f32 * 0.3, 0.0), p, 0.01);
+        }
+        let end = p.unwrap();
+        let st = Structure::of(&s);
+        assert!(crate::rigik::Grab::of(&s, &st, 0).is_none(), "a root has no bone to bend");
+        let g = crate::rigik::Grab::of(&s, &st, end).unwrap();
+        let crate::rigik::Grab::Chain(c) = &g else { panic!("a chain") };
+        assert_eq!(c, &vec![1, 2, 3], "the bone and the one above it, with the joint they turn from");
+        let goal = Vec3::new(0.3, 0.6, 0.0);
+        let after = g.apply(&s, &st, crate::rigik::Input { delta: goal - s.joints[end].pos });
+        assert!((after.joints[end].pos - goal).length() < 0.02, "the end goes to the pointer: {:?}", after.joints[end].pos);
+        assert_eq!(after.joints[1].pos, s.joints[1].pos, "the joint above stays");
+    }
+
+    #[test]
+    fn a_hand_a_head_and_a_ball_are_not_long_bodies() {
+        for f in [Figure::Hand, Figure::Head] {
+            let m = starters::build(f);
+            let probe = Probe::of(&m);
+            assert_ne!(classify(&probe, &m), Kind::Long, "{}", f.name());
+        }
+        let m = SculptMesh::icosphere(4, 1.0);
+        assert!(!Centreline::of(&m).unwrap().is_long());
     }
 
     #[test]
@@ -1182,6 +1515,22 @@ mod tests {
             for j in &s.joints {
                 println!("{:14} {:?}", j.name, j.pos);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod timing {
+    use super::*;
+    /// `cargo test --release centreline_timing -- --ignored --nocapture`: how long reading a long body's middle line takes on the starters.
+    #[test]
+    #[ignore]
+    fn centreline_timing() {
+        for f in [crate::starters::Figure::Male, crate::starters::Figure::Dog, crate::starters::Figure::Hand] {
+            let m = crate::starters::build(f);
+            let t = std::time::Instant::now();
+            let c = Centreline::of(&m).unwrap();
+            println!("{}: {} points, {:.1} ms, long {} ({} / {} round {} single {})", f.name(), m.pos.len(), t.elapsed().as_secs_f32() * 1000.0, c.is_long(), c.length(), c.thickness(), c.round, c.single);
         }
     }
 }

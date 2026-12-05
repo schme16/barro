@@ -275,6 +275,60 @@ impl Skeleton {
         self.shape_rev += 1;
     }
 
+    /// Hangs joint `j` from `parent` instead (or from nothing, a root of its own), and its twin from the parent's twin, with mirror on. False when
+    /// it would hang from itself or from a joint below it (a loop), or would take more bones than the card can pose.
+    pub fn reparent(&mut self, j: usize, parent: Option<usize>) -> bool {
+        if j >= self.joints.len() || parent.is_some_and(|p| p >= self.joints.len() || p == j || self.below(p, j)) {
+            return false;
+        }
+        let twin = self.joints[j].twin.filter(|_| self.mirror);
+        let twin_parent = parent.map(|p| self.joints[p].twin.filter(|_| self.mirror).unwrap_or(p));
+        if let (Some(t), Some(tp)) = (twin, twin_parent)
+            && (tp == t || self.below(tp, t))
+        {
+            return false;
+        }
+        let gained = [Some(j), twin].iter().flatten().filter(|&&k| self.joints[k].parent.is_none()).count() * parent.is_some() as usize;
+        if self.bone_joints().len() + gained > MAX_BONES {
+            return false;
+        }
+        self.joints[j].parent = parent;
+        if let Some(t) = twin {
+            self.joints[t].parent = twin_parent;
+        }
+        self.shape_rev += 1;
+        true
+    }
+
+    /// Puts a joint in halfway along the bone that ends at `j` (and along its twin's, with mirror on), so the bone bends there. The new joint is
+    /// what the bone was: a tail's or a spine's joint stays one. `None` at rest only, for a root, or with no bones to spare.
+    pub fn split(&mut self, j: usize) -> Option<usize> {
+        self.joints.get(j)?.parent?;
+        let twin = self.joints[j].twin.filter(|_| self.mirror);
+        if self.posed() || self.bone_joints().len() + 1 + twin.is_some() as usize > MAX_BONES {
+            return None;
+        }
+        let cut = |s: &mut Skeleton, k: usize| -> Option<usize> {
+            let p = s.joints[k].parent?;
+            let n = s.push((s.joints[k].pos + s.joints[p].pos) * 0.5, Some(p));
+            if matches!(s.joints[k].role.part, crate::rig::Part::Tail | crate::rig::Part::Bend) {
+                s.joints[n].role = s.joints[k].role;
+            }
+            s.joints[k].parent = Some(n);
+            Some(n)
+        };
+        let n = cut(self, j)?;
+        if let Some(t) = twin
+            && let Some(m) = cut(self, t)
+        {
+            self.joints[n].twin = Some(m);
+            self.joints[m].twin = Some(n);
+        }
+        self.selected = Some(n);
+        self.shape_rev += 1;
+        Some(n)
+    }
+
     /// The matrices a turn of joint `j` by `q` (in the object's own space) gives each bone: the bones below it turned about it, the rest still.
     /// With mirror on, the twin's bones turn by the mirror image.
     pub fn turn_matrices(&self, j: usize, q: Quat) -> Vec<Affine3A> {
@@ -1384,6 +1438,45 @@ mod tests {
         assert!(s.shape_rev > rev, "the skin no longer fits");
         s.apply_turn(root, Quat::from_rotation_z(0.4));
         assert!(!s.move_joint(a, Vec3::ZERO), "a posed skeleton isn't moved under its skin");
+    }
+
+    #[test]
+    fn a_joint_hangs_from_another_with_its_twin_and_never_from_below_itself() {
+        let mut s = Skeleton::default();
+        let root = s.add(Vec3::ZERO, None, 0.01).unwrap();
+        let chest = s.add(Vec3::new(0.0, 1.0, 0.0), Some(root), 0.01).unwrap();
+        let arm = s.add(Vec3::new(0.4, 1.0, 0.0), Some(root), 0.01).unwrap();
+        let hand = s.add(Vec3::new(0.8, 1.0, 0.0), Some(arm), 0.01).unwrap();
+        let twin = s.joints[arm].twin.unwrap();
+        assert!(s.reparent(arm, Some(chest)));
+        assert_eq!(s.joints[arm].parent, Some(chest));
+        assert_eq!(s.joints[twin].parent, Some(chest), "the twin hangs from the middle joint too");
+        assert!(!s.reparent(arm, Some(hand)), "a joint below it would make a loop");
+        assert!(!s.reparent(arm, Some(arm)));
+        assert_eq!(s.joints[arm].parent, Some(chest));
+        assert!(s.reparent(hand, None), "a joint can be a root of its own");
+        assert_eq!(s.joints[hand].parent, None);
+        assert_eq!(s.joints[s.joints[hand].twin.unwrap()].parent, None);
+    }
+
+    #[test]
+    fn a_split_bone_gets_a_joint_halfway_along_it_and_its_twin() {
+        let mut s = Skeleton::default();
+        let root = s.add(Vec3::ZERO, None, 0.01).unwrap();
+        let a = s.add(Vec3::new(0.4, 0.0, 0.0), Some(root), 0.01).unwrap();
+        let b = s.add(Vec3::new(0.8, 0.4, 0.0), Some(a), 0.01).unwrap();
+        let tb = s.joints[b].twin.unwrap();
+        let ta = s.joints[a].twin.unwrap();
+        let n = s.split(b).unwrap();
+        assert_eq!(s.joints[n].pos, Vec3::new(0.6, 0.2, 0.0));
+        assert_eq!(s.joints[n].parent, Some(a));
+        assert_eq!(s.joints[b].parent, Some(n));
+        let m = s.joints[n].twin.unwrap();
+        assert_eq!(s.joints[m].pos, Vec3::new(-0.6, 0.2, 0.0));
+        assert_eq!((s.joints[m].parent, s.joints[tb].parent), (Some(ta), Some(m)));
+        assert!(s.split(root).is_none(), "a root has no bone to split");
+        s.apply_turn(root, Quat::from_rotation_z(0.4));
+        assert!(s.split(b).is_none(), "not while posed");
     }
 
     #[test]

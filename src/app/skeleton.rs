@@ -74,6 +74,8 @@ pub struct SkelState {
     pub owner: Option<u64>,
     /// The next click on the model puts a joint there.
     pub adding: bool,
+    /// The next joint pressed is the one the lit joint hangs from (the lit joint itself: it hangs from nothing).
+    pub hanging: bool,
     /// How the bones' turns are blended where a point follows more than one (dual quaternions by default: they keep the volume of a shoulder).
     pub blend: Blend,
     /// Every joint's name is written beside it.
@@ -420,6 +422,22 @@ impl BarroApp {
                 }
             }
         }
+        if self.gizmo.skel.hanging {
+            self.gizmo.skel.hanging = false;
+            let (Some((_, k)), Some(j)) = (best, self.gizmo.skel.skel.selected) else {
+                self.files.say("Nothing hung: press a joint's dot to hang the lit joint from it");
+                return best.is_some();
+            };
+            let before = self.rig_snap();
+            let parent = (k != j).then_some(k);
+            if self.gizmo.skel.skel.reparent(j, parent) {
+                self.skel_push(before, "Hang joint");
+                self.files.changed();
+            } else {
+                self.files.say("It can't hang from a joint below it: that would make a loop");
+            }
+            return true;
+        }
         if let Some((_, k)) = best {
             self.gizmo.skel.skel.selected = Some(k);
             if !self.gizmo.skel.paint.on() && !self.gizmo_blocked_for_skeleton() {
@@ -720,10 +738,32 @@ impl BarroApp {
             let r = ui.selectable_label(self.gizmo.skel.adding, "Add joints").on_hover_text("Click the model to put a joint in the middle of the clay under the click (found by a ray through to the far side). It joins the lit joint with a bone; click a joint to carry on from it");
             if r.clicked() {
                 self.gizmo.skel.adding = !self.gizmo.skel.adding;
+                self.gizmo.skel.hanging = false;
             }
             if ui.add_enabled(self.gizmo.skel.skel.selected.is_some(), egui::Button::new("New chain")).on_hover_text("Let go of the lit joint, so the next one starts a chain of its own").clicked() {
                 self.gizmo.skel.skel.selected = None;
             }
+            let lit = self.gizmo.skel.skel.selected;
+            let r = ui.add_enabled(lit.is_some() && mine, egui::Button::selectable(self.gizmo.skel.hanging, "Hang from...")).on_hover_text("Then press another joint: the lit one hangs from it (its twin from that one's twin, with Mirror on). Press the lit joint itself to let it hang from nothing").on_disabled_hover_text("Press a joint first");
+            if r.clicked() {
+                self.gizmo.skel.hanging = !self.gizmo.skel.hanging;
+                self.gizmo.skel.adding = false;
+            }
+            let posed = self.gizmo.skel.skel.posed();
+            let can_split = mine && !posed && lit.is_some_and(|j| self.gizmo.skel.skel.joints[j].parent.is_some());
+            if ui.add_enabled(can_split, egui::Button::new("Split bone")).on_hover_text("Put a joint in halfway along the lit joint's bone, so it bends there too").on_disabled_hover_text(if posed { "Press Rest pose first" } else { "Press a joint that has a bone (not a root)" }).clicked()
+                && let Some(j) = lit
+            {
+                let before = self.rig_snap();
+                if self.gizmo.skel.skel.split(j).is_some() {
+                    self.skel_push(before, "Split bone");
+                    self.files.changed();
+                } else {
+                    self.files.say(format!("That's as many bones as the card can pose ({}). Take a joint out first.", crate::pose::MAX_BONES));
+                }
+            }
+        });
+        ui.horizontal(|ui| {
             if ui.add_enabled(self.gizmo.skel.skel.selected.is_some() && mine, egui::Button::new("Take out")).on_hover_text("Take the lit joint out (and its twin, with Mirror on); the joints below it join the one above").clicked()
                 && let Some(j) = self.gizmo.skel.skel.selected
             {

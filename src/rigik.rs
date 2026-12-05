@@ -37,6 +37,8 @@ const MIN_REACH: f32 = 0.12;
 const MAX_YAW: f32 = 1.3;
 const MAX_NOD: f32 = 0.9;
 const MAX_LEAN: f32 = 1.1;
+/// How many bones behind the joint taken a drag along a tail or a long body bends.
+const CHAIN_BONES: usize = 5;
 
 /// Which way the middle of a limb sticks out when it bends, in the frame of the body the limb hangs from: an elbow back and down, a knee
 /// forward (a dog's hind knee too), a wing's elbow back.
@@ -168,7 +170,17 @@ impl Grab {
         let Role { part, step } = s.joints.get(j)?.role;
         let side = if s.joints[j].rest.x > 1e-6 { 1 } else if s.joints[j].rest.x < -1e-6 { -1 } else { 0 };
         match part {
-            Part::None => None,
+            // A joint put in by hand: its bone and the one above it bend after the pointer, as an arm would.
+            Part::None => {
+                let mut chain = vec![j];
+                while chain.len() < 3
+                    && let Some(p) = s.joints[*chain.last()?].parent
+                {
+                    chain.push(p);
+                }
+                chain.reverse();
+                (chain.len() >= 2).then_some(Grab::Chain(chain))
+            }
             Part::Body => match step {
                 crate::rig::HIPS | SPINE | crate::rig::BELLY => Some(Grab::Body),
                 CHEST | crate::rig::RIBS => Some(Grab::Lean),
@@ -187,8 +199,10 @@ impl Grab {
                 if at == 0 && part == Part::Bend {
                     return Some(Grab::Body);
                 }
-                // A tail's first joint stays where it is; the rest curve after the pointer. A bendy shape's spine turns from its root.
-                Some(Grab::Chain(st.tail.clone()))
+                // The five bones up to the one taken curve after the pointer, the ones past it come along and the rest of the body stays where
+                // it is (a tail's first joint never moves), so a snake bends where it is held.
+                let end = at.max(1).min(st.tail.len() - 1);
+                Some(Grab::Chain(st.tail[end.saturating_sub(CHAIN_BONES)..=end].to_vec()))
             }
             _ => None,
         }
@@ -232,7 +246,13 @@ impl Grab {
             Grab::Head => "Head".to_string(),
             Grab::Lean => "Spine".to_string(),
             Grab::Body => "Body".to_string(),
-            Grab::Chain(_) => if st.kind == crate::rig::Kind::Other { "Spine" } else { "Tail" }.to_string(),
+            Grab::Chain(_) => match st.kind {
+                crate::rig::Kind::Other => "Spine",
+                crate::rig::Kind::Long => "Body",
+                crate::rig::Kind::None => "Bones",
+                _ => "Tail",
+            }
+            .to_string(),
         }
     }
 }

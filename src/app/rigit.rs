@@ -130,6 +130,16 @@ impl RigUi {
     }
 }
 
+/// How a rig of this kind is posed, in a sentence.
+fn how_to_pose(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Long => "Drag the body anywhere along it to curl it there; the body behind stays put.",
+        Kind::Other => "Drag along the spine to bend it.",
+        Kind::None => "Drag a bone and the one above it bends after it, as an arm would.",
+        _ => "Drag a hand, a foot or the head to pose it. Drag the hips to move the body.",
+    }
+}
+
 /// What a grab is called in the history.
 fn step_name(g: &Grab, st: &Structure) -> String {
     match g {
@@ -137,7 +147,13 @@ fn step_name(g: &Grab, st: &Structure) -> String {
         Grab::Head => "Turn head".to_string(),
         Grab::Lean => "Lean".to_string(),
         Grab::Body => "Move body".to_string(),
-        Grab::Chain(_) => if st.kind == Kind::Other { "Bend spine" } else { "Pose tail" }.to_string(),
+        Grab::Chain(_) => match st.kind {
+            Kind::Other => "Bend spine",
+            Kind::Long => "Bend body",
+            Kind::None => "Pose bones",
+            _ => "Pose tail",
+        }
+        .to_string(),
     }
 }
 
@@ -145,7 +161,7 @@ impl BarroApp {
     /// Whether the model has a rig of Rig it's making (or one with roles in it): the skeleton is this object's and has what grabbing needs.
     pub(super) fn rigged(&self) -> bool {
         let s = &self.gizmo.skel;
-        !s.skel.is_empty() && self.skel_mine() && s.skel.kind != Kind::None
+        !s.skel.is_empty() && self.skel_mine()
     }
 
     /// Why the rig can't be posed right now, in words, or `None` when it can.
@@ -188,7 +204,7 @@ impl BarroApp {
             Some(skel) => {
                 self.rig.placed_ms = Some(started.elapsed().as_secs_f32() * 1000.0);
                 self.rig.asked = Some(started);
-                self.rig.note = Some(format!("Rigged as {}. Drag a hand, a foot or the head to pose it.", kind.label()));
+                self.rig.note = Some(format!("Rigged as {}. {}", kind.label(), how_to_pose(kind)));
                 self.rig_install(ctx, skel, "Rig it");
             }
             None => {
@@ -236,6 +252,20 @@ impl BarroApp {
         let skel = place_bendy(&self.mesh, &probe);
         self.rig.note = Some("Made a bendy spine along its longest way. Drag either end of it to bend it.".to_string());
         self.rig_install(ctx, skel, "Rig it");
+    }
+
+    /// Opens the skeleton's own editor (the gizmo's Pose, Bones), where joints are put in, moved, hung and split one at a time. Adding is on
+    /// when there are none yet.
+    pub(super) fn rig_by_hand(&mut self) {
+        self.gizmo.on = true;
+        self.gizmo.pose = true;
+        self.gizmo.style = super::transform::Style::Bones;
+        self.gizmo.skel.adding = self.gizmo.skel.skel.is_empty();
+        self.files.say(if self.gizmo.skel.adding {
+            "Click the clay to put a joint in the middle of it; each click chains on from the last. Done in the gizmo's panel goes back to posing"
+        } else {
+            "Press a joint to light it, then drag it, hang it from another or split its bone. Done in the gizmo's panel goes back to posing"
+        });
     }
 
     /// Takes the rig away (the clay stays as posed).
@@ -517,7 +547,7 @@ impl BarroApp {
         let why = self.rig_why_not();
         let posed = rigged && self.gizmo.skel.skel.posed();
         let kind = self.gizmo.skel.skel.kind;
-        ui.label(RichText::new(if working { "Working out how the clay follows the bones...".to_string() } else if rigged { format!("Rigged as {}", kind.label()) } else { "Not rigged yet".to_string() }).font(theme::medium(12.5)).color(p.text));
+        ui.label(RichText::new(if working { "Working out how the clay follows the bones...".to_string() } else if rigged && kind == Kind::None { "Rigged by hand".to_string() } else if rigged { format!("Rigged as {}", kind.label()) } else { "Not rigged yet".to_string() }).font(theme::medium(12.5)).color(p.text));
         if self.rig.guided.is_some() {
             let n = self.rig.guided.as_ref().map_or(0, |g| g.clicks.len());
             ui.label(RichText::new(format!("Step {} of 3: {}", n + 1, ASKS[n.min(2)].0.to_lowercase())).font(theme::medium(13.0)).color(p.accent_soft_text));
@@ -529,11 +559,15 @@ impl BarroApp {
                     self.rig.guided = None;
                 }
             });
+            if ui.button("Put joints in myself").on_hover_text("For any shape at all (a spider, an octopus, a tree): click the clay to put each joint in, chained one to the next").clicked() {
+                self.rig.guided = None;
+                self.rig_by_hand();
+            }
             return;
         }
         ui.add_space(2.0);
         let rig_it = ui.add_enabled(why.is_none() && !working && !posed, egui::Button::new(RichText::new(if rigged { "Rig it again" } else { "Rig it" }).font(theme::semibold(13.5))).min_size(egui::vec2(120.0, 26.0)));
-        let mut tip = rig_it.on_hover_text("Looks at the shape, works out what it is (a person, a four-legged animal, a bird or something else), puts every joint in and skins it, so you can pose it by grabbing it. Ctrl+Z takes it back");
+        let mut tip = rig_it.on_hover_text("Looks at the shape, works out what it is (a person, a four-legged animal, a bird, a snake or worm, or something else), puts every joint in and skins it, so you can pose it by grabbing it. Ctrl+Z takes it back");
         if let Some(w) = why.or(if posed { Some("Press Rest first: Rig it reads the shape standing at rest") } else { None }).or(if working { Some("Working on it") } else { None }) {
             tip = tip.on_disabled_hover_text(w);
         }
@@ -543,15 +577,26 @@ impl BarroApp {
                 ui.close();
             }
         }
-        if ui.add_enabled(why.is_none() && !working && !posed, egui::Button::new("Place it by hand...")).on_hover_text("Click the head, a hand and a foot, and the rest of the skeleton is placed from them. For a shape Rig it can't read, or when it got one wrong").on_disabled_hover_text(why.unwrap_or("Not while it is posed or being made: press Rest first")).clicked() {
+        if ui.add_enabled(why.is_none() && !working && !posed, egui::Button::new("Place by three clicks...")).on_hover_text("Click the head, a hand and a foot, and the rest of the skeleton is placed from them. For a shape Rig it can't read, or when it got one wrong").on_disabled_hover_text(why.unwrap_or("Not while it is posed or being made: press Rest first")).clicked() {
             self.tool = Tool::Rig;
             self.rig.guided = Some(Guided { clicks: Vec::new() });
             if in_menu {
                 ui.close();
             }
         }
+        let (by_hand, by_hand_tip) = if rigged {
+            ("Edit joints...", "Put joints in, drag them somewhere else, hang one from another, split a bone or take a joint out, for anything Rig it placed or you did")
+        } else {
+            ("Put joints in yourself...", "Any rig at all, for any shape (a spider, an octopus, a tree): click the clay to put each joint in, chained one to the next, then hang them and split bones as you like")
+        };
+        if ui.add_enabled(why.is_none() && !working, egui::Button::new(by_hand)).on_hover_text(by_hand_tip).on_disabled_hover_text(why.unwrap_or("Working on it")).clicked() {
+            self.rig_by_hand();
+            if in_menu {
+                ui.close();
+            }
+        }
         if !rigged {
-            ui.label(small("Nothing to set up first: press Rig it on a person, an animal or a bird. On anything else it asks you to click the head, a hand and a foot."));
+            ui.label(small("Nothing to set up first: press Rig it on a person, a four-legged animal, a bird, or a snake or worm. On anything else it asks you to click the head, a hand and a foot, or put the joints in yourself."));
             return;
         }
         ui.separator();
@@ -559,7 +604,7 @@ impl BarroApp {
         ui.label(RichText::new("Poses").font(theme::medium(12.0)).color(p.text_2));
         let defs = library(kind);
         if defs.is_empty() {
-            ui.label(small("A bendy shape has no ready poses: drag its ends."));
+            ui.label(small(&format!("No ready poses for {}. {}", if kind == Kind::None { "a rig made by hand" } else { kind.label() }, how_to_pose(kind))));
         }
         ui.horizontal_wrapped(|ui| {
             for d in defs {
@@ -622,7 +667,7 @@ impl BarroApp {
             }
         }
         if !in_menu {
-            ui.label(small("Grab a hand, a foot or the head and drag. Drag the hips to carry the body: the feet stay planted. Esc lets go."));
+            ui.label(small(&format!("{} Esc lets go.", how_to_pose(kind))));
         }
     }
 
@@ -645,7 +690,7 @@ impl BarroApp {
             ui.set_min_width(240.0);
             self.rig_controls(ui, &ctx, true);
         });
-        menu.response.on_hover_text("Rig a person, an animal or a bird in one press, then pose it by grabbing a hand, a foot or the head: poses to start from, mirror, rest, and an export that opens rigged in Blender");
+        menu.response.on_hover_text("Rig a person, an animal, a bird or a snake in one press, then pose it by grabbing a hand, a foot or the head: poses to start from, mirror, rest, and an export that opens rigged in Blender");
     }
 
     // -- the view -------------------------------------------------------------------------------------------------------------
@@ -729,7 +774,7 @@ impl BarroApp {
         }
         // The first-use hint, until a pose has been made once.
         if !self.rig.saved.seen && self.rig.drag.is_none() && self.skel_ready().is_some() {
-            pill("Drag a hand, a foot or the head to pose it. Drag the hips to move the body.", rect.center_top() + egui::vec2(0.0, 112.0), Align2::CENTER_CENTER, true);
+            pill(how_to_pose(self.gizmo.skel.skel.kind), rect.center_top() + egui::vec2(0.0, 112.0), Align2::CENTER_CENTER, true);
         }
     }
 
