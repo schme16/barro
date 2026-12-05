@@ -3,24 +3,72 @@ name = "barro"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
+repository = "https://github.com/schme16/barro"
 
 [dependencies]
 anyhow = "1"
+base64 = "0.22"
 bytemuck = { version = "1.25", features = ["derive"] }
 eframe = { version = "0.37", default-features = false, features = ["wgpu", "x11", "wayland", "default_fonts", "accesskit"] }
 egui = "0.37"
+# The same winit eframe uses (its features come from eframe), for the number pad's key positions and the event loop eframe runs on.
+winit = { version = "0.30", default-features = false }
+crc32fast = "1"
 env_logger = "0.11"
+# glTF in: the reader only (accessors, strides, node transforms); no images, so none of `image`.
+gltf = { version = "1.4", default-features = false, features = ["utils", "extras", "names"] }
+half = "2"
 glam = { version = "0.30", features = ["bytemuck"] }
 log = "0.4"
+# Brush tips are read from greyscale PNG pictures (already built for the app icon's renderer, so no new weight).
+png = "0.18"
+# Tips and stamps also come in as EXR (a height, or the three channels of a vector displacement stamp) and TIFF; no other picture formats are wanted.
+exr = "1.74"
+tiff = { version = "0.11", default-features = false, features = ["deflate", "lzw"] }
+# Meshes in .barro files are packed with lz4 (fast to write on the autosave worker).
+lz4_flex = { version = "0.11", default-features = false, features = ["safe-encode", "safe-decode", "std"] }
+# Reference pictures (`refpics.rs`): JPEGs are read with this (the PNG reader is the png crate above), (a picture pasted from the clipboard comes from egui as pixels).
+zune-jpeg = "0.5"
+zune-core = "0.5"
 raw-window-handle = "0.6"
+rfd = "0.18"
 # Brush dabs, normals and picking run a page of the mesh per core.
 rayon = "1"
+# The app icon is drawn from its SVG at start (no text or raster images wanted, so none of their weight).
+resvg = { version = "0.48", default-features = false }
 serde = { version = "1", features = ["derive"] }
-x11rb = { version = "0.13", features = ["xinput"] }
+serde_json = "1"
+# Blender's add-on leaves its sends in a folder Barro watches (`bridge.rs`).
+notify = "8"
+# The updater: asks GitHub for a newer release over TLS on a worker thread, checks the download's
+# sha256, and unpacks the build for this platform (a zip on Windows and macOS, a tarball on Linux).
+ureq = { version = "3", default-features = false, features = ["rustls", "json"] }
+sha2 = "0.10"
+flate2 = "1"
+tar = { version = "0.4", default-features = false }
+zip = { version = "9.9", default-features = false, features = ["deflate-flate2"] }
 
-# Pen pressure and tilt on Wayland, where X11's input extension isn't there to listen to.
+# Pen pressure and tilt: X11's input extension, and on Wayland, where that isn't there to listen to, the tablet protocol.
 [target.'cfg(target_os = "linux")'.dependencies]
+x11rb = { version = "0.13", features = ["xinput"] }
 octotablet = { version = "0.1.0", default-features = false, features = ["wayland-tablet-unstable-v2"] }
+
+# Windows: the Pointer Input API's pen info (`penwin.rs`), read in front of winit's window procedure.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_Input_Pointer", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
+# macOS: AppKit's tablet events (`penmac.rs`), through a local event monitor. The versions eframe already uses.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "block2", "NSEvent", "NSResponder"] }
+block2 = "0.6"
+
+# The GPU tests (src/gputests.rs) wait on wgpu's async set-up.
+[dev-dependencies]
+pollster = "1"
+
+# Windows only, and only used when BARRO_ICO is set: the icon in the .exe.
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
 
 # Dependencies (wgpu, egui) run optimised even in debug builds, and Barro's own code gets some
 # optimisation too: a sculpt brush over a million vertices is unusable at opt-level 0.

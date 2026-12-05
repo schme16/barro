@@ -1,0 +1,1360 @@
+//! Voxel remesh: the whole model becomes one even, closed mesh of quads cut in two, made from the
+//! signed distance to the old surface sampled on a grid. GPU-free, and run on a worker.
+//!
+//! The grid is a lattice of points a voxel apart, lined up with the origin so what the shader draws on the
+//! clay while the size slider is held (`clay.wgsl`) is the very grid this samples. Only the points within
+//! a voxel and three quarters of the surface are ever made, in blocks of 8 by 8 by 8 found through a dense table
+//! of blocks (a block is 4 KB, the table 4 bytes a block of the whole box), so a fine remesh of a big
+//! sphere costs what its surface does, not what its box does.
+//!
+//! 1. Every triangle is listed against the blocks its reach touches, and the list is sorted by block.
+//! 2. A block takes the nearest triangle and distance of each of its points from its own list, alone, so
+//!    the blocks split across cores with no sharing.
+//! 3. The sign comes from the nearest feature's own normal (the triangle's, or the angle-weighted
+//!    normal of the vertex or edge it landed on), which stays local: a flaw in the old mesh spoils the
+//!    voxels beside it and nowhere else. A mesh with holes in it (an import that isn't watertight) gets its
+//!    sign from the winding number instead (`winding.rs`), which fades through a hole and so gives no
+//!    seam there, and the field reaches further from the surface on such a mesh so a hole up to about seven voxels across closes; a wider one stays open.
+//! 4. Surface nets: one point in each cell the surface passes through (the mean of where it crosses the
+//!    cell's edges), one quad for each lattice edge it crosses. One point per cell only draws a manifold where no cell has two
+//!    sheets through it, and a scan that touches itself (toes, lips, lids) has some, so the field is first made right where it is not
+//!    (`repair_field`): at a cell with two sheets one corner is turned inside so they join, and where the nearest-normal sign flips between
+//!    two neighbours far from any surface (a scan that crosses itself) the corners the field never reached are filled in so the quads there have their cells.
+//!
+//! Each new point also remembers the old triangle it sits nearest and where on it (`Carry`), which is how
+//! the mask goes across, and how colour and face sets will.
+
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+use glam::{IVec3, Vec3};
+use rayon::prelude::*;
+
+use crate::mesh::{Adjacency, paged_order, renumbered};
+use crate::winding::Winding;
+
+/// Lattice points along each side of a block.
+pub(crate) const B: usize = 8;
+pub(crate) const B3: usize = B * B * B;
+/// How far from the surface (in voxels) a point is worked out: every corner of a cell the surface goes through
+/// is within the cell's diagonal of it, which is 1.73.
+pub(crate) const BAND: f32 = 1.8;
+/// The same for a mesh with holes, where the field has to reach across them to close them: a cell the hole's cap passes
+/// through has all its corners within this of the rim, so a hole closes up to about seven voxels across.
+const BAND_OPEN: f32 = 4.0;
+/// How far (in voxels) a new point may move towards the old surface after it's placed.
+pub(crate) const SNAP: f32 = 0.5;
+/// The most blocks the dense table may hold (4 bytes each).
+pub(crate) const MAX_TABLE: u64 = 24_000_000;
+/// Triangles made for each square of surface one voxel across, measured on spheres and bumpy blobs (see the tests).
+pub const TRIS_PER_VOXEL_FACE: f32 = 3.0;
+
+/// Why a remesh didn't give a mesh.
+#[derive(Debug, PartialEq)]
+pub enum Stop {
+    Cancelled,
+    Failed(String),
+}
+
+/// How a remesh reports and is told to stop.
+pub struct Ctl<'a> {
+    pub say: &'a (dyn Fn(f32) + Sync),
+    pub cancel: &'a AtomicBool,
+}
+
+impl Ctl<'_> {
+    fn stopped(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn check(&self) -> Result<(), Stop> {
+        if self.stopped() { Err(Stop::Cancelled) } else { Ok(()) }
+    }
+}
+
+/// Where a new point sits on the old surface: the triangle nearest it and the weights of that triangle's corners.
+#[derive(Clone, Copy, Debug)]
+pub struct Carry {
+    pub tri: u32,
+    pub bary: [f32; 3],
+}
+
+impl Carry {
+    /// The old point nearest, for what can't be blended (face sets, an id).
+    #[allow(dead_code)] // face sets arrive with `carry_nearest`, which is built and tested ahead of them
+    pub fn nearest_vertex(&self, tris: &[[u32; 3]]) -> u32 {
+        let k = (0..3).max_by(|&a, &b| self.bary[a].total_cmp(&self.bary[b])).unwrap_or(0);
+        tris[self.tri as usize][k]
+    }
+}
+
+/// A remeshed model in the paged order a `SculptMesh` wants, and where each of its points came from.
+pub struct Remeshed {
+    pub pos: Vec<Vec3>,
+    pub tris: Vec<[u32; 3]>,
+    pub source: Vec<Carry>,
+}
+
+/// The mask across to the new points, blended over the old triangle each sits on and kept between 0 and 1.
+pub fn carry(values: &[f32], tris: &[[u32; 3]], source: &[Carry]) -> Vec<f32> {
+    let mut out = carry_blend(values, 1, tris, source);
+    out.par_iter_mut().for_each(|v| *v = v.clamp(0.0, 1.0));
+    out
+}
+
+/// Any per-point layer of numbers that blends (colour is `stride` 3 or 4, a mask or a weight 1) across to the new points: each
+/// takes the old triangle's three corners weighted by where it sits. Not clamped, so the caller keeps it to whatever range it has.
+pub fn carry_blend(values: &[f32], stride: usize, tris: &[[u32; 3]], source: &[Carry]) -> Vec<f32> {
+    assert!(stride > 0 && values.len() % stride == 0, "a layer of {} numbers doesn't split into points of {stride}", values.len());
+    let mut out = vec![0.0f32; source.len() * stride];
+    out.par_chunks_mut(stride).zip(source.par_iter()).for_each(|(o, c)| {
+        let t = tris[c.tri as usize];
+        for (j, o) in o.iter_mut().enumerate() {
+            *o = (0..3).map(|k| values[t[k] as usize * stride + j] * c.bary[k]).sum::<f32>();
+        }
+    });
+    out
+}
+
+/// Any per-point layer that can't blend (face sets, an id, a flag) across to the new points: each takes the value of the old
+/// point nearest where it sits, so an id is never made up from two.
+#[allow(dead_code)] // no face-set layer to carry yet; built and tested ahead of it
+pub fn carry_nearest<T: Copy + Send + Sync>(values: &[T], tris: &[[u32; 3]], source: &[Carry]) -> Vec<T> {
+    source.par_iter().map(|c| values[c.nearest_vertex(tris) as usize]).collect()
+}
+
+/// About how many triangles a remesh at this voxel size makes.
+pub fn estimate_tris(area: f32, size: f32) -> usize {
+    (area / (size * size) * TRIS_PER_VOXEL_FACE) as usize
+}
+
+/// The voxel size that makes about `tris` triangles from a surface of this area.
+pub fn size_for(area: f32, tris: usize) -> f32 {
+    (area * TRIS_PER_VOXEL_FACE / tris.max(1) as f32).sqrt()
+}
+
+/// The surface area, from a sample of the triangles on a dense mesh (a preview, not a measurement).
+pub fn area_estimate(pos: &[Vec3], tris: &[[u32; 3]]) -> f32 {
+    let stride = (tris.len() / 200_000).max(1);
+    let sum: f64 = (0..tris.len() / stride)
+        .into_par_iter()
+        .map(|i| {
+            let [a, b, c] = tris[i * stride].map(|v| pos[v as usize]);
+            ((b - a).cross(c - a).length() * 0.5) as f64
+        })
+        .sum();
+    (sum * stride as f64) as f32
+}
+
+/// The closest point of a triangle to `p`: the point, the weights of the corners there, how far the point is
+/// (squared) and whether it landed in the face (0), on an edge (1) or on a corner (2). Ericson's.
+pub(crate) fn closest(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> (Vec3, [f32; 3], f32, u8) {
+    let ab = b - a;
+    let ac = c - a;
+    let ap = p - a;
+    let d1 = ab.dot(ap);
+    let d2 = ac.dot(ap);
+    let done = |q: Vec3, w: [f32; 3], kind: u8| (q, w, (p - q).length_squared(), kind);
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return done(a, [1.0, 0.0, 0.0], 2);
+    }
+    let bp = p - b;
+    let d3 = ab.dot(bp);
+    let d4 = ac.dot(bp);
+    if d3 >= 0.0 && d4 <= d3 {
+        return done(b, [0.0, 1.0, 0.0], 2);
+    }
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let v = d1 / (d1 - d3);
+        return done(a + ab * v, [1.0 - v, v, 0.0], 1);
+    }
+    let cp = p - c;
+    let d5 = ab.dot(cp);
+    let d6 = ac.dot(cp);
+    if d6 >= 0.0 && d5 <= d6 {
+        return done(c, [0.0, 0.0, 1.0], 2);
+    }
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let w = d2 / (d2 - d6);
+        return done(a + ac * w, [1.0 - w, 0.0, w], 1);
+    }
+    let va = d3 * d6 - d5 * d4;
+    if va <= 0.0 && d4 - d3 >= 0.0 && d5 - d6 >= 0.0 {
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+        return done(b + (c - b) * w, [0.0, 1.0 - w, w], 1);
+    }
+    let sum = va + vb + vc;
+    if sum.abs() < 1e-20 {
+        return done(a, [1.0, 0.0, 0.0], 2);
+    }
+    let v = vb / sum;
+    let w = vc / sum;
+    done(a + ab * v + ac * w, [1.0 - v - w, v, w], 0)
+}
+
+/// Each vertex's normal with every triangle weighted by the angle it makes there: the right one for telling inside from
+/// outside when the nearest thing is a corner or an edge.
+pub(crate) fn angle_normals(pos: &[Vec3], tris: &[[u32; 3]], adj: &Adjacency) -> Vec<Vec3> {
+    (0..pos.len() as u32)
+        .into_par_iter()
+        .map(|v| {
+            let mut n = Vec3::ZERO;
+            for &t in adj.tris_of(v) {
+                let tri = tris[t as usize];
+                let k = tri.iter().position(|&x| x == v).unwrap_or(0);
+                let [a, b, c] = [tri[k], tri[(k + 1) % 3], tri[(k + 2) % 3]].map(|i| pos[i as usize]);
+                let (e1, e2) = (b - a, c - a);
+                let face = e1.cross(e2);
+                if let Some(f) = face.try_normalize() {
+                    let angle = (e1.normalize_or_zero().dot(e2.normalize_or_zero())).clamp(-1.0, 1.0).acos();
+                    n += f * angle;
+                }
+            }
+            n.try_normalize().unwrap_or(Vec3::ZERO)
+        })
+        .collect()
+}
+
+/// How much of the volume the triangles hold, signed: negative means the mesh faces inwards.
+pub(crate) fn signed_volume(pos: &[Vec3], tris: &[[u32; 3]]) -> f64 {
+    tris.par_chunks(8192)
+        .map(|chunk| {
+            chunk
+                .iter()
+                .map(|t| {
+                    let [a, b, c] = t.map(|v| pos[v as usize].as_dvec3());
+                    a.dot(b.cross(c)) / 6.0
+                })
+                .sum::<f64>()
+        })
+        .sum()
+}
+
+/// A lattice of blocks over the model's box.
+pub(crate) struct Grid {
+    /// The lattice point the box starts at (so the lattice is `lo + i`, in voxels).
+    pub(crate) lo: IVec3,
+    pub(crate) blocks: IVec3,
+    pub(crate) size: f32,
+}
+
+impl Grid {
+    pub(crate) fn block_index(&self, b: IVec3) -> usize {
+        ((b.z as usize * self.blocks.y as usize) + b.y as usize) * self.blocks.x as usize + b.x as usize
+    }
+
+    pub(crate) fn block_coords(&self, i: usize) -> IVec3 {
+        let (bx, by) = (self.blocks.x as usize, self.blocks.y as usize);
+        IVec3::new((i % bx) as i32, ((i / bx) % by) as i32, (i / (bx * by)) as i32)
+    }
+
+    /// A point of the model in lattice units, counted from the box's start.
+    pub(crate) fn to_lattice(&self, p: Vec3) -> Vec3 {
+        p / self.size - self.lo.as_vec3()
+    }
+}
+
+/// The nearest triangle's side, as a sign for the distance (negative inside).
+pub(crate) fn side(p: Vec3, tri: [Vec3; 3], vn: [Vec3; 3], flip: bool) -> f32 {
+    let (q, w, _, kind) = closest(p, tri[0], tri[1], tri[2]);
+    let face = (tri[1] - tri[0]).cross(tri[2] - tri[0]).try_normalize();
+    let n = match (kind, face) {
+        (0, Some(f)) => f,
+        _ => (vn[0] * w[0] + vn[1] * w[1] + vn[2] * w[2]).try_normalize().or(face).unwrap_or(Vec3::ZERO),
+    };
+    let s = (p - q).dot(n);
+    if (s < 0.0) != flip { -1.0 } else { 1.0 }
+}
+
+/// The 12 edges of a cell as pairs of its corners (a corner is `x + 2y + 4z` of 0 or 1 each).
+pub(crate) const EDGES: [(usize, usize); 12] = [(0, 1), (2, 3), (4, 5), (6, 7), (0, 2), (1, 3), (4, 6), (5, 7), (0, 4), (1, 5), (2, 6), (3, 7)];
+
+/// Which of a cell's 256 ways of corners inside and outside (bit `k` set: corner `k` is inside) the surface can't be drawn through as one
+/// sheet: a face with its corners alternating in and out, or two opposite corners of the cell alone on their side. Two sheets of surface
+/// touch there, and one point for the cell pinches them into a doubled edge or a pinched point.
+pub(crate) fn critical(cfg: usize) -> bool {
+    static TABLE: std::sync::OnceLock<[bool; 256]> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut t = [false; 256];
+        for cfg in 0..256usize {
+            let inside = |k: usize| cfg >> k & 1 == 1;
+            for k in 0..4 {
+                let m = (1usize << k) | (1 << (7 - k));
+                t[cfg] |= cfg == m || cfg == (!m & 0xff);
+            }
+            for axis in 0..3 {
+                for side in 0..2 {
+                    let f: Vec<usize> = (0..8).filter(|&k| (k >> axis & 1) == side).collect();
+                    t[cfg] |= inside(f[0]) == inside(f[3]) && inside(f[1]) == inside(f[2]) && inside(f[0]) != inside(f[1]);
+                }
+            }
+        }
+        t
+    })[cfg]
+}
+
+/// A point this far (in voxels) from every triangle is clear of the surface: a step of one voxel along an axis can't cross it from
+/// there unless the other end is within half a voxel of it, so two points both this far apart from the surface, a step apart, are on the same side.
+const CLEAR: f32 = 0.51;
+
+/// The winding number has to be this far from a half (the line between inside and outside) to overrule the sign the nearest triangle gives a point
+/// that is next to the surface: right at a lone sheet the number is a half, give or take the tree's error, and says nothing there.
+const SURE: f32 = 0.2;
+
+/// The lattice point `i` of block `gi` steps one along `axis` (0, 1 or 2): its index in a field laid out block by block, or `None` past the box
+/// or into a block the field has none of. `block_ids` is each block's number in the grid, in the field's order, and `table` the reverse.
+fn step(gi: usize, i: usize, axis: usize, block_ids: &[u32], table: &[u32], grid: &Grid) -> Option<usize> {
+    let stride = [1, B, B * B][axis];
+    let c = [i % B, (i / B) % B, i / (B * B)][axis];
+    if c + 1 < B {
+        return Some(gi * B3 + i + stride);
+    }
+    let mut b = grid.block_coords(block_ids[gi] as usize);
+    b[axis] += 1;
+    if b[axis] >= grid.blocks[axis] {
+        return None;
+    }
+    let n = table[grid.block_index(b)];
+    (n != u32::MAX).then(|| n as usize * B3 + i + stride - B * stride)
+}
+
+/// Whether the signed field has a step of one voxel, between two points both clear of the surface, that goes from inside to outside: the
+/// nearest triangle's side can't say that (it is the nearest-normal sign of a scan that crosses itself, flipping between neighbours where two
+/// shells overlap), so the whole field has to be signed again by `sign_by_winding`.
+pub(crate) fn has_far_flips(dist: &[f32], block_ids: &[u32], table: &[u32], grid: &Grid) -> bool {
+    let clear = |d: f32| d.is_finite() && d.abs() > CLEAR;
+    dist.par_chunks(B3).enumerate().any(|(gi, d)| {
+        (0..B3).any(|i| {
+            clear(d[i]) && (0..3).any(|axis| step(gi, i, axis, block_ids, table, grid).is_some_and(|j| clear(dist[j]) && (dist[j] < 0.0) != (d[i] < 0.0)))
+        })
+    })
+}
+
+/// Signs a field again by the winding number, where the nearest triangle's side is wrong because the scan crosses itself (it passes through
+/// its own toes, lips and lids, as a stack of overlapping shells would). The distances stay as they are, only which side they are on changes.
+/// - Points clear of the surface (`CLEAR`) are grouped into the lumps that join by steps of one voxel (such a step can't cross the surface), and
+///   each lump takes the side the number says at its farthest point from the surface, more than a half wrapped round it, either way up, being inside.
+///   So a lump is one side throughout, and the field can't flip between two clear points.
+/// - A point next to the surface keeps the side of its nearest triangle, unless the number is sure (`SURE`) of the other.
+/// The tree is asked once for each lump and once for each point at the surface, not once for every point.
+pub(crate) fn sign_by_winding(dist: &mut [f32], block_ids: &[u32], table: &[u32], grid: &Grid, tree: &Winding) {
+    let n = dist.len();
+    let clear = |d: f32| d.is_finite() && d.abs() > CLEAR;
+    let mut parent: Vec<u32> = (0..n as u32).collect();
+    fn find(parent: &mut [u32], mut i: u32) -> u32 {
+        while parent[i as usize] != i {
+            parent[i as usize] = parent[parent[i as usize] as usize];
+            i = parent[i as usize];
+        }
+        i
+    }
+    for gi in 0..n / B3 {
+        for i in 0..B3 {
+            let a = gi * B3 + i;
+            if !clear(dist[a]) {
+                continue;
+            }
+            for axis in 0..3 {
+                if let Some(b) = step(gi, i, axis, block_ids, table, grid).filter(|&b| clear(dist[b])) {
+                    let (ra, rb) = (find(&mut parent, a as u32), find(&mut parent, b as u32));
+                    if ra != rb {
+                        parent[ra as usize] = rb;
+                    }
+                }
+            }
+        }
+    }
+    // Each lump's point farthest from the surface.
+    let mut farthest = vec![u32::MAX; n];
+    for a in 0..n {
+        if clear(dist[a]) {
+            let r = find(&mut parent, a as u32) as usize;
+            if farthest[r] == u32::MAX || dist[a].abs() > dist[farthest[r] as usize].abs() {
+                farthest[r] = a as u32;
+            }
+        }
+    }
+    let world = |a: usize| -> Vec3 {
+        let (gi, i) = (a / B3, a % B3);
+        let o = grid.block_coords(block_ids[gi] as usize) * B as i32 + grid.lo;
+        (o + IVec3::new((i % B) as i32, ((i / B) % B) as i32, (i / (B * B)) as i32)).as_vec3() * grid.size
+    };
+    let inside = |a: usize| tree.at(world(a)).abs() > 0.5;
+    let lumps: Vec<(u32, bool)> = (0..n).into_par_iter().filter(|&r| farthest[r] != u32::MAX).map(|r| (r as u32, inside(farthest[r] as usize))).collect();
+    let mut lump_inside = vec![false; n];
+    for (r, v) in lumps {
+        lump_inside[r as usize] = v;
+    }
+    let roots: Vec<u32> = (0..n).map(|a| if clear(dist[a]) { find(&mut parent, a as u32) } else { 0 }).collect();
+    dist.par_iter_mut().enumerate().for_each(|(a, d)| {
+        if !d.is_finite() {
+            return;
+        }
+        let inside = if clear(*d) {
+            lump_inside[roots[a] as usize]
+        } else {
+            let w = tree.at(world(a)).abs();
+            if (w - 0.5).abs() > SURE { w > 0.5 } else { *d < 0.0 }
+        };
+        let m = d.abs();
+        *d = if inside { -m.max(1e-5) } else { m };
+    });
+}
+
+/// Makes the field one the surface can be drawn through whole, from `start`, the cells (by lower corner) the cell pass found to look at.
+/// Returns the blocks (as numbered in `table`) whose cells have to be made again.
+/// - A `critical` cell: its outside corner nearest the surface is made inside (its distance turned about zero, so the surface bulges across
+///   it by less than a voxel), which joins the two sheets that touched there. Only outside corners turn in, so this ends.
+/// - A cell with a corner the field never reached, and an edge between two it did that crosses the surface (where the scan crosses itself the
+///   nearest-normal sign can flip between neighbours far from any surface, and that edge's quad needs all four cells round it): each corner
+///   not reached takes the sign most of its neighbours have, and a distance a little past the band. That ends too, as each point is filled once.
+/// The fills are only for a mesh with no holes (`fill`): in one with holes a corner the field never reached next to a surface edge is a hole's
+/// cap or its want of one, which the winding sign (or its want) decides. A scan that crosses itself a lot can leave such a flip that runs out to where the field was never made; then the fills are taken back
+/// (they would only move the break) and the critical cells alone are put right.
+pub(crate) fn repair_field(dist: &mut [f32], table: &[u32], grid: &Grid, dims: IVec3, nb: usize, start: Vec<IVec3>, fill: bool) -> Vec<usize> {
+    let mut log: Vec<(usize, f32)> = Vec::new();
+    let (mut again, unsolved) = repair_pass(dist, table, grid, dims, nb, start.clone(), fill, &mut log);
+    if unsolved > 0 && fill {
+        for &(i, v) in log.iter().rev() {
+            dist[i] = v;
+        }
+        log.clear();
+        let (more, _) = repair_pass(dist, table, grid, dims, nb, start, false, &mut log);
+        again.extend(more);
+        again.sort_unstable();
+        again.dedup();
+    }
+    again
+}
+
+/// One go at `repair_field`, with or without the fills, noting each old value in `log`. Also returns how many cells it could not put right
+/// (a cell the surface goes through that has a corner in a block that was never made).
+fn repair_pass(dist: &mut [f32], table: &[u32], grid: &Grid, dims: IVec3, nb: usize, start: Vec<IVec3>, fill: bool, log: &mut Vec<(usize, f32)>) -> (Vec<usize>, usize) {
+    let at = |p: IVec3| -> Option<usize> {
+        if p.cmplt(IVec3::ZERO).any() || p.cmpge(dims).any() {
+            return None;
+        }
+        let bi = table[grid.block_index(p / B as i32)];
+        let l = p % B as i32;
+        (bi != u32::MAX).then(|| bi as usize * B3 + (l.z as usize * B + l.y as usize) * B + l.x as usize)
+    };
+    let mut dirty = vec![false; nb];
+    let mut stack = start;
+    let mut unsolved = 0;
+    let corner_of = |c: IVec3, k: usize| c + IVec3::new((k & 1) as i32, ((k >> 1) & 1) as i32, (k >> 2) as i32);
+    // The cells with this point as a corner are to be made again, and looked at again.
+    let touched = |p: IVec3, dirty: &mut Vec<bool>, stack: &mut Vec<IVec3>| {
+        for j in 0..8 {
+            let n = p - IVec3::new((j & 1) as i32, ((j >> 1) & 1) as i32, (j >> 2) as i32);
+            if n.cmplt(IVec3::ZERO).any() || n.cmpge(dims).any() {
+                continue;
+            }
+            let bi = table[grid.block_index(n / B as i32)];
+            if bi != u32::MAX {
+                dirty[bi as usize] = true;
+                stack.push(n);
+            }
+        }
+    };
+    while let Some(c) = stack.pop() {
+        let idx: Vec<Option<usize>> = (0..8).map(|k| at(corner_of(c, k))).collect();
+        let vals: Vec<f32> = idx.iter().map(|i| i.map_or(f32::INFINITY, |i| dist[i])).collect();
+        if idx.iter().any(|i| i.is_none()) {
+            // Only a cell the surface goes through is a loss.
+            if vals.iter().any(|v| *v < 0.0) && vals.iter().any(|v| v.is_finite() && *v >= 0.0) {
+                unsolved += 1;
+            }
+            continue;
+        }
+        if vals.iter().all(|v| v.is_finite()) {
+            let cfg = (0..8).fold(0usize, |m, k| m | ((vals[k] < 0.0) as usize) << k);
+            if !critical(cfg) {
+                continue;
+            }
+            let k = (0..8).filter(|&k| vals[k] >= 0.0).min_by(|&a, &b| vals[a].total_cmp(&vals[b])).unwrap();
+            let i = idx[k].unwrap();
+            log.push((i, dist[i]));
+            dist[i] = -vals[k].max(0.01);
+            touched(corner_of(c, k), &mut dirty, &mut stack);
+            continue;
+        }
+        let crosses = EDGES.iter().any(|&(a, b)| vals[a].is_finite() && vals[b].is_finite() && (vals[a] < 0.0) != (vals[b] < 0.0));
+        if !crosses || !fill {
+            continue;
+        }
+        for k in (0..8).filter(|&k| !vals[k].is_finite()) {
+            // The sign most of the points round it have: it was no nearer the surface than a band, so it is on the side its neighbours are.
+            let p = corner_of(c, k);
+            let mut inside = 0i32;
+            for j in 0..27 {
+                let q = p + IVec3::new(j % 3 - 1, j / 3 % 3 - 1, j / 9 - 1);
+                if let Some(i) = at(q).filter(|&i| dist[i].is_finite()) {
+                    inside += if dist[i] < 0.0 { 1 } else { -1 };
+                }
+            }
+            let near = (0..8).filter(|&j| vals[j].is_finite()).min_by(|&a, &b| {
+                let (da, db) = ((a ^ k).count_ones(), (b ^ k).count_ones());
+                da.cmp(&db).then(vals[a].abs().total_cmp(&vals[b].abs()))
+            });
+            let Some(j) = near else { continue };
+            let inside = if inside != 0 { inside > 0 } else { vals[j] < 0.0 };
+            let i = idx[k].unwrap();
+            log.push((i, dist[i]));
+            dist[i] = if inside { -(BAND + 0.1) } else { BAND + 0.1 };
+            touched(p, &mut dirty, &mut stack);
+        }
+    }
+    ((0..nb).filter(|&b| dirty[b]).collect(), unsolved)
+}
+
+/// What a block's cells made.
+struct Cells {
+    /// For each cell whose lower corner is in the block: the point it made (an index within `pos`), or `NONE`.
+    at: Vec<u16>,
+    pos: Vec<Vec3>,
+    carry: Vec<Carry>,
+}
+
+const NONE: u16 = u16::MAX;
+
+/// How inside is told from outside at a lattice point.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sign {
+    /// The nearest feature's normal everywhere (what a watertight mesh needs, and all of it).
+    Local,
+    /// The nearest feature's normal, except next to a hole, where the winding number says (and the field reaches
+    /// further, so the hole closes). A mesh with no hole never builds the winding tree, so it costs nothing extra.
+    Winding,
+}
+
+impl Sign {
+    /// `BARRO_REMESH_SIGN=local` forces the nearest-normal sign everywhere, for the bench and the captures that compare.
+    pub fn from_env() -> Sign {
+        match std::env::var("BARRO_REMESH_SIGN").as_deref() {
+            Ok("local") => Sign::Local,
+            _ => Sign::Winding,
+        }
+    }
+}
+
+/// Which triangles touch a hole: the ones with a point that has an edge only one triangle uses (the rim of a hole, or a
+/// loose flap) or more than two do. A point of a watertight surface has as many neighbours as triangles.
+pub fn rim_triangles(adj: &Adjacency, tris: &[[u32; 3]], n: usize) -> Vec<bool> {
+    let open: Vec<bool> = (0..n as u32).into_par_iter().map(|v| adj.neighbours(v).len() != adj.tris_of(v).len()).collect();
+    if !open.par_iter().any(|&o| o) {
+        return Vec::new();
+    }
+    tris.par_iter().map(|t| t.iter().any(|&v| open[v as usize])).collect()
+}
+
+/// Remeshes the model at a voxel size, closing holes (`Sign::Winding`). `adj` is the adjacency of `tris`.
+#[cfg(test)]
+pub fn remesh(pos: &[Vec3], tris: &[[u32; 3]], adj: &Adjacency, size: f32, ctl: &Ctl) -> Result<Remeshed, Stop> {
+    remesh_with(pos, tris, adj, size, Sign::Winding, ctl)
+}
+
+/// Remeshes the model at a voxel size. `adj` is the adjacency of `tris`. Order of everything it returns is the paged one.
+pub fn remesh_with(pos: &[Vec3], tris: &[[u32; 3]], adj: &Adjacency, size: f32, sign: Sign, ctl: &Ctl) -> Result<Remeshed, Stop> {
+    let fail = |s: &str| Err(Stop::Failed(s.to_string()));
+    if !(size > 0.0) || !size.is_finite() {
+        return fail("the voxel size has to be above zero");
+    }
+    if tris.is_empty() || pos.is_empty() {
+        return fail("there's nothing here to remesh");
+    }
+    ctl.check()?;
+    let (bmin, bmax) = pos
+        .par_chunks(16384)
+        .map(|c| c.iter().fold((Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)), |(a, b), &p| (a.min(p), b.max(p))))
+        .reduce(|| (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)), |(a, b), (c, d)| (a.min(c), b.max(d)));
+    let ext = (bmax - bmin) / size;
+    if ext.max_element() > 30_000.0 {
+        return fail("the voxels are too small for a model this size");
+    }
+    // The triangles round a hole reach further, so the field crosses it; the rest are as ever.
+    let rim = if sign == Sign::Winding { rim_triangles(adj, tris, pos.len()) } else { Vec::new() };
+    let winding = (!rim.is_empty()).then(|| Winding::new(pos, tris));
+    let band_of = |ti: u32| if rim.is_empty() || !rim[ti as usize] { BAND } else { BAND_OPEN };
+    let pad = IVec3::splat(if winding.is_some() { BAND_OPEN } else { BAND }.ceil() as i32 + 1);
+    let lo = (bmin / size).floor().as_ivec3() - pad;
+    let hi = (bmax / size).ceil().as_ivec3() + pad;
+    let dims = hi - lo + IVec3::ONE;
+    let blocks = (dims + IVec3::splat(B as i32 - 1)) / B as i32;
+    let table_len = blocks.x as u64 * blocks.y as u64 * blocks.z as u64;
+    if table_len > MAX_TABLE {
+        return fail("the voxels are too small for a model this size");
+    }
+    let grid = Grid { lo, blocks, size };
+    let flip = signed_volume(pos, tris) < 0.0;
+    (ctl.say)(0.02);
+
+    // 1. Each triangle against the blocks it reaches.
+    let lat = |i: u32| grid.to_lattice(pos[i as usize]);
+    let done = AtomicUsize::new(0);
+    let lists: Vec<Vec<u64>> = tris
+        .par_chunks(4096)
+        .enumerate()
+        .map(|(ci, chunk)| {
+            let mut out = Vec::with_capacity(chunk.len() * 3);
+            if ctl.stopped() {
+                return out;
+            }
+            for (k, t) in chunk.iter().enumerate() {
+                let ti = (ci * 4096 + k) as u32;
+                let band = band_of(ti);
+                let [a, b, c] = t.map(lat);
+                let (mn, mx) = (a.min(b).min(c) - Vec3::splat(band), a.max(b).max(c) + Vec3::splat(band));
+                let i0 = IVec3::new(mn.x.ceil() as i32, mn.y.ceil() as i32, mn.z.ceil() as i32).max(IVec3::ZERO);
+                let i1 = IVec3::new(mx.x.floor() as i32, mx.y.floor() as i32, mx.z.floor() as i32).min(dims - IVec3::ONE);
+                if i0.cmpgt(i1).any() {
+                    continue;
+                }
+                let (b0, b1) = (i0 / B as i32, i1 / B as i32);
+                // A big triangle reaches a box much bigger than itself: keep only the blocks it is truly near.
+                let big = (mx - mn).max_element() > 2.0 * band + 3.0;
+                for bz in b0.z..=b1.z {
+                    for by in b0.y..=b1.y {
+                        for bx in b0.x..=b1.x {
+                            if big {
+                                let centre = IVec3::new(bx, by, bz).as_vec3() * B as f32 + Vec3::splat((B - 1) as f32 / 2.0);
+                                let reach = band + 0.866 * (B - 1) as f32;
+                                if closest(centre, a, b, c).2 > reach * reach {
+                                    continue;
+                                }
+                            }
+                            out.push(((grid.block_index(IVec3::new(bx, by, bz)) as u64) << 32) | ti as u64);
+                        }
+                    }
+                }
+            }
+            let n = done.fetch_add(chunk.len(), Ordering::Relaxed) + chunk.len();
+            if ci % 64 == 0 {
+                (ctl.say)(0.02 + 0.10 * n as f32 / tris.len() as f32);
+            }
+            out
+        })
+        .collect();
+    ctl.check()?;
+    let total: usize = lists.iter().map(|l| l.len()).sum();
+    let mut keys: Vec<u64> = Vec::with_capacity(total);
+    for l in lists {
+        keys.extend_from_slice(&l);
+    }
+    keys.par_sort_unstable();
+    (ctl.say)(0.16);
+    ctl.check()?;
+
+    // The blocks that have anything, and the dense table to find them.
+    let mut groups: Vec<(u32, usize, usize)> = Vec::new();
+    let mut start = 0;
+    for i in 1..=keys.len() {
+        if i == keys.len() || keys[i] >> 32 != keys[start] >> 32 {
+            groups.push(((keys[start] >> 32) as u32, start, i));
+            start = i;
+        }
+    }
+    let mut table = vec![u32::MAX; table_len as usize];
+    for (gi, g) in groups.iter().enumerate() {
+        table[g.0 as usize] = gi as u32;
+    }
+    let nb = groups.len();
+    if nb == 0 {
+        return fail("the voxels are bigger than the model");
+    }
+
+    // 2. Each block's nearest triangle and distance for its points.
+    let mut dist = vec![f32::INFINITY; nb * B3];
+    let mut which = vec![u32::MAX; nb * B3];
+    let done = AtomicUsize::new(0);
+    dist.par_chunks_mut(B3).zip(which.par_chunks_mut(B3)).zip(groups.par_iter()).for_each(|((d, w), g)| {
+        if ctl.stopped() {
+            return;
+        }
+        let o = grid.block_coords(g.0 as usize) * B as i32;
+        for &key in &keys[g.1..g.2] {
+            let ti = (key & 0xffff_ffff) as u32;
+            let band = band_of(ti);
+            let [a, b, c] = tris[ti as usize].map(lat);
+            let (mn, mx) = (a.min(b).min(c) - Vec3::splat(band), a.max(b).max(c) + Vec3::splat(band));
+            let s = IVec3::new(mn.x.ceil() as i32, mn.y.ceil() as i32, mn.z.ceil() as i32).max(o);
+            let e = IVec3::new(mx.x.floor() as i32, mx.y.floor() as i32, mx.z.floor() as i32).min(o + IVec3::splat(B as i32 - 1));
+            for z in s.z..=e.z {
+                for y in s.y..=e.y {
+                    for x in s.x..=e.x {
+                        let d2 = closest(Vec3::new(x as f32, y as f32, z as f32), a, b, c).2;
+                        let i = ((z - o.z) as usize * B + (y - o.y) as usize) * B + (x - o.x) as usize;
+                        if d2 <= band * band && d2 < d[i] {
+                            d[i] = d2;
+                            w[i] = ti;
+                        }
+                    }
+                }
+            }
+        }
+        let n = done.fetch_add(1, Ordering::Relaxed) + 1;
+        if n % 256 == 0 {
+            (ctl.say)(0.16 + 0.34 * n as f32 / nb as f32);
+        }
+    });
+    ctl.check()?;
+
+    // 3. The sign of each, from the nearest feature's normal; the distance is signed from here on.
+    let vn = angle_normals(pos, tris, adj);
+    (ctl.say)(0.52);
+    ctl.check()?;
+    let done = AtomicUsize::new(0);
+    dist.par_chunks_mut(B3).zip(which.par_chunks(B3)).zip(groups.par_iter()).for_each(|((d, w), g)| {
+        if ctl.stopped() {
+            return;
+        }
+        let o = grid.block_coords(g.0 as usize) * B as i32;
+        for i in 0..B3 {
+            if w[i] == u32::MAX {
+                continue;
+            }
+            let p = (o + IVec3::new((i % B) as i32, ((i / B) % B) as i32, (i / (B * B)) as i32)).as_vec3();
+            if let Some(wn) = winding.as_ref().filter(|_| rim[w[i] as usize]) {
+                // Next to a hole: more than half wrapped round it, either way up, is inside.
+                let at = (p + grid.lo.as_vec3()) * size;
+                d[i] = d[i].sqrt() * if wn.at(at).abs() > 0.5 { -1.0 } else { 1.0 };
+                continue;
+            }
+            let t = tris[w[i] as usize];
+            let tri = t.map(lat);
+            d[i] = d[i].sqrt() * side(p, tri, t.map(|v| vn[v as usize]), flip);
+        }
+        let n = done.fetch_add(1, Ordering::Relaxed) + 1;
+        if n % 256 == 0 {
+            (ctl.say)(0.52 + 0.14 * n as f32 / nb as f32);
+        }
+    });
+    ctl.check()?;
+
+    // A scan that crosses itself can flip the side between neighbours far from any surface; where it does, the winding number says the sides.
+    if rim.is_empty() {
+        let block_ids: Vec<u32> = groups.iter().map(|g| g.0).collect();
+        if has_far_flips(&dist, &block_ids, &table, &grid) {
+            sign_by_winding(&mut dist, &block_ids, &table, &grid, &Winding::new(pos, tris));
+        }
+        ctl.check()?;
+    }
+
+    // The 9 by 9 by 9 corners a block's cells reach, gathered from it and the blocks beyond.
+    let gather = |bi: usize, dist: &[f32], which: &[u32]| -> (Vec<f32>, Vec<u32>) {
+        let b = grid.block_coords(groups[bi].0 as usize);
+        let mut v = vec![f32::INFINITY; 729];
+        let mut t = vec![u32::MAX; 729];
+        for dz in 0..2i32 {
+            for dy in 0..2i32 {
+                for dx in 0..2i32 {
+                    let nbk = b + IVec3::new(dx, dy, dz);
+                    if nbk.cmpge(blocks).any() {
+                        continue;
+                    }
+                    let n = table[grid.block_index(nbk)];
+                    if n == u32::MAX {
+                        continue;
+                    }
+                    let n = n as usize * B3;
+                    let (rx, ry, rz) = (if dx == 0 { 0..B } else { B..B + 1 }, if dy == 0 { 0..B } else { B..B + 1 }, if dz == 0 { 0..B } else { B..B + 1 });
+                    for lz in rz {
+                        for ly in ry.clone() {
+                            for lx in rx.clone() {
+                                let src = n + (((lz - dz as usize * B) * B + (ly - dy as usize * B)) * B + (lx - dx as usize * B));
+                                let dst = (lz * 9 + ly) * 9 + lx;
+                                v[dst] = dist[src];
+                                t[dst] = which[src];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (v, t)
+    };
+
+    // 4. Surface nets: a point in each cell the surface goes through.
+    let done = AtomicUsize::new(0);
+    // A block's points, and the cells in it that two sheets of surface go through (`critical`).
+    let make_cells = |bi: usize, dist: &[f32], which: &[u32]| -> (Cells, Vec<IVec3>) {
+        let mut out = Cells { at: vec![NONE; B3], pos: Vec::new(), carry: Vec::new() };
+        let mut pinched: Vec<IVec3> = Vec::new();
+        if ctl.stopped() {
+            return (out, pinched);
+        }
+        let (v, tid) = gather(bi, dist, which);
+        let o = grid.block_coords(groups[bi].0 as usize) * B as i32;
+        for cz in 0..B {
+            for cy in 0..B {
+                for cx in 0..B {
+                    let corner = |k: usize| ((cz + (k >> 2)) * 9 + (cy + ((k >> 1) & 1))) * 9 + cx + (k & 1);
+                    let mut vals = [0f32; 8];
+                    let mut inside = 0u32;
+                    let mut finite = true;
+                    for k in 0..8 {
+                        vals[k] = v[corner(k)];
+                        finite &= vals[k].is_finite();
+                        inside += (vals[k] < 0.0) as u32;
+                    }
+                    if !finite {
+                        // A corner the field never reached next to a surface edge: `make_well_composed` fills it in.
+                        let reached = vals.iter().filter(|v| v.is_finite()).count() as u32;
+                        let inside_reached = vals.iter().filter(|v| v.is_finite() && **v < 0.0).count() as u32;
+                        if inside_reached > 0 && inside_reached < reached {
+                            pinched.push(o + IVec3::new(cx as i32, cy as i32, cz as i32));
+                        }
+                        continue;
+                    }
+                    if inside == 0 || inside == 8 {
+                        continue;
+                    }
+                    if critical((0..8).fold(0usize, |m, k| m | ((vals[k] < 0.0) as usize) << k)) {
+                        pinched.push(o + IVec3::new(cx as i32, cy as i32, cz as i32));
+                    }
+                    let mut sum = Vec3::ZERO;
+                    let mut n = 0.0;
+                    for (a, b) in EDGES {
+                        if (vals[a] < 0.0) != (vals[b] < 0.0) {
+                            let t = vals[a] / (vals[a] - vals[b]);
+                            let pa = Vec3::new((a & 1) as f32, ((a >> 1) & 1) as f32, (a >> 2) as f32);
+                            let pb = Vec3::new((b & 1) as f32, ((b >> 1) & 1) as f32, (b >> 2) as f32);
+                            sum += pa + (pb - pa) * t;
+                            n += 1.0;
+                        }
+                    }
+                    let local = sum / n;
+                    let lat_p = (o + IVec3::new(cx as i32, cy as i32, cz as i32)).as_vec3() + local;
+                    // The old triangle nearest the point, among the ones nearest its eight corners; the point then
+                    // moves towards its place on that triangle (by at most half a voxel, so cells keep their order),
+                    // which puts it back on the old surface and keeps the stair steps of the grid out of the shading.
+                    let mut best = (f32::MAX, u32::MAX, Vec3::ZERO, [1.0, 0.0, 0.0]);
+                    for k in 0..8 {
+                        let ti = tid[corner(k)];
+                        // A corner the field was filled in at (see `make_well_composed`) has no triangle.
+                        if ti == best.1 || ti == u32::MAX {
+                            continue;
+                        }
+                        let [a, b, c] = tris[ti as usize].map(lat);
+                        let (q, w, d2, _) = closest(lat_p, a, b, c);
+                        if d2 < best.0 {
+                            best = (d2, ti, q, w);
+                        }
+                    }
+                    let (d2, ti, q, w) = best;
+                    // A point more than a voxel and a half from any old triangle is the cap of a hole: it stays where the field put it.
+                    let step = if d2 > 2.25 { Vec3::ZERO } else { (q - lat_p).clamp_length_max(SNAP) };
+                    out.at[(cz * B + cy) * B + cx] = out.pos.len() as u16;
+                    out.pos.push((lat_p + step + grid.lo.as_vec3()) * size);
+                    out.carry.push(Carry { tri: ti, bary: w });
+                }
+            }
+        }
+        let n = done.fetch_add(1, Ordering::Relaxed) + 1;
+        if n % 256 == 0 {
+            (ctl.say)(0.66 + 0.14 * n as f32 / nb as f32);
+        }
+        (out, pinched)
+    };
+    let (mut cells, pinched): (Vec<Cells>, Vec<Vec<IVec3>>) = (0..nb).into_par_iter().map(|bi| make_cells(bi, &dist, &which)).unzip();
+    ctl.check()?;
+    // Where two sheets of the scan touch (lids, lips, toes) the field is turned so they join, and the blocks that changed are made again.
+    let pinched: Vec<IVec3> = pinched.into_iter().flatten().collect();
+    if !pinched.is_empty() {
+        let again = repair_field(&mut dist, &table, &grid, dims, nb, pinched, rim_triangles(adj, tris, pos.len()).is_empty());
+        let fresh: Vec<(usize, Cells)> = again.par_iter().map(|&bi| (bi, make_cells(bi, &dist, &which).0)).collect();
+        for (bi, c) in fresh {
+            cells[bi] = c;
+        }
+        ctl.check()?;
+    }
+    let mut base = Vec::with_capacity(nb);
+    let mut count = 0usize;
+    for c in &cells {
+        base.push(count as u32);
+        count += c.pos.len();
+    }
+    if count == 0 {
+        return fail("the voxels are bigger than the model");
+    }
+    let mut new_pos: Vec<Vec3> = Vec::with_capacity(count);
+    let mut source: Vec<Carry> = Vec::with_capacity(count);
+    for c in &cells {
+        new_pos.extend_from_slice(&c.pos);
+        source.extend_from_slice(&c.carry);
+    }
+    (ctl.say)(0.82);
+
+    // The point a cell made, by the cell's lower corner in lattice coordinates.
+    let point_of = |c: IVec3| -> Option<u32> {
+        if c.cmplt(IVec3::ZERO).any() || c.cmpge(dims).any() {
+            return None;
+        }
+        let bi = table[grid.block_index(c / B as i32)];
+        if bi == u32::MAX {
+            return None;
+        }
+        let l = c % B as i32;
+        let at = cells[bi as usize].at[((l.z as usize * B) + l.y as usize) * B + l.x as usize];
+        (at != NONE).then(|| base[bi as usize] + at as u32)
+    };
+    let done = AtomicUsize::new(0);
+    let quads: Vec<Vec<[u32; 3]>> = (0..nb)
+        .into_par_iter()
+        .map(|bi| {
+            let mut out: Vec<[u32; 3]> = Vec::new();
+            if ctl.stopped() {
+                return out;
+            }
+            let (v, _) = gather(bi, &dist, &which);
+            let o = grid.block_coords(groups[bi].0 as usize) * B as i32;
+            for z in 0..B {
+                for y in 0..B {
+                    for x in 0..B {
+                        let v0 = v[(z * 9 + y) * 9 + x];
+                        if !v0.is_finite() {
+                            continue;
+                        }
+                        let p = o + IVec3::new(x as i32, y as i32, z as i32);
+                        for axis in 0..3 {
+                            let v1 = v[match axis {
+                                0 => (z * 9 + y) * 9 + x + 1,
+                                1 => (z * 9 + y + 1) * 9 + x,
+                                _ => ((z + 1) * 9 + y) * 9 + x,
+                            }];
+                            if !v1.is_finite() || (v0 < 0.0) == (v1 < 0.0) {
+                                continue;
+                            }
+                            // The four cells round this edge, turning anticlockwise as seen from the end it points to.
+                            let off: [IVec3; 4] = match axis {
+                                0 => [IVec3::new(0, -1, -1), IVec3::new(0, 0, -1), IVec3::new(0, 0, 0), IVec3::new(0, -1, 0)],
+                                1 => [IVec3::new(-1, 0, -1), IVec3::new(-1, 0, 0), IVec3::new(0, 0, 0), IVec3::new(0, 0, -1)],
+                                _ => [IVec3::new(-1, -1, 0), IVec3::new(0, -1, 0), IVec3::new(0, 0, 0), IVec3::new(-1, 0, 0)],
+                            };
+                            let ids = off.map(|d| point_of(p + d));
+                            let (Some(i0), Some(i1), Some(i2), Some(i3)) = (ids[0], ids[1], ids[2], ids[3]) else { continue };
+                            // Outwards is where the distance grows: the edge points that way if it starts inside.
+                            let (q0, q1, q2, q3) = if v0 < 0.0 { (i0, i1, i2, i3) } else { (i0, i3, i2, i1) };
+                            let (a, b, c, d) = (new_pos[q0 as usize], new_pos[q1 as usize], new_pos[q2 as usize], new_pos[q3 as usize]);
+                            // Cut along the shorter diagonal.
+                            if (a - c).length_squared() <= (b - d).length_squared() {
+                                out.push([q0, q1, q2]);
+                                out.push([q0, q2, q3]);
+                            } else {
+                                out.push([q0, q1, q3]);
+                                out.push([q1, q2, q3]);
+                            }
+                        }
+                    }
+                }
+            }
+            let n = done.fetch_add(1, Ordering::Relaxed) + 1;
+            if n % 256 == 0 {
+                (ctl.say)(0.82 + 0.10 * n as f32 / nb as f32);
+            }
+            out
+        })
+        .collect();
+    ctl.check()?;
+    let mut new_tris: Vec<[u32; 3]> = Vec::with_capacity(quads.iter().map(|q| q.len()).sum());
+    for q in &quads {
+        new_tris.extend_from_slice(q);
+    }
+    drop((quads, cells, dist, which, keys, table));
+    if new_tris.is_empty() {
+        return fail("the voxels are bigger than the model");
+    }
+
+    // Into the order the pages want (see `mesh.rs`), the sources following their points.
+    let order = paged_order(&new_pos);
+    let mut remap = vec![0u32; new_pos.len()];
+    for (new, &old) in order.iter().enumerate() {
+        remap[old as usize] = new as u32;
+    }
+    let pos_sorted: Vec<Vec3> = order.par_iter().map(|&o| new_pos[o as usize]).collect();
+    let source_sorted: Vec<Carry> = order.par_iter().map(|&o| source[o as usize]).collect();
+    let tris_sorted = renumbered(new_tris, &remap);
+    (ctl.say)(1.0);
+    Ok(Remeshed { pos: pos_sorted, tris: tris_sorted, source: source_sorted })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::*;
+    use crate::mesh::SculptMesh;
+
+    fn run(m: &SculptMesh, size: f32) -> Remeshed {
+        let cancel = AtomicBool::new(false);
+        let say = |_: f32| {};
+        remesh(&m.pos, &m.tris, &m.adj, size, &Ctl { say: &say, cancel: &cancel }).unwrap()
+    }
+
+    /// Every edge shared by exactly two triangles, once each way: a closed, consistently turned surface.
+    fn edge_problems(tris: &[[u32; 3]]) -> (usize, usize) {
+        let mut e: HashMap<(u32, u32), i32> = HashMap::new();
+        for t in tris {
+            for k in 0..3 {
+                *e.entry((t[k], t[(k + 1) % 3])).or_default() += 1;
+            }
+        }
+        let open = e.iter().filter(|&(&(a, b), _)| !e.contains_key(&(b, a))).count();
+        let doubled = e.values().filter(|&&n| n > 1).count();
+        (open, doubled)
+    }
+
+    fn euler(r: &Remeshed) -> i64 {
+        let mut edges = std::collections::HashSet::new();
+        for t in &r.tris {
+            for k in 0..3 {
+                let (a, b) = (t[k], t[(k + 1) % 3]);
+                edges.insert((a.min(b), a.max(b)));
+            }
+        }
+        r.pos.len() as i64 - edges.len() as i64 + r.tris.len() as i64
+    }
+
+    /// The scans touch and cross themselves (toes, lips, lids, the stylised figures' overlapping parts), so a cell can have two sheets through
+    /// it and the nearest triangle's side can flip between neighbours far from any surface: whatever the voxel size, up to 400 voxels along,
+    /// a remesh of each shipped figure has to come out closed with no doubled edge, and the same by the print check's own counters.
+    #[test]
+    fn the_starters_remesh_closed_and_manifold_at_every_voxel_size() {
+        use crate::starters::{Figure, build};
+        for f in [Figure::Male, Figure::Female, Figure::MaleStylised, Figure::FemaleStylised, Figure::Child, Figure::Head, Figure::Hand] {
+            let m = build(f);
+            let (lo, hi) = m.pos.iter().fold((Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)), |(a, b), &p| (a.min(p), b.max(p)));
+            let longest = (hi - lo).max_element();
+            for cells in [48.0, 83.0, 140.0, 190.0, 260.0, 400.0] {
+                let r = run(&m, longest / cells);
+                let (open, doubled) = edge_problems(&r.tris);
+                assert_eq!((open, doubled), (0, 0), "{} at {cells} voxels along: {open} open, {doubled} doubled", f.name());
+                if cells > 140.0 {
+                    continue;
+                }
+                let report = crate::printcheck::check(&r.pos, &r.tris, &crate::printcheck::Settings { thin: 0.001, reach: 0.01, crossings: false, walls: false }, &|_| {}, &|| false).unwrap();
+                assert!(report.open.is_empty() && report.nonmanifold.is_empty() && report.conflicts.is_empty() && report.pinched.is_empty(), "{} at {cells}: {} open, {} non-manifold, {} conflicts, {} pinched", f.name(), report.open.len(), report.nonmanifold.len(), report.conflicts.len(), report.pinched.len());
+            }
+        }
+    }
+
+    /// Two closed balls put into one mesh that cross each other: the inside is the two together, so the remesh is one closed surface with
+    /// nothing of either ball's skin left inside the other, whatever the voxel size.
+    #[test]
+    fn two_balls_that_cross_remesh_as_their_union() {
+        let a = SculptMesh::icosphere(5, 1.0);
+        let b = SculptMesh::icosphere(5, 1.0);
+        let mut pos = a.pos.clone();
+        pos.extend(b.pos.iter().map(|p| *p + Vec3::new(1.0, 0.2, 0.1)));
+        let n = a.pos.len() as u32;
+        let mut tris: Vec<[u32; 3]> = a.tris.to_vec();
+        tris.extend(b.tris.iter().map(|t| [t[0] + n, t[1] + n, t[2] + n]));
+        let m = SculptMesh::new(pos, tris);
+        for size in [0.11, 0.07, 0.05, 0.031] {
+            let r = run(&m, size);
+            assert_eq!(edge_problems(&r.tris), (0, 0), "at {size}");
+            assert_eq!(euler(&r), 2, "one closed surface at {size}");
+            // Less than two balls' worth of skin (they share a lens of it), more than one's.
+            let cells = run(&a, size).tris.len();
+            assert!(r.tris.len() > cells && r.tris.len() < 2 * cells, "{} triangles against {cells} for one ball", r.tris.len());
+        }
+    }
+
+    #[test]
+    fn a_sphere_stays_a_sphere() {
+        let m = SculptMesh::icosphere(5, 1.0);
+        let size = 0.07;
+        let r = run(&m, size);
+        assert_eq!(edge_problems(&r.tris), (0, 0));
+        assert_eq!(euler(&r), 2);
+        let vol = signed_volume(&r.pos, &r.tris);
+        assert!((vol - 4.0 / 3.0 * std::f64::consts::PI).abs() / vol < 0.02, "{vol}");
+        for p in &r.pos {
+            assert!((p.length() - 1.0).abs() < size * 0.15, "{}", p.length());
+        }
+        // Even: no triangle much bigger than a voxel's face split in two.
+        let longest = r.tris.iter().map(|t| (0..3).map(|k| (r.pos[t[k] as usize] - r.pos[t[(k + 1) % 3] as usize]).length()).fold(0.0, f32::max)).fold(0.0, f32::max);
+        assert!(longest < size * 2.0, "{longest}");
+    }
+
+    #[test]
+    fn the_count_matches_the_estimate() {
+        let m = SculptMesh::icosphere(5, 1.0);
+        let area = area_estimate(&m.pos, &m.tris);
+        for size in [0.1f32, 0.05, 0.03] {
+            let r = run(&m, size);
+            let est = estimate_tris(area, size) as f32;
+            assert!((r.tris.len() as f32 / est - 1.0).abs() < 0.15, "size {size}: made {} estimated {est}", r.tris.len());
+        }
+    }
+
+    #[test]
+    fn an_inside_out_mesh_still_comes_out_facing_outwards() {
+        let mut m = SculptMesh::icosphere(4, 1.0);
+        let tris: Vec<[u32; 3]> = m.tris.iter().map(|t| [t[0], t[2], t[1]]).collect();
+        m.tris = std::sync::Arc::new(tris);
+        let r = run(&m, 0.1);
+        assert!(signed_volume(&r.pos, &r.tris) > 3.5);
+        assert_eq!(edge_problems(&r.tris), (0, 0));
+    }
+
+    #[test]
+    fn big_flat_triangles_and_sharp_corners() {
+        // A cube of 12 triangles, each far bigger than a voxel.
+        let c = [[-1., -1., -1.], [1., -1., -1.], [1., 1., -1.], [-1., 1., -1.], [-1., -1., 1.], [1., -1., 1.], [1., 1., 1.], [-1., 1., 1.]];
+        let pos: Vec<Vec3> = c.iter().map(|p| Vec3::from_array(*p)).collect();
+        let tris: Vec<[u32; 3]> = vec![[0, 2, 1], [0, 3, 2], [4, 5, 6], [4, 6, 7], [0, 1, 5], [0, 5, 4], [1, 2, 6], [1, 6, 5], [2, 3, 7], [2, 7, 6], [3, 0, 4], [3, 4, 7]];
+        let m = SculptMesh::new(pos, tris);
+        assert!(signed_volume(&m.pos, &m.tris) > 0.0);
+        let r = run(&m, 0.13);
+        assert_eq!(edge_problems(&r.tris), (0, 0));
+        assert_eq!(euler(&r), 2);
+        let vol = signed_volume(&r.pos, &r.tris);
+        assert!((vol - 8.0).abs() < 0.8, "{vol}");
+    }
+
+    #[test]
+    fn two_separate_things_stay_two() {
+        let a = SculptMesh::icosphere(4, 1.0);
+        let n = a.pos.len() as u32;
+        let mut pos = a.pos.clone();
+        pos.extend(a.pos.iter().map(|p| *p + Vec3::new(5.0, 0.0, 0.0)));
+        let mut tris = a.tris.to_vec();
+        tris.extend(a.tris.iter().map(|t| t.map(|v| v + n)));
+        let m = SculptMesh::new(pos, tris);
+        let r = run(&m, 0.09);
+        assert_eq!(euler(&r), 4);
+    }
+
+    #[test]
+    fn the_grid_is_the_one_the_shader_draws() {
+        // Every new point sits in a cell whose corners are multiples of the voxel size: the lattice is the origin's.
+        let m = SculptMesh::icosphere(4, 1.0);
+        let size = 0.2;
+        let r = run(&m, size);
+        // Points are inside the cells the surface crosses, so within a voxel of the surface and never far from a lattice point.
+        for p in &r.pos {
+            let q = *p / size;
+            assert!((q - q.round()).abs().max_element() <= 0.5 + 1e-3);
+        }
+    }
+
+    #[test]
+    fn the_mask_goes_across_where_it_was() {
+        let m = SculptMesh::icosphere(5, 1.0);
+        let mask: Vec<f32> = m.pos.iter().map(|p| if p.x > 0.0 { 1.0 } else { 0.0 }).collect();
+        let r = run(&m, 0.05);
+        let carried = carry(&mask, &m.tris, &r.source);
+        assert_eq!(carried.len(), r.pos.len());
+        let mut wrong = 0;
+        for (p, &v) in r.pos.iter().zip(&carried) {
+            // Away from the edge of the mask, a point is plainly masked or not.
+            if p.x.abs() > 0.1 && (v > 0.5) != (p.x > 0.0) {
+                wrong += 1;
+            }
+            if p.x.abs() > 0.1 {
+                assert!(v < 0.05 || v > 0.95, "{v} at {p:?}");
+            }
+        }
+        assert_eq!(wrong, 0);
+        assert!(carried.iter().any(|&v| v > 0.9) && carried.iter().any(|&v| v < 0.1));
+        // And the point a face set would take.
+        let near = r.source[0].nearest_vertex(&m.tris);
+        assert!((near as usize) < m.pos.len());
+    }
+
+    /// A sphere with a few round holes punched in it, the way an import that isn't watertight comes.
+    fn holed(level: u32, radius: f32) -> SculptMesh {
+        let m = SculptMesh::icosphere(level, 1.0);
+        let at = [Vec3::Y, Vec3::new(0.8, -0.3, 0.5).normalize(), Vec3::new(-0.6, -0.2, -0.77).normalize()];
+        let kept: Vec<[u32; 3]> = m
+            .tris
+            .iter()
+            .copied()
+            .filter(|t| {
+                let c = t.iter().map(|&v| m.pos[v as usize]).sum::<Vec3>() / 3.0;
+                at.iter().all(|a| (c - *a).length() > radius)
+            })
+            .collect();
+        assert!(kept.len() < m.tris.len());
+        SculptMesh::new(m.pos.clone(), kept)
+    }
+
+    /// A box from -1 to 1 with each face a grid of `n` by `n` squares (two triangles each), the squares near `holes` left out.
+    fn box_with_holes(n: usize, holes: &[Vec3], radius: f32) -> SculptMesh {
+        let mut pos: Vec<Vec3> = Vec::new();
+        let mut tris: Vec<[u32; 3]> = Vec::new();
+        let mut index: HashMap<(i32, i32, i32), u32> = HashMap::new();
+        let mut vert = |p: Vec3, pos: &mut Vec<Vec3>| -> u32 {
+            let key = ((p.x * 1000.0).round() as i32, (p.y * 1000.0).round() as i32, (p.z * 1000.0).round() as i32);
+            *index.entry(key).or_insert_with(|| {
+                pos.push(p);
+                pos.len() as u32 - 1
+            })
+        };
+        for axis in 0..3 {
+            for sign in [-1.0f32, 1.0] {
+                for i in 0..n {
+                    for j in 0..n {
+                        let at = |a: usize, b: usize| {
+                            let (u, v) = (-1.0 + 2.0 * a as f32 / n as f32, -1.0 + 2.0 * b as f32 / n as f32);
+                            match axis {
+                                0 => Vec3::new(sign, u, v),
+                                1 => Vec3::new(v, sign, u),
+                                _ => Vec3::new(u, v, sign),
+                            }
+                        };
+                        let centre = (at(i, j) + at(i + 1, j + 1)) * 0.5;
+                        if holes.iter().any(|h| (centre - *h).length() < radius) {
+                            continue;
+                        }
+                        let q = [at(i, j), at(i + 1, j), at(i + 1, j + 1), at(i, j + 1)].map(|p| vert(p, &mut pos));
+                        // Wound so the normal faces out.
+                        let corners = [at(i, j), at(i + 1, j), at(i + 1, j + 1)];
+                        let flip = (corners[1] - corners[0]).cross(corners[2] - corners[0]).dot(centre) > 0.0;
+                        let (a, b, c, d) = if flip { (q[0], q[1], q[2], q[3]) } else { (q[0], q[3], q[2], q[1]) };
+                        tris.push([a, b, c]);
+                        tris.push([a, c, d]);
+                    }
+                }
+            }
+        }
+        let pos = pos.into_iter().map(|p| p + Vec3::new(0.0131, 0.0277, -0.0191)).collect();
+        SculptMesh::new(pos, tris)
+    }
+
+    #[test]
+    fn holes_a_few_voxels_wide_in_flat_faces_close_with_the_winding_sign_and_not_without_it() {
+        let cancel = AtomicBool::new(false);
+        let say = |_: f32| {};
+        let m = box_with_holes(20, &[Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, -1.0, 0.2), Vec3::new(0.3, 0.2, 1.0)], 0.3);
+        // Holes of about six voxels across.
+        let size = 0.103;
+        assert!(!rim_triangles(&m.adj, &m.tris, m.pos.len()).is_empty());
+        let local = remesh_with(&m.pos, &m.tris, &m.adj, size, Sign::Local, &Ctl { say: &say, cancel: &cancel }).unwrap();
+        assert!(edge_problems(&local.tris).0 > 0, "the nearest-normal sign was expected to leave the holes open");
+        let wound = remesh_with(&m.pos, &m.tris, &m.adj, size, Sign::Winding, &Ctl { say: &say, cancel: &cancel }).unwrap();
+        assert_eq!(edge_problems(&wound.tris), (0, 0));
+        assert_eq!(euler(&wound), 2);
+        let vol = signed_volume(&wound.pos, &wound.tris);
+        assert!((vol - 8.0).abs() < 0.8, "{vol}");
+        // The plain call does it too.
+        let auto = remesh(&m.pos, &m.tris, &m.adj, size, &Ctl { say: &say, cancel: &cancel }).unwrap();
+        assert_eq!((auto.pos.len(), auto.tris.len()), (wound.pos.len(), wound.tris.len()));
+    }
+
+    #[test]
+    fn a_closed_mesh_is_not_open_and_a_holed_one_is() {
+        let m = SculptMesh::icosphere(4, 1.0);
+        assert!(rim_triangles(&m.adj, &m.tris, m.pos.len()).is_empty());
+        let h = holed(4, 0.12);
+        let rim = rim_triangles(&h.adj, &h.tris, h.pos.len());
+        assert!(rim.iter().any(|&r| r) && rim.iter().any(|&r| !r));
+    }
+
+    #[test]
+    fn round_holes_in_a_sphere_close_with_the_winding_sign_and_leave_no_seam() {
+        let m = holed(5, 0.15);
+        let size = 0.05;
+        let cancel = AtomicBool::new(false);
+        let say = |_: f32| {};
+        let r = remesh_with(&m.pos, &m.tris, &m.adj, size, Sign::Winding, &Ctl { say: &say, cancel: &cancel }).unwrap();
+        assert_eq!(edge_problems(&r.tris), (0, 0));
+        assert_eq!(euler(&r), 2);
+        let vol = signed_volume(&r.pos, &r.tris);
+        assert!((vol - 4.0 / 3.0 * std::f64::consts::PI).abs() / vol < 0.03, "{vol}");
+        for p in &r.pos {
+            assert!((p.length() - 1.0).abs() < size * 0.6, "{}", p.length());
+        }
+        // The plain call sees the holes and does the same.
+        let a = remesh(&m.pos, &m.tris, &m.adj, size, &Ctl { say: &say, cancel: &cancel }).unwrap();
+        assert_eq!((a.pos.len(), a.tris.len()), (r.pos.len(), r.tris.len()));
+    }
+
+    #[test]
+    fn a_closed_mesh_remeshes_the_same_either_way() {
+        let m = SculptMesh::icosphere(5, 1.0);
+        let cancel = AtomicBool::new(false);
+        let say = |_: f32| {};
+        let local = remesh_with(&m.pos, &m.tris, &m.adj, 0.06, Sign::Local, &Ctl { say: &say, cancel: &cancel }).unwrap();
+        let wound = remesh_with(&m.pos, &m.tris, &m.adj, 0.06, Sign::Winding, &Ctl { say: &say, cancel: &cancel }).unwrap();
+        assert_eq!((local.pos.len(), local.tris.len()), (wound.pos.len(), wound.tris.len()));
+        assert_eq!(edge_problems(&wound.tris), (0, 0));
+    }
+
+    /// A dummy layer for each kind: a colour (three numbers a point), a weight (one) and an id that can't blend.
+    #[test]
+    fn any_layer_goes_across_blended_or_by_the_nearest_point() {
+        let m = SculptMesh::icosphere(5, 1.0);
+        let r = run(&m, 0.06);
+        let colour: Vec<f32> = m.pos.iter().flat_map(|p| [p.x * 0.5 + 0.5, p.y * 0.5 + 0.5, p.z * 0.5 + 0.5]).collect();
+        let c = carry_blend(&colour, 3, &m.tris, &r.source);
+        assert_eq!(c.len(), r.pos.len() * 3);
+        for (p, c) in r.pos.iter().zip(c.chunks(3)) {
+            // A smooth ramp stays one: each new point's colour is the old surface's at about where it is.
+            let want = p.normalize() * 0.5 + Vec3::splat(0.5);
+            assert!((Vec3::new(c[0], c[1], c[2]) - want).length() < 0.05, "{c:?} vs {want:?}");
+        }
+        // One number a point is the same call, and one more point of the mask's own (clamped) path agrees.
+        let weight: Vec<f32> = m.pos.iter().map(|p| p.x * 0.5 + 0.5).collect();
+        let one = carry_blend(&weight, 1, &m.tris, &r.source);
+        assert!(carry(&weight, &m.tris, &r.source).iter().zip(&one).all(|(a, b)| (a - b.clamp(0.0, 1.0)).abs() < 1e-6));
+        // Ids are the nearest old point's, so only ids that were there come out, whole.
+        let ids: Vec<u32> = m.pos.iter().map(|p| (p.x > 0.0) as u32 * 7 + (p.y > 0.0) as u32 * 100).collect();
+        let carried = carry_nearest(&ids, &m.tris, &r.source);
+        assert_eq!(carried.len(), r.pos.len());
+        assert!(carried.iter().all(|id| [0, 7, 100, 107].contains(id)));
+        for (p, id) in r.pos.iter().zip(&carried) {
+            if p.x.abs() > 0.1 && p.y.abs() > 0.1 {
+                assert_eq!(*id, (p.x > 0.0) as u32 * 7 + (p.y > 0.0) as u32 * 100);
+            }
+        }
+        assert!(carried.contains(&0) && carried.contains(&107));
+    }
+
+    #[test]
+    fn it_stops_when_told_and_says_when_it_cannot() {
+        let m = SculptMesh::icosphere(4, 1.0);
+        let cancel = AtomicBool::new(true);
+        let say = |_: f32| {};
+        let stop = remesh(&m.pos, &m.tris, &m.adj, 0.1, &Ctl { say: &say, cancel: &cancel });
+        assert_eq!(stop.err(), Some(Stop::Cancelled));
+        let cancel = AtomicBool::new(false);
+        assert!(matches!(remesh(&m.pos, &m.tris, &m.adj, 0.0, &Ctl { say: &say, cancel: &cancel }), Err(Stop::Failed(_))));
+        assert!(matches!(remesh(&m.pos, &m.tris, &m.adj, 1e-6, &Ctl { say: &say, cancel: &cancel }), Err(Stop::Failed(_))));
+    }
+
+    /// A sphere with bumps, the way a sculpt leaves it, and the same with a few holes in it: `cargo test --release
+    /// remesh_timing -- --ignored --nocapture` (`BARRO_BENCH=8` is level 8, 9 is 5.2 million triangles). The holed one times
+    /// the nearest-normal sign (which leaves the holes open) beside the winding number's (which closes them).
+    #[test]
+    #[ignore]
+    fn remesh_timing() {
+        let level: u32 = std::env::var("BARRO_BENCH").ok().and_then(|v| v.parse().ok()).unwrap_or(8);
+        let mut m = SculptMesh::icosphere(level, 1.0);
+        let bumped: Vec<Vec3> = m.pos.iter().map(|p| *p * (1.0 + 0.04 * (p.x * 9.0).sin() * (p.y * 7.0).cos() + 0.02 * (p.z * 23.0).sin())).collect();
+        m.set_positions(bumped);
+        let holes = [Vec3::Y, Vec3::new(0.8, -0.3, 0.5).normalize(), Vec3::new(-0.6, -0.2, -0.77).normalize(), Vec3::X, -Vec3::Z];
+        let kept: Vec<[u32; 3]> = m.tris.iter().copied().filter(|t| {
+            let c = t.iter().map(|&v| m.pos[v as usize]).sum::<Vec3>() / 3.0;
+            holes.iter().all(|h| (c - *h).length() > 0.015)
+        }).collect();
+        let holed = SculptMesh::new(m.pos.clone(), kept);
+        let area = area_estimate(&m.pos, &m.tris);
+        println!("level {level}: {} triangles, area {area:.2}", m.tris.len());
+        let pool = rayon::ThreadPoolBuilder::new().num_threads((std::thread::available_parallelism().map_or(4, |n| n.get()) / 2).max(2)).build().unwrap();
+        let cancel = AtomicBool::new(false);
+        let say = |_: f32| {};
+        for size in [0.02f32, 0.01, 0.005, 0.0025] {
+            let est = estimate_tris(area, size);
+            if est > 3_000_000 {
+                continue;
+            }
+            for (name, mesh, sign) in [("closed, nearest normal", &m, Sign::Local), ("closed, winding", &m, Sign::Winding), ("holed, nearest normal", &holed, Sign::Local), ("holed, winding", &holed, Sign::Winding)] {
+                let t = std::time::Instant::now();
+                let r = pool.install(|| remesh_with(&mesh.pos, &mesh.tris, &mesh.adj, size, sign, &Ctl { say: &say, cancel: &cancel }).unwrap());
+                println!("voxel {size}, {name}: {} triangles (estimated {est}), {} open edges, in {:.0} ms", r.tris.len(), edge_problems(&r.tris).0, t.elapsed().as_secs_f32() * 1000.0);
+            }
+        }
+    }
+}

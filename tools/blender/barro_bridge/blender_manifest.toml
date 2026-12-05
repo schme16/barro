@@ -1,0 +1,13 @@
+schema_version = "1.0.0"
+id = "barro_bridge"
+version = "1.0.0"
+name = "Send to Barro"
+tagline = "Sculpt a mesh in Barro and bring it back to Blender, as a shape key when its points kept their order"
+maintainer = "Shane Gadsby"
+type = "add-on"
+blender_version_min = "4.2.0"
+license = ["SPDX:MIT"]
+tags = ["Import-Export", "Sculpt"]
+
+[permissions]
+files = "Writes the mesh to a temporary .glb and a note for Barro, and reads the .glb Barro sends back"
