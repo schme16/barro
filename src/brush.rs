@@ -1793,7 +1793,8 @@ impl Step {
     /// A stroke's before picture: its points, and (with dynamic topology) the triangles and masks it changed.
     pub fn of(before: &mut Before, topo: Option<&crate::topo::Topo>, mesh: &SculptMesh) -> Step {
         before.nrm = Vec::new();
-        let mut step = Step { verts: std::mem::take(&mut before.verts), pos: std::mem::take(&mut before.pos), mask: std::mem::take(&mut before.mask), layers: std::mem::take(&mut before.rows), ..Step::default() };
+        // A Face set stroke's triangles and what each held: without them the stroke leaves no step at all and can't be undone.
+        let mut step = Step { verts: std::mem::take(&mut before.verts), pos: std::mem::take(&mut before.pos), mask: std::mem::take(&mut before.mask), layers: std::mem::take(&mut before.rows), sets_tris: std::mem::take(&mut before.sets_tris), sets_old: std::mem::take(&mut before.sets_old), ..Step::default() };
         if let Some(t) = topo.filter(|t| !t.journal.is_empty()) {
             (step.tris, step.tri) = t.journal.tris();
             let (slots, old) = t.journal.sets();
@@ -1947,6 +1948,11 @@ mod tests {
         e.dab(&mut m, Dab { centre: Vec3::new(0.0, 0.0, 1.0), radius: 0.3, strength: 1.0, invert: true }, &mut dirty);
         assert!(!m.sets.any());
         assert!(e.before.sets_old.iter().all(|&i| i == 4));
+        // The finished stroke's undo step keeps them (it once came out empty, so the stroke couldn't be undone).
+        let n = e.before.sets_tris.len();
+        let step = Step::of(&mut e.before, None, &m);
+        assert_eq!((step.sets_tris.len(), step.sets_old.len()), (n, n));
+        assert!(n > 100 && step.verts.is_empty());
     }
 
     #[test]

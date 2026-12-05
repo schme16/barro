@@ -1851,7 +1851,7 @@ mod tests {
         s.dab(mesh, Dab { centre: at, radius, strength: 1.0, invert }, dirty);
         dirty.finish(mesh);
         dirty.begin(mesh.pos.len());
-        Step { sets_tris: s.before.sets_tris, sets_old: s.before.sets_old, ..Step::default() }
+        Step::of(&mut s.before, None, mesh)
     }
 
     #[test]
