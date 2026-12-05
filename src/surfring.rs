@@ -130,12 +130,14 @@ pub struct Spot {
     pub lean: Option<Vec3>,
     /// How the clay curves under the ring, so the ring follows it instead of standing off a ball or a slope; none is flat.
     pub bend: Option<Bend>,
+    /// A mirror copy's: the way across flips, so a tip lies as its mirror image, as the brush lays it.
+    pub mirrored: bool,
 }
 
 impl Spot {
     /// The same landing for a mirror or radial copy, which carries the centre, the facing and the turns across.
     pub fn through(&self, t: &glam::Affine3A) -> Spot {
-        Spot { centre: t.transform_point3(self.centre), normal: t.transform_vector3(self.normal).normalize_or(self.normal), way: self.way.map(|w| t.transform_vector3(w)), lean: self.lean.map(|l| t.transform_vector3(l)), bend: self.bend.map(|b| Bend { e1: t.transform_vector3(b.e1), e2: t.transform_vector3(b.e2), k: b.k }), ..*self }
+        Spot { centre: t.transform_point3(self.centre), normal: t.transform_vector3(self.normal).normalize_or(self.normal), way: self.way.map(|w| t.transform_vector3(w)), lean: self.lean.map(|l| t.transform_vector3(l)), bend: self.bend.map(|b| Bend { e1: t.transform_vector3(b.e1), e2: t.transform_vector3(b.e2), k: b.k }), mirrored: self.mirrored != (t.matrix3.determinant() < 0.0), ..*self }
     }
 
     /// Two directions along the surface, at right angles: the square's sides when it has no heading yet, and the ring's points.
@@ -147,7 +149,8 @@ impl Spot {
             let f = toward - self.normal * toward.dot(self.normal);
             f.try_normalize().unwrap_or_else(|| self.normal.any_orthonormal_vector())
         });
-        (along, self.normal.cross(along))
+        let across = self.normal.cross(along);
+        (along, if self.mirrored { -across } else { across })
     }
 
     /// Where the clay is under the point `d` along from the centre in the plane: lifted off the plane by the bend, and never past a
@@ -537,7 +540,7 @@ mod tests {
     }
 
     fn top_spot(radius: f32) -> Spot {
-        Spot { centre: Vec3::new(0.0, 0.0, 1.0), normal: Vec3::Z, radius, way: None, lean: None, bend: None }
+        Spot { centre: Vec3::new(0.0, 0.0, 1.0), normal: Vec3::Z, radius, way: None, lean: None, bend: None, mirrored: false }
     }
 
     #[test]
@@ -622,13 +625,17 @@ mod tests {
     #[test]
     fn a_copy_lands_mirrored_with_its_facing_and_turn() {
         let mirror = glam::Affine3A::from_scale(Vec3::new(-1.0, 1.0, 1.0));
-        let s = Spot { centre: Vec3::new(0.5, 0.2, 1.0), normal: Vec3::new(0.6, 0.0, 0.8), radius: 0.1, way: Some(Vec3::Y), lean: Some(Vec3::X * 0.5), bend: None };
+        let s = Spot { centre: Vec3::new(0.5, 0.2, 1.0), normal: Vec3::new(0.6, 0.0, 0.8), radius: 0.1, way: Some(Vec3::Y), lean: Some(Vec3::X * 0.5), bend: None, mirrored: false };
         let m = s.through(&mirror);
         assert!((m.centre - Vec3::new(-0.5, 0.2, 1.0)).length() < 1e-5);
         assert!((m.normal - Vec3::new(-0.6, 0.0, 0.8)).length() < 1e-5);
         assert_eq!(m.way, Some(Vec3::Y));
         assert!((m.lean.unwrap() - Vec3::new(-0.5, 0.0, 0.0)).length() < 1e-5);
         assert_eq!(m.radius, 0.1);
+        // A tip's two ways are the mirror images of the original's, so it lies as the brush lays it; mirrored twice, it is the original again.
+        let ((a, b), (ma, mb)) = (s.basis(Vec3::X), m.basis(Vec3::X));
+        assert!((ma - mirror.transform_vector3(a)).length() < 1e-4 && (mb - mirror.transform_vector3(b)).length() < 1e-4, "{ma} {mb} against {a} {b}");
+        assert!(!m.through(&mirror).mirrored);
     }
 
     #[test]
@@ -640,7 +647,7 @@ mod tests {
         assert!(footprint(&mesh, Vec3::splat(5.0), 0.2).is_none());
         // And it bends away from the plane the way a unit ball does: down by d^2 / 2 at d along it, whichever way.
         let bend = bend.expect("a sphere has a bend");
-        let spot = Spot { centre: at, normal: n, radius: 0.2, way: None, lean: None, bend: Some(bend) };
+        let spot = Spot { centre: at, normal: n, radius: 0.2, way: None, lean: None, bend: Some(bend), mirrored: false };
         for d in [bend.e1 * 0.2, bend.e2 * 0.2, (bend.e1 + bend.e2).normalize() * 0.2] {
             let down = (spot.lifted(d) - at - d).dot(n);
             assert!((down + 0.02).abs() < 0.004, "a ring 0.2 out on a unit ball sits 0.02 below the plane, got {down}");
@@ -678,7 +685,7 @@ mod tests {
                 std::hint::black_box(footprint(&mesh, at, 0.15));
             }
             let normal_ms = t.elapsed().as_secs_f64() * 1000.0 / n as f64;
-            let spot = Spot { centre: at, normal: at, radius: 0.15, way: Some(Vec3::X), lean: None, bend: footprint(&mesh, at, 0.15).and_then(|f| f.1) };
+            let spot = Spot { centre: at, normal: at, radius: 0.15, way: Some(Vec3::X), lean: None, bend: footprint(&mesh, at, 0.15).and_then(|f| f.1), mirrored: false };
             for (name, square, ghosts) in [("circle", false, 0), ("square", true, 0), ("circle with 7 ghosts", false, 7)] {
                 let look = Look { mode: Mode::Build, square, pressed: Some((0.7, 0.5)), rings: USUAL_RINGS, tip: None };
                 let ctx = egui::Context::default();

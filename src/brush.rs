@@ -710,6 +710,12 @@ impl Tip {
         Tip { along, across: normal.cross(along), half: r * 0.9 }
     }
 
+    /// The same tip for a mirrored copy: the way across flips with it, so the copy is the tip's mirror image and not the tip turned half round
+    /// (the cross product alone keeps the hand, which turned a tiled tip's rows out of line across the mirror).
+    fn mirrored(self, mirrored: bool) -> Tip {
+        Tip { across: if mirrored { -self.across } else { self.across }, ..self }
+    }
+
     /// 1 across the middle, easing to 0 at the edges; 0 outside the square.
     fn weight(&self, off: Vec3) -> f32 {
         let t = off.dot(self.along).abs().max(off.dot(self.across).abs()) / self.half;
@@ -985,7 +991,7 @@ impl Stroke {
                         Spin::View => self.view_way,
                         Spin::Stroke => self.lean.or(self.view_way),
                     };
-                    Some((stamp, Tip::new(normal, self.copies[k].transform_vector3(way.unwrap_or(Vec3::ZERO)), r)))
+                    Some((stamp, Tip::new(normal, self.copies[k].transform_vector3(way.unwrap_or(Vec3::ZERO)), r).mirrored(self.copies[k].matrix3.determinant() < 0.0)))
                 });
                 if stamp.is_some() && aim.is_none() {
                     return Vec::new();
@@ -1371,7 +1377,7 @@ impl Stroke {
             // A tip lays its picture on the clay as it does for the brushes that move it, and reaches past the ring at its corners.
             let aim = match self.shape.stamp() {
                 Some(stamp) => match self.surface(mesh, &pages, dab, walk) {
-                    Some((normal, _)) => Some((stamp, Tip::new(normal, heading, r))),
+                    Some((normal, _)) => Some((stamp, Tip::new(normal, heading, r).mirrored(mirrored))),
                     None => return Vec::new(),
                 },
                 None => None,
@@ -1397,7 +1403,7 @@ impl Stroke {
         let reach = r * 0.12 * dab.strength;
         let tool = self.tool;
         // Clay buildup: the square tip's two sides, across the surface.
-        let tip = Tip::new(normal, heading, r);
+        let tip = Tip::new(normal, heading, r).mirrored(mirrored);
         // How thick a layer is: Clay stops a vertex at this rise above where it began, and
         // buildup lays this much under the middle of its tip.
         let layer = reach * if tool == Tool::Clay { 3.0 } else { 4.0 };

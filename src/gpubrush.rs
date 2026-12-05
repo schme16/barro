@@ -512,7 +512,7 @@ impl GpuBrush {
         u.h4 = [offset.x, offset.y, offset.z, 0.0];
         for (k, c) in copies.iter().take(MAXC).enumerate() {
             let col = |v: glam::Vec3A| [v.x, v.y, v.z, 0.0];
-            u.copies[k] = CopyU { c: [c.centre.x, c.centre.y, c.centre.z, search], m0: col(c.turn.x_axis), m1: col(c.turn.y_axis), m2: col(c.turn.z_axis), way: [c.way.x, c.way.y, c.way.z, 0.0], lean: c.lean.map_or([0.0; 4], |l| [l.x, l.y, l.z, 1.0]) };
+            u.copies[k] = CopyU { c: [c.centre.x, c.centre.y, c.centre.z, search], m0: col(c.turn.x_axis), m1: col(c.turn.y_axis), m2: col(c.turn.z_axis), way: [c.way.x, c.way.y, c.way.z, if c.turn.determinant() < 0.0 { 1.0 } else { 0.0 }], lean: c.lean.map_or([0.0; 4], |l| [l.x, l.y, l.z, 1.0]) };
         }
         let mut bytes = bytemuck::bytes_of(&u).to_vec();
         bytes.resize(SLOT, 0);
@@ -1299,6 +1299,8 @@ mod tests {
     fn gpu_brush_tips_match_the_processor() {
         for (what, tool) in [("draw", Tool::Draw), ("clay", Tool::Clay), ("mask", Tool::Mask)] {
             check(&format!("{what} with a star tip"), tool, vec![], &dabs(Vec3::new(0.5, 0.6, 0.6), 4), Some(Made::Star), None);
+            // Grain is lopsided every way, so a copy across the mirror that laid it turned half round would show.
+            check(&format!("{what} with a grain tip and a mirror"), tool, vec![Affine3A::IDENTITY, mirror_x()], &dabs(Vec3::new(0.5, 0.6, 0.6), 4), Some(Made::Grain), None);
         }
     }
 

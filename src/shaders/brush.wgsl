@@ -393,7 +393,9 @@ fn apply1(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index
                 let fl = cp.way.xyz - normal * dot(cp.way.xyz, normal);
                 var along = any_ortho(normal);
                 if length(fl) > 1e-30 { along = normalize(fl); }
-                let across = cross(normal, along);
+                // A mirrored copy (way.w set) flips the way across, so it lays the tip's mirror image.
+                var across = cross(normal, along);
+                if cp.way.w > 0.5 { across = -across; }
                 w = stamp_sample(dot(off, along) / r, -dot(off, across) / r);
             } else if d < r {
                 w = falloff(d / r);

@@ -500,3 +500,30 @@ fn a_hook_left_behind_is_laid_the_rest_of_the_way_when_the_pen_lifts() {
     let (needles, folds) = torn(&m);
     assert!(folds == 0 && needles < 200, "{needles} needles, {folds} folds");
 }
+
+#[test]
+fn a_mirrored_copy_lays_the_tip_as_its_mirror_image() {
+    // The top row bright: the dab lays on its +Y side, and so must its copy across X (it once laid on -Y, the tip turned half round, which put a
+    // tiled tip's rows out of line across the mirror).
+    let at = Vec3::new(0.35, 0.0, 1.0).normalize();
+    let side = |x: f32, y: f32| Vec3::new(x, y, 1.0).normalize();
+    for tool in [Tool::Draw, Tool::Mask, Tool::Grab] {
+        let (mut m, mut d) = fresh(7);
+        let start = m.pos.clone();
+        let mut s = Stroke::begin(tool, &m, Before::default());
+        s.symmetry(Symmetry { mirror: [true, false, false], ..Symmetry::default() }.copies(Affine3A::IDENTITY));
+        s.shaped(top_tip(), Vec3::X);
+        let dab = Dab { centre: at, radius: 0.25, strength: 1.0, invert: false };
+        if tool == Tool::Grab {
+            s.grab(&m, dab);
+            s.drag(&mut m, Vec3::new(0.0, 0.0, 0.2), &mut d);
+        } else {
+            s.dab(&mut m, dab, &mut d);
+        }
+        let got = |p: Vec3| if tool == Tool::Mask { m.mask.get(nearest(&m, p)) } else { lift(&m, &start, p) };
+        for x in [0.35, -0.35] {
+            let (up, down) = (got(side(x, 0.12)), got(side(x, -0.12)));
+            assert!(up > 0.002 && down < up * 0.1, "{tool:?} at x {x}: {up} above, {down} below");
+        }
+    }
+}

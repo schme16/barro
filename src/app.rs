@@ -1626,7 +1626,7 @@ impl BarroApp {
         } else {
             heading
         };
-        surfring::Spot { centre: h, normal, radius, way, lean: lean.filter(|_| matches!(tool, Tool::ClayBuildup | Tool::Flatten) || stamping), bend }
+        surfring::Spot { centre: h, normal, radius, way, lean: lean.filter(|_| matches!(tool, Tool::ClayBuildup | Tool::Flatten) || stamping), bend, mirrored: false }
     }
 
     /// The ring's mode: from Alt and the tool, or for Face sets the colour of the set it paints (brass for the plain first set).
