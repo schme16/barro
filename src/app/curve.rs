@@ -32,6 +32,57 @@ use crate::theme::{self, pal};
 use crate::trace;
 use crate::tube;
 
+/// What **Make it clay** does with the clay in hand, beside making the new object.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum With {
+    /// Left beside it, an object of its own.
+    Beside,
+    /// Joined on (the Boolean tool's join).
+    Join,
+    /// Taken out of it (Subtract): a groove, a hole, a notch.
+    Cut,
+    /// The clay outside it taken away (Intersect): a lathe turns the model down to its profile, a trace saws round its outline.
+    Trim,
+}
+
+impl With {
+    pub const ALL: [With; 4] = [With::Beside, With::Join, With::Cut, With::Trim];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            With::Beside => "Beside it",
+            With::Join => "Join",
+            With::Cut => "Cut out",
+            With::Trim => "Trim to it",
+        }
+    }
+
+    pub fn tip(self) -> &'static str {
+        match self {
+            With::Beside => "Add it as an object of its own, next to the model. The clay you are sculpting isn't touched",
+            With::Join => "Join it to the clay you are sculpting (the Boolean tool's join), so it becomes part of the model",
+            With::Cut => "Take it out of the clay you are sculpting (the Boolean tool's subtract): a groove, a hole, a notch. It is used up",
+            With::Trim => "Keep only the clay inside it and cut the rest away (the Boolean tool's intersect): a lathe turns the model down to its profile, a trace saws round its outline. It is used up",
+        }
+    }
+
+    /// The Boolean tool's operation, for all but Beside.
+    pub fn op(self) -> Option<crate::boolean::Op> {
+        use crate::boolean::Op;
+        match self {
+            With::Beside => None,
+            With::Join => Some(Op::Join),
+            With::Cut => Some(Op::Subtract),
+            With::Trim => Some(Op::Intersect),
+        }
+    }
+
+    /// Cuts or trims, so what is made has to be a closed solid and is a tool rather than clay.
+    pub fn takes_away(self) -> bool {
+        matches!(self, With::Cut | With::Trim)
+    }
+}
+
 /// The two ids the preview takes turns in on the card (the extract's are the two above these).
 const PREVIEW_IDS: [u64; 2] = [u64::MAX - 3, u64::MAX - 2];
 
@@ -191,10 +242,12 @@ pub struct Curve {
     pub axis: Axis,
     /// A tube's radius follows how hard the pen presses while a curve is drawn.
     pub pen_radius: bool,
-    /// **Make it clay** joins the new object to the one in hand (the Boolean tool's join) instead of leaving it beside it, and whether
-    /// the join is the smooth blend.
-    pub join: bool,
+    /// What **Make it clay** does with the clay in hand: leaves the new object beside it, joins it on, cuts it out, or trims the clay to
+    /// it; and whether the seam is the smooth blend.
+    pub with: With,
     pub blend: bool,
+    /// Trace's slab goes all the way through the model when it cuts or trims, like a bandsaw, whatever Thickness says.
+    pub through: bool,
     pub plane: Option<Plane>,
     job: Option<Job>,
     asked: Option<Spec>,
@@ -229,8 +282,9 @@ impl Default for Curve {
             mirror: false,
             axis: Axis::Y,
             pen_radius: true,
-            join: false,
+            with: With::Beside,
             blend: false,
+            through: true,
             plane: None,
             job: None,
             asked: None,
@@ -297,18 +351,29 @@ impl Curve {
         let plane = self.plane?;
         (self.lathe.pts.len() >= 2).then(|| {
             let outline = self.lathe.pts.iter().map(|c| CurvePt { p: plane.local(c.p), radius: 0.0, twist: 0.0, ..*c }).collect();
-            Spec::Lathe { outline, params: lathe::Params { segments: self.lathe.look.segments, close_ends: self.lathe.look.close_ends, sweep: self.lathe.look.sweep.to_radians() }, plane }
+            // What cuts or trims has to be closed, so its ends are capped whatever the panel says.
+            let close_ends = self.lathe.look.close_ends || self.with.takes_away();
+            Spec::Lathe { outline, params: lathe::Params { segments: self.lathe.look.segments, close_ends, sweep: self.lathe.look.sweep.to_radians() }, plane }
         })
     }
 
-    /// The slab a worker would build now, if the outline goes round three points or more. `scale` is the scene's size (`curve_scale`).
-    pub fn trace_spec(&self, scale: f32) -> Option<Spec> {
+    /// The slab a worker would build now, if the outline goes round three points or more. `scale` is the scene's size (`curve_scale`);
+    /// `depth`, how thick a slab has to be to go right through the model, is the thickness when it cuts or trims all the way through.
+    pub fn trace_spec(&self, scale: f32, depth: f32) -> Option<Spec> {
         let plane = self.trace_plane?;
         (self.trace.pts.len() >= 3).then(|| {
             let outline = self.trace.pts.iter().map(|c| CurvePt { p: plane.local(c.p), radius: 0.0, twist: 0.0, ..*c }).collect();
             let look = &self.trace.look;
-            Spec::Trace { outline, params: trace::Params { thickness: look.radius * scale, round: look.round * scale, detail: look.detail, puff: look.puff }, plane }
+            let thickness = if self.bandsaw() { depth } else { look.radius * scale };
+            // A puffed slab is thin at its edges, so it wouldn't go through: through is straight-sided.
+            let puff = if self.bandsaw() { 0.0 } else { look.puff };
+            Spec::Trace { outline, params: trace::Params { thickness, round: look.round * scale, detail: look.detail, puff }, plane }
         })
+    }
+
+    /// Trace cuts or trims all the way through the model.
+    pub fn bandsaw(&self) -> bool {
+        self.through && self.with.takes_away()
     }
 
     /// Forgets the plane a curve of this kind was drawn in, so the next one is drawn square to the view as it is then.
@@ -338,6 +403,13 @@ impl BarroApp {
         let b = self.scene_bounds();
         let size = (b.max - b.min).max_element() * 0.5;
         (size / self.object.matrix3.x_axis.length().max(1e-6)).max(1e-4)
+    }
+
+    /// How thick Trace's slab has to be to go right through the model from its plane, which is through the model's middle: the box's
+    /// diagonal and a tenth more, so the slab's rounded faces are well outside the clay.
+    fn through_depth(&self) -> f32 {
+        let b = self.mesh.bounds();
+        ((b.max - b.min).length() * 1.1).max(1e-3)
     }
 
     /// The lathe's plane as the camera sees the axis now.
@@ -524,7 +596,7 @@ impl BarroApp {
                 self.curve.tube_spec(copies, Vec3::Y)
             }
             Kind::Lathe => self.curve.lathe_spec(),
-            Kind::Trace => self.curve.trace_spec(self.curve_scale()),
+            Kind::Trace => self.curve.trace_spec(self.curve_scale(), self.through_depth()),
         }
     }
 
@@ -655,19 +727,29 @@ impl BarroApp {
         // and then the tube.
         let before = self.pick_now();
         self.note_added(vec![id], before);
-        let (join, blend) = (self.curve.join, self.curve.blend);
-        // A join changes the clay in hand, so it has to be one that can be changed (it may have been hidden to trace a picture behind it).
-        let joined = match (join, held) {
-            (false, _) => Err(""),
-            (true, Some(why)) => Err(why),
-            (true, None) => self.boolean_join_with(ctx, id, blend.then_some(reach)),
+        let (with, blend) = (self.curve.with, self.curve.blend);
+        // A join, cut or trim changes the clay in hand, so it has to be one that can be changed (it may have been hidden to trace a
+        // picture behind it).
+        let joined = match (with.op(), held) {
+            (None, _) => Err(""),
+            (Some(_), Some(why)) => Err(why),
+            (Some(op), None) => self.boolean_with(ctx, id, op, blend.then_some(reach)),
+        };
+        let doing = match with {
+            With::Beside | With::Join => "join",
+            With::Cut => "cut",
+            With::Trim => "trim to",
         };
         match joined {
-            Ok(()) => self.files.say(format!("Made {} triangles and joining them to the model", short_count(tris))),
+            Ok(()) => self.files.say(match with {
+                With::Cut => format!("Made {} triangles and cutting them out of the model", short_count(tris)),
+                With::Trim => format!("Made {} triangles and trimming the model to them", short_count(tris)),
+                _ => format!("Made {} triangles and joining them to the model", short_count(tris)),
+            }),
             Err(why) => {
                 self.pending = Some(id);
-                if join {
-                    self.files.say(format!("Made {} triangles as {}, but couldn't join it: {}", short_count(tris), self.objs.list[at].name, why.to_lowercase()));
+                if with.op().is_some() {
+                    self.files.say(format!("Made {} triangles as {}, but couldn't {doing} it: {}", short_count(tris), self.objs.list[at].name, why.to_lowercase()));
                 } else {
                     self.files.say(format!("Made {} triangles as {}", short_count(tris), self.objs.list[at].name));
                 }
@@ -813,17 +895,20 @@ impl BarroApp {
                     ui.label(RichText::new(format!("{:.2}", cv.lift)).font(theme::mono(12.0)).color(p.text));
                     ui.end_row();
                 } else if kind == Kind::Trace {
+                    let saw = cv.bandsaw();
                     let look = &mut cv.trace.look;
                     ui.label(RichText::new("Thickness").color(p.text_2));
-                    ui.add(egui::Slider::new(&mut look.radius, 0.005..=1.0).logarithmic(true).show_value(false)).on_hover_text("How thick the slab is, from its top to its bottom");
-                    ui.label(RichText::new(format!("{:.3}", look.radius * scale)).font(theme::mono(12.0)).color(p.text));
+                    let t = ui.add_enabled(!saw, egui::Slider::new(&mut look.radius, 0.005..=1.0).logarithmic(true).show_value(false));
+                    if saw { t.on_disabled_hover_text("It goes all the way through the model to cut or trim; turn All the way through off to set it") } else { t.on_hover_text("How thick the slab is, from its top to its bottom") };
+                    ui.label(RichText::new(if saw { "through".to_string() } else { format!("{:.3}", look.radius * scale) }).font(theme::mono(12.0)).color(p.text));
                     ui.end_row();
                     ui.label(RichText::new("Rounding").color(p.text_2));
                     ui.add(egui::Slider::new(&mut look.round, 0.001..=1.0).logarithmic(true).show_value(false)).on_hover_text("How far in from the outline the edge rounds over before the top is flat. Small is a crisp edge; past half the shape's width it is a pillow");
                     ui.label(RichText::new(format!("{:.3}", look.round * scale)).font(theme::mono(12.0)).color(p.text));
                     ui.end_row();
                     ui.label(RichText::new("Puff").color(p.text_2));
-                    ui.add(egui::Slider::new(&mut look.puff, 0.0..=1.0).show_value(false)).on_hover_text("Blows the shape up like a balloon: 0 is the slab Rounding makes, 1 makes each part as round as it is wide, a body fat and its legs thin. With Thickness about as wide as the shape, a full puff is round all over");
+                    let t = ui.add_enabled(!saw, egui::Slider::new(&mut look.puff, 0.0..=1.0).show_value(false));
+                    if saw { t.on_disabled_hover_text("Going all the way through, the sides are straight") } else { t.on_hover_text("Blows the shape up like a balloon: 0 is the slab Rounding makes, 1 makes each part as round as it is wide, a body fat and its legs thin. With Thickness about as wide as the shape, a full puff is round all over") };
                     ui.label(RichText::new(format!("{:.2}", look.puff)).font(theme::mono(12.0)).color(p.text));
                     ui.end_row();
                     ui.label(RichText::new("Detail").color(p.text_2));
@@ -890,7 +975,12 @@ impl BarroApp {
                         }
                     }
                 });
-                ui.checkbox(&mut cv.lathe.look.close_ends, "Close the ends").on_hover_text("Cap an end that isn't on the axis with a flat disc; off, it stays open, like the mouth of a vase");
+                if cv.with.takes_away() {
+                    let mut on = true;
+                    ui.add_enabled(false, egui::Checkbox::new(&mut on, "Close the ends")).on_disabled_hover_text("What cuts or trims has to be closed, so its ends are capped");
+                } else {
+                    ui.checkbox(&mut cv.lathe.look.close_ends, "Close the ends").on_hover_text("Cap an end that isn't on the axis with a flat disc; off, it stays open, like the mouth of a vase");
+                }
                 let mut corner = sel.is_some_and(|i| cv.lathe.pts[i].sharp);
                 if ui.add_enabled(sel.is_some(), egui::Checkbox::new(&mut corner, "Corner at the picked point")).on_hover_text("A sharp turn in the outline (the edge of a flat top) instead of a smooth bend").changed() && let Some(i) = sel {
                     cv.lathe.pts[i].sharp = corner;
@@ -905,15 +995,33 @@ impl BarroApp {
                 ui.label(RichText::new(" ").color(p.text_2));
             }
             ui.add_space(4.0);
-            ui.checkbox(&mut cv.join, "Join to the model").on_hover_text("Make it clay, then join it to the clay you are sculpting (the Boolean tool's join), so it becomes part of the model. Undo takes the join back");
-            if cv.join {
+            ui.label(RichText::new("With the model").color(p.text_2));
+            ui.horizontal(|ui| {
+                for w in With::ALL {
+                    ui.selectable_value(&mut cv.with, w, w.name()).on_hover_text(format!("{}. Undo takes it back", w.tip()));
+                }
+            });
+            if cv.with != With::Beside {
                 ui.checkbox(&mut cv.blend, "Blend the seam").on_hover_text("A smooth fillet where they meet, as wide as about half the tube (the Boolean tool's smooth blend; slower, and it remeshes the model)");
+            }
+            if kind == Kind::Trace && cv.with.takes_away() {
+                ui.checkbox(&mut cv.through, "All the way through").on_hover_text("The slab goes right through the model whatever Thickness says, so the outline cuts like a bandsaw: Trim to it saws the model to the outline, Cut out makes a hole through it. Off, it cuts only as deep as the slab is thick");
             }
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 let can = cv.edit(kind).pts.len() >= least(kind) && problem.is_none() && !busy;
-                let b = ui.add_enabled(can, egui::Button::new(if cv.join { "Make it clay and join" } else { "Make it clay" }));
-                make = (if can { b.on_hover_text(format!("Add it as a new object, next to this one, with its own undo{}. The clay you are sculpting isn't touched", crate::keymap::paren(Action::CurveMake))) } else { b.on_disabled_hover_text(if kind == Kind::Trace { "Draw an outline first" } else { "Draw a curve first" }) }).clicked();
+                let label = match cv.with {
+                    With::Beside => "Make it clay",
+                    With::Join => "Make it clay and join",
+                    With::Cut => "Cut it out",
+                    With::Trim => "Trim to it",
+                };
+                let tip = match cv.with {
+                    With::Beside => format!("Add it as a new object, next to this one, with its own undo{}. The clay you are sculpting isn't touched", crate::keymap::paren(Action::CurveMake)),
+                    w => format!("{}{}", w.tip(), crate::keymap::paren(Action::CurveMake)),
+                };
+                let b = ui.add_enabled(can, egui::Button::new(label));
+                make = (if can { b.on_hover_text(tip) } else { b.on_disabled_hover_text(if kind == Kind::Trace { "Draw an outline first" } else { "Draw a curve first" }) }).clicked();
                 start_again = ui.add_enabled(!cv.edit(kind).is_empty(), egui::Button::new("Start again")).on_hover_text(format!("Throw the curve away and begin another{}", crate::keymap::hint(Action::Undo).map(|h| format!(" ({h} gets it back)")).unwrap_or_default())).clicked();
                 let e = cv.edit(kind);
                 let undo_tip = crate::keymap::with_key("Take the last change to the curve back", Action::Undo);
@@ -1087,4 +1195,82 @@ mod tests {
         let mid = s.pos.iter().fold(Vec3::ZERO, |a, p| a + *p) / s.pos.len() as f32;
         assert!((mid.z - 1.0).abs() < 0.05 && mid.y.abs() < 0.05);
     }
+
+    /// A ball of radius 1 about the origin, spun about Y, as `boolean::run` takes it.
+    fn ball() -> (Vec<Vec3>, Vec<[u32; 3]>) {
+        let pl = Plane { origin: Vec3::ZERO, axis: Vec3::Y, radial: Vec3::X };
+        let outline = (0..=32).map(|i| {
+            let a = std::f32::consts::PI * (i as f32 / 32.0 - 0.5);
+            CurvePt::at(Vec3::new(a.cos(), a.sin(), 0.0), 0.0)
+        }).collect();
+        let s = Spec::Lathe { outline, params: lathe::Params { segments: 64, close_ends: true, sweep: std::f32::consts::TAU }, plane: pl }.solid().unwrap();
+        (s.pos, s.tris)
+    }
+
+    fn boolean(a: &(Vec<Vec3>, Vec<[u32; 3]>), b: &crate::rings::Solid, op: crate::boolean::Op) -> crate::cutparts::Part {
+        use crate::boolean::{Options, run};
+        use crate::cutparts::Input;
+        use crate::remesh::Ctl;
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let say = |_: f32| {};
+        let ia = Input { pos: &a.0, tris: &a.1, mask: &[], hidden: &[], sets: &[] };
+        let ib = Input { pos: &b.pos, tris: &b.tris, mask: &[], hidden: &[], sets: &[] };
+        run(&ia, &ib, &Options { op, seam_set: 7 }, &Ctl { say: &say, cancel: &cancel }).unwrap().part
+    }
+
+    #[test]
+    fn a_lathe_that_trims_turns_a_ball_down_to_its_profile_with_its_ends_capped() {
+        let mut cv = Curve::default();
+        cv.plane = Some(Plane { origin: Vec3::ZERO, axis: Vec3::Y, radial: Vec3::X });
+        // A straight side at radius 0.5, longer than the ball, neither end on the axis.
+        cv.lathe.pts = [(0.5, -2.0), (0.5, 2.0)].iter().map(|&(x, y)| CurvePt { sharp: true, ..CurvePt::at(Vec3::new(x, y, 0.0), 0.0) }).collect();
+        cv.lathe.look.close_ends = false;
+        cv.lathe.look.segments = 64;
+        let Some(Spec::Lathe { params, .. }) = cv.lathe_spec() else { panic!() };
+        assert!(!params.close_ends, "beside the model, the panel's choice stands");
+        cv.with = With::Trim;
+        let spec = cv.lathe_spec().unwrap();
+        let Spec::Lathe { params, .. } = &spec else { panic!() };
+        assert!(params.close_ends, "what trims is capped");
+        let tool = spec.solid().unwrap();
+        assert!(is_closed(&tool.tris));
+        let part = boolean(&ball(), &tool, crate::boolean::Op::Intersect);
+        assert!(is_closed(&part.tris));
+        // Nothing is left wider than the profile, and the ball's poles are still there.
+        let widest = part.pos.iter().map(|p| (p.x * p.x + p.z * p.z).sqrt()).fold(0.0f32, f32::max);
+        let tallest = part.pos.iter().map(|p| p.y.abs()).fold(0.0f32, f32::max);
+        assert!(widest < 0.51, "{widest}");
+        assert!(tallest > 0.98, "{tallest}");
+        // A ball through a cylinder of radius a leaves 4/3 pi (1 - (1 - a^2)^1.5).
+        let want = 4.0 / 3.0 * std::f64::consts::PI * (1.0 - 0.75f64.powf(1.5));
+        let got = crate::remesh::signed_volume(&part.pos, &part.tris);
+        assert!((got - want).abs() < want * 0.04, "{got} against {want}");
+    }
+
+    #[test]
+    fn a_trace_that_cuts_through_makes_a_hole_right_through_the_model() {
+        let mut cv = Curve::default();
+        cv.trace_plane = Some(Plane { origin: Vec3::ZERO, axis: Vec3::Y, radial: Vec3::X });
+        cv.trace.pts = [(-0.3, -0.3), (0.3, -0.3), (0.3, 0.3), (-0.3, 0.3)].iter().map(|&(x, y)| CurvePt { sharp: true, ..CurvePt::at(Vec3::new(x, y, 0.0), 0.0) }).collect();
+        cv.trace.look.puff = 0.5;
+        let depth = 2.0 * 3f32.sqrt() * 1.1;
+        let Some(Spec::Trace { params, .. }) = cv.trace_spec(1.0, depth) else { panic!() };
+        assert!((params.thickness - cv.trace.look.radius).abs() < 1e-6 && params.puff == 0.5, "beside the model, Thickness and Puff stand");
+        cv.with = With::Cut;
+        let spec = cv.trace_spec(1.0, depth).unwrap();
+        let Spec::Trace { params, .. } = &spec else { panic!() };
+        assert!(params.thickness == depth && params.puff == 0.0, "through is as deep as asked and straight-sided");
+        let tool = spec.solid().unwrap();
+        assert!(is_closed(&tool.tris));
+        let part = boolean(&ball(), &tool, crate::boolean::Op::Subtract);
+        assert!(is_closed(&part.tris));
+        // No clay is left inside the outline, front to back, and the ball round it is still there.
+        assert!(!part.pos.iter().any(|p| p.x.abs() < 0.28 && p.y.abs() < 0.28), "clay left in the hole");
+        assert!(part.pos.iter().any(|p| p.z > 0.9) && part.pos.iter().any(|p| p.x > 0.95));
+        // Off, it cuts only as deep as Thickness.
+        cv.through = false;
+        let Some(Spec::Trace { params, .. }) = cv.trace_spec(1.0, depth) else { panic!() };
+        assert!((params.thickness - cv.trace.look.radius).abs() < 1e-6);
+    }
+
 }

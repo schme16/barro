@@ -247,12 +247,12 @@ impl BarroApp {
         Ok(())
     }
 
-    /// Joins the object `id` (just made: a tube or a lathe) to the one in hand, exactly or with a smooth blend of this width, and uses it up.
-    /// It leaves the panel's own choices as they were. Says why when it can't.
-    pub(super) fn boolean_join_with(&mut self, ctx: &Context, id: u64, blend: Option<f32>) -> Result<(), &'static str> {
+    /// Joins the object `id` (just made: a tube, a lathe or a trace) to the one in hand, cuts it out or trims to it (`op`), exactly or with
+    /// a smooth blend of this width, and uses it up. It leaves the panel's own choices as they were. Says why when it can't.
+    pub(super) fn boolean_with(&mut self, ctx: &Context, id: u64, op: Op, blend: Option<f32>) -> Result<(), &'static str> {
         let b = &mut self.boolean;
         let was = (b.op, b.smooth, b.radius, b.chosen.0, b.keep, b.second);
-        (b.op, b.smooth, b.keep, b.second) = (Op::Join, blend.is_some(), false, Some(id));
+        (b.op, b.smooth, b.keep, b.second) = (op, blend.is_some(), false, Some(id));
         if let Some(r) = blend {
             (b.radius, b.chosen.0) = (r, true);
         }
@@ -272,7 +272,7 @@ impl BarroApp {
         }
         let started = self.boolean_start(ctx);
         restore(self);
-        if started { Ok(()) } else { Err("the join wouldn't start") }
+        if started { Ok(()) } else { Err("the Boolean wouldn't start") }
     }
 
     /// Picks a second object if none is, and works out the defaults the sliders start from.
