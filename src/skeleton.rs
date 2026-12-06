@@ -387,6 +387,22 @@ impl Skeleton {
         }
     }
 
+    /// Turns joint `k` and the joints below it by `q` about `at`, and nothing else: the branch from a joint with other branches (a spider's leg
+    /// from its body), which `turn_alone` on the body would take every leg round with.
+    pub fn turn_branch(&mut self, k: usize, at: Vec3, q: Quat) {
+        for i in 0..self.joints.len() {
+            if i == k || self.below(i, k) {
+                self.joints[i].pos = at + q * (self.joints[i].pos - at);
+                self.joints[i].rot = (q * self.joints[i].rot).normalize();
+            }
+        }
+    }
+
+    /// How many joints hang from `j`.
+    pub fn children(&self, j: usize) -> usize {
+        self.joints.iter().filter(|k| k.parent == Some(j)).count()
+    }
+
     /// Carries every joint along by `d` without turning any (the bones' matrices come out as plain moves).
     pub fn shift_all(&mut self, d: Vec3) {
         for j in &mut self.joints {

@@ -133,6 +133,16 @@ stack, its look and its lessons (`docs/LESSONS.md`).
   **Put joints in yourself** / **Edit joints**, which open the gizmo's Bones, where **Hang from** re-parents the lit joint (`Skeleton::reparent`,
   never into a loop) and **Split bone** puts a joint halfway along its bone (`Skeleton::split`); a skeleton made by hand counts as rigged, so it
   poses by grabbing and exports to `.glb` like Rig it's. `scripts/captures/rigsnake.sh` and `rigedit.sh` show them.
+- Many limbs (spiders, insects, octopuses, starfish, hands): `Limbs::of` walks the clay out from the point nearest its middle, cuts it into
+  rings (at most 48, each at least three edges wide so a coarse model's rings go round unbroken) and each ring into the pieces that aren't
+  joined: a tree of pieces from the middle out, where a limb leaving the body makes a fork. Branches too short to be limbs are trimmed. The body is
+  every branch at least about half as thick as the body at its widest so far (an abdomen, a mantle), and the thin ones are limbs; `place_limbs`
+  puts a joint in the body and two to five down each limb, fewer when the card's 48 bones run short. Five tips or more off three limbs is
+  `Kind::ManyLimbs`. A drag on a limb bends it from where it leaves the body (`Skeleton::turn_branch`, so the other limbs stay). The Rig
+  panel's **Or rig it as** presets (Person, Four legs, Bird, Snake or worm, Spider or octopus) skip reading the shape. Editing joints from the
+  Rig tool puts their controls in the Rig panel; from the Gizmo menu the Bones panel stands at the view's top right, since it is too tall for the
+  bottom middle where it hid the model's lower half. `cargo test --release write_animals -- --ignored` writes the test spider, octopus and
+  starfish to `target/rigs/` and `scripts/captures/rigspider.sh` rigs them; `limbs_report` says what each model reads as.
 - `src/sculptlayers.rs`: sculpt layers (task 39): the base and each layer's offsets (in the point's own frame, `multires::frame`, taken from the
   base) are channels of `layers.rs`, so a stroke's undo step carries their rows; `mesh.pos` stays what is shown, base + the sum of strength *
   offset. After a frame's dabs `sync` turns what moved into the active layer's offsets (so a stroke at 150% lands under the brush) or, on the

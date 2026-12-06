@@ -16,7 +16,7 @@ use super::BarroApp;
 use crate::brush::Tool;
 use crate::gizmo::Space;
 use crate::pose::{Deform, Session};
-use crate::rig::{Kind, Probe, Structure, classify, place, place_bendy, place_from_clicks};
+use crate::rig::{Kind, Probe, Structure, classify, place, place_from_clicks};
 use crate::rigik::{Grab, Input};
 use crate::rigpose::{Pose, library};
 use crate::skeleton::Skeleton;
@@ -130,10 +130,20 @@ impl RigUi {
     }
 }
 
+/// What Rig it can be told a model is, with no reading of its shape: the button, and what it makes.
+const PRESETS: [(Kind, &str, &str); 5] = [
+    (Kind::Human, "Person", "Two legs, two arms, a spine and a head"),
+    (Kind::FourLegged, "Four legs", "A dog, a cat or a horse: four legs, a spine, a head and a tail"),
+    (Kind::Bird, "Bird", "Two legs, two wings and a head"),
+    (Kind::Long, "Snake or worm", "A chain down the middle of a long body, however it curls: also an eel, a fish or a tentacle"),
+    (Kind::ManyLimbs, "Spider or octopus", "A joint in the body and a chain down every limb: also an insect, a crab, a starfish or a hand"),
+];
+
 /// How a rig of this kind is posed, in a sentence.
 fn how_to_pose(kind: Kind) -> &'static str {
     match kind {
         Kind::Long => "Drag the body anywhere along it to curl it there; the body behind stays put.",
+        Kind::ManyLimbs => "Drag a limb anywhere along it to bend it there; the body and the other limbs stay put.",
         Kind::Other => "Drag along the spine to bend it.",
         Kind::None => "Drag a bone and the one above it bends after it, as an arm would.",
         _ => "Drag a hand, a foot or the head to pose it. Drag the hips to move the body.",
@@ -151,6 +161,7 @@ fn step_name(g: &Grab, st: &Structure) -> String {
             Kind::Other => "Bend spine",
             Kind::Long => "Bend body",
             Kind::None => "Pose bones",
+            Kind::ManyLimbs => "Pose limb",
             _ => "Pose tail",
         }
         .to_string(),
@@ -182,6 +193,11 @@ impl BarroApp {
 
     /// **Rig it**: reads the shape and puts the skeleton in, or starts the guided way when it can't tell what it is.
     pub(super) fn rig_it(&mut self, ctx: &Context) {
+        self.rig_it_as(ctx, None);
+    }
+
+    /// Rig it, as what it looks like (`None`) or as a kind chosen from the presets, which skips reading the shape.
+    fn rig_it_as(&mut self, ctx: &Context, want: Option<Kind>) {
         self.tool = Tool::Rig;
         if let Some(why) = self.rig_why_not() {
             self.files.say(why);
@@ -197,7 +213,7 @@ impl BarroApp {
         let started = Instant::now();
         let probe = Probe::of(&self.mesh);
         let sampled = started.elapsed().as_secs_f32() * 1000.0;
-        let kind = classify(&probe, &self.mesh);
+        let kind = want.unwrap_or_else(|| classify(&probe, &self.mesh));
         let skel = if kind == Kind::Other { None } else { place(&self.mesh, &probe, kind) };
         log::info!("Rig it: sampled {} points in {:.1} ms, read and placed in {:.1} ms more", probe.pts.len(), sampled, started.elapsed().as_secs_f32() * 1000.0 - sampled);
         match skel {
@@ -206,6 +222,9 @@ impl BarroApp {
                 self.rig.asked = Some(started);
                 self.rig.note = Some(format!("Rigged as {}. {}", kind.label(), how_to_pose(kind)));
                 self.rig_install(ctx, skel, "Rig it");
+            }
+            None if want.is_some() => {
+                self.files.say(format!("This shape doesn't fit {}: try another, Place in three clicks, or Put joints in yourself", kind.label()));
             }
             None => {
                 self.rig.guided = Some(Guided { clicks: Vec::new() });
@@ -246,14 +265,6 @@ impl BarroApp {
         }
     }
 
-    /// Skips the guided way: a bendy spine along the model's longest way.
-    fn rig_bendy(&mut self, ctx: &Context) {
-        let probe = Probe::of(&self.mesh);
-        let skel = place_bendy(&self.mesh, &probe);
-        self.rig.note = Some("Made a bendy spine along its longest way. Drag either end of it to bend it.".to_string());
-        self.rig_install(ctx, skel, "Rig it");
-    }
-
     /// Opens the skeleton's own editor (the gizmo's Pose, Bones), where joints are put in, moved, hung and split one at a time. Adding is on
     /// when there are none yet.
     pub(super) fn rig_by_hand(&mut self) {
@@ -262,10 +273,30 @@ impl BarroApp {
         self.gizmo.style = super::transform::Style::Bones;
         self.gizmo.skel.adding = self.gizmo.skel.skel.is_empty();
         self.files.say(if self.gizmo.skel.adding {
-            "Click the clay to put a joint in the middle of it; each click chains on from the last. Done in the gizmo's panel goes back to posing"
+            "Click the clay to put a joint in the middle of it; each click chains on from the last. Done goes back to posing"
         } else {
-            "Press a joint to light it, then drag it, hang it from another or split its bone. Done in the gizmo's panel goes back to posing"
+            "Press a joint to light it, then drag it, hang it from another or split its bone. Done goes back to posing"
         });
+    }
+
+    /// The presets: Rig it as a person, four legs, a bird, a snake or a spider, for a shape it reads wrong or can't read. True when one was pressed.
+    fn rig_presets(&mut self, ui: &mut egui::Ui, ctx: &Context, enabled: bool) -> bool {
+        ui.label(RichText::new("Or rig it as").font(theme::medium(11.5)).color(pal().text_3));
+        let mut pressed = false;
+        ui.horizontal_wrapped(|ui| {
+            for (kind, label, tip) in PRESETS {
+                if ui.add_enabled(enabled, egui::Button::new(label).small()).on_hover_text(format!("{tip}. Ctrl+Z takes it back")).on_disabled_hover_text("Not while it is posed or being made: press Rest first").clicked() {
+                    self.rig_it_as(ctx, Some(kind));
+                    pressed = true;
+                }
+            }
+        });
+        pressed
+    }
+
+    /// Whether the joints are being edited (the gizmo's Bones) with the Rig tool in hand, so the Rig panel shows their controls.
+    pub(super) fn rig_editing(&self) -> bool {
+        self.tool == Tool::Rig && self.gizmo.on && self.gizmo.pose && self.gizmo.style == super::transform::Style::Bones
     }
 
     /// Takes the rig away (the clay stays as posed).
@@ -548,17 +579,32 @@ impl BarroApp {
         let posed = rigged && self.gizmo.skel.skel.posed();
         let kind = self.gizmo.skel.skel.kind;
         ui.label(RichText::new(if working { "Working out how the clay follows the bones...".to_string() } else if rigged && kind == Kind::None { "Rigged by hand".to_string() } else if rigged { format!("Rigged as {}", kind.label()) } else { "Not rigged yet".to_string() }).font(theme::medium(12.5)).color(p.text));
+        // Editing the joints (Edit joints): their controls are here, in place of posing's, until Done.
+        if !in_menu && self.rig_editing() {
+            ui.label(RichText::new("Editing joints").font(theme::medium(13.0)).color(p.accent_soft_text));
+            self.skel_panel(ui);
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.gizmo.local, false, "World").on_hover_text("A lit joint's rings along the scene's X, Y and Z");
+                ui.selectable_value(&mut self.gizmo.local, true, "Local").on_hover_text("A lit joint's rings along its bone");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button(RichText::new("Done").font(theme::semibold(13.0))).on_hover_text("Back to posing by grabbing the model").clicked() {
+                        self.gizmo.on = false;
+                        self.gizmo.skel.adding = false;
+                        self.gizmo.skel.hanging = false;
+                    }
+                });
+            });
+            return;
+        }
         if self.rig.guided.is_some() {
             let n = self.rig.guided.as_ref().map_or(0, |g| g.clicks.len());
             ui.label(RichText::new(format!("Step {} of 3: {}", n + 1, ASKS[n.min(2)].0.to_lowercase())).font(theme::medium(13.0)).color(p.accent_soft_text));
             ui.horizontal(|ui| {
-                if ui.button("Bendy body instead").on_hover_text("Skip the clicks: a spine along the longest way through the model, to bend by dragging its ends").clicked() {
-                    self.rig_bendy(ctx);
-                }
                 if ui.button("Cancel").on_hover_text("Leave it unrigged (Esc does the same)").clicked() {
                     self.rig.guided = None;
                 }
             });
+            self.rig_presets(ui, ctx, true);
             if ui.button("Put joints in myself").on_hover_text("For any shape at all (a spider, an octopus, a tree): click the clay to put each joint in, chained one to the next").clicked() {
                 self.rig.guided = None;
                 self.rig_by_hand();
@@ -577,7 +623,10 @@ impl BarroApp {
                 ui.close();
             }
         }
-        if ui.add_enabled(why.is_none() && !working && !posed, egui::Button::new("Place by three clicks...")).on_hover_text("Click the head, a hand and a foot, and the rest of the skeleton is placed from them. For a shape Rig it can't read, or when it got one wrong").on_disabled_hover_text(why.unwrap_or("Not while it is posed or being made: press Rest first")).clicked() {
+        if self.rig_presets(ui, ctx, why.is_none() && !working && !posed) && in_menu {
+            ui.close();
+        }
+        if ui.add_enabled(why.is_none() && !working && !posed, egui::Button::new("Place in three clicks...")).on_hover_text("Click the head, a hand and a foot, and the rest of the skeleton is placed from them. For a shape Rig it can't read, or when it got one wrong").on_disabled_hover_text(why.unwrap_or("Not while it is posed or being made: press Rest first")).clicked() {
             self.tool = Tool::Rig;
             self.rig.guided = Some(Guided { clicks: Vec::new() });
             if in_menu {
@@ -677,7 +726,7 @@ impl BarroApp {
             return;
         }
         egui::Window::new("Rig").collapsible(false).resizable(false).anchor(Align2::RIGHT_TOP, [-16.0 - crate::layout::right_in(ctx), 64.0]).show(ctx, |ui| {
-            ui.set_width(250.0);
+            ui.set_width(if self.rig_editing() { 340.0 } else { 250.0 });
             self.rig_controls(ui, ctx, false);
         });
     }
@@ -697,7 +746,8 @@ impl BarroApp {
 
     /// What the Rig tool draws over the view: the guided way's prompts, what a press would take, the bones when asked for, and the first-use hint.
     pub(super) fn rig_paint(&mut self, ui: &egui::Ui, rect: Rect, hover: Option<Pos2>) {
-        if self.tool != Tool::Rig {
+        // Editing the joints, the skeleton draws them itself (`skeleton.rs`).
+        if self.tool != Tool::Rig || self.rig_editing() {
             self.rig.hover = None;
             return;
         }

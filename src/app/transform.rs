@@ -749,7 +749,16 @@ impl BarroApp {
             self.gizmo.over = false;
             return;
         }
-        let area = Area::new(Id::NULL.with("gizmo panel")).order(Order::Foreground).pivot(Align2::CENTER_BOTTOM).fixed_pos(rect.center_bottom() - Vec2::new(0.0, 40.0));
+        let bones = self.gizmo.pose && self.gizmo.style == Style::Bones;
+        // With the Rig tool in hand the Rig panel holds the joints' controls: one panel, not two.
+        if bones && self.tool == crate::brush::Tool::Rig {
+            self.gizmo.over = false;
+            return;
+        }
+        // The joints' controls are tall (the skin, the weights, the joint), so they stand at the top right, beside the view, where the model
+        // isn't; the rest are a few rows and sit at the bottom middle.
+        let area = Area::new(Id::NULL.with("gizmo panel")).order(Order::Foreground);
+        let area = if bones { area.pivot(Align2::RIGHT_TOP).fixed_pos(rect.right_top() + Vec2::new(-16.0, 12.0)) } else { area.pivot(Align2::CENTER_BOTTOM).fixed_pos(rect.center_bottom() - Vec2::new(0.0, 40.0)) };
         let resp = area.show(ctx, |ui| {
             theme::panel_frame().show(ui, |ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(8.0, 5.0);

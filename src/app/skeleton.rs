@@ -734,7 +734,7 @@ impl BarroApp {
     pub(super) fn skel_panel(&mut self, ui: &mut egui::Ui) {
         let mine = self.skel_mine();
         let (joints, bones) = (self.gizmo.skel.skel.joints.len(), self.gizmo.skel.skel.bone_joints().len());
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let r = ui.selectable_label(self.gizmo.skel.adding, "Add joints").on_hover_text("Click the model to put a joint in the middle of the clay under the click (found by a ray through to the far side). It joins the lit joint with a bone; click a joint to carry on from it");
             if r.clicked() {
                 self.gizmo.skel.adding = !self.gizmo.skel.adding;

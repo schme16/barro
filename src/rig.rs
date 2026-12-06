@@ -26,6 +26,8 @@ pub enum Kind {
     Other,
     /// A long body with no legs, a snake, a worm, an eel or a tentacle: a chain of joints along the middle of it, however it curls.
     Long,
+    /// A body with limbs all round it, a spider, an insect, an octopus, a starfish: a chain down each limb from the middle of the body.
+    ManyLimbs,
 }
 
 impl Kind {
@@ -40,6 +42,7 @@ impl Kind {
             3 => Kind::Bird,
             4 => Kind::Other,
             5 => Kind::Long,
+            6 => Kind::ManyLimbs,
             _ => Kind::None,
         }
     }
@@ -53,6 +56,7 @@ impl Kind {
             Kind::Bird => "a bird",
             Kind::Other => "a bendy shape",
             Kind::Long => "a long body (a snake or a worm)",
+            Kind::ManyLimbs => "many limbs (a spider, an octopus, a starfish)",
         }
     }
 }
@@ -375,8 +379,13 @@ pub fn classify(probe: &Probe, mesh: &SculptMesh) -> Kind {
     // A snake lying on the floor, coiled or stretched out, touches it in patches that could be read as feet: a model much lower than it is
     // wide or long is asked whether it is a long body first. (A person, an animal or a bird stands at least half as tall.)
     let flat = h < 0.35 * depth.max(probe.max.x - probe.min.x);
-    if flat && Centreline::of(mesh).is_some_and(|c| c.is_long()) {
-        return Kind::Long;
+    if flat {
+        if Centreline::of(mesh).is_some_and(|c| c.is_long()) {
+            return Kind::Long;
+        }
+        if Limbs::of(mesh).is_some_and(|t| t.is_many()) {
+            return Kind::ManyLimbs;
+        }
     }
     let feet = probe.feet();
     let by_shape = match feet.len() {
@@ -408,8 +417,13 @@ pub fn classify(probe: &Probe, mesh: &SculptMesh) -> Kind {
             _ => Kind::Other,
         }
     };
-    if by_sets == Kind::Other && !flat && Centreline::of(mesh).is_some_and(|c| c.is_long()) {
-        return Kind::Long;
+    if by_sets == Kind::Other && !flat {
+        if Centreline::of(mesh).is_some_and(|c| c.is_long()) {
+            return Kind::Long;
+        }
+        if Limbs::of(mesh).is_some_and(|t| t.is_many()) {
+            return Kind::ManyLimbs;
+        }
     }
     by_sets
 }
@@ -458,38 +472,59 @@ fn walk(mesh: &SculptMesh, from: usize) -> Vec<f32> {
     d
 }
 
+/// The biggest piece of the clay's two ends: a point at one end, how far every point is from it along the surface, and the point at the other end.
+/// (An eye or a spike that is a piece of its own is left out.)
+fn ends(mesh: &SculptMesh) -> Option<(usize, Vec<f32>, usize)> {
+    let n = mesh.pos.len();
+    let alive: Vec<usize> = (0..n).filter(|&v| mesh.alive(v) && !mesh.adj.neighbours(v as u32).is_empty()).collect();
+    if alive.len() < 8 {
+        return None;
+    }
+    // The biggest piece: walk from a point, and from one the walk didn't reach until one covers most of the model.
+    let mut best: Option<(usize, Vec<f32>)> = None;
+    let mut seen = vec![false; n];
+    for &v in &alive {
+        if seen[v] {
+            continue;
+        }
+        let d = walk(mesh, v);
+        let reached = d.iter().filter(|x| x.is_finite()).count();
+        for (k, x) in d.iter().enumerate() {
+            seen[k] |= x.is_finite();
+        }
+        if best.as_ref().is_none_or(|(r, _)| reached > *r) {
+            best = Some((reached, d));
+        }
+        if reached * 2 > alive.len() {
+            break;
+        }
+    }
+    let (_, d0) = best?;
+    let a = farthest(&d0)?;
+    let da = walk(mesh, a);
+    let b = farthest(&da)?;
+    Some((a, da, b))
+}
+
+/// The point furthest along a walk.
+fn farthest(d: &[f32]) -> Option<usize> {
+    (0..d.len()).filter(|&v| d[v].is_finite()).max_by(|&a, &b| d[a].total_cmp(&d[b]))
+}
+
+/// The piece a point is in, for joining pieces (each points at another in its piece, the piece's first at itself).
+fn find(root: &mut [u32], mut v: u32) -> u32 {
+    while root[v as usize] != v {
+        root[v as usize] = root[root[v as usize] as usize];
+        v = root[v as usize];
+    }
+    v
+}
+
 impl Centreline {
-    /// The model's middle line, on its biggest piece (an eye or a spike that is a piece of its own is left out), or `None` for an empty model.
+    /// The model's middle line, on its biggest piece, or `None` for an empty model.
     pub fn of(mesh: &SculptMesh) -> Option<Centreline> {
         let n = mesh.pos.len();
-        let alive: Vec<usize> = (0..n).filter(|&v| mesh.alive(v) && !mesh.adj.neighbours(v as u32).is_empty()).collect();
-        if alive.len() < 8 {
-            return None;
-        }
-        // The biggest piece: walk from a point, and from one the walk didn't reach until one covers most of the model.
-        let mut best: Option<(usize, Vec<f32>)> = None;
-        let mut seen = vec![false; n];
-        for &v in &alive {
-            if seen[v] {
-                continue;
-            }
-            let d = walk(mesh, v);
-            let reached = d.iter().filter(|x| x.is_finite()).count();
-            for (k, x) in d.iter().enumerate() {
-                seen[k] |= x.is_finite();
-            }
-            if best.as_ref().is_none_or(|(r, _)| reached > *r) {
-                best = Some((reached, d));
-            }
-            if reached * 2 > alive.len() {
-                break;
-            }
-        }
-        let (_, d0) = best?;
-        let far = |d: &[f32]| (0..n).filter(|&v| d[v].is_finite()).max_by(|&a, &b| d[a].total_cmp(&d[b]));
-        let a = far(&d0)?;
-        let da = walk(mesh, a);
-        let b = far(&da)?;
+        let (_, da, b) = ends(mesh)?;
         let len = da[b];
         if len <= 0.0 {
             return None;
@@ -517,13 +552,6 @@ impl Centreline {
         }
         // Each ring's pieces: points joined by an edge within the ring are one piece.
         let mut root: Vec<u32> = (0..n as u32).collect();
-        fn find(root: &mut [u32], mut v: u32) -> u32 {
-            while root[v as usize] != v {
-                root[v as usize] = root[root[v as usize] as usize];
-                v = root[v as usize];
-            }
-            v
-        }
         for v in 0..n {
             if !da[v].is_finite() {
                 continue;
@@ -1017,6 +1045,290 @@ pub fn place_long(mesh: &SculptMesh) -> Option<Skeleton> {
     Some(finish(b, Kind::Long))
 }
 
+// -- many limbs --------------------------------------------------------------------------------------------------------------------
+
+/// How many rings the walk out from the middle of a many-limbed body is cut into, at most: fewer on a coarse model, so a ring is always three
+/// edges wide and goes round unbroken.
+const BANDS: usize = 48;
+
+/// A piece of one ring on the walk out from the middle of the body: where its middle is, how many points it has and how far they are from
+/// its middle on average, the piece of the ring before that it grows out of, and the pieces of the next ring that grow out of it.
+#[derive(Clone, Debug)]
+struct Piece {
+    band: usize,
+    mid: Vec3,
+    count: u32,
+    radius: f32,
+    parent: Option<usize>,
+    kids: Vec<usize>,
+}
+
+/// A body with limbs, read from the clay: every point's distance along the surface from the middle of the body, cut into rings, and each
+/// ring into the pieces of it that aren't joined (where a leg leaves the body, the ring past it is in two pieces: the leg's and the body's).
+/// The pieces make a tree from the middle out; a limb is a run of it, and bumps too short to be limbs are taken off.
+pub struct Limbs {
+    pieces: Vec<Piece>,
+    root: usize,
+    /// How wide each ring is, along the surface.
+    band_len: f32,
+}
+
+impl Limbs {
+    pub fn of(mesh: &SculptMesh) -> Option<Limbs> {
+        use std::collections::HashMap;
+        let n = mesh.pos.len();
+        let (a, da, _) = ends(mesh)?;
+        // The middle of the body: the point of the biggest piece nearest its middle (limbs round a body balance about it; halfway between two
+        // tips can be on a limb).
+        let on: Vec<usize> = (0..n).filter(|&v| da[v].is_finite()).collect();
+        let mass = on.iter().fold(Vec3::ZERO, |s, &v| s + mesh.pos[v]) / on.len().max(1) as f32;
+        let c = on.iter().copied().min_by(|&x, &y| mesh.pos[x].distance_squared(mass).total_cmp(&mesh.pos[y].distance_squared(mass))).unwrap_or(a);
+        let dc = walk(mesh, c);
+        let far = dc[farthest(&dc)?];
+        if far <= 0.0 {
+            return None;
+        }
+        let (mut edges, mut edge_len) = (0u32, 0.0f32);
+        for v in (0..n).step_by((n / 4000).max(1)).filter(|&v| dc[v].is_finite()) {
+            for &w in mesh.adj.neighbours(v as u32) {
+                edge_len += (mesh.pos[w as usize] - mesh.pos[v]).length();
+                edges += 1;
+            }
+        }
+        let bands = ((far / (3.0 * edge_len / edges.max(1) as f32)) as usize).clamp(8, BANDS);
+        let band = |x: f32| ((x / far * bands as f32) as usize).min(bands - 1);
+        let mut root: Vec<u32> = (0..n as u32).collect();
+        for v in 0..n {
+            if !dc[v].is_finite() {
+                continue;
+            }
+            for &w in mesh.adj.neighbours(v as u32) {
+                if (w as usize) > v && dc[w as usize].is_finite() && band(dc[w as usize]) == band(dc[v]) {
+                    let (a, b) = (find(&mut root, v as u32), find(&mut root, w));
+                    root[a.max(b) as usize] = a.min(b);
+                }
+            }
+        }
+        let mut id = vec![usize::MAX; n];
+        let mut pieces: Vec<Piece> = Vec::new();
+        let mut of_root: HashMap<u32, usize> = HashMap::new();
+        for v in 0..n {
+            if !dc[v].is_finite() {
+                continue;
+            }
+            let r = find(&mut root, v as u32);
+            let k = *of_root.entry(r).or_insert_with(|| {
+                pieces.push(Piece { band: band(dc[v]), mid: Vec3::ZERO, count: 0, radius: 0.0, parent: None, kids: Vec::new() });
+                pieces.len() - 1
+            });
+            id[v] = k;
+            pieces[k].mid += mesh.pos[v];
+            pieces[k].count += 1;
+        }
+        for p in &mut pieces {
+            p.mid /= p.count as f32;
+        }
+        let mut links: HashMap<(usize, usize), u32> = HashMap::new();
+        for v in 0..n {
+            if id[v] == usize::MAX {
+                continue;
+            }
+            pieces[id[v]].radius += (mesh.pos[v] - pieces[id[v]].mid).length();
+            for &w in mesh.adj.neighbours(v as u32) {
+                let w = w as usize;
+                if id[w] != usize::MAX && pieces[id[w]].band == pieces[id[v]].band + 1 {
+                    *links.entry((id[w], id[v])).or_default() += 1;
+                }
+            }
+        }
+        for p in &mut pieces {
+            p.radius /= p.count as f32;
+        }
+        // Each piece grows out of the piece of the ring before that it shares the most edges with (the fewer number on a tie, so it is the same each time).
+        let mut best: Vec<Option<(u32, usize)>> = vec![None; pieces.len()];
+        for (&(k, p), &c) in &links {
+            if best[k].is_none_or(|(bc, bp)| c > bc || (c == bc && p < bp)) {
+                best[k] = Some((c, p));
+            }
+        }
+        for k in 0..pieces.len() {
+            if let Some((_, p)) = best[k] {
+                pieces[k].parent = Some(p);
+                pieces[p].kids.push(k);
+            }
+        }
+        let mut t = Limbs { pieces, root: id[c], band_len: far / bands as f32 };
+        t.trim(t.band_len);
+        Some(t)
+    }
+
+    /// How many rings from piece `k` out to the furthest piece past it.
+    fn reach(&self, k: usize) -> usize {
+        1 + self.pieces[k].kids.iter().map(|&q| self.reach(q)).max().unwrap_or(0)
+    }
+
+    /// Takes off the branches too short to be limbs (bumps, a knuckle, the end of the body past where the legs leave it): shorter than twice
+    /// as thick as they are where they leave, or than a twelfth of the way from the middle to the furthest tip. The longest branch at each
+    /// fork stays, so the body always goes on.
+    fn trim(&mut self, band_len: f32) {
+        let longest = self.reach(self.root) as f32 * band_len;
+        let mut order: Vec<usize> = (0..self.pieces.len()).collect();
+        order.sort_by_key(|&k| std::cmp::Reverse(self.pieces[k].band));
+        for k in order {
+            if self.pieces[k].kids.len() < 2 {
+                continue;
+            }
+            let mut kids = std::mem::take(&mut self.pieces[k].kids);
+            kids.sort_by_key(|&q| std::cmp::Reverse(self.reach(q)));
+            let keep: Vec<usize> = kids.iter().enumerate().filter(|&(i, &q)| i == 0 || self.reach(q) as f32 * band_len >= (2.0 * 2.0 * self.pieces[q].radius).max(longest / 12.0)).map(|(_, &q)| q).collect();
+            self.pieces[k].kids = keep;
+        }
+    }
+
+    /// The run of pieces from `k` on while each has one piece past it: up to and with the next fork, or the tip.
+    fn run(&self, mut k: usize) -> Vec<usize> {
+        let mut out = vec![k];
+        while self.pieces[k].kids.len() == 1 {
+            k = self.pieces[k].kids[0];
+            out.push(k);
+        }
+        out
+    }
+
+    /// How many limb tips there are.
+    pub fn tips(&self) -> usize {
+        (0..self.pieces.len()).filter(|&k| self.reachable(k) && self.pieces[k].kids.is_empty()).count()
+    }
+
+    fn reachable(&self, k: usize) -> bool {
+        let mut at = k;
+        loop {
+            if at == self.root {
+                return true;
+            }
+            let Some(p) = self.pieces[at].parent else { return false };
+            if !self.pieces[p].kids.contains(&at) {
+                return false;
+            }
+            at = p;
+        }
+    }
+
+    /// The body and the limbs that leave it: from the middle out, a branch at least half as thick as the body is at its widest so far (a
+    /// spider's abdomen, an octopus's mantle, the two halves of a ring going round a waist) is still the body, and a thinner one is a limb. A
+    /// branch is as thick as the thickest of its first few rings, so a leg that leaves where the body's rings are still small isn't taken for
+    /// body. The body's pieces, and the first piece of each limb.
+    fn body_and_limbs(&self) -> (Vec<usize>, Vec<usize>) {
+        let (mut body, mut limbs) = (Vec::new(), Vec::new());
+        // How thick a branch is over its first few rings.
+        let thick = |q: usize| {
+            let (mut k, mut r) = (q, self.pieces[q].radius);
+            for _ in 0..4 {
+                let [only] = self.pieces[k].kids[..] else { break };
+                k = only;
+                r = r.max(self.pieces[k].radius);
+            }
+            r
+        };
+        let mut stack = vec![(self.root, self.pieces[self.root].radius)];
+        while let Some((k, widest)) = stack.pop() {
+            body.push(k);
+            let widest = widest.max(self.pieces[k].radius);
+            let kids = &self.pieces[k].kids;
+            for &q in kids {
+                // Where the body narrows with no fork into something long and thin (a leg that shared a ring with a piece of the body that
+                // has ended), the body ends and the limb begins.
+                let limb = thick(q) < 0.45 * widest && (kids.len() > 1 || self.reach(q) as f32 * self.band_len >= 4.0 * 2.0 * thick(q));
+                if !limb {
+                    stack.push((q, widest));
+                } else {
+                    limbs.push(q);
+                }
+            }
+        }
+        (body, limbs)
+    }
+
+    /// Whether it reads as a body with limbs all round it: five limb tips or more off at least three limbs (a spider's eight legs, an
+    /// octopus's eight arms, a starfish's five, a hand's fingers).
+    pub fn is_many(&self) -> bool {
+        self.tips() >= 5 && self.body_and_limbs().1.len() >= 3
+    }
+}
+
+/// A many-limbed body's joints: one in the middle of the body, and a chain down each limb from where it leaves the body to its tip (two to
+/// five joints, by how long and thin it is, fewer for all of them when there are more limbs than the card has bones for); a limb that forks
+/// again (a hand's fingers off the palm) has chains off the fork. Limbs are numbered round the body from the front.
+pub fn place_limbs(mesh: &SculptMesh) -> Option<Skeleton> {
+    let t = Limbs::of(mesh)?;
+    let (body, limbs) = t.body_and_limbs();
+    if limbs.is_empty() {
+        return None;
+    }
+    let weight: f32 = body.iter().map(|&k| t.pieces[k].count as f32).sum();
+    let centre = body.iter().fold(Vec3::ZERO, |a, &k| a + t.pieces[k].mid * t.pieces[k].count as f32) / weight;
+    // The fewest joints a limb is cut down to so that every bone fits on the card.
+    for most in (1..=5).rev() {
+        let mut sk = Skeleton::default();
+        sk.mirror = false;
+        let Some(r) = sk.add(centre, None, 0.0) else { continue };
+        sk.joints[r].name = "Body".to_string();
+        let mut kids = limbs.clone();
+        let angle = |k: usize| {
+            let d = t.pieces[k].mid - centre;
+            d.x.atan2(d.z)
+        };
+        kids.sort_by(|&a, &b| angle(a).total_cmp(&angle(b)));
+        let mut ok = true;
+        for (i, &k) in kids.iter().enumerate() {
+            let from = t.pieces[k].parent.map_or(centre, |p| t.pieces[p].mid);
+            ok &= grow(&t, &mut sk, k, r, from, &format!("Limb {}", i + 1), most);
+        }
+        if ok {
+            sk.kind = Kind::ManyLimbs;
+            sk.selected = None;
+            return Some(sk);
+        }
+    }
+    None
+}
+
+/// Puts a limb's joints in, from piece `k` (where it leaves the piece at `from`) on, hanging from joint `parent`; and the limbs off its fork, if
+/// it forks. False when the card has no more bones.
+fn grow(t: &Limbs, sk: &mut Skeleton, k: usize, parent: usize, from: Vec3, name: &str, most: usize) -> bool {
+    let run = t.run(k);
+    let pts: Vec<Vec3> = run.iter().map(|&q| t.pieces[q].mid).collect();
+    let len: f32 = pts.windows(2).map(|w| (w[1] - w[0]).length()).sum::<f32>() + (pts[0] - from).length();
+    let thick = 2.0 * run.iter().map(|&q| t.pieces[q].radius).sum::<f32>() / run.len() as f32;
+    let count = ((len / (1.5 * thick.max(1e-6))).round() as usize).clamp(2, 5).min(most).max(1);
+    // The first joint where the limb leaves the body, the rest evenly down it to the tip (or the fork).
+    let along: f32 = pts.windows(2).map(|w| (w[1] - w[0]).length()).sum();
+    let at = |d: f32| -> Vec3 {
+        let mut want = d;
+        for w in pts.windows(2) {
+            let l = (w[1] - w[0]).length();
+            if want <= l && l > 0.0 {
+                return w[0].lerp(w[1], want / l);
+            }
+            want -= l;
+        }
+        *pts.last().unwrap()
+    };
+    let mut p = parent;
+    for s in 0..count {
+        let d = if count == 1 { along } else { along * s as f32 / (count - 1) as f32 };
+        let Some(j) = sk.add(at(d), Some(p), 0.0) else { return false };
+        sk.joints[j].name = if s == 0 { name.to_string() } else { format!("{name}.{}", s + 1) };
+        p = j;
+    }
+    let end = *run.last().unwrap();
+    let mut ok = true;
+    for (i, &q) in t.pieces[end].kids.iter().enumerate() {
+        ok &= grow(t, sk, q, p, t.pieces[end].mid, &format!("{name}-{}", i + 1), most);
+    }
+    ok
+}
+
 /// Joints for a model of this kind, or `None` when its shape doesn't have what the kind needs (feet that can't be found).
 pub fn place(mesh: &SculptMesh, probe: &Probe, kind: Kind) -> Option<Skeleton> {
     match kind {
@@ -1025,6 +1337,7 @@ pub fn place(mesh: &SculptMesh, probe: &Probe, kind: Kind) -> Option<Skeleton> {
         Kind::Bird => place_bird(mesh, probe),
         Kind::Other => Some(place_bendy(mesh, probe)),
         Kind::Long => place_long(mesh),
+        Kind::ManyLimbs => place_limbs(mesh),
         Kind::None => None,
     }
 }
@@ -1293,7 +1606,7 @@ mod tests {
     }
 
     #[test]
-    fn a_rig_made_by_hand_bends_two_bones_after_the_pointer() {
+    fn a_rig_made_by_hand_bends_its_branch_after_the_pointer_and_no_other() {
         let mut s = Skeleton::default();
         s.mirror = false;
         let mut p = None;
@@ -1305,11 +1618,158 @@ mod tests {
         assert!(crate::rigik::Grab::of(&s, &st, 0).is_none(), "a root has no bone to bend");
         let g = crate::rigik::Grab::of(&s, &st, end).unwrap();
         let crate::rigik::Grab::Chain(c) = &g else { panic!("a chain") };
-        assert_eq!(c, &vec![1, 2, 3], "the bone and the one above it, with the joint they turn from");
-        let goal = Vec3::new(0.3, 0.6, 0.0);
-        let after = g.apply(&s, &st, crate::rigik::Input { delta: goal - s.joints[end].pos });
-        assert!((after.joints[end].pos - goal).length() < 0.02, "the end goes to the pointer: {:?}", after.joints[end].pos);
-        assert_eq!(after.joints[1].pos, s.joints[1].pos, "the joint above stays");
+        assert_eq!(c, &vec![0, 1, 2, 3], "the bones up to the root");
+        // A second branch from the middle joint: grabbing it bends it alone, and the first branch stays where it is.
+        let side = s.add(Vec3::new(0.3, 0.3, 0.0), Some(1), 0.01).unwrap();
+        let tip = s.add(Vec3::new(0.6, 0.3, 0.0), Some(side), 0.01).unwrap();
+        let st = Structure::of(&s);
+        let g = crate::rigik::Grab::of(&s, &st, tip).unwrap();
+        assert!(matches!(&g, crate::rigik::Grab::Chain(c) if c == &vec![1, side, tip]), "up to the fork: {g:?}");
+        let goal = Vec3::new(0.5, 0.6, 0.0);
+        let after = g.apply(&s, &st, crate::rigik::Input { delta: goal - s.joints[tip].pos });
+        assert!((after.joints[tip].pos - goal).length() < 0.02, "the end goes to the pointer: {:?}", after.joints[tip].pos);
+        for k in [0, 1, 2, end] {
+            assert_eq!(after.joints[k].pos, s.joints[k].pos, "joint {k} on the other branch stays");
+        }
+    }
+
+    /// How far `p` is from the segment `a` to `b`.
+    fn to_segment(p: Vec3, a: Vec3, b: Vec3) -> f32 {
+        let ab = b - a;
+        let t = ((p - a).dot(ab) / ab.length_squared()).clamp(0.0, 1.0);
+        (p - (a + ab * t)).length()
+    }
+
+    /// A model made from a distance (negative inside), sampled `h` apart over the box, as one closed surface.
+    fn from_field(min: Vec3, max: Vec3, h: f32, sdf: &dyn Fn(Vec3) -> f32) -> SculptMesh {
+        let dims = [((max.x - min.x) / h) as usize + 2, ((max.y - min.y) / h) as usize + 2, ((max.z - min.z) / h) as usize + 2];
+        let mut field = Vec::with_capacity(dims[0] * dims[1] * dims[2]);
+        for k in 0..dims[2] {
+            for j in 0..dims[1] {
+                for i in 0..dims[0] {
+                    field.push(-sdf(min + Vec3::new(i as f32, j as f32, k as f32) * h));
+                }
+            }
+        }
+        let (pos, tris) = crate::hollow::surface_nets(&field, dims, min, h);
+        SculptMesh::new(pos, tris)
+    }
+
+    /// The limbs of the test animals: each a run of segments (hip, knee, foot) and its thickness.
+    fn animal(kind: &str) -> (SculptMesh, Vec<Vec<Vec3>>) {
+        let mut limbs: Vec<Vec<Vec3>> = Vec::new();
+        let body: Box<dyn Fn(Vec3) -> f32> = match kind {
+            "spider" => {
+                // Eight legs from a round body, up to a knee and down to the floor, and an abdomen behind.
+                for i in 0..8 {
+                    let side = if i < 4 { 1.0 } else { -1.0 };
+                    let z = [0.22, 0.07, -0.07, -0.22][i % 4];
+                    let out = Vec3::new(side, 0.0, z * 2.5).normalize();
+                    limbs.push(vec![Vec3::new(0.0, 0.35, z * 0.6) + out * 0.15, Vec3::new(0.0, 0.6, z) + out * 0.55, Vec3::new(0.0, 0.04, z * 2.2) + out * 1.0]);
+                }
+                Box::new(|p: Vec3| ((p - Vec3::new(0.0, 0.35, 0.0)).length() - 0.22).min((p - Vec3::new(0.0, 0.42, -0.45)) .length() - 0.26))
+            }
+            "octopus" => {
+                // A mantle up high and eight arms that come down and curl out across the floor.
+                for i in 0..8 {
+                    let a = i as f32 / 8.0 * std::f32::consts::TAU;
+                    let out = Vec3::new(a.sin(), 0.0, a.cos());
+                    limbs.push(vec![Vec3::new(0.0, 0.3, 0.0) + out * 0.15, Vec3::new(0.0, 0.08, 0.0) + out * 0.45, Vec3::new(0.0, 0.06, 0.0) + out * 0.9 + out.cross(Vec3::Y) * 0.15, Vec3::new(0.0, 0.06, 0.0) + out * 1.15 + out.cross(Vec3::Y) * 0.4]);
+                }
+                Box::new(|p: Vec3| {
+                    let q = p - Vec3::new(0.0, 0.55, -0.05);
+                    (Vec3::new(q.x, q.y * 0.7, q.z).length() - 0.28) * 0.9
+                })
+            }
+            _ => {
+                // A starfish: five flat arms round a middle.
+                for i in 0..5 {
+                    let a = i as f32 / 5.0 * std::f32::consts::TAU;
+                    let out = Vec3::new(a.sin(), 0.0, a.cos());
+                    limbs.push(vec![Vec3::new(0.0, 0.1, 0.0) + out * 0.15, Vec3::new(0.0, 0.08, 0.0) + out * 0.95]);
+                }
+                Box::new(|p: Vec3| (p - Vec3::new(0.0, 0.1, 0.0)).length() - 0.2)
+            }
+        };
+        let thick = if kind == "spider" { 0.045 } else { 0.07 };
+        let ls = limbs.clone();
+        let sdf = move |p: Vec3| {
+            let mut d = body(p);
+            for l in &ls {
+                for (i, w) in l.windows(2).enumerate() {
+                    // Arms taper to their tips.
+                    let r = thick * (1.0 - 0.45 * (i + 1) as f32 / l.len() as f32);
+                    d = d.min(to_segment(p, w[0], w[1]) - r);
+                }
+            }
+            d
+        };
+        (from_field(Vec3::new(-1.4, -0.05, -1.4), Vec3::new(1.4, 1.1, 1.4), 0.016, &sdf), limbs)
+    }
+
+    #[test]
+    fn a_spider_an_octopus_and_a_starfish_get_a_chain_down_every_limb() {
+        for (name, tips) in [("spider", 8), ("octopus", 8), ("starfish", 5)] {
+            let (m, limbs) = animal(name);
+            let probe = Probe::of(&m);
+            let t = Limbs::of(&m).unwrap();
+            assert!(t.tips() >= tips, "{name}: {} tips", t.tips());
+            assert_eq!(classify(&probe, &m), Kind::ManyLimbs, "{name}");
+            let s = place(&m, &probe, Kind::ManyLimbs).unwrap();
+            assert_eq!(s.kind, Kind::ManyLimbs);
+            assert!(s.bone_joints().len() <= crate::pose::MAX_BONES);
+            assert_eq!(s.joints.iter().filter(|j| j.parent.is_none()).count(), 1, "{name}: one body");
+            // Every limb's tip has a joint near it, in a chain of at least two from the body.
+            for l in &limbs {
+                let tip = *l.last().unwrap();
+                let (j, d) = s.joints.iter().enumerate().map(|(j, jt)| (j, (jt.pos - tip).length())).min_by(|a, b| a.1.total_cmp(&b.1)).unwrap();
+                assert!(d < 0.2, "{name}: the limb to {tip:?} has no joint near its tip (nearest {d})");
+                assert!(s.joints[j].parent.is_some_and(|p| s.joints[p].parent.is_some()), "{name}: {} is a chain", s.joints[j].name);
+            }
+            // Grabbing a limb's tip bends that limb and no other.
+            let st = Structure::of(&s);
+            let end = s.joints.iter().position(|j| j.name.starts_with("Limb 1") && s.children(s.joints.iter().position(|k| std::ptr::eq(k, j)).unwrap()) == 0).unwrap();
+            let g = crate::rigik::Grab::of(&s, &st, end).unwrap();
+            let after = g.apply(&s, &st, crate::rigik::Input { delta: Vec3::new(0.0, 0.3, 0.0) });
+            let moved: Vec<&str> = (0..s.joints.len()).filter(|&k| after.joints[k].pos.distance(s.joints[k].pos) > 1e-4).map(|k| s.joints[k].name.as_str()).collect();
+            assert!(!moved.is_empty() && moved.iter().all(|n| n.starts_with("Limb 1.") || *n == "Limb 1"), "{name}: {moved:?}");
+        }
+    }
+
+    /// `cargo test --release write_animals -- --ignored`: the test spider, octopus and starfish as `.obj` files in `target/rigs/`, to open
+    /// in the window (`scripts/captures/rigspider.sh`).
+    #[test]
+    #[ignore]
+    fn write_animals() {
+        use std::io::Write;
+        std::fs::create_dir_all("target/rigs").unwrap();
+        for name in ["spider", "octopus", "starfish"] {
+            let (m, _) = animal(name);
+            let mut f = std::io::BufWriter::new(std::fs::File::create(format!("target/rigs/{name}.obj")).unwrap());
+            for p in &m.pos {
+                writeln!(f, "v {} {} {}", p.x, p.y, p.z).unwrap();
+            }
+            for t in m.tris.iter() {
+                writeln!(f, "f {} {} {}", t[0] + 1, t[1] + 1, t[2] + 1).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn limbs_report() {
+        let mut ms: Vec<(String, SculptMesh)> = ["spider", "octopus", "starfish"].iter().map(|n| (n.to_string(), animal(n).0)).collect();
+        ms.push(("sphere".into(), SculptMesh::icosphere(4, 1.0)));
+        for f in [Figure::Hand, Figure::Head, Figure::Male, Figure::Dog] {
+            ms.push((f.name().to_string(), starters::build(f)));
+        }
+        for (name, m) in ms {
+            let t = Limbs::of(&m).unwrap();
+            let (body, limbs) = t.body_and_limbs();
+            let kids: Vec<(usize, f32)> = limbs.iter().map(|&q| (t.reach(q), t.pieces[q].radius)).collect();
+            let feet = Probe::of(&m).feet().len();
+            println!("{name}: {} pieces, {} tips, body {} pieces, limbs {kids:?}, many {}, feet {feet}, {} points", t.pieces.len(), t.tips(), body.len(), t.is_many(), m.pos.len());
+        }
     }
 
     #[test]

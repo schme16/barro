@@ -126,8 +126,9 @@ pub fn follow_chain(s: &mut Skeleton, chain: &[usize], target: Vec3) {
         }
     }
     for i in 0..n {
-        let now = s.joints[chain[i + 1]].pos - s.joints[chain[i]].pos;
-        s.turn_alone(chain[i], arc(now, p[i + 1] - p[i], std::f32::consts::PI));
+        let at = s.joints[chain[i]].pos;
+        let now = s.joints[chain[i + 1]].pos - at;
+        s.turn_branch(chain[i + 1], at, arc(now, p[i + 1] - p[i], std::f32::consts::PI));
     }
 }
 
@@ -170,13 +171,17 @@ impl Grab {
         let Role { part, step } = s.joints.get(j)?.role;
         let side = if s.joints[j].rest.x > 1e-6 { 1 } else if s.joints[j].rest.x < -1e-6 { -1 } else { 0 };
         match part {
-            // A joint put in by hand: its bone and the one above it bend after the pointer, as an arm would.
+            // A joint put in by hand, or a many-limbed animal's: the bones up to where its branch leaves another (a leg from the body), five
+            // at most, bend after the pointer; the joint it leaves from stays.
             Part::None => {
                 let mut chain = vec![j];
-                while chain.len() < 3
+                while chain.len() <= CHAIN_BONES
                     && let Some(p) = s.joints[*chain.last()?].parent
                 {
                     chain.push(p);
+                    if s.children(p) != 1 {
+                        break;
+                    }
                 }
                 chain.reverse();
                 (chain.len() >= 2).then_some(Grab::Chain(chain))
@@ -250,6 +255,7 @@ impl Grab {
                 crate::rig::Kind::Other => "Spine",
                 crate::rig::Kind::Long => "Body",
                 crate::rig::Kind::None => "Bones",
+                crate::rig::Kind::ManyLimbs => "Limb",
                 _ => "Tail",
             }
             .to_string(),
