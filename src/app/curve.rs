@@ -365,9 +365,8 @@ impl Curve {
             let outline = self.trace.pts.iter().map(|c| CurvePt { p: plane.local(c.p), radius: 0.0, twist: 0.0, ..*c }).collect();
             let look = &self.trace.look;
             let thickness = if self.bandsaw() { depth } else { look.radius * scale };
-            // A puffed slab is thin at its edges, so it wouldn't go through: through is straight-sided.
-            let puff = if self.bandsaw() { 0.0 } else { look.puff };
-            Spec::Trace { outline, params: trace::Params { thickness, round: look.round * scale, detail: look.detail, puff }, plane }
+            // A rounded or puffed slab is thin at its edges, so it wouldn't go through: through is straight-sided.
+            Spec::Trace { outline, params: trace::Params { thickness, round: look.round * scale, detail: look.detail, puff: look.puff, straight: self.bandsaw() }, plane }
         })
     }
 
@@ -405,11 +404,13 @@ impl BarroApp {
         (size / self.object.matrix3.x_axis.length().max(1e-6)).max(1e-4)
     }
 
-    /// How thick Trace's slab has to be to go right through the model from its plane, which is through the model's middle: the box's
-    /// diagonal and a tenth more, so the slab's rounded faces are well outside the clay.
+    /// How thick Trace's slab has to be to go right through the model from its plane: twice as far as the model's box reaches from the
+    /// plane either way, and a twentieth more. Only what reaches across the model, since every row of the slab's sides is triangles.
     fn through_depth(&self) -> f32 {
         let b = self.mesh.bounds();
-        ((b.max - b.min).length() * 1.1).max(1e-3)
+        let (n, half) = (self.curve.trace_plane.map_or(Vec3::Z, |p| p.normal()), (b.max - b.min) * 0.5);
+        let off = self.curve.trace_plane.map_or(0.0, |p| (b.centre() - p.origin).dot(n).abs());
+        ((n.abs().dot(half) + off) * 2.1).max(1e-3)
     }
 
     /// The lathe's plane as the camera sees the axis now.
@@ -1259,11 +1260,16 @@ mod tests {
         cv.with = With::Cut;
         let spec = cv.trace_spec(1.0, depth).unwrap();
         let Spec::Trace { params, .. } = &spec else { panic!() };
-        assert!(params.thickness == depth && params.puff == 0.0, "through is as deep as asked and straight-sided");
+        assert!(params.thickness == depth && params.straight, "through is as deep as asked and straight-sided");
         let tool = spec.solid().unwrap();
         assert!(is_closed(&tool.tris));
         let part = boolean(&ball(), &tool, crate::boolean::Op::Subtract);
         assert!(is_closed(&part.tris));
+        // The hole's sides are even triangles, not slivers from one face of the ball to the other.
+        let longest = |pos: &[Vec3], tris: &[[u32; 3]]| tris.iter().map(|t| (0..3).map(|e| pos[t[e] as usize].distance(pos[t[(e + 1) % 3] as usize])).fold(0.0, f32::max)).fold(0.0, f32::max);
+        let b = ball();
+        let (cut, was) = (longest(&part.pos, &part.tris), longest(&b.0, &b.1));
+        assert!(cut <= was * 1.01, "an edge {cut} long, the ball's longest {was}");
         // No clay is left inside the outline, front to back, and the ball round it is still there.
         assert!(!part.pos.iter().any(|p| p.x.abs() < 0.28 && p.y.abs() < 0.28), "clay left in the hole");
         assert!(part.pos.iter().any(|p| p.z > 0.9) && part.pos.iter().any(|p| p.x > 0.95));

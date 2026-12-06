@@ -4,7 +4,8 @@
 //! a little way in, along a quarter of an ellipse, so the edge is round and the middle flat; a wide rounding makes the whole of it a pillow.
 //! Puff blends that towards the outline blown up like a balloon (`inflate`): the height is the square root of a membrane pushed up evenly
 //! and held down at the outline, so a circle becomes a ball and every part of a shape is as round as it is wide, a body fat and its legs
-//! thin, with no crease along the middle as a rounding wider than the shape leaves.
+//! thin, with no crease along the middle as a rounding wider than the shape leaves. Straight (`prism`), for cutting all the way through a
+//! model, it is the outline pushed straight up and down, flat on top and underneath, its sides in rows of even triangles.
 //! GPU-free. The slab is built in the plane z = 0, the outline's `x` and `y` as they are, and the caller moves it where it belongs.
 
 use std::collections::{HashMap, HashSet};
@@ -25,11 +26,14 @@ pub struct Params {
     pub detail: u32,
     /// From 0 (the slab as `round` makes it) to 1 (blown up like a balloon, as thick as `thickness` at its fullest).
     pub puff: f32,
+    /// Straight up and down sides and a flat top and bottom, `round` and `puff` aside: what cuts all the way through a model. The sides are
+    /// rows of triangles about as tall as the outline's pieces are long, so what a Boolean keeps of them is even rather than long slivers.
+    pub straight: bool,
 }
 
 impl Default for Params {
     fn default() -> Params {
-        Params { thickness: 0.2, round: 0.1, detail: 256, puff: 0.0 }
+        Params { thickness: 0.2, round: 0.1, detail: 256, puff: 0.0, straight: false }
     }
 }
 
@@ -273,6 +277,12 @@ pub fn build(outline: &[CurvePt], p: &Params) -> Result<Solid, String> {
             t.swap(1, 2);
         }
     }
+    if p.straight {
+        if inside * 2.0 + (n * 2) as f32 * (p.thickness / step).ceil() > MAX_TRIS as f32 {
+            return Err("That would be too many triangles: lower the detail".into());
+        }
+        return Ok(prism(ring3, &pts, &tris, step, p.thickness));
+    }
     let half = p.thickness * 0.5;
     let dist: Vec<f32> = pts[n..].par_iter().map(|&q| distance(&ring, q)).collect();
     let mut heights: Vec<f32> = dist.iter().map(|&d| height(d, p.round, half)).collect();
@@ -293,6 +303,38 @@ pub fn build(outline: &[CurvePt], p: &Params) -> Result<Solid, String> {
     Ok(s)
 }
 
+/// The straight-sided slab: the outline `ring` (anticlockwise) at the top and at the bottom, the filled outline (`pts`, `tris`, the ring
+/// first, facing +z) flat on both, and between them rows of quads as near square as `step` allows.
+fn prism(ring: Vec<Vec3>, pts: &[Vec2], tris: &[[u32; 3]], step: f32, thickness: f32) -> Solid {
+    let n = ring.len();
+    let half = thickness * 0.5;
+    let rows = ((thickness / step).ceil() as usize).max(1);
+    let inner = pts.len() - n;
+    let mut s = Solid { pos: Vec::with_capacity(n * (rows + 1) + inner * 2), tris: Vec::with_capacity(tris.len() * 2 + n * rows * 2) };
+    // Level k of the ring is points k n onwards, from the top (k = 0) down; then the inside points on top, then underneath.
+    for k in 0..=rows {
+        let z = half - thickness * k as f32 / rows as f32;
+        s.pos.extend(ring.iter().map(|q| Vec3::new(q.x, q.y, z)));
+    }
+    let (top, bottom) = ((n * (rows + 1)) as u32, (n * (rows + 1) + inner) as u32);
+    s.pos.extend(pts[n..].iter().map(|q| Vec3::new(q.x, q.y, half)));
+    s.pos.extend(pts[n..].iter().map(|q| Vec3::new(q.x, q.y, -half)));
+    let up = |v: u32| if (v as usize) < n { v } else { v - n as u32 + top };
+    let down = |v: u32| if (v as usize) < n { v + (n * rows) as u32 } else { v - n as u32 + bottom };
+    s.tris.extend(tris.iter().map(|t| [up(t[0]), up(t[1]), up(t[2])]));
+    s.tris.extend(tris.iter().map(|t| [down(t[0]), down(t[2]), down(t[1])]));
+    // Going round anticlockwise, outside is on the right: each quad from the level above (a) to the one below (b) faces out.
+    for k in 0..rows {
+        for i in 0..n {
+            let j = (i + 1) % n;
+            let (ai, aj, bi, bj) = ((k * n + i) as u32, (k * n + j) as u32, ((k + 1) * n + i) as u32, ((k + 1) * n + j) as u32);
+            s.tris.push([bi, bj, aj]);
+            s.tris.push([bi, aj, ai]);
+        }
+    }
+    s
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -310,7 +352,7 @@ mod tests {
     #[test]
     fn a_traced_outline_is_a_closed_slab_as_thick_as_asked_that_faces_out() {
         for pts in [c_shape(), c_shape().into_iter().rev().collect()] {
-            let s = build(&pts, &Params { thickness: 0.3, round: 0.1, detail: 200, puff: 0.0 }).unwrap();
+            let s = build(&pts, &Params { thickness: 0.3, round: 0.1, detail: 200, puff: 0.0, straight: false }).unwrap();
             assert!(is_closed(&s.tris), "every edge has two faces, one each way");
             assert!(s.volume() > 0.0, "it faces out");
             let (lo, hi) = (s.pos.iter().map(|p| p.z).fold(f32::MAX, f32::min), s.pos.iter().map(|p| p.z).fold(f32::MIN, f32::max));
@@ -326,8 +368,8 @@ mod tests {
     #[test]
     fn rounding_wider_than_the_slab_makes_a_pillow() {
         let square = outline(&[(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]);
-        let crisp = build(&square, &Params { thickness: 0.2, round: 0.02, detail: 160, puff: 0.0 }).unwrap();
-        let pillow = build(&square, &Params { thickness: 0.2, round: 0.5, detail: 160, puff: 0.0 }).unwrap();
+        let crisp = build(&square, &Params { thickness: 0.2, round: 0.02, detail: 160, puff: 0.0, straight: false }).unwrap();
+        let pillow = build(&square, &Params { thickness: 0.2, round: 0.5, detail: 160, puff: 0.0, straight: false }).unwrap();
         assert!(is_closed(&pillow.tris));
         assert!(pillow.volume() < crisp.volume() * 0.8, "{} against {}", pillow.volume(), crisp.volume());
         // The pillow is only its whole thickness in the very middle.
@@ -341,7 +383,7 @@ mod tests {
             let a = i as f32 / 64.0 * std::f32::consts::TAU;
             CurvePt::at(Vec3::new(a.cos(), a.sin(), 0.0), 0.0)
         }).collect();
-        let s = build(&circle, &Params { thickness: 2.0, round: 0.1, detail: 256, puff: 1.0 }).unwrap();
+        let s = build(&circle, &Params { thickness: 2.0, round: 0.1, detail: 256, puff: 1.0, straight: false }).unwrap();
         assert!(is_closed(&s.tris));
         // Every point a radius from the middle, give or take the sampling.
         let worst = s.pos.iter().map(|p| (p.length() - 1.0).abs()).fold(0.0f32, f32::max);
@@ -354,7 +396,7 @@ mod tests {
     fn puff_makes_each_part_as_round_as_it_is_wide_without_a_crease() {
         // The C: its back 0.8 wide, its arms 0.6. Puffed, the arms stand lower than the back, and no point stands proud of its neighbours
         // (a rounding wider than the shape leaves a ridge along the middle; a membrane can't).
-        let s = build(&c_shape(), &Params { thickness: 0.8, round: 2.0, detail: 300, puff: 1.0 }).unwrap();
+        let s = build(&c_shape(), &Params { thickness: 0.8, round: 2.0, detail: 300, puff: 1.0, straight: false }).unwrap();
         assert!(is_closed(&s.tris));
         let top = |x0: f32, x1: f32, y0: f32, y1: f32| s.pos.iter().filter(|p| p.x > x0 && p.x < x1 && p.y > y0 && p.y < y1).map(|p| p.z).fold(0.0f32, f32::max);
         let (back, arm) = (top(0.0, 0.8, 0.6, 1.4), top(1.0, 2.0, 0.0, 0.6));
@@ -381,7 +423,7 @@ mod tests {
         for detail in [256, 512, 1024] {
             for puff in [0.0, 1.0] {
                 let t = std::time::Instant::now();
-                let s = build(&circle, &Params { thickness: 2.0, round: 0.1, detail, puff }).unwrap();
+                let s = build(&circle, &Params { thickness: 2.0, round: 0.1, detail, puff, straight: false }).unwrap();
                 println!("detail {detail} puff {puff}: {} triangles in {:.1} ms", s.tris.len(), t.elapsed().as_secs_f64() * 1e3);
             }
         }
@@ -389,7 +431,7 @@ mod tests {
 
     #[test]
     fn the_triangles_are_even_and_as_big_as_the_outlines_pieces() {
-        let s = build(&c_shape(), &Params { thickness: 0.3, round: 0.1, detail: 300, puff: 0.0 }).unwrap();
+        let s = build(&c_shape(), &Params { thickness: 0.3, round: 0.1, detail: 300, puff: 0.0, straight: false }).unwrap();
         let step = 9.6 / 300.0;
         let mut lens: Vec<f32> = s.tris.iter().flat_map(|t| (0..3).map(move |k| (t[k], t[(k + 1) % 3]))).map(|(a, b)| {
             let (a, b) = (s.pos[a as usize], s.pos[b as usize]);
@@ -417,7 +459,21 @@ mod tests {
             let r = 1.0 + 0.3 * (a * 3.0).sin();
             CurvePt::at(Vec3::new(r * a.cos(), r * a.sin(), 0.0), 0.0)
         }).collect();
-        let s = build(&pts, &Params { thickness: 0.2, round: 0.15, detail: 400, puff: 0.0 }).unwrap();
+        let s = build(&pts, &Params { thickness: 0.2, round: 0.15, detail: 400, puff: 0.0, straight: false }).unwrap();
         assert!(is_closed(&s.tris) && s.volume() > 0.0);
+    }
+
+    #[test]
+    fn a_straight_slab_is_the_outline_pushed_up_and_down_in_even_triangles() {
+        for pts in [c_shape(), c_shape().into_iter().rev().collect()] {
+            let s = build(&pts, &Params { thickness: 3.0, round: 0.1, detail: 200, puff: 1.0, straight: true }).unwrap();
+            assert!(is_closed(&s.tris), "every edge has two faces, one each way");
+            let full = (4.0 - 1.2 * 0.8) * 3.0;
+            assert!((s.volume() - full as f64).abs() < full as f64 * 0.01, "{} against {full}", s.volume());
+            assert!(s.pos.iter().all(|p| (p.z.abs() - 1.5).abs() < 1e-4 || p.x.abs() < 1e-4 || p.y.abs() < 1e-4 || (p.x - 2.0).abs() < 1e-4 || (p.y - 2.0).abs() < 1e-4 || (p.x - 0.8).abs() < 1e-4 || (p.y - 0.6).abs() < 1e-4 || (p.y - 1.4).abs() < 1e-4), "flat on top and underneath, the sides straight up and down");
+            // No edge much longer than a piece of the outline (about 9.6 / 200 round the C).
+            let longest = s.tris.iter().map(|t| (0..3).map(|e| s.pos[t[e] as usize].distance(s.pos[t[(e + 1) % 3] as usize])).fold(0.0, f32::max)).fold(0.0, f32::max);
+            assert!(longest < 0.1, "an edge {longest} long");
+        }
     }
 }
