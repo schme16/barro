@@ -285,6 +285,13 @@ quad share (over 90% on the ball), that the count lands near the target, the sha
 model, the cube's corners and the twelve chains along its edges, that a face set's border is a loop of edges (every border point has two border edges, each within a tenth of a
 quad of the model's own border, no quad across it), density by face set and by mask (twice as many across is about four times the faces), an open model's rim, the pairing
 reading back as quads and loose triangles, and cancelling (before it starts and half way). Each test prints its numbers with `--nocapture`.
+The face sets of an eye (task 166, `retopo_eye_tests.rs`: `cargo test --release retopo_eye -- --nocapture`) are tested on the Eye shape built by the code the app uses (iris 35, pupil 14
+degrees, sets 1, 2 and 3), at about 15 thousand triangles (the shape's own mesh, and the shape made clay the way the app's Remesh does, at 15 and 30 thousand, so the borders step by
+a voxel or two) and remade as 2000 quads with the defaults: the result's borders are two closed loops (every point two border edges), the iris's about 46 edges and the pupil's 16 or
+more, each point within 0.3 of an edge of the model's own border and of its circle and the loop no more than 1.12 times the circle's length (a zigzag is half as long again), no pupil
+triangle sharing a point with a sclera one, no quad across a border, 90 per cent quads or more. Pupils of 8, 5 and 3 degrees (a few steps round) still get a ring of 8 edges or more.
+It prints, for each loop, the edges, how far its points sit from the model's border and from the circle (in the result's edge lengths), the length against the circle's, the quad share
+and the time.
 `cargo test --release retopo::tests::timing -- --ignored --nocapture` times a 200k triangle torus to 2k, 8k and 30k quads, with the progress marks. `cargo test baking` has
 the retopology through the export too (names that pair, UVs in the square, the pairing carried through the parts and the low's glTF written with each pair's triangles side by side).
 The quads kept past the window (task 161) are tested without a window: `cargo test retopo::tests` (the wireframe's flags hide exactly the shared diagonals and every quad keeps its four

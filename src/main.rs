@@ -49,6 +49,8 @@ mod decimate;
 mod lines;
 mod retopo;
 mod retopofield;
+#[cfg(test)]
+mod retopo_eye_tests;
 mod history;
 #[cfg(test)]
 mod skinundo_tests;
