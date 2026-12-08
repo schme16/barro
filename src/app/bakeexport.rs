@@ -15,6 +15,8 @@ use crate::units::Unit;
 enum LowChoice {
     Thin,
     Level,
+    /// A quad retopology of each object (`retopo.rs`).
+    Quads,
 }
 
 /// The dialog, while it is open.
@@ -26,6 +28,8 @@ pub(super) struct Ask {
     level: usize,
     /// How many triangles the lows come to in all, for `LowChoice::Thin`.
     tris: usize,
+    /// How many quads each object's low comes to, for `LowChoice::Quads`.
+    quads: usize,
     sets_as_seams: bool,
     visible_only: bool,
     explode: bool,
@@ -58,6 +62,7 @@ impl Ask {
     pub(super) fn options(&self, from: Unit) -> baking::Options {
         let low = match self.low {
             LowChoice::Level if self.facts.levels > 1 => LowFrom::Level(self.level),
+            LowChoice::Quads => LowFrom::Made(std::sync::Arc::new(crate::retopo::QuadLow::new(self.quads))),
             _ => LowFrom::Decimate(Target::Tris(self.tris)),
         };
         baking::Options {
@@ -111,6 +116,7 @@ impl BarroApp {
             low: if f.levels > 1 { LowChoice::Level } else { LowChoice::Thin },
             level: 0,
             tris: (high_tris / 50).clamp(500, 20_000).min(high_tris.max(1)),
+            quads: (high_tris / 200).clamp(200, 5_000).min(crate::retopo::most_quads(high_tris)),
             sets_as_seams: true,
             visible_only: f.hidden,
             explode: false,
@@ -170,7 +176,7 @@ impl BarroApp {
                         });
                     });
                 }
-            } else {
+            } else if ask.low == LowChoice::Level {
                 ask.low = LowChoice::Thin;
             }
             ui.radio_value(&mut ask.low, LowChoice::Thin, "the high thinned").on_hover_text("Fewer triangles on a copy, with the borders of face sets and sharp corners kept");
@@ -180,6 +186,15 @@ impl BarroApp {
                     let most = ask.facts.sculpt_tris.max(ask.facts.top_tris).max(64);
                     ui.add(egui::DragValue::new(&mut ask.tris).range(24..=most).speed(50.0).suffix(" triangles"));
                     ui.label(RichText::new("in all, shared out by size").font(theme::medium(11.5)).color(pal().text_3));
+                });
+            }
+            ui.radio_value(&mut ask.low, LowChoice::Quads, "a quad retopology").on_hover_text("Each object remade as clean quads that follow its face set borders and sharp edges, then split into triangles for the file. Takes a few seconds an object");
+            if ask.low == LowChoice::Quads {
+                ui.horizontal(|ui| {
+                    ui.add_space(20.0);
+                    let most = crate::retopo::most_quads(ask.facts.sculpt_tris.max(ask.facts.top_tris).max(64));
+                    ui.add(egui::DragValue::new(&mut ask.quads).range(24..=most.max(24)).speed(20.0).suffix(" quads"));
+                    ui.label(RichText::new("for each object").font(theme::medium(11.5)).color(pal().text_3));
                 });
             }
             ui.add_space(6.0);

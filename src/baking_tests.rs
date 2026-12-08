@@ -377,6 +377,32 @@ fn a_retopology_plugs_in_as_a_low_maker_and_gets_its_sets_and_paint_from_the_hig
 }
 
 #[test]
+fn the_quad_retopology_makes_a_low_whose_names_pair_up_and_whose_uvs_fit() {
+    let mut m = ball(5);
+    with_sets(&mut m, |c| if c.y > 0.0 { 1 } else { 2 });
+    with_colour(&mut m);
+    let maker = Arc::new(crate::retopo::QuadLow::new(300));
+    assert_eq!(maker.name(), "Quad retopology to 300 quads");
+    let built = run(&scene_of(&m, "Ball"), &Options { low: LowFrom::Made(maker), parts: Parts::FaceSets, ..options() });
+    // Each low is called what its high is, with `_high` after it, so the bake pairs them.
+    let names: BTreeSet<&str> = built.parts.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(names, BTreeSet::from(["Ball_set1", "Ball_set2"]));
+    for p in &built.parts {
+        assert!(p.low.tris.len() > 100 && p.low.tris.len() < p.high.tris.len() / 4, "{} triangles in the low", p.low.tris.len());
+        assert_eq!(p.low.colour.len(), p.low.pos.len(), "the paint didn't reach the low");
+        assert_eq!(p.uv.len(), p.low.tris.len() * 3);
+        assert!(p.uv.iter().all(|q| q[0] >= 0.0 && q[0] <= 1.0 && q[1] >= 0.0 && q[1] <= 1.0), "a UV is out of the square");
+    }
+    let up = built.parts.iter().find(|p| p.name == "Ball_set1").unwrap();
+    assert!(up.low.pos.iter().all(|q| q.y > -1.5), "a triangle took the wrong set");
+    // The quads' loops follow the border, so each half has a ring of points on it.
+    for p in &built.parts {
+        let ring = p.low.pos.iter().filter(|q| q.y.abs() < 0.03).count();
+        assert!(ring > 8, "{} has {ring} points on the border", p.name);
+    }
+}
+
+#[test]
 fn exploded_parts_clear_each_other_and_a_part_moves_whole() {
     let scene = three_objects();
     // Bring the three balls to the middle so they overlap, as parts of a figure do.

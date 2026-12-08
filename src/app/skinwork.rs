@@ -17,6 +17,7 @@ use crate::theme::pal;
 pub enum Pending {
     Remesh,
     Decimate,
+    Retopo,
     Dyntopo,
     /// Splitting a face set off as an object of its own.
     Split(u16),
@@ -29,6 +30,7 @@ impl Pending {
         match self {
             Pending::Remesh => "Remesh",
             Pending::Decimate => "Decimate",
+            Pending::Retopo => "Quad retopology",
             Pending::Dyntopo => "Dynamic topology",
             Pending::Split(_) => "Split off",
             Pending::SplitFit => "Split to fit",
@@ -44,6 +46,7 @@ impl Pending {
         match self {
             Pending::Remesh => "builds the whole model again from new triangles",
             Pending::Decimate => "joins triangles together",
+            Pending::Retopo => "builds the whole model again as quads",
             Pending::Dyntopo => "adds and takes away triangles under the brush",
             Pending::Split(_) => "makes two meshes of the model",
             Pending::SplitFit => "cuts the model into parts, each with cut faces and connectors of its own",
@@ -170,6 +173,7 @@ impl BarroApp {
             match what {
                 Pending::Remesh => self.remesh_ask(ctx),
                 Pending::Decimate => self.decimate_ask(ctx),
+                Pending::Retopo => self.retopo_ask(ctx),
                 Pending::Dyntopo => self.dyntopo_set(true),
                 Pending::Split(set) => self.split_start(ctx, set),
                 Pending::SplitFit => self.splitfit_split(ctx),
