@@ -33,6 +33,7 @@ use crate::theme::{self, pal};
 use crate::view::{Look, SILHOUETTE_GROUND, View};
 
 mod bench_step;
+mod recipe_play;
 mod toolbar;
 mod blender;
 mod umber;
@@ -335,6 +336,8 @@ pub struct BarroApp {
     /// What was drawn then (which objects, solid or ghost), since a different list is a different picture.
     drawn_draws: Vec<crate::renderer::Draw>,
     bench: Option<crate::bench::Bench>,
+    /// `BARRO_RECIPE=<file>`: the recipe being played, a step at a time (`recipe_play.rs`).
+    recipe_play: Option<recipe_play::Play>,
     /// When the bench started waiting for autosave to go quiet.
     bench_wait: Option<Instant>,
     files: files::Files,
@@ -412,6 +415,9 @@ impl BarroApp {
         crate::smooth::load();
         crate::gpubrush::load();
         let bench = crate::bench::Bench::from_env();
+        let recipe = crate::recipe::loaded().map(recipe_play::Play::new);
+        // A bench or a recipe is the same on any machine: your keys, layout, pen and brush settings stay out of it, and the updater and Blender's bridge stay quiet.
+        let quiet = bench.is_some() || recipe.is_some();
         // BARRO_LEVEL picks the detail a window opens at (the captures use it).
         let level = bench.as_ref().map_or_else(|| std::env::var("BARRO_LEVEL").ok().and_then(|l| l.parse().ok()).unwrap_or(7), |b| b.level);
         // BARRO_FIGURE=male (or femalestylised, child, head, hand, dog...) opens on a starter figure at its real size in millimetres (a man is 1800 across), for the captures.
@@ -465,8 +471,8 @@ impl BarroApp {
         let gpu = cc.wgpu_render_state.as_ref().and_then(|rs| crate::gpubrush::GpuBrush::new(rs.device.clone(), rs.queue.clone()));
         let mut dirty = Dirty::default();
         dirty.begin(mesh.pos.len());
-        let on = bench.is_none();
-        let files = files::Files::new(on || bench.as_ref().is_some_and(|b| b.save || std::env::var_os("BARRO_BENCH_OPEN").is_some() || crate::bridge::Args::from_env().from.is_some()));
+        let on = !quiet;
+        let files = files::Files::new(on || recipe.is_some() || bench.as_ref().is_some_and(|b| b.save || std::env::var_os("BARRO_BENCH_OPEN").is_some() || crate::bridge::Args::from_env().from.is_some()));
         let undo_settings = history::Settings::load();
         let mut app = BarroApp {
             mesh,
@@ -510,20 +516,20 @@ impl BarroApp {
             camui: Default::default(),
             corner: Default::default(),
             numpad,
-            keys: KeyMap::load(bench.is_some()),
+            keys: KeyMap::load(quiet),
             keysui: Default::default(),
             credits: crate::credits::Panel { open: std::env::var_os("BARRO_CREDITS").is_some() },
             nav_alt: false,
             touch: Default::default(),
             right_stack: 64.0,
-            screen: crate::layout::Screen::new(crate::layout::Layout::from_env(bench.is_some())),
-            quick: crate::radial::Radial::new(crate::radial::Prefs::from_env(bench.is_some())),
+            screen: crate::layout::Screen::new(crate::layout::Layout::from_env(quiet)),
+            quick: crate::radial::Radial::new(crate::radial::Prefs::from_env(quiet)),
             quick_said: None,
             quick_ask: false,
             pen: PenInput::start(cc.egui_ctx.clone()),
             readings: Vec::new(),
             pen_last: None,
-            prefs: PenPrefs::from_env(bench.is_some()),
+            prefs: PenPrefs::from_env(quiet),
             meter: Meter::default(),
             pen_open: std::env::var_os("BARRO_PEN_OPEN").is_some(),
             pen_button: Rect::from_min_size(Pos2::new(640.0, 8.0), Vec2::new(40.0, 32.0)),
@@ -535,8 +541,8 @@ impl BarroApp {
             dab_ms: 0.05,
             // BARRO_TOOL=clay opens with that brush picked (the bench and the captures use it).
             brushes: Default::default(),
-            shapes: brushshape::Shapes::from_env(bench.is_some()),
-            tips: tipwork::TipsState::new(bench.is_some()),
+            shapes: brushshape::Shapes::from_env(quiet),
+            tips: tipwork::TipsState::new(quiet),
             tool: std::env::var("BARRO_TOOL").ok().and_then(|n| Tool::parse(&n)).unwrap_or(Tool::Draw),
             // BARRO_LOCK_PLANE=1 opens with Scrape's plane locked.
             lock_plane: std::env::var("BARRO_LOCK_PLANE").is_ok(),
@@ -586,6 +592,7 @@ impl BarroApp {
             drawn: None,
             drawn_draws: Vec::new(),
             bench,
+            recipe_play: recipe,
             bench_wait: None,
             files,
             print: printing::Printing::from_env(),
@@ -2491,6 +2498,13 @@ impl eframe::App for BarroApp {
                 self.pen.push_reading(r);
             }
         }
+        // A recipe's strokes come the same way.
+        if let Some(play) = &mut self.recipe_play {
+            raw.events.append(&mut play.events);
+            for r in play.pen.drain(..) {
+                self.pen.push_reading(r);
+            }
+        }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
@@ -2573,6 +2587,7 @@ impl eframe::App for BarroApp {
 
         self.stats.work_ms = frame_start.elapsed().as_secs_f32() * 1000.0;
         self.bench_step(&ctx, rect);
+        self.recipe_step(&ctx, rect);
         // Idle costs nothing: nothing here asks for another frame unless the bench runs, so
         // egui draws only when there's input.
     }

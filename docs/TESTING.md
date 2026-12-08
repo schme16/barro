@@ -229,6 +229,17 @@ so read the brush and normals times there, not the frame rate.
 
 The cut's bench (`BARRO_BENCH_CUT=<variants>`, words as `BARRO_CUT` has them) takes `visible` (only what shows) and `capopen`: `BARRO_BENCH=9 BARRO_BENCH_CUT="trim,lasso,even;trim,lasso,even,visible"` cuts the 5.2 million triangle sphere through the middle both ways and says the worker's time and the window's worst frame for each. `scripts/captures/cut-open.sh` (an OBJ of a cloth or a bowl as its argument) cuts an open surface with a line, `scripts/captures/cut-visible.sh` trims a sphere on the visible surface and shows the back. `BARRO_CAP_FLAT=1` puts a cap's inner points on the ring's plane, as caps were before they followed a bent ring, for a before and after capture.
 
+## Recipes
+
+`barro --recipe <file>` (or `BARRO_RECIPE=<file>`) plays a file of steps through the real input path and exits (`docs/RECIPES.md`). The parsing is unit-tested (`cargo test recipe`);
+playing needs a window and the card, so run the example on the hidden display and read the line it prints for each step:
+
+```bash
+BIN=target/release/barro OUT=target/recipes scripts/capture.sh scripts/captures/recipe.sh --recipe scripts/recipes/example.json
+```
+
+It exits with Barro's own code: 0 when every step is done, 1 at the first that fails (its number, kind and why are in `$OUT/barro.log`), 2 for a recipe that can't be read.
+
 ## Captures
 
 Every screenshot, recording and scripted click runs on a hidden X display, never on the desktop

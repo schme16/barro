@@ -73,6 +73,11 @@ impl Lids {
         self.laying = None;
         self.said = None;
     }
+
+    /// What the last fit said it did, once it is done.
+    pub fn said(&self) -> Option<&str> {
+        self.said.as_deref()
+    }
 }
 
 impl BarroApp {
@@ -110,6 +115,16 @@ impl BarroApp {
         let b = slot.mesh.bounds();
         let to_head = self.object.inverse() * self.objs.list[j].transform;
         (b.max - b.min).max_element() * 0.5 * to_head.matrix3.x_axis.length()
+    }
+
+    /// A recipe's fit: this object is the eye, with the sliders as the recipe gave them (the panel's own if it didn't). Says why when it can't start.
+    pub(super) fn lids_recipe(&mut self, ctx: &Context, eye: u64, clearance: Option<f32>, reach: Option<f32>) -> Result<(), &'static str> {
+        self.lids.eye = Some(eye);
+        self.lids.clearance = clearance.unwrap_or(self.lids.clearance);
+        self.lids.reach = reach.unwrap_or(self.lids.reach);
+        self.lids.said = None;
+        self.can_fit_lids()?;
+        if self.lids_start(ctx) { Ok(()) } else { Err("Barro wouldn't start fitting the lids") }
     }
 
     /// Starts the fit on a worker. Returns whether it did.

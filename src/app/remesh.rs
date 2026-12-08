@@ -97,10 +97,15 @@ impl Remesh {
         self.confirm = false;
     }
 
-    /// Sets the voxel size (the bench's way in).
+    /// Sets the voxel size (the bench's way in, and a recipe's).
     pub fn set_size(&mut self, size: f32) {
         self.size = size;
         self.chosen = true;
+    }
+
+    /// Ticks or clears Keep sharp edges (a recipe's way in).
+    pub fn set_sharp(&mut self, on: bool) {
+        self.sharp = on;
     }
 
     /// The size whose grid to draw on the clay, while it's being set.

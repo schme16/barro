@@ -57,7 +57,7 @@ impl BarroApp {
             return;
         }
         // The bench is a run of its own and shouldn't take another Barro's sends (or leave a pid file behind for them).
-        if self.bench.is_none() {
+        if self.bench.is_none() && self.recipe_play.is_none() {
             self.blender.bridge = Bridge::start(ctx);
         }
         let args = Args::from_env();
