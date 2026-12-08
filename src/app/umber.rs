@@ -35,6 +35,8 @@ struct Dialog {
     target: usize,
     /// Unwrap the model here (it has no UVs).
     unwrap: bool,
+    /// Send the sculpt layers as morph targets on the clay under them, rather than the model as it shows (off to start, so Umber paints what Barro shows).
+    morphs: bool,
     /// Where Umber is, as found when the dialog opened.
     exe: Option<PathBuf>,
     /// What came of a send, once it has gone.
@@ -135,7 +137,7 @@ impl BarroApp {
         let exe = crate::umber::find(crate::umber::chosen().as_deref());
         // A sculpt of a few hundred thousand triangles paints as well on fifty thousand, and Umber is quicker on them.
         let copy = n > 150_000;
-        self.umber.dialog = Some(Dialog { copy, target: 50_000.min(n.max(1000)), unwrap: !painted, exe, said: None });
+        self.umber.dialog = Some(Dialog { copy, target: 50_000.min(n.max(1000)), unwrap: !painted, morphs: false, exe, said: None });
     }
 
     /// Once a frame: the dialog, a send's progress, a finished send or bring back, the watch on the hand-off folder and the line that offers what it finds.
@@ -187,7 +189,7 @@ impl BarroApp {
 
     fn umber_start_send(&mut self, ctx: &Context) {
         let Some(d) = &self.umber.dialog else { return };
-        let (copy, target, unwrap) = (d.copy, d.target, d.unwrap);
+        let (copy, target, unwrap, morphs) = (d.copy, d.target, d.unwrap, d.morphs);
         let Some(root) = crate::umber::root() else {
             self.files.problem = Some("Barro has no folder for settings here, so it has nowhere to leave the model for Umber.".into());
             return;
@@ -200,7 +202,7 @@ impl BarroApp {
         let tris = self.mesh.tris.clone();
         let paint = self.mesh.skin().map(|s| s.painting());
         // The sculpt layers, to go as morph targets on a send of the whole sculpt: the numbers are copied here and carried to the world on the worker (`io/morph.rs`).
-        let layers = if copy { None } else { crate::io::morph::Source::of_mesh(&self.mesh) };
+        let layers = if copy || !morphs { None } else { crate::io::morph::Source::of_mesh(&self.mesh) };
         let (progress, cancel) = (Progress::default(), Arc::new(AtomicBool::new(false)));
         let (p, c, ctx2) = (progress.clone(), cancel.clone(), ctx.clone());
         let (tx, rx) = channel();
@@ -429,7 +431,7 @@ impl BarroApp {
             .on_hover_text("Painting is as good on fifty thousand triangles as on five million, and Umber is quicker. The painting comes back to the whole sculpt by where each triangle sits");
             ui.add_space(4.0);
             if layers && !d.copy {
-                ui.label(RichText::new("Its sculpt layers go as morph targets (blend shapes), and it is the clay under them that is painted.").color(p.text_2)).on_hover_text("Umber keeps them through to its export, so the game model has them. A lighter copy has the layers as they show, with no morph targets, as the thinned export does");
+                ui.checkbox(&mut d.morphs, "Send its sculpt layers as blend shapes").on_hover_text("Each layer goes as a morph target (a smile, a blink), which Umber keeps through to its export, so the game model has them. Umber then paints the clay under the layers, not the model as it shows here. Off, the model goes as it shows, with no morph targets; a lighter copy is always as it shows");
                 ui.add_space(4.0);
             }
             if painted {

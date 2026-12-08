@@ -1320,7 +1320,7 @@ transforms, a second set of UVs, alpha cut-outs.
   sculpt or a lighter copy to paint on (`decimate_copy`, default over 150k triangles), and unwraps a model that has no UVs (`rebake::unwrap`, the same unwrap a re-bake makes: charts grown to within about 45
   degrees of their direction, looked at straight on, turned to the tightest box, one scale for all, shelf-packed; task 116 kept it and dropped a second, simpler one); a painted model goes with its own UVs and maps
   (laid over the copy by `transfer.rs`). Umber is found from `UMBER_EXECUTABLE`, the program chosen in the dialog (`umber.json`), its desktop entry, or the path.
-  **Morph targets (task 164).** A send of the whole sculpt writes its sculpt layers as morph targets, as the export does (`morph_targets` on the worker, so no frame cost: the window
+  **Morph targets (task 164).** With **Send its sculpt layers as blend shapes** ticked (off to start: without it the model goes as it shows, which is what Umber painted before), a send of the whole sculpt writes its sculpt layers as morph targets, as the export does (`morph_targets` on the worker, so no frame cost: the window
   only copies the layers' numbers). Umber's loader (`mesh.rs` `gltf_mesh`) reads `POSITION`, normals, UVs and colour and ignores `targets` and `weights`; its export (`gltf_keep.rs`
   `patch`) keeps the file's morph targets through, makes sparse ones whole and copies them with a vertex its unwrap splits, so the game model Umber exports has them. Nothing there chokes
   on them. The cost is that the file's points are the clay under the layers (what a morph target must sit on), so that is what Umber paints, and a layer that is on shows in the sculpt
