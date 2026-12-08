@@ -28,6 +28,9 @@
 //!    corner (three) is found. It may go up to half a voxel outside the cell (a crease that runs just beside a cell is the point of that
 //!    cell, or the next one's is a face's and the triangle between them cuts across the crease; quads join cells, not places, so the
 //!    mesh stays closed and manifold), and a cell that is the cap of a hole (no old triangle within a voxel and a half) keeps the mean.
+//!    Two closed objects merged into one mesh without a boolean each carry their skin on inside the other, and that skin is no part of the
+//!    union's surface, so before step 1 the skin that lies inside another shell (`bury`: the winding number just off its outer side) is left out
+//!    of the lists, and a triangle that crosses the crease is not snapped to a place on it that is buried. A mesh with one shell never builds the tree.
 //!
 //! Each new point also remembers the old triangle it sits nearest and where on it (`Carry`), which is how
 //! the mask goes across, and how colour and face sets will.
@@ -724,6 +727,98 @@ fn cell_planes(near: &[u32], at: &dyn Fn(u32) -> [Vec3; 3], cell: Vec3, planes: 
     out
 }
 
+/// A triangle's skin lies in the open (`Exposed`), inside another shell (`Buried`), or crosses into it (`Straddles`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Skin {
+    Exposed,
+    Straddles,
+    Buried,
+}
+
+/// How far off a triangle (in voxels) its outer side is asked about the winding number: the number only jumps at a skin, so any small step will do.
+const BURIED_STEP: f32 = 0.1;
+/// The most shells told apart; more than this and the skin is left alone (the pairs of boxes are checked one by one).
+const MAX_SHELLS: usize = 2000;
+
+/// For a mesh of two shells or more that overlap (a body and a head merged without a boolean): which triangles lie inside another shell, as the winding
+/// number of the whole mesh says at a point just off each one's outer side (0 where the skin is in the open, 1 or more where another shell wraps it),
+/// and the tree to ask it with. The union's surface is made of the exposed skin alone, so leaving the buried skin out of the field makes the distance
+/// the one to the union and no point is pulled in towards skin that is not there. A triangle with some of its corners and middle in the open and some
+/// buried crosses the crease and stays in, being the real skin up to the crease. A mesh with one shell, or shells whose boxes do not meet,
+/// has nothing buried and costs a union-find over its corners and nothing more: no tree is built.
+fn bury(pos: &[Vec3], tris: &[[u32; 3]], size: f32, flip: bool) -> Option<(Vec<Skin>, Winding)> {
+    // Shells: the corners that share a triangle are one.
+    let mut parent: Vec<u32> = (0..pos.len() as u32).collect();
+    fn find(parent: &mut [u32], mut i: u32) -> u32 {
+        while parent[i as usize] != i {
+            let up = parent[parent[i as usize] as usize];
+            parent[i as usize] = up;
+            i = up;
+        }
+        i
+    }
+    for t in tris {
+        let (a, b, c) = (find(&mut parent, t[0]), find(&mut parent, t[1]), find(&mut parent, t[2]));
+        parent[b as usize] = a;
+        let c = find(&mut parent, c);
+        let a = find(&mut parent, a);
+        parent[c as usize] = a;
+    }
+    let mut shell_of = vec![u32::MAX; pos.len()];
+    let mut boxes: Vec<(Vec3, Vec3)> = Vec::new();
+    let of_tri: Vec<u32> = tris
+        .iter()
+        .map(|t| {
+            let r = find(&mut parent, t[0]) as usize;
+            if shell_of[r] == u32::MAX {
+                shell_of[r] = boxes.len() as u32;
+                boxes.push((Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)));
+            }
+            let b = &mut boxes[shell_of[r] as usize];
+            for &v in t {
+                b.0 = b.0.min(pos[v as usize]);
+                b.1 = b.1.max(pos[v as usize]);
+            }
+            shell_of[r]
+        })
+        .collect();
+    let n = boxes.len();
+    if n < 2 || n > MAX_SHELLS {
+        return None;
+    }
+    let step = size * BURIED_STEP;
+    // The shells whose boxes meet each one's.
+    let meets = |a: usize, b: usize| boxes[a].0.cmple(boxes[b].1 + Vec3::splat(step)).all() && boxes[b].0.cmple(boxes[a].1 + Vec3::splat(step)).all();
+    let near: Vec<Vec<u32>> = (0..n).map(|a| (0..n).filter(|&b| b != a && meets(a, b)).map(|b| b as u32).collect()).collect();
+    if near.iter().all(|v| v.is_empty()) {
+        return None;
+    }
+    let tree = Winding::new(pos, tris);
+    let skin: Vec<Skin> = tris
+        .par_iter()
+        .zip(of_tri.par_iter())
+        .map(|(t, &sh)| {
+            let [a, b, c] = t.map(|v| pos[v as usize]);
+            let (mn, mx) = (a.min(b).min(c) - Vec3::splat(step), a.max(b).max(c) + Vec3::splat(step));
+            if !near[sh as usize].iter().any(|&o| mn.cmple(boxes[o as usize].1).all() && boxes[o as usize].0.cmple(mx).all()) {
+                return Skin::Exposed;
+            }
+            let nn = (b - a).cross(c - a);
+            if nn.length_squared() < 1e-24 {
+                return Skin::Exposed;
+            }
+            let out = nn.normalize() * if flip { -step } else { step };
+            let buried = [a, b, c, (a + b + c) / 3.0].iter().filter(|&&p| tree.at(p + out).abs() > 0.5).count();
+            match buried {
+                0 => Skin::Exposed,
+                4 => Skin::Buried,
+                _ => Skin::Straddles,
+            }
+        })
+        .collect();
+    skin.iter().any(|&k| k != Skin::Exposed).then(|| (skin, tree))
+}
+
 /// Which triangles touch a hole: the ones with a point that has an edge only one triangle uses (the rim of a hole, or a
 /// loose flap) or more than two do. A point of a watertight surface has as many neighbours as triangles.
 pub fn rim_triangles(adj: &Adjacency, tris: &[[u32; 3]], n: usize) -> Vec<bool> {
@@ -780,6 +875,8 @@ pub fn remesh_opts(pos: &[Vec3], tris: &[[u32; 3]], adj: &Adjacency, size: f32, 
     }
     let grid = Grid { lo, blocks, size };
     let flip = signed_volume(pos, tris) < 0.0;
+    // Shells that overlap each carry their skin on inside the other: that skin is left out of the field (see `bury`). Not tried on a mesh with holes.
+    let burial = if sign == Sign::Winding && rim.is_empty() { bury(pos, tris, size, flip) } else { None };
     (ctl.say)(0.02);
 
     // 1. Each triangle against the blocks it reaches.
@@ -795,6 +892,9 @@ pub fn remesh_opts(pos: &[Vec3], tris: &[[u32; 3]], adj: &Adjacency, size: f32, 
             }
             for (k, t) in chunk.iter().enumerate() {
                 let ti = (ci * 4096 + k) as u32;
+                if burial.as_ref().is_some_and(|b| b.0[ti as usize] == Skin::Buried) {
+                    continue;
+                }
                 let band = band_of(ti);
                 let [a, b, c] = t.map(lat);
                 let (mn, mx) = (a.min(b).min(c) - Vec3::splat(band), a.max(b).max(c) + Vec3::splat(band));
@@ -928,7 +1028,10 @@ pub fn remesh_opts(pos: &[Vec3], tris: &[[u32; 3]], adj: &Adjacency, size: f32, 
     if rim.is_empty() {
         let block_ids: Vec<u32> = groups.iter().map(|g| g.0).collect();
         if has_far_flips(&dist, &block_ids, &table, &grid) {
-            sign_by_winding(&mut dist, &block_ids, &table, &grid, &Winding::new(pos, tris));
+            match &burial {
+                Some(b) => sign_by_winding(&mut dist, &block_ids, &table, &grid, &b.1),
+                None => sign_by_winding(&mut dist, &block_ids, &table, &grid, &Winding::new(pos, tris)),
+            }
         }
         ctl.check()?;
     }
@@ -1055,7 +1158,15 @@ pub fn remesh_opts(pos: &[Vec3], tris: &[[u32; 3]], adj: &Adjacency, size: f32, 
                         best = nearest(lat_p);
                     }
                     let (d2, ti, q, w) = best;
-                    let step = if d2 > 2.25 { Vec3::ZERO } else { (q - lat_p).clamp_length_max(SNAP) };
+                    // A triangle that crosses into another shell is only snapped to where it is still in the open.
+                    let buried_q = burial.as_ref().is_some_and(|b| {
+                        b.0[ti as usize] == Skin::Straddles && {
+                            let [t0, t1, t2] = tris[ti as usize].map(|v| pos[v as usize]);
+                            let nn = (t1 - t0).cross(t2 - t0).normalize_or_zero() * if flip { -size * BURIED_STEP } else { size * BURIED_STEP };
+                            b.1.at((q + grid.lo.as_vec3()) * size + nn).abs() > 0.5
+                        }
+                    });
+                    let step = if d2 > 2.25 || buried_q { Vec3::ZERO } else { (q - lat_p).clamp_length_max(SNAP) };
                     out.at[(cz * B + cy) * B + cx] = out.pos.len() as u16;
                     out.pos.push((lat_p + step + grid.lo.as_vec3()) * size);
                     out.carry.push(Carry { tri: ti, bary: w });
@@ -1336,6 +1447,162 @@ mod tests {
             let cells = run(&a, size).tris.len();
             assert!(r.tris.len() > cells && r.tris.len() < 2 * cells, "{} triangles against {cells} for one ball", r.tris.len());
         }
+    }
+
+    /// A body of radius 1 and a head of radius 0.75 centred at `HEAD`, put into one mesh so each one's skin carries on inside the other's.
+    const HEAD: Vec3 = Vec3::new(0.0, 1.2, 0.2);
+
+    fn body_and_head() -> SculptMesh {
+        body_and_head_at(HEAD)
+    }
+
+    fn body_and_head_at(head: Vec3) -> SculptMesh {
+        let a = SculptMesh::icosphere(5, 1.0);
+        let b = SculptMesh::icosphere(5, 0.75);
+        let mut pos = a.pos.clone();
+        pos.extend(b.pos.iter().map(|p| *p + head));
+        let n = a.pos.len() as u32;
+        let mut tris: Vec<[u32; 3]> = a.tris.to_vec();
+        tris.extend(b.tris.iter().map(|t| [t[0] + n, t[1] + n, t[2] + n]));
+        SculptMesh::new(pos, tris)
+    }
+
+    /// Signed distance to the two balls' union (negative inside).
+    fn union_sdf(p: Vec3) -> f32 {
+        (p.length() - 1.0).min((p - HEAD).length() - 0.75)
+    }
+
+    fn run_with(m: &SculptMesh, size: f32, sharp: bool) -> Remeshed {
+        let cancel = AtomicBool::new(false);
+        let say = |_: f32| {};
+        remesh_opts(&m.pos, &m.tris, &m.adj, size, Sign::Winding, sharp, &Ctl { say: &say, cancel: &cancel }).unwrap()
+    }
+
+    /// The worst distance (in voxels) of a point of the remesh from the union's surface, how many are over a quarter of a voxel off it, and
+    /// the worst distance of the points within two voxels of the crease circle (where the balls meet).
+    fn union_report(r: &Remeshed, size: f32) -> (f32, usize, f32) {
+        let mut worst = 0f32;
+        let mut over = 0;
+        let mut worst_crease = 0f32;
+        for &p in &r.pos {
+            let off = union_sdf(p).abs() / size;
+            worst = worst.max(off);
+            over += (off > 0.25) as usize;
+            // On the crease the two spheres are equally far from the point.
+            if ((p.length() - 1.0) - ((p - HEAD).length() - 0.75)).abs() < 2.0 * size {
+                worst_crease = worst_crease.max(off);
+            }
+        }
+        (worst, over, worst_crease)
+    }
+
+    /// Two balls that cross, one mesh: the remesh's points lie on the union's surface, crease included, with the skin each ball has inside the other
+    /// left out of the field (otherwise the points near the crease are pulled in towards it at random and the band along it is ragged).
+    #[test]
+    fn the_crease_of_two_merged_balls_lies_on_the_unions_surface() {
+        let m = body_and_head();
+        for size in [0.04f32, 0.07] {
+            for sharp in [false, true] {
+                let r = run_with(&m, size, sharp);
+                let (worst, over, crease) = union_report(&r, size);
+                println!("size {size} sharp {sharp}: {} points, worst {worst:.3} voxel, {over} over a quarter, worst by the crease {crease:.3}", r.pos.len());
+                // Before the buried skin was left out: worst 0.04 and 0.26 voxel rounded, 0.47 and 0.50 sharp, with 0, 2, 8 and 26 points over a quarter.
+                // Rounded, the mean at the crease is up to about a fifth of a voxel off (it cuts the corner); sharp, the fit lands on it.
+                assert_eq!(over, 0, "{over} points over a quarter of a voxel off the union at {size}, sharp {sharp}");
+                assert!(worst < if sharp { 0.05 } else { 0.25 }, "worst {worst} voxel at {size}, sharp {sharp}");
+                assert!(crease < if sharp { 0.05 } else { 0.25 }, "worst by the crease {crease} voxel at {size}, sharp {sharp}");
+                assert_eq!(edge_problems(&r.tris), (0, 0), "at {size}, sharp {sharp}");
+                assert_eq!(euler(&r), 2, "one closed surface at {size}, sharp {sharp}");
+            }
+        }
+    }
+
+    /// The circle where the two balls' skins meet: a point of it for each of `n` angles round.
+    fn crease_circle(n: usize) -> Vec<Vec3> {
+        let len = HEAD.length();
+        let u = HEAD / len;
+        let d = (1.0 + len * len - 0.75 * 0.75) / (2.0 * len);
+        let r = (1.0 - d * d).sqrt();
+        let v = u.cross(Vec3::X).normalize();
+        let w = u.cross(v);
+        (0..n).map(|i| { let a = i as f32 / n as f32 * std::f32::consts::TAU; u * d + (v * a.cos() + w * a.sin()) * r }).collect()
+    }
+
+    /// How far (in voxels) the remesh's nearest point is from the worst of 360 places round the crease circle, and the deepest (in voxels) that
+    /// any point within a voxel of the circle lies inside the union.
+    fn ring_report(r: &Remeshed, size: f32) -> (f32, f32) {
+        let ring = crease_circle(360);
+        let gap = ring.iter().map(|&c| r.pos.iter().map(|&p| (p - c).length()).fold(f32::MAX, f32::min)).fold(0f32, f32::max) / size;
+        let deepest = r.pos.iter().filter(|&&p| ring.iter().any(|&c| (p - c).length() < size)).map(|&p| -union_sdf(p) / size).fold(0f32, f32::max);
+        (gap, deepest)
+    }
+
+    /// Along the crease the points lie on the union's surface (no point of the band beside the circle sinks in), and with `sharp` on, the circle
+    /// itself is followed: some point is within half a voxel of every place round it, where the rounded remesh stays up to about a voxel off.
+    #[test]
+    fn the_crease_circle_of_two_merged_balls_is_followed_smoothly() {
+        let m = body_and_head();
+        for size in [0.04f32, 0.07] {
+            for sharp in [false, true] {
+                let (gap, deepest) = ring_report(&run_with(&m, size, sharp), size);
+                println!("size {size} sharp {sharp}: nearest point to the worst place on the circle {gap:.3} voxel, deepest inside within a voxel of it {deepest:.3}");
+                // Before: the deepest was 0.04 and 0.26 rounded, 0.47 and 0.50 sharp; the gap 0.83 and 1.02 rounded, 0.55 and 0.75 sharp.
+                assert!(deepest < if sharp { 0.05 } else { 0.25 }, "a point {deepest} voxel inside the union by the crease at {size}, sharp {sharp}");
+                assert!(gap < if sharp { 0.7 } else { 1.25 }, "{gap} voxel from the circle at {size}, sharp {sharp}");
+            }
+        }
+    }
+
+    /// The skin inside the other ball is found (a third of a ball's skin and more, with some that crosses the crease), and a mesh of one shell, or of
+    /// shells that do not meet, has none and builds no tree.
+    #[test]
+    fn buried_skin_is_found_only_where_shells_overlap() {
+        let m = body_and_head();
+        let (skin, _) = bury(&m.pos, &m.tris, 0.04, false).expect("two balls that cross have skin inside each other");
+        let count = |k: Skin| skin.iter().filter(|&&s| s == k).count();
+        let (exposed, straddles, buried) = (count(Skin::Exposed), count(Skin::Straddles), count(Skin::Buried));
+        println!("{exposed} exposed, {straddles} straddling, {buried} buried of {}", skin.len());
+        assert!(buried > skin.len() / 10 && straddles > 0 && straddles < buried / 4, "{exposed} exposed, {straddles} straddling, {buried} buried");
+        // The head's skin all faces the same way as the body's, whichever way round the mesh is turned.
+        let turned: Vec<[u32; 3]> = m.tris.iter().map(|t| [t[0], t[2], t[1]]).collect();
+        let (again, _) = bury(&m.pos, &turned, 0.04, true).unwrap();
+        assert_eq!(again, skin);
+        let one = SculptMesh::icosphere(5, 1.0);
+        assert!(bury(&one.pos, &one.tris, 0.04, false).is_none(), "one shell");
+        let apart = body_and_head_at(Vec3::new(0.0, 3.0, 0.0));
+        assert!(bury(&apart.pos, &apart.tris, 0.04, false).is_none(), "two shells that do not meet");
+        // Boxes that meet but balls that do not touch: nothing is inside anything.
+        let close = body_and_head_at(Vec3::new(1.3, 1.3, 0.0));
+        assert!(bury(&close.pos, &close.tris, 0.04, false).is_none(), "balls whose boxes meet but whose skins do not");
+    }
+
+    /// What the new points carry (the mask, colour and face sets come across by it) is never the skin inside the other ball, and is the index in the
+    /// mesh as it was.
+    #[test]
+    fn the_new_points_of_two_merged_balls_carry_exposed_skin() {
+        let m = body_and_head();
+        let (skin, _) = bury(&m.pos, &m.tris, 0.04, false).unwrap();
+        for sharp in [false, true] {
+            let r = run_with(&m, 0.04, sharp);
+            let on_buried = r.source.iter().filter(|c| skin[c.tri as usize] == Skin::Buried).count();
+            assert_eq!(on_buried, 0, "{on_buried} of {} points carry buried skin, sharp {sharp}", r.source.len());
+        }
+    }
+
+    /// Time of a remesh of the two merged balls (the least of ten runs), rounded and sharp, at 0.04: `cargo test --release two_merged_balls_timing -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn two_merged_balls_timing() {
+        let m = body_and_head();
+        for size in [0.04f32, 0.02] {
+            for sharp in [false, true] {
+                let best = (0..10).map(|_| { let t = std::time::Instant::now(); run_with(&m, size, sharp); t.elapsed().as_secs_f64() * 1000.0 }).fold(f64::MAX, f64::min);
+                println!("two balls at {size}, sharp {sharp}: {best:.1} ms");
+            }
+        }
+        let one = SculptMesh::icosphere(5, 1.0);
+        let best = (0..10).map(|_| { let t = std::time::Instant::now(); run_with(&one, 0.04, false); t.elapsed().as_secs_f64() * 1000.0 }).fold(f64::MAX, f64::min);
+        println!("one ball at 0.04: {best:.1} ms");
     }
 
     #[test]
