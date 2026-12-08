@@ -159,6 +159,15 @@ formulas give (within the cut corners), and the triangles stay near the target s
 to be closed whatever its iris, pupil and dish, to have its three face sets as three rings (each border one loop of points all the same angle from the front,
 the pupil never touching the sclera), to follow its iris and pupil angles, to dish the iris from the ball's curve through flat to hollow, to have no pole
 (no point with more than eight neighbours), and the cornea to be a closed ball or an open cap with one edge at its angle.
+`BARRO_SHAPE=<name>` (`sphere`, `rounded cube`, `capsule`, `cylinder`, `torus`, `plane`, `blobs`) opens with that shape live, popover and all, for
+the captures (`scripts/captures/primitives.sh`). `cargo test --release primitives` checks the shapes without a window: each closed one
+is one skin (every edge shared by two triangles running opposite ways) wound outwards, the triangle count says what comes out, a
+rounded cube fills its size and goes from a box to a sphere, a capsule's points stay at its radius from its axis, the volumes are what the
+formulas give (within the cut corners), and the triangles stay near the target size with most points having six neighbours.
+`cargo test --release blobs` checks the Blobs shape without a window: two balls with no blend come to the volume of their union (within 3 per cent, apart, overlapping and nearly one),
+a blend fills the neck between two balls that a plain union leaves open, a capsule has its length and radius, the default blob and odd ones (a tiny ball, balls
+on one another, balls on the lattice) are closed skins facing out, and the points lie on the surface. `cargo test --release blobs_timing -- --ignored --nocapture`
+times the build at detail 56, 96 and 160.
 
 `BARRO_BENCH_DECIMATE=<per cent>,<per cent>,...` (with `BARRO_BENCH`) does the same for decimate: it thins the sphere to each share,
 undoing each, and prints the worker's time, the triangles left, the swap on the window and the frame cost while it worked and while

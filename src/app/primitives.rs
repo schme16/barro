@@ -408,6 +408,8 @@ impl BarroApp {
         let was = s;
         let mut clay = false;
         let p = pal();
+        // The blobs' triangles come from the lattice, so the popover reads them off the mesh in hand rather than making the blob to count them.
+        let blob_tris = self.mesh.tris.len();
         egui::Area::new(pop_id).anchor(Align2::LEFT_TOP, [214.0, 68.0]).show(ctx, |ui| {
             egui::Frame::new().fill(p.panel).stroke(egui::Stroke::new(1.0, p.panel_line)).corner_radius(8).inner_margin(egui::Margin::symmetric(12, 10)).show(ui, |ui| {
                 ui.set_width(240.0);
@@ -415,7 +417,7 @@ impl BarroApp {
                 ui.add_space(4.0);
                 settings_ui(ui, &mut s);
                 ui.add_space(4.0);
-                ui.label(RichText::new(format!("{} triangles", short_count(s.triangles()))).font(theme::mono(12.0)).color(p.text_2));
+                ui.label(RichText::new(format!("{} triangles", short_count(if kind == Kind::Blobs { blob_tris } else { s.triangles() }))).font(theme::mono(12.0)).color(p.text_2));
                 ui.add_space(6.0);
                 clay = ui.button("Make it clay").on_hover_text("Stop editing the shape and sculpt it. The first stroke does the same").clicked();
             });
@@ -516,13 +518,64 @@ fn settings_ui(ui: &mut egui::Ui, s: &mut Settings) {
             row(ui, "Radius", &mut s.radius, lo..=hi * 1.1, true, "The shell's radius: a few per cent more than the eye's, so it stands clear of the iris");
             row(ui, "Reach", &mut s.cap, 15.0..=180.0, false, "How far round from the front it goes, as the angle in degrees to its edge: 180 is a whole ball");
         }
+        Kind::Blobs => blobs_ui(ui, s),
         _ => {
             ui.label(RichText::new("Made of parts, so there is nothing to slide. Isolate one in the Face sets panel, and remesh or subdivide it to change how fine it is.").size(11.5).color(pal().text_3));
         }
     }
-    if s.kind != Kind::Sphere && s.kind.figure().is_none() {
+    if s.kind == Kind::Blobs {
+        count_row(ui, "Detail", &mut s.detail, crate::blobs::MIN_DETAIL..=MAX_DETAIL, "How many cells along the longest side of the blob, so how fine the mesh Make it clay gives you is. A ball thinner than half a cell makes the cells finer than this");
+    } else if s.kind != Kind::Sphere && s.kind.figure().is_none() {
         count_row(ui, "Detail", &mut s.detail, MIN_DETAIL..=MAX_DETAIL, "How many quads along the longest side. They are all about the same size, so it is the same fineness all over");
     }
+}
+
+/// The balls of a blob: a row of buttons to pick one, and sliders for the one picked, then the blend that melts them together.
+fn blobs_ui(ui: &mut egui::Ui, s: &mut Settings) {
+    use crate::blobs::MAX_BALLS;
+    let b = &mut s.blobs;
+    *b = b.fitted();
+    ui.horizontal_wrapped(|ui| {
+        for i in 0..b.count {
+            if ui.selectable_label(b.picked == i, (i + 1).to_string()).on_hover_text("Move this ball or capsule").clicked() {
+                b.picked = i;
+            }
+        }
+        if ui.add_enabled(b.count < MAX_BALLS, egui::Button::new("+")).on_hover_text("Another ball beside this one").clicked() {
+            b.add();
+        }
+        if ui.add_enabled(b.count > 1, egui::Button::new("Remove")).on_hover_text("Take this ball away").clicked() {
+            b.remove();
+        }
+    });
+    let at = b.picked;
+    let ball = &mut b.balls[at];
+    let (lo, hi) = (-6.0, 6.0);
+    let was = ball.is_capsule();
+    let mut capsule = was;
+    // Moving a ball carries its far end with it, so a capsule keeps its length and slope.
+    let mut moved = ball.a;
+    row(ui, if capsule { "Start X" } else { "X" }, &mut moved.x, lo..=hi, false, "Left to right");
+    row(ui, if capsule { "Start Y" } else { "Y" }, &mut moved.y, lo..=hi, false, "Up and down");
+    row(ui, if capsule { "Start Z" } else { "Z" }, &mut moved.z, lo..=hi, false, "Front to back");
+    let by = moved - ball.a;
+    ball.a += by;
+    ball.b += by;
+    row(ui, "Radius", &mut ball.radius, 0.05..=4.0, true, "How thick it is, from its middle (or its line) to its surface");
+    ui.checkbox(&mut capsule, "Capsule").on_hover_text("A line of balls from one end to the other, with its own far end to move");
+    if capsule != was {
+        ball.b = if capsule { ball.a + Vec3::new(0.0, ball.radius * 2.5, 0.0) } else { ball.a };
+    }
+    if capsule {
+        // The far end is moved by itself, kept off the start so it stays a capsule.
+        let mut end = ball.b;
+        row(ui, "End X", &mut end.x, lo..=hi, false, "Where the far end is, left to right");
+        row(ui, "End Y", &mut end.y, lo..=hi, false, "Where the far end is, up and down");
+        row(ui, "End Z", &mut end.z, lo..=hi, false, "Where the far end is, front to back");
+        ball.b = if end == ball.a { end + Vec3::new(0.0, 0.01, 0.0) } else { end };
+    }
+    row(ui, "Blend", &mut b.blend, 0.0..=3.0, false, "How far the balls melt into each other: a neck fills where two surfaces are closer than this. None is a plain union with a crease");
+    ui.label(RichText::new("Make it clay joins them into one mesh to sculpt.").size(11.5).color(pal().text_2));
 }
 
 #[cfg(test)]

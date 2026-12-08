@@ -260,6 +260,10 @@ stack, its look and its lessons (`docs/LESSONS.md`).
   (`BARRO_BENCH_OPEN`, `BARRO_BENCH_NEW`)
 - `src/primitives.rs`: the shapes (sphere, rounded cube, capsule, cylinder, torus, plane, eye and cornea) made from [`Settings`]: quad grids cut into
   triangles along the shorter diagonal, GPU-free and tested (the eye and cornea are in **Eyes** under Objects below); `src/app/primitives.rs`: starting one (File > New, the Objects panel's Add,
+- `src/blobs.rs`: the Blobs shape: up to twelve balls and capsules whose surfaces melt into each other (`blend::smin` of their signed distances),
+  sampled on a lattice and meshed by `hollow::surface_nets`, GPU-free and tested
+- `src/primitives.rs`: the shapes (sphere, rounded cube, capsule, cylinder, torus, plane, blobs) made from [`Settings`]: quad grids cut into
+  triangles along the shorter diagonal, GPU-free and tested; `src/app/primitives.rs`: starting one (File > New, the Objects panel's Add,
   Shift+A at the pointer), the worker that builds it again while a slider moves, the popover, and **Make it clay**
 - `src/starters.rs`: the starter figures: the man, the woman, the stylised man and woman, the child, the head and the hand are Blender's CC0
   Human Base Meshes (1.4.1) cleaned up and packed into `assets/starters/*.bstr` (`src/starterfile.rs` reads them: 24-bit points on a 2^-19 m grid,
@@ -587,6 +591,22 @@ untouched and one object costs what it always did. Switching waits for a stroke,
   cornea is the same ball with a plain surface, 4% bigger than the eye's starting radius (`CORNEA_OVER`), whole (reach 180) or a cap over the front down to
   the angle **Reach** says, an open bowl with one edge ring. It is a second object to add beside the eye, its radius set a few per cent over the eye's. A pair of
   eyes is one eye, moved to one side and mirrored with **Mirror** (Ctrl+Shift+X across the scene's X), which keeps the face sets.
+- **Blobs** (`blobs.rs`, the popover's `blobs_ui`). A blockout in the shapes list (File > New, Add, Shift+A, Replace) of balls and capsules that fuse
+  while they move, which today's Merge then voxel remesh does only with a hard crease. Each ball has the signed distance to its surface (a capsule's is
+  the distance to its line less the radius) and the blob is their smooth minimum, `blend::smin`, so with a Blend of nothing it is a plain union and
+  with one a neck fills wherever two surfaces are closer than the Blend. The field is sampled on a lattice lined up with the origin and meshed by the
+  surface nets `hollow.rs` has (one point per cell, one quad per crossed lattice edge), and each point is then drawn onto the true surface by two steps
+  along the field's slope, at most half a voxel each, so the mesh is as round as the radii say and has no stair steps. The voxel is the longest side over
+  the detail, never more than half the smallest radius (so a thin ball isn't lost) nor finer than 1/200 of the longest side. The popover has a row
+  of numbers to pick a ball, **+** (another beside it) and **Remove**, X, Y, Z and Radius sliders for the one picked, a Capsule box with its far end's
+  sliders, Blend and Detail; each change builds again on the worker like any shape, and **Make it clay** keeps the mesh, which is one closed skin.
+  Doubled sheets: where two surfaces lie closer than a voxel or two (the gap between balls, a closing crease) one point to a cell would pinch them into a
+  doubled edge, so the field is first made right with the remesh's own `critical` cells (the outside corner nearest the surface turns in, joining the
+  sheets). A random test of sixty blobs (up to seven balls and capsules, any blend and detail) comes out closed every time.
+  Build time (release, `blobs_timing`): the default blob (three members) 12.6 ms at detail 56 (15 thousand triangles), 19.5 ms at 96 (44 thousand), 49 ms at
+  160 (123 thousand); twelve balls 7.8 ms at 56 (24 thousand), 19.8 ms at 160. All on the worker, so a slider drag keeps the frame.
+  Not yet: dragging a ball in the view (sliders only), a capsule with a different radius at each end, Tube sections as members, and a ball that
+  is carved out (subtract) instead of added.
 - Not yet: mirror, merge and folders.
 
 ### Mirror, merge and folders (`combine.rs`, `app/compose.rs`, `objpanel.rs`)

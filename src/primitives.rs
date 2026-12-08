@@ -20,6 +20,7 @@
 use crate::theme::Menus as _;
 use glam::Vec3;
 
+use crate::blobs::Blobs;
 use crate::mesh::SculptMesh;
 use crate::starters::Figure;
 
@@ -35,6 +36,8 @@ pub enum Kind {
     Eye,
     /// The clear shell over an eye: a ball a few per cent bigger than it, or a cap of one over its front.
     Cornea,
+    /// Balls and capsules that melt into each other (`blobs.rs`), meshed from their signed distance.
+    Blobs,
     /// The starter figures (`starters.rs`): not shapes with sliders, but bodies to sculpt from.
     Male,
     Female,
@@ -49,12 +52,12 @@ pub enum Kind {
 }
 
 impl Kind {
-    pub const ALL: [Kind; 8] = [Kind::Sphere, Kind::RoundedCube, Kind::Capsule, Kind::Cylinder, Kind::Torus, Kind::Plane, Kind::Eye, Kind::Cornea];
+    pub const ALL: [Kind; 9] = [Kind::Sphere, Kind::RoundedCube, Kind::Capsule, Kind::Cylinder, Kind::Torus, Kind::Plane, Kind::Eye, Kind::Cornea, Kind::Blobs];
 
     /// The ten starter figures.
     pub const STARTERS: [Kind; 10] = [Kind::Male, Kind::Female, Kind::MaleStylised, Kind::FemaleStylised, Kind::Child, Kind::Head, Kind::Hand, Kind::Dog, Kind::Cat, Kind::Bird];
     /// Every kind there is, shapes first.
-    pub const EVERY: [Kind; 18] = [
+    pub const EVERY: [Kind; 19] = [
         Kind::Sphere,
         Kind::RoundedCube,
         Kind::Capsule,
@@ -63,6 +66,7 @@ impl Kind {
         Kind::Plane,
         Kind::Eye,
         Kind::Cornea,
+        Kind::Blobs,
         Kind::Male,
         Kind::Female,
         Kind::MaleStylised,
@@ -112,6 +116,7 @@ impl Kind {
             Kind::Plane => "Plane",
             Kind::Eye => "Eye",
             Kind::Cornea => "Cornea",
+            Kind::Blobs => "Blobs",
         }
     }
 
@@ -130,6 +135,7 @@ impl Kind {
             Kind::Plane => "A flat sheet, for cloth, walls and ground",
             Kind::Eye => "An eyeball for a stylised character, looking along +Z, with the iris a gentle dish and its rings of points on the iris's and pupil's edges. Face sets: 1 sclera, 2 iris, 3 pupil. Mirror it across X for the other eye",
             Kind::Cornea => "The clear shell over an eye: a ball a few per cent bigger than it (the Eye's radius, plus 4%), whole or only a cap over the front",
+            Kind::Blobs => "Balls and capsules that melt into each other where they meet, moved live; Make it clay turns them into one mesh",
         }
     }
 
@@ -172,11 +178,13 @@ pub struct Settings {
     pub dish: f32,
     /// The cornea's reach in degrees from the front: 180 is a whole ball, less is a cap.
     pub cap: f32,
+    /// The blobs' balls and capsules, and how far they melt into each other (`detail` is their cells along the longest side).
+    pub blobs: Blobs,
 }
 
 impl Settings {
     pub fn new(kind: Kind) -> Settings {
-        Settings { kind, size: Vec3::new(1.6, 1.6, 1.6), rounding: 0.3, radius: 1.0, thickness: 0.35, detail: 24, level: 5, caps: true, per_m: 1.0, iris: 35.0, pupil: 14.0, dish: 1.15, cap: 70.0 }.fitted()
+        Settings { kind, size: Vec3::new(1.6, 1.6, 1.6), rounding: 0.3, radius: 1.0, thickness: 0.35, detail: 24, level: 5, caps: true, per_m: 1.0, blobs: Blobs::default(), iris: 35.0, pupil: 14.0, dish: 1.15, cap: 70.0 }.fitted()
     }
 
     /// The starting numbers of a shape, made to suit it.
@@ -192,6 +200,7 @@ impl Settings {
             Kind::Eye => (s.radius, s.detail) = (1.0, 48),
             // A few per cent over the eye's radius, so it stands clear of the iris's dish.
             Kind::Cornea => (s.radius, s.detail) = (1.0 * CORNEA_OVER, 48),
+            Kind::Blobs => s.detail = 56,
             _ => {}
         }
         s.fitted()
@@ -210,7 +219,8 @@ impl Settings {
         self.pupil = self.pupil.clamp(2.0, self.iris * 0.9);
         self.dish = self.dish.clamp(0.0, 2.0);
         self.cap = if self.cap > 179.0 { 180.0 } else { self.cap.clamp(15.0, 180.0) };
-        self.detail = self.detail.clamp(MIN_DETAIL, MAX_DETAIL);
+        self.detail = self.detail.clamp(if self.kind == Kind::Blobs { crate::blobs::MIN_DETAIL } else { MIN_DETAIL }, MAX_DETAIL);
+        self.blobs = self.blobs.fitted();
         self.level = self.level.min(MAX_LEVEL);
         self
     }
@@ -218,6 +228,7 @@ impl Settings {
     /// How far the shape reaches from its middle along the unit direction `n`: how far from a surface its middle has to be for it to stand on it.
     pub fn support(&self, n: Vec3) -> f32 {
         let s = self.fitted();
+        let n_signed = n;
         let n = n.abs();
         let side = (1.0 - n.y * n.y).max(0.0).sqrt();
         match s.kind {
@@ -230,6 +241,7 @@ impl Settings {
             Kind::Cylinder => s.radius * side + s.size.y * 0.5 * n.y,
             Kind::Torus => s.radius * side + s.thickness,
             Kind::Plane => 0.02,
+            Kind::Blobs => s.blobs.support(n_signed),
             _ => s.kind.figure().map_or(0.0, |f| f.half_extent().dot(n) * s.per_m),
         }
     }
@@ -244,6 +256,8 @@ impl Settings {
         let s = self.fitted();
         match s.kind {
             Kind::Sphere => 20 * 4usize.pow(s.level),
+            // Counted by making it: the lattice decides, so this is for tests and tools, not for a popover that asks every frame.
+            Kind::Blobs => raw(&s).1.len(),
             k if k.figure().is_some() => k.figure().map_or(0, |f| f.triangles()),
             _ => shape(&s).tris,
         }
@@ -327,6 +341,7 @@ pub fn raw(s: &Settings) -> (Vec<Vec3>, Vec<[u32; 3]>) {
             let (rings, n) = cornea_rings(&s);
             ball(&rings, n, s.cap >= 180.0, |_| s.radius)
         }
+        Kind::Blobs => s.blobs.mesh(s.detail),
         k => crate::starters::solid(k.figure().expect("a figure")),
     }
 }
