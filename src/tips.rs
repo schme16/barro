@@ -1,6 +1,6 @@
 //! The library of brush tips and stamps: what there is, in what group, and what you have added. Tips are greyscale
 //! pictures a brush lays in place of its round dab (`shape.rs`); stamps are vector displacement stamps (`vdm.rs`) that the
-//! Stamp brush lays whole. Thirty-six tips and four stamps are made in code, so nothing needs a licence; the rest are
+//! Stamp brush lays whole. Forty-two tips and four stamps are made in code, so nothing needs a licence; the rest are
 //! files in the config folder (`tips/` and `stamps/`), each in a group of your own choosing, with favourites kept beside them in `tips.json`.
 //!
 //! No window or card is touched here: `tipspanel.rs` draws it.
@@ -23,13 +23,14 @@ pub enum Category {
     Stone,
     Fabric,
     Scales,
+    Fur,
     Wood,
     Ornament,
     Mine,
 }
 
 impl Category {
-    pub const ALL: [Category; 8] = [Category::Shapes, Category::Skin, Category::Stone, Category::Fabric, Category::Scales, Category::Wood, Category::Ornament, Category::Mine];
+    pub const ALL: [Category; 9] = [Category::Shapes, Category::Skin, Category::Stone, Category::Fabric, Category::Scales, Category::Fur, Category::Wood, Category::Ornament, Category::Mine];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -38,6 +39,7 @@ impl Category {
             Category::Stone => "Stone",
             Category::Fabric => "Fabric",
             Category::Scales => "Scales",
+            Category::Fur => "Fur",
             Category::Wood => "Wood",
             Category::Ornament => "Ornament",
             Category::Mine => "Mine",
@@ -349,6 +351,84 @@ fn knot(x: f32, y: f32) -> f32 {
     (0.5 + 0.5 * ((r + warp) * 26.0).cos()) * (1.0 - sstep(0.55, 0.95, r))
 }
 
+// Fur: chunky clumps and tufts, not strands. Each lobe is a leaf that narrows from a full root to a point, with a crease where it meets its neighbour. A tip's root is at the bottom of the picture and its points are towards the top, the way the stroke leaves them.
+
+/// One lobe of fur, 1 along its spine and easing to 0 at its edges. It stands from `root` (the bottom, the larger y) to `tip` (the point, the smaller y), `half` wide either side of its spine `cx` at the widest, narrowing to a point. Its foot eases to nothing so a lobe grows out of the surface, and its height falls a little towards the point.
+fn lobe(x: f32, y: f32, cx: f32, root: f32, tip: f32, half: f32) -> f32 {
+    if y > root || y < tip {
+        return 0.0;
+    }
+    let t = (root - y) / (root - tip);
+    let width = half * (1.0 - t).powf(0.7);
+    let d = (x - cx).abs() / width.max(1e-3);
+    if d >= 1.0 {
+        return 0.0;
+    }
+    (1.0 - d * d).sqrt() * (0.55 + 0.45 * (1.0 - t)) * sstep(0.0, 0.14, t)
+}
+
+/// A lobe whose spine leans: it shifts `lean` of the picture's half width over its length, more towards the point.
+fn leaning_lobe(x: f32, y: f32, cx: f32, root: f32, tip: f32, half: f32, lean: f32) -> f32 {
+    let t = ((root - y) / (root - tip)).clamp(0.0, 1.0);
+    lobe(x - lean * t * t, y, cx, root, tip, half)
+}
+
+fn clump(x: f32, y: f32) -> f32 {
+    // One fat lobe with a shorter one tucked in at each side, all rooted at the bottom; the side ones are a little lower so the creases between them read.
+    let main = leaning_lobe(x, y, 0.0, 0.85, -0.85, 0.36, 0.06);
+    let left = leaning_lobe(x, y, -0.36, 0.85, -0.5, 0.28, -0.1);
+    let right = leaning_lobe(x, y, 0.36, 0.85, -0.58, 0.28, 0.12);
+    f32::max(main, 0.85 * f32::max(left, right)) * round_win(x, y, 0.92)
+}
+
+fn tuft(x: f32, y: f32) -> f32 {
+    // Five lobes fanned out from one root, the middle the tallest and the outer ones leaning away.
+    let mut v = 0.0f32;
+    for (cx, tip, lean, h) in [(-0.28f32, -0.35f32, -0.3f32, 0.82f32), (-0.14, -0.62, -0.15, 0.9), (0.0, -0.88, 0.0, 1.0), (0.14, -0.66, 0.15, 0.9), (0.28, -0.4, 0.3, 0.82)] {
+        v = v.max(h * leaning_lobe(x, y, cx, 0.85, tip, 0.22, lean));
+    }
+    v * round_win(x, y, 0.92)
+}
+
+fn fur_swirl(x: f32, y: f32) -> f32 {
+    // Lobes laid round a middle as a cowlick lies: five arms, each turning as it goes out, wide near the middle and ending in a point at the rim.
+    let (d, a) = ((x * x + y * y).sqrt(), y.atan2(x));
+    let len = ((d - 0.08) / 0.84).clamp(0.0, 1.0);
+    let across = (fract(a / (2.0 * PI) * 5.0 - d * 0.9) - 0.5).abs() * 2.0;
+    let width = (1.0 - len).powf(0.8);
+    let ridge = if across < width { (1.0 - (across / width.max(1e-3)).powi(2)).sqrt() } else { 0.0 };
+    ridge * (0.5 + 0.5 * (1.0 - len)) * sstep(0.08, 0.2, d) * (1.0 - sstep(0.8, 0.98, d))
+}
+
+fn fur_fringe(x: f32, y: f32) -> f32 {
+    // A row of seven pointed locks hanging from the top of the picture, long and short by turns. The lobe stands up from its root, so y is flipped to hang it.
+    let n = 7.0;
+    let w = 2.0 / n;
+    let k = ((x + 1.0) / w).floor().clamp(0.0, n - 1.0);
+    let cx = -1.0 + (k + 0.5) * w;
+    let tip = if (k as i32) % 2 == 0 { 0.75 } else { 0.45 };
+    lobe(x, -y, cx, 0.75, -tip, w * 0.5) * (1.0 - sstep(0.88, 1.0, x.abs()))
+}
+
+fn fur_locks(x: f32, y: f32) -> f32 {
+    // Three long locks swaying down the picture, each a little out of step with the next, as a wave of hair lies.
+    let mut v = 0.0f32;
+    for (k, cx) in [-0.5f32, 0.0, 0.5].into_iter().enumerate() {
+        let sway = 0.14 * ((0.85 - y) * 2.6 + k as f32 * 1.7).sin();
+        v = v.max(lobe(x - sway, y, cx, 0.88, -0.9 + 0.1 * k as f32, 0.24));
+    }
+    v * (1.0 - sstep(0.88, 1.0, x.abs()))
+}
+
+fn fur_pelt(x: f32, y: f32) -> f32 {
+    // Short pointed tufts in staggered rows, each leaning the same way: fur over a wide patch.
+    let (gy, gx) = (y * 2.0 + 2.0, x * 1.5 + 1.5);
+    let row = gy.floor() as i32;
+    let fx = fract(gx + if row & 1 == 0 { 0.0 } else { 0.5 }) - 0.5;
+    let fy = fract(gy);
+    leaning_lobe(fx, fy, 0.0, 1.0, 0.0, 0.52, -0.1) * round_win(x, y, 0.7)
+}
+
 macro_rules! gens {
     ($($slug:literal, $name:literal, $cat:ident, $words:literal, $about:literal, $f:ident;)*) => {
         &[$(Gen { slug: $slug, name: $name, category: Category::$cat, words: $words, about: $about, value: $f }),*]
@@ -381,6 +461,12 @@ pub static GENERATED: &[Gen] = gens! {
     "plates", "Plates", Scales, "armour shingles tiles roof overlapping rows", "Rows of overlapping plates, each row offset from the last", plates;
     "feather", "Feather", Scales, "bird wing quill barbs plume", "One feather: a stem with barbs slanting off it", feather;
     "scutes", "Scutes", Scales, "tortoise turtle shell armadillo crocodile plates big", "Big, rounded plates with deep joints", scutes;
+    "clump", "Clump", Fur, "fur hair tuft lock chunky stylised creature mane", "One chunky clump of fur: a fat lobe tapering to a point, a smaller one at each side and a crease between", clump;
+    "tuft", "Tuft", Fur, "fur hair fan spiky bunch stylised creature", "Five pointed lobes fanned from one root, the middle tallest", tuft;
+    "furswirl", "Fur swirl", Fur, "fur hair cowlick whorl curl spiral swirl", "Pointed lobes laid round a middle, as a cowlick lies", fur_swirl;
+    "fringe", "Fringe", Fur, "fur hair bangs locks mane edge hanging fringe", "A row of seven pointed locks hanging across the picture, long and short by turns", fur_fringe;
+    "locks", "Locks", Fur, "fur hair wavy waves long flowing mane", "Three long locks swaying down the picture", fur_locks;
+    "pelt", "Pelt", Fur, "fur hair short coat field pointed patches", "Rows of short pointed tufts leaning one way, over a wide patch", fur_pelt;
     "rivet", "Rivet", Ornament, "metal armour dome bolt round stud", "One domed rivet with a washer round it", rivet;
     "rivetrow", "Rivet row", Ornament, "metal armour bolts studs line three", "Three domed rivets in a line", rivet_row;
     "stud", "Stud", Ornament, "metal spike pyramid point leather", "A small pyramid", stud;
@@ -518,7 +604,7 @@ impl Library {
             entries.push(Entry::new(format!("tip:{}", g.slug), g.name, g.category, Kind::Tip, Source::Gen(g.slug), g.about, g.words));
         }
         for s in MadeStamp::ALL {
-            entries.push(Entry::new(format!("stamp:{}", s.name().to_lowercase().replace(' ', "-")), s.name(), Category::Shapes, Kind::Stamp, Source::MadeStamp(s), s.about(), ""));
+            entries.push(Entry::new(format!("stamp:{}", s.name().to_lowercase().replace(' ', "-")), s.name(), s.category(), Kind::Stamp, Source::MadeStamp(s), s.about(), ""));
         }
         let mut mine: Vec<Entry> = Vec::new();
         for (dir, exts, kind, prefix) in [(self.tips_dir(), &TIP_EXT[..], Kind::Tip, "file"), (self.stamps_dir(), &["bvdm"][..], Kind::Stamp, "stampfile")] {
@@ -733,6 +819,72 @@ mod tests {
         }
     }
 
+    /// How many separate runs of the picture a row of it has, a run being points above `floor`.
+    fn runs_along(g: &Gen, y: f32, floor: f32) -> usize {
+        let s = g.stamp();
+        let mut runs = 0;
+        let mut inside = false;
+        for i in 0..400 {
+            let on = s.sample(i as f32 / 399.0 * 2.0 - 1.0, y) > floor;
+            if on && !inside {
+                runs += 1;
+            }
+            inside = on;
+        }
+        runs
+    }
+
+    /// How much of a row of the picture is above `floor`, from 0 to 1.
+    fn cover_along(g: &Gen, y: f32, floor: f32) -> f32 {
+        let s = g.stamp();
+        (0..400).filter(|&i| s.sample(i as f32 / 399.0 * 2.0 - 1.0, y) > floor).count() as f32 / 400.0
+    }
+
+    #[test]
+    fn fur_tips_taper_to_points_have_creases_between_their_lobes_and_peak_inside() {
+        let fur: Vec<&Gen> = GENERATED.iter().filter(|g| g.category == Category::Fur).collect();
+        assert!(fur.len() >= 5, "{} fur tips", fur.len());
+        for g in &fur {
+            let s = g.stamp();
+            // The highest point is well inside the picture, not on its edge, and the rim is flat.
+            let (mut top, mut at) = (0.0f32, (0.0f32, 0.0f32));
+            for j in 0..GEN_SIDE {
+                for i in 0..GEN_SIDE {
+                    let (u, v) = ((i as f32 + 0.5) / GEN_SIDE as f32 * 2.0 - 1.0, (j as f32 + 0.5) / GEN_SIDE as f32 * 2.0 - 1.0);
+                    let w = s.sample(u, v);
+                    if w > top {
+                        (top, at) = (w, (u, v));
+                    }
+                }
+            }
+            assert!(top > 0.8, "{} peaks at {top}", g.slug);
+            assert!(at.0.abs() < 0.9 && at.1.abs() < 0.9, "{} peaks at its edge, {at:?}", g.slug);
+            for k in 0..=40 {
+                let e = k as f32 / 40.0 * 2.0 - 1.0;
+                for (u, v) in [(e, -1.0), (e, 1.0), (-1.0, e), (1.0, e)] {
+                    assert!(s.sample(u, v) < 0.05, "{} is {} at ({u}, {v})", g.slug, s.sample(u, v));
+                }
+            }
+        }
+        // A lobe is wide at its root and narrows to a point: a row near the root covers more than a row near the points.
+        for (slug, near_root, near_points) in [("clump", 0.55, -0.55), ("tuft", 0.55, -0.45), ("locks", 0.6, -0.8), ("fringe", -0.55, 0.45)] {
+            let g = generated(slug).unwrap();
+            let (root, points) = (cover_along(g, near_root, 0.1), cover_along(g, near_points, 0.1));
+            assert!(points > 0.0 && points < root * 0.75, "{slug}: {root} across its root and {points} near its points");
+        }
+        // Lobes are separate near their points, with a crease between: a tuft is five, a fringe seven, a clump three.
+        assert!(runs_along(generated("tuft").unwrap(), -0.2, 0.2) >= 5);
+        assert!(runs_along(generated("clump").unwrap(), -0.3, 0.2) >= 3);
+        assert!(runs_along(generated("fringe").unwrap(), 0.3, 0.2) >= 7);
+        assert!(runs_along(generated("locks").unwrap(), -0.3, 0.2) >= 3);
+        // And they are found by the words a sculptor would use.
+        let lib = Library::in_dir(None);
+        for (q, want) in [("mane", "Clump"), ("cowlick", "Fur swirl"), ("bangs", "Fringe"), ("fur", "Pelt")] {
+            let found: Vec<&str> = lib.shown(Kind::Tip, Some(Category::Fur), false, q).iter().map(|e| e.name.as_str()).collect();
+            assert!(found.contains(&want), "{q:?} found {found:?}, not {want}");
+        }
+    }
+
     #[test]
     fn tips_made_in_code_are_the_same_every_time_and_are_found_by_name_or_word() {
         let a = generated("cracks").unwrap().stamp();
@@ -755,7 +907,8 @@ mod tests {
             assert!(!lib.shown(Kind::Tip, Some(c), false, "").is_empty() || c == Category::Shapes, "{} is empty", c.name());
         }
         assert!(lib.shown(Kind::Tip, Some(Category::Skin), false, "").iter().all(|e| e.category == Category::Skin));
-        assert!(lib.shown(Kind::Stamp, None, false, "").len() >= 4);
+        assert!(lib.shown(Kind::Stamp, None, false, "").len() >= 5);
+        assert!(lib.shown(Kind::Stamp, Some(Category::Fur), false, "").iter().any(|e| e.name == "Fur tuft"));
         assert!(lib.shown(Kind::Tip, None, false, "zzzz").is_empty());
     }
 

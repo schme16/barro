@@ -180,7 +180,7 @@ stack, its look and its lessons (`docs/LESSONS.md`).
   pressure, hardest press, lean, readings a second, the last four seconds as a line)
 - `src/stabiliser.rs`: the lazy string the brush trails the pen on
 - `src/vdm.rs`: vector displacement stamps (`Vdm`: a square of 3D offsets in the tip's frame, in half sides; read from an EXR or Barro's `.bvdm`, written as either; four made in code; `from_surface` cuts one from the model)
-- `src/tips.rs`: the tip library (36 tips made in code with their groups and search words, the groups, favourites and your own files in the config folder's `tips/` and `stamps/`, kept in `tips.json`); `src/tipspanel.rs` draws it (the Tips and stamps panel in the stack); `src/app/tipwork.rs` is its window side and the Stamp brush's stroke (drag out, cut from the model)
+- `src/tips.rs`: the tip library (42 tips made in code with their groups and search words, the groups, favourites and your own files in the config folder's `tips/` and `stamps/`, kept in `tips.json`); `src/tipspanel.rs` draws it (the Tips and stamps panel in the stack); `src/app/tipwork.rs` is its window side and the Stamp brush's stroke (drag out, cut from the model)
 - `src/sizemode.rs`: the brush size on the screen or in the world (the ranges, converting between them, how it's written)
 - `src/units.rs`: what one unit in the scene is (mm, cm, m, in), how lengths are written, the maths behind **Set size** (the scale that gives a typed side, scaling about a pivot) and parsing "2.8 cm"
 - `src/figures.rs`: the scale figures (28 mm and 32 mm miniatures, a coin, a hand): flat silhouettes with thickness, built in millimetres by ear clipping and an extrusion, and where each stands beside the model
@@ -1340,12 +1340,12 @@ spread): Draw 1.9 and 9.6 before, 1.9 and 6.0 after (no cost for the falloff or 
 ## The tip library and vector displacement stamps (`tips.rs`, `tipspanel.rs`, `vdm.rs`, `app/tipwork.rs`)
 
 **The library.** The **Tips and stamps** panel (the stack beside the brushes, folded to its title; in compact its own **Tips** icon on the rail) shows every tip as a thumbnail: click one to put it
-on the brush in hand (Shift+click, or any brush that takes none, puts it on every brush that does), **Round (no tip)** takes it off. Groups: Shapes (the first seven), Skin, Stone, Fabric, Scales, Wood,
+on the brush in hand (Shift+click, or any brush that takes none, puts it on every brush that does), **Round (no tip)** takes it off. Groups: Shapes (the first seven), Skin, Stone, Fabric, Scales, Fur, Wood,
 Ornament and Mine (yours). The search box finds by name, group and words a person would use (`lizard`, `denim`, `timber`, `rivets` finding Rivet). Hover a tile and click its star to favourite it; a right click on
 one of yours moves it to another group, renames it or deletes it. **Bring in a picture...** reads a greyscale PNG (8 or 16 bit), EXR or TIFF (8, 16 bit or float; a colour one by its brightness) on a worker and keeps it
-in Mine as a 16-bit PNG no bigger than 256 across (`tips/` in the config folder), so a huge picture is read once. The falloff and tip panel's tip list has **Browse the library...**. Thirty-six tips are made in code
+in Mine as a 16-bit PNG no bigger than 256 across (`tips/` in the config folder), so a huge picture is read once. The falloff and tip panel's tip list has **Browse the library...**. Forty-two tips are made in code
 (`tips::GENERATED`, each a function of x and y that is nothing at its edge; `cargo test --release tips` checks that each has something in it and is nothing at the rim, and
-`BARRO_SHEET=<png> cargo test --release contact_sheet -- --ignored` draws them all on one sheet to look at), so nothing needs a licence. A tip's weight is how much the brush does: Pores, Cracks and Craters are dots and lines that Draw raises and Alt digs in.
+`BARRO_SHEET=<png> cargo test --release contact_sheet -- --ignored` draws them all on one sheet to look at), so nothing needs a licence. The Fur group (Clump, Tuft, Fur swirl, Fringe, Locks, Pelt) is lobes that narrow from a full root to a point, built from one `lobe` function, with the Fur tuft stamp in `vdm.rs` for a tuft that leans over. A tip's weight is how much the brush does: Pores, Cracks and Craters are dots and lines that Draw raises and Alt digs in.
 
 **Stamps.** A stamp (`Vdm`) is `side` by `side` offsets (three f32 a texel, the biggest side 256) in the tip's tangent frame: along the stroke, across it, and out of the surface, in units of half the stamp's side, so it
 is as big as the brush. The picture's top is the stroke's left, as a tip's is. The **Stamp** brush (Carve group; no key until you give it one in the key editor) lays one whole through the shared dab path

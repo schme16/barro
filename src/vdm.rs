@@ -200,7 +200,7 @@ impl Vdm {
 
     // ---- Made in code ----
 
-    /// The stamps made in code: a dome, a spike, a horn that curls over and a fin. Each is nothing at its edge.
+    /// The stamps made in code: a dome, a spike, a horn that curls over, a fin and a tuft of fur. Each is nothing at its edge.
     pub fn made(kind: MadeStamp) -> Vdm {
         let side = 96;
         let mut data = Vec::with_capacity(side * side);
@@ -598,10 +598,11 @@ pub enum MadeStamp {
     Spike,
     Horn,
     Fin,
+    Tuft,
 }
 
 impl MadeStamp {
-    pub const ALL: [MadeStamp; 4] = [MadeStamp::Dome, MadeStamp::Spike, MadeStamp::Horn, MadeStamp::Fin];
+    pub const ALL: [MadeStamp; 5] = [MadeStamp::Dome, MadeStamp::Spike, MadeStamp::Horn, MadeStamp::Fin, MadeStamp::Tuft];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -609,6 +610,7 @@ impl MadeStamp {
             MadeStamp::Spike => "Spike",
             MadeStamp::Horn => "Curled horn",
             MadeStamp::Fin => "Fin",
+            MadeStamp::Tuft => "Fur tuft",
         }
     }
 
@@ -618,6 +620,15 @@ impl MadeStamp {
             MadeStamp::Spike => "A narrow cone, for thorns, horns and teeth",
             MadeStamp::Horn => "A cone that leans over along the stroke as it rises, with its tip past its foot",
             MadeStamp::Fin => "A thin wall across the stamp, for fins, crests and ridges",
+            MadeStamp::Tuft => "Three pointed lobes of fur that lean over along the stroke, the middle the tallest, with a crease between them",
+        }
+    }
+
+    /// The group it sorts into in the library.
+    pub fn category(self) -> crate::tips::Category {
+        match self {
+            MadeStamp::Tuft => crate::tips::Category::Fur,
+            _ => crate::tips::Category::Shapes,
         }
     }
 
@@ -651,6 +662,19 @@ impl MadeStamp {
                 let lengthwise = ease((x.abs() - 0.3) / 0.55);
                 let z = 1.0 * across * lengthwise;
                 [0.0, -y.signum() * 0.1 * z, z]
+            }
+            MadeStamp::Tuft => {
+                // Three cones side by side across the stroke, each narrowing to a point and leaning along it, the middle the tallest. They add, so there is a crease where they meet.
+                let mut o = [0.0f32; 3];
+                for (cy, h) in [(-0.42f32, 0.85f32), (0.0, 1.1), (0.42, 0.8)] {
+                    let (dx, dy) = (x, y - cy);
+                    let t = (1.0 - (dx * dx + dy * dy).sqrt() / 0.34).clamp(0.0, 1.0);
+                    let z = h * t.powf(1.3);
+                    o[0] += -dx * 0.3 * z + 0.5 * z * z;
+                    o[1] += -dy * 0.35 * z;
+                    o[2] += z;
+                }
+                o
             }
         }
     }
@@ -731,6 +755,23 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_fur_tuft_has_three_lobes_with_creases_the_middle_tallest_and_its_points_lean_along_the_stroke() {
+        let v = Vdm::made(MadeStamp::Tuft);
+        // Across the stroke at its middle: three tops with a dip between each pair.
+        let row: Vec<f32> = (0..200).map(|i| v.sample(0.0, 1.0 - i as f32 / 199.0 * 2.0).z).collect();
+        let tops = (1..199).filter(|&i| row[i] > row[i - 1] && row[i] >= row[i + 1] && row[i] > 0.2).count();
+        assert_eq!(tops, 3, "{tops} lobes");
+        let (mid, side) = (v.sample(0.0, 0.0).z, v.sample(0.0, 0.42).z.max(v.sample(0.0, -0.42).z));
+        assert!(mid > side * 1.15, "middle {mid}, sides {side}");
+        let between = v.sample(0.0, 0.21).z;
+        assert!(between < mid * 0.6 && between < side * 0.9, "crease {between}");
+        // Higher clay is carried further along the stroke, so the points hang over their feet.
+        assert!(v.sample(0.0, 0.0).x > 0.3, "the middle point leans {}", v.sample(0.0, 0.0).x);
+        assert!(v.sample(0.0, 0.0).x > v.sample(0.0, 0.33).x, "a low lobe leans less than the tall one");
+        assert_eq!(MadeStamp::Tuft.category(), crate::tips::Category::Fur);
     }
 
     #[test]
