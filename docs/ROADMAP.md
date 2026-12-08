@@ -933,6 +933,10 @@ fixed once the first point is down) and in what is built from it.
   thickest ring's perimeter over the Detail or Segments setting), the rings are 0.87 of an edge apart, and a ring too small for three points
   is a pole, closed by a fan. That is what keeps the triangles even as a tube tapers, down to a point, and at the poles of a lathe, where a
   plain fan from 64 points makes slivers. A flat cap is the same rings, shrinking to a point; a dome is the rings of a quarter sphere.
+- **Clumps of hair.** The **Lens** profile (a leaf: wide, thin, pointed at both edges) and the tube's **Taper** (`Params.taper`: each ring's radius times `tapered`, by how far along the
+  curve's length it is, to nothing at the end, a little fuller than a cone) make one stroke one pointed clump. A lens lies on the clay it was drawn on: the editor keeps the way the clay faced
+  where the first stroke went down (`Edit.lay`) and `laid_up` turns it into the tube's up, so the thin way is along the surface's normal. **Clump of hair** in the panel sets lens, full taper and Join to the model.
+  A taper is ignored on a ring, which has no end.
 - **In the window** (`BARRO_BENCH=8 BARRO_BENCH_CURVE=tube200,lathe64`, a 1.3 million triangle sphere in the scene): the first preview of a
   200 point tube is on screen 65 ms after it is drawn (5.3 ms of it the build on the worker), then dragging a point for 240 frames builds a
   preview a frame (3.2 ms median, worst 6.7 on the worker) and the window's own thread takes a median of 2.6 ms and a worst of 4.5 ms a

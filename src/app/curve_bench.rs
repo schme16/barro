@@ -188,7 +188,7 @@ mod tests {
     use crate::{lathe, tube};
 
     fn tube_spec(n: usize, detail: u32, profile: Profile) -> Spec {
-        Spec::Tube { pts: spiral(n, 1.15, 0.03), params: tube::Params { profile, detail, start: End::Round, end: End::Round, up: Vec3::Y, closed: false }, copies: vec![glam::Affine3A::IDENTITY] }
+        Spec::Tube { pts: spiral(n, 1.15, 0.03), params: tube::Params { profile, detail, start: End::Round, end: End::Round, up: Vec3::Y, closed: false, taper: 0.0 }, copies: vec![glam::Affine3A::IDENTITY] }
     }
 
     fn lathe_spec(segments: u32) -> Spec {

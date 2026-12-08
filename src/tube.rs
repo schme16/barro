@@ -19,16 +19,30 @@ pub struct Params {
     pub up: Vec3,
     /// The curve goes round and meets itself: a ring (a torus, a bangle), with no ends to close.
     pub closed: bool,
+    /// How much the tube narrows along its length, 0 (not at all) to 1 (to a point at the far end): one stroke of a lens profile is then a clump of hair.
+    pub taper: f32,
 }
 
 impl Default for Params {
     fn default() -> Params {
-        Params { profile: Profile::Round, detail: 24, start: End::Round, end: End::Round, up: Vec3::Y, closed: false }
+        Params { profile: Profile::Round, detail: 24, start: End::Round, end: End::Round, up: Vec3::Y, closed: false, taper: 0.0 }
     }
 }
 
 /// The most triangles a tube is let to ask for.
 pub const MAX_TRIS: usize = 4_000_000;
+
+/// The radius a tube of `taper` has a fraction `along` (0 to 1) of the way down its length, for a point whose own radius is `radius`: all of it with no taper, and with taper 1 it
+/// narrows to nothing at the end, a little fuller than a cone so the sides bulge as a leaf's do.
+pub fn tapered(radius: f32, taper: f32, along: f32) -> f32 {
+    radius * (1.0 - taper.clamp(0.0, 1.0) * (1.0 - (1.0 - along.clamp(0.0, 1.0)).powf(0.85)))
+}
+
+/// The `up` for a tube that lies on a surface: the profile's wide way is across the surface, so its thin way is along `normal`. `first` and `second` are the curve's first two points
+/// (which give the way it runs); `fallback` is used when they, or the normal, don't give a way.
+pub fn laid_up(first: Vec3, second: Vec3, normal: Vec3, fallback: Vec3) -> Vec3 {
+    (second - first).cross(normal).try_normalize().unwrap_or(fallback)
+}
 
 /// The size the triangles come out, for a curve with these points: the edge the thickest ring's points are apart.
 pub fn edge_for(pts: &[CurvePt], p: &Params) -> f32 {
@@ -76,18 +90,30 @@ pub fn build(pts: &[CurvePt], p: &Params) -> Result<Solid, String> {
         return Err("the points are all in one place".to_string());
     }
     let n = samples.len();
+    // The radius at each sample, narrowed along the curve's length by the taper (the curve's own radii are kept as the most it has).
+    let radii: Vec<f32> = if p.taper > 0.0 && !closed {
+        let mut run = vec![0.0f32; n];
+        for i in 1..n {
+            run[i] = run[i - 1] + samples[i].p.distance(samples[i - 1].p);
+        }
+        let total = run[n - 1].max(1e-9);
+        (0..n).map(|i| tapered(samples[i].radius, p.taper, run[i] / total)).collect()
+    } else {
+        samples.iter().map(|s| s.radius).collect()
+    };
     // Round a ring the frame comes back turned; the profile is turned back a little at each sample so the seam closes.
     let (frames, turned) = if closed { curve::frames_loop(&samples, p.up) } else { (curve::frames(&samples, p.up), 0.0) };
     let mut s = Solid::default();
     let mut rings: Vec<Ring> = Vec::with_capacity(n);
     for (i, (smp, (t, across, up))) in samples.iter().zip(&frames).enumerate() {
         // A ring too small for three points is a point.
-        let ring = if smp.radius * p.profile.perimeter() < edge * 0.25 {
+        let radius = radii[i];
+        let ring = if radius * p.profile.perimeter() < edge * 0.25 {
             Ring::pole(&mut s, smp.p)
         } else {
-            let count = rings::count_for(p.profile.perimeter() * smp.radius, edge, p.profile.least_ring());
+            let count = rings::count_for(p.profile.perimeter() * radius, edge, p.profile.least_ring());
             let twist = smp.twist - turned * i as f32 / n as f32;
-            rings::profile_ring(&mut s, p.profile, count, smp.p, *across, *up, smp.radius, twist)
+            rings::profile_ring(&mut s, p.profile, count, smp.p, *across, *up, radius, twist)
         };
         if smp.corner {
             let (before, after) = (samples[(i + n - 1) % n].p, samples[(i + 1) % n].p);
@@ -108,7 +134,7 @@ pub fn build(pts: &[CurvePt], p: &Params) -> Result<Solid, String> {
         let ends = [(0usize, p.start, false, -1.0f32), (last, p.end, true, 1.0f32)];
         for (i, end, after, sign) in ends {
             let (t, across, up) = frames[i];
-            let r = samples[i].radius;
+            let r = radii[i];
             // A ring that is a point has nothing to close.
             if rings[i].u.len() < 3 || r * p.profile.perimeter() < edge * 0.25 {
                 continue;
@@ -235,6 +261,65 @@ mod tests {
             }
         }
         assert!(once.values().all(|&n| n == 1 || n == 2));
+    }
+
+    /// The furthest any point of a tube is from its axis (the X axis) in a slab of it from `lo` to `hi` along it, across (y) and through (z).
+    fn girth(s: &Solid, lo: f32, hi: f32) -> (f32, f32) {
+        let mut out = (0.0f32, 0.0f32);
+        for p in s.pos.iter().filter(|p| p.x >= lo && p.x < hi) {
+            out = (out.0.max(p.y.abs()), out.1.max(p.z.abs()));
+        }
+        out
+    }
+
+    #[test]
+    fn a_tapered_tube_narrows_to_a_point_at_its_end_and_stays_a_closed_surface() {
+        let c = vec![CurvePt::at(Vec3::new(0.0, 0.0, 0.0), 0.4), CurvePt::at(Vec3::new(2.0, 0.0, 0.0), 0.4), CurvePt::at(Vec3::new(4.0, 0.0, 0.0), 0.4)];
+        let plain = build(&c, &Params { profile: Profile::Lens, start: End::Flat, detail: 24, ..Params::default() }).unwrap();
+        let s = build(&c, &Params { profile: Profile::Lens, start: End::Flat, detail: 24, taper: 1.0, ..Params::default() }).unwrap();
+        assert!(is_closed(&s.tris) && s.volume() > 0.0);
+        // The root is as wide as the radius, the middle about half way, and the point has nothing: it is no further out than the last ring of the lens before it.
+        let (root, mid, near_end, tip) = (girth(&s, 0.0, 0.5).0, girth(&s, 1.8, 2.2).0, girth(&s, 3.4, 3.8).0, girth(&s, 3.95, 4.1).0);
+        assert!((root - 0.4).abs() < 0.04, "root {root}");
+        assert!(mid < root * 0.7 && mid > root * 0.3, "middle {mid} against root {root}");
+        assert!(near_end < mid * 0.6, "near the end {near_end} against the middle {mid}");
+        assert!(tip < 0.02, "the point is {tip} wide");
+        assert!(s.volume() < plain.volume() * 0.5, "{} against {}", s.volume(), plain.volume());
+        // With no taper the tube is as thick at its end as at its root.
+        assert!((girth(&plain, 3.4, 3.8).0 - girth(&plain, 0.0, 0.5).0).abs() < 0.02);
+        // The taper keeps the triangles even: no sliver runs along the tapering part.
+        let (_, longest) = edges(&s);
+        assert!(longest < 4.5, "an edge {longest} times the mean");
+    }
+
+    #[test]
+    fn the_taper_follows_the_curves_length_not_its_points() {
+        // Three points close together then a long reach: the narrowing is by how far along, so the middle of the length is half way whatever the points.
+        let c = vec![CurvePt::at(Vec3::new(0.0, 0.0, 0.0), 0.4), CurvePt::at(Vec3::new(0.3, 0.0, 0.0), 0.4), CurvePt::at(Vec3::new(0.6, 0.0, 0.0), 0.4), CurvePt::at(Vec3::new(4.0, 0.0, 0.0), 0.4)];
+        let s = build(&c, &Params { profile: Profile::Round, taper: 1.0, detail: 24, ..Params::default() }).unwrap();
+        let at = |x: f32| girth(&s, x - 0.15, x + 0.15).0;
+        assert!(at(2.0) < at(1.0) && at(3.0) < at(2.0), "{} {} {}", at(1.0), at(2.0), at(3.0));
+        assert!((tapered(0.4, 1.0, 0.0) - 0.4).abs() < 1e-6 && tapered(0.4, 1.0, 1.0).abs() < 1e-6);
+        assert_eq!(tapered(0.4, 0.0, 0.7), 0.4);
+        assert!((tapered(0.4, 0.5, 1.0) - 0.2).abs() < 1e-6, "half the taper leaves half at the end");
+    }
+
+    #[test]
+    fn a_lens_laid_on_a_surface_is_thin_along_the_surfaces_normal_and_wide_across_it() {
+        // A curve along X on the floor (normal up, +Z), a lens drawn on it.
+        let c = vec![CurvePt::at(Vec3::new(0.0, 0.0, 0.0), 0.4), CurvePt::at(Vec3::new(2.0, 0.0, 0.0), 0.4), CurvePt::at(Vec3::new(4.0, 0.0, 0.0), 0.4)];
+        let up = laid_up(c[0].p, c[1].p, Vec3::Z, Vec3::Y);
+        assert!(up.dot(Vec3::Y).abs() > 0.99, "{up:?}");
+        let s = build(&c, &Params { profile: Profile::Lens, start: End::Flat, end: End::Flat, up, detail: 24, ..Params::default() }).unwrap();
+        let (wide, thin) = girth(&s, 0.5, 3.5);
+        assert!((wide - 0.4).abs() < 0.02 && thin < 0.4 * 0.3, "{wide} across and {thin} through");
+        // Drawn on a wall instead (normal +Y) it is wide up the wall and thin out of it.
+        let up = laid_up(c[0].p, c[1].p, Vec3::Y, Vec3::Y);
+        let s = build(&c, &Params { profile: Profile::Lens, start: End::Flat, end: End::Flat, up, detail: 24, ..Params::default() }).unwrap();
+        let (across, through) = girth(&s, 0.5, 3.5);
+        assert!(across < 0.4 * 0.3 && (through - 0.4).abs() < 0.02, "{across} out of the wall and {through} up it");
+        // A curve that runs along the normal has no way across: the fallback is used.
+        assert_eq!(laid_up(Vec3::ZERO, Vec3::Z, Vec3::Z, Vec3::X), Vec3::X);
     }
 
     #[test]

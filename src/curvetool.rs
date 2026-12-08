@@ -72,11 +72,13 @@ pub struct Look {
     pub close_ends: bool,
     /// How far round the lathe goes, in degrees (360 is a whole turn).
     pub sweep: f32,
+    /// How much the tube narrows along its length, 0 (not at all) to 1 (to a point at the end).
+    pub taper: f32,
 }
 
 impl Default for Look {
     fn default() -> Look {
-        Look { radius: 0.03, profile: Profile::Round, detail: 24, start: End::Round, end: End::Round, segments: 48, close_ends: true, sweep: 360.0 }
+        Look { radius: 0.03, profile: Profile::Round, detail: 24, start: End::Round, end: End::Round, segments: 48, close_ends: true, sweep: 360.0, taper: 0.0 }
     }
 }
 
@@ -103,6 +105,8 @@ pub struct Edit {
     /// The curve goes on from the last point back to the first (a ring). It needs three points to be one.
     pub closed: bool,
     pub look: Look,
+    /// Which way the clay faced where the stroke that began the curve went down on it, so a flat profile can lie on it; none for a curve drawn in the air.
+    pub lay: Option<Vec3>,
     /// A change in the panel is under way (a slider held down): what it goes on changing is the same step.
     pub gesture: bool,
     drag: Option<Drag>,
@@ -362,6 +366,9 @@ impl Edit {
         let on_clay = !alt && h.plane.is_none() && (h.hit)(at).is_some();
         let reference = self.pts.last().map(|p| p.p);
         let (p, surface) = self.place(h, at, reference, on_clay);
+        if self.pts.is_empty() {
+            self.lay = if on_clay { (h.hit)(at).map(|(_, n)| n) } else { None };
+        }
         self.drag = Some(Drag::Pen { raw: vec![at], placed: vec![(p, surface)], sizes: vec![h.size], on_clay });
         true
     }
