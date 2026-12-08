@@ -2073,6 +2073,38 @@ mod tests {
     }
 
     #[test]
+    fn a_lid_fit_is_one_step_that_undoes_to_the_exact_points_and_redoes_to_the_fitted_ones() {
+        use crate::lids::{Params, Surface, fit};
+        let mut mesh = SculptMesh::icosphere(5, 1.0);
+        let mut dirty = Dirty::default();
+        dirty.begin(mesh.pos.len());
+        let mut h = history(1 << 30);
+        let centre = Vec3::new(0.0, 0.0, 0.85);
+        let points: Vec<(u32, Vec3, f32)> = mesh.pos.iter().enumerate().map(|(i, &p)| (i as u32, p, mesh.free(i))).collect();
+        let moves = fit(&points, &Surface::Ball { centre, radius: 0.3 }, &Params { clearance: 0.02, reach: 0.1 });
+        assert!(moves.len() > 20);
+        let before = mesh.pos.clone();
+        // What the window does: lay the moves, keeping each point's old place, then push one step.
+        let (mut verts, mut old) = (Vec::new(), Vec::new());
+        for &(v, to) in &moves {
+            verts.push(v);
+            old.push(mesh.pos[v as usize]);
+            mesh.pos[v as usize] = to;
+            dirty.note(v);
+        }
+        let fitted = mesh.pos.clone();
+        h.push(Step { verts, pos: old, ..Step::default() }, &mesh);
+        settle(&mut h, &mut mesh, &mut dirty);
+        assert_eq!(h.stats().undo, 1);
+        h.request(false);
+        settle(&mut h, &mut mesh, &mut dirty);
+        assert_eq!(mesh.pos, before, "undo puts every point back exactly");
+        h.request(true);
+        settle(&mut h, &mut mesh, &mut dirty);
+        assert_eq!(mesh.pos, fitted, "redo fits them again exactly");
+    }
+
+    #[test]
     fn undo_and_redo_walk_a_run_of_strokes_back_and_forward() {
         let mut mesh = SculptMesh::icosphere(4, 1.0);
         let mut dirty = Dirty::default();

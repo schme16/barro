@@ -70,6 +70,7 @@ mod open_bench;
 mod curve;
 mod curve_bench;
 mod boolean;
+mod lids;
 mod compose;
 mod boolean_bench;
 mod cut;
@@ -208,6 +209,8 @@ pub struct BarroApp {
     curve_bench: Option<curve_bench::CurveBench>,
     /// Join, subtract and intersect between two objects (`app/boolean.rs`).
     boolean: boolean::Boolean,
+    /// Fitting the lids of the object in hand to an eye object (`app/lids.rs`).
+    lids: lids::Lids,
     compose: compose::Compose,
     boolean_bench: Option<boolean_bench::BooleanBench>,
     open_bench: Option<open_bench::OpenBench>,
@@ -481,6 +484,7 @@ impl BarroApp {
             picture: picture::Picture::default(),
             curve_bench: None,
             boolean: Default::default(),
+            lids: Default::default(),
             compose: Default::default(),
             boolean_bench: None,
             open_bench: None,
@@ -676,6 +680,7 @@ impl BarroApp {
         self.extract.close();
         self.prims.cancel();
         self.boolean.cancel();
+        self.lids.cancel();
         self.dirty.begin(self.mesh.pos.len());
         self.history.clear();
         self.active = None;
@@ -2464,6 +2469,7 @@ impl eframe::App for BarroApp {
         self.curve_frame(&ctx);
         self.extract_frame(&ctx);
         self.boolean_frame(&ctx);
+        self.lids_frame(&ctx);
         self.print_frame(&ctx);
         self.fix_frame(&ctx);
         self.check_frame(&ctx);

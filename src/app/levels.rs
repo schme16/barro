@@ -161,7 +161,7 @@ pub(super) fn short_count(n: usize) -> String {
 impl BarroApp {
     /// What stops a step starting or sculpting going on: one under way, or the card still being sent the last.
     pub(super) fn swapping(&self) -> bool {
-        self.levels.busy() || self.remesh.busy() || self.decimate.busy() || self.cut.busy() || self.boolean.busy() || self.sets.busy() || self.gizmo.committing() || self.prims.busy() || self.renderer.as_ref().is_some_and(|r| r.streaming())
+        self.levels.busy() || self.remesh.busy() || self.decimate.busy() || self.cut.busy() || self.boolean.busy() || self.lids.busy() || self.sets.busy() || self.gizmo.committing() || self.prims.busy() || self.renderer.as_ref().is_some_and(|r| r.streaming())
     }
 
     /// Puts a mesh a worker built in the model's place, as the whole model: the old one (and the save caches that held its points) are

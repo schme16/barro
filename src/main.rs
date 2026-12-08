@@ -79,6 +79,7 @@ mod keysui;
 mod navpreset;
 mod pills;
 mod primitives;
+mod lids;
 mod recent;
 mod pose;
 mod rig;
