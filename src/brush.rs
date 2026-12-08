@@ -40,6 +40,8 @@ pub enum Tool {
     DamStandard,
     /// A sharp, narrow line along the stroke, cut in (or, inverted, raised out).
     Crease,
+    /// A sewn seam along the stroke: a narrow groove with a puffed lip either side, as plush and felt have where two pieces are joined (cut in; inverted, a piped ridge with a dip either side).
+    Seam,
     /// Drags what was under the brush when the stroke began.
     Grab,
     /// Paints the mask (inverted, rubs it out); masked clay doesn't move.
@@ -70,7 +72,7 @@ impl Tool {
         matches!(self, Tool::Clay | Tool::ClayBuildup)
     }
 
-    pub const ALL: [Tool; 22] = [Tool::Draw, Tool::Clay, Tool::ClayBuildup, Tool::Inflate, Tool::Smooth, Tool::Flatten, Tool::Scrape, Tool::Polish, Tool::Pinch, Tool::DamStandard, Tool::Crease, Tool::Stamp, Tool::Grab, Tool::ElasticGrab, Tool::SnakeHook, Tool::Mask, Tool::FaceSet, Tool::History, Tool::Cut, Tool::Tube, Tool::Lathe, Tool::Rig];
+    pub const ALL: [Tool; 23] = [Tool::Draw, Tool::Clay, Tool::ClayBuildup, Tool::Inflate, Tool::Smooth, Tool::Flatten, Tool::Scrape, Tool::Polish, Tool::Pinch, Tool::DamStandard, Tool::Crease, Tool::Seam, Tool::Stamp, Tool::Grab, Tool::ElasticGrab, Tool::SnakeHook, Tool::Mask, Tool::FaceSet, Tool::History, Tool::Cut, Tool::Tube, Tool::Lathe, Tool::Rig];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -85,6 +87,7 @@ impl Tool {
             Tool::Pinch => "Pinch",
             Tool::DamStandard => "Dam standard",
             Tool::Crease => "Crease",
+            Tool::Seam => "Seam",
             Tool::Grab => "Grab",
             Tool::Mask => "Mask",
             Tool::FaceSet => "Face set",
@@ -121,6 +124,8 @@ impl Tool {
             Tool::DamStandard => Num9,
             Tool::Mask => Num0,
             Tool::Crease => C,
+            // Letters that say its name are taken (S is Silhouette's), so it has none until you give it one in the key editor.
+            Tool::Seam => return None,
             Tool::Scrape => R,
             Tool::Polish => P,
             Tool::FaceSet => G,
@@ -148,7 +153,7 @@ impl Tool {
 
     /// Whether a falloff curve means anything to it (the line brushes cut their own section, Clay buildup has its square, Face set takes whole triangles, Elastic grab has its own spring).
     pub fn takes_falloff(self) -> bool {
-        !matches!(self, Tool::ClayBuildup | Tool::DamStandard | Tool::Crease | Tool::FaceSet | Tool::ElasticGrab | Tool::Stamp)
+        !matches!(self, Tool::ClayBuildup | Tool::DamStandard | Tool::Crease | Tool::Seam | Tool::FaceSet | Tool::ElasticGrab | Tool::Stamp)
     }
 
     /// Whether it can stamp a tip: the brushes that lay or take away a dab's worth, the mask and the history brush, and Grab (the tip is the shape of what it takes hold of); not the ones that follow a line, hook or spring, or paint a set.
@@ -158,7 +163,7 @@ impl Tool {
 
     /// Whether the brush follows the stroke's heading, and so waits for the first bit of travel.
     fn follows_heading(self) -> bool {
-        matches!(self, Tool::ClayBuildup | Tool::DamStandard | Tool::Crease)
+        matches!(self, Tool::ClayBuildup | Tool::DamStandard | Tool::Crease | Tool::Seam)
     }
 }
 
@@ -735,7 +740,12 @@ const CARVE_DEPTH: f32 = 1.0;
 /// full dab moves the surface, `pull` how hard it draws the sides in.
 fn carve(tool: Tool, tip: &Tip, off: Vec3, r: f32, lift: f32, pull: f32, sign: f32) -> Option<(f32, Vec3)> {
     let (along, across) = (off.dot(tip.along), off.dot(tip.across));
-    let (half, depth, rim, squeeze) = if tool == Tool::Crease { (r * 0.4, 1.0, 0.0, 0.08) } else { (r * 0.65, 0.9, 0.5, 0.04) };
+    let (half, depth, rim, squeeze) = match tool {
+        Tool::Crease => (r * 0.4, 1.0, 0.0, 0.08),
+        // A narrow groove between two rounded lips that stand as high as the groove is deep, and bunch in towards it as stitched cloth does.
+        Tool::Seam => (r * 0.8, 0.7, 0.9, 0.06),
+        _ => (r * 0.65, 0.9, 0.5, 0.04),
+    };
     let t = across.abs() / half;
     let fade = falloff(along.abs(), r);
     if t >= 1.0 || fade <= 0.0 {
@@ -743,8 +753,14 @@ fn carve(tool: Tool, tip: &Tip, off: Vec3, r: f32, lift: f32, pull: f32, sign: f
     }
     let ease = |x: f32| { let x = x.clamp(0.0, 1.0); x * x * (3.0 - 2.0 * x) };
     // A V that is sharp on the line (Crease) or a rounded channel (Dam), and for Dam a lip beside it.
-    let cut = if tool == Tool::Crease { (1.0 - t) * (1.0 - t) } else { 1.0 - ease(t / 0.5) };
-    let lip = (std::f32::consts::PI * ((t - 0.35) / 0.65).clamp(0.0, 1.0)).sin();
+    let cut = match tool {
+        Tool::Crease => (1.0 - t) * (1.0 - t),
+        Tool::Seam => 1.0 - ease(t / 0.3),
+        _ => 1.0 - ease(t / 0.5),
+    };
+    // Where the lip starts across the half width, and how wide it is (the seam's starts close to its groove and is broad and round).
+    let (lip_from, lip_wide) = if tool == Tool::Seam { (0.12, 0.88) } else { (0.35, 0.65) };
+    let lip = (std::f32::consts::PI * ((t - lip_from) / lip_wide).clamp(0.0, 1.0)).sin();
     let up = (rim * lip - depth * cut) * fade * lift * sign;
     // Sides draw in towards the line (and, inverted, away), more where the wall is steep.
     let draw = -across.signum() * (4.0 * t * (1.0 - t)) * fade * pull * squeeze * half * sign;
@@ -1496,7 +1512,7 @@ impl Stroke {
                         if h <= 0.0 { continue } else { pos - normal * (h * sign * (w * dab.strength).min(1.0) * 0.5) }
                     }
                     Tool::Polish => polish_target(mesh, polish.as_ref().unwrap(), v as u32, pos, w * dab.strength.max(0.05) * POLISH_GAIN),
-                    Tool::DamStandard | Tool::Crease => {
+                    Tool::DamStandard | Tool::Crease | Tool::Seam => {
                         let off = pos - dab.centre;
                         carve(tool, &tip, off, r, free * reach * CARVE_DEPTH, free * dab.strength, sign).map_or(pos, |(up, side)| pos + normal * up + side)
                     }

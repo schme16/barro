@@ -554,9 +554,29 @@ pub struct Shape {
     pub falloff: Falloff,
     pub tip: Option<Tip>,
     pub spin: Spin,
+    /// How far apart the dabs are laid along the stroke, in radii (0: the usual, `USUAL_GAP`). A tip laid at a wide gap comes out as a row of separate marks,
+    /// each turned to the stroke: stitches, rivets, beads.
+    pub spacing: f32,
 }
 
+/// How far apart dabs are laid along a stroke as Barro comes, in radii. A brush with no spacing of its own lays them this far apart.
+pub const USUAL_GAP: f32 = 0.15;
+
+/// The widest a spacing goes, in radii.
+pub const WIDEST_GAP: f32 = 4.0;
+
 impl Shape {
+    /// The gap between dabs, in radii: the brush's own, or the usual.
+    pub fn gap(&self) -> f32 {
+        if self.spacing > USUAL_GAP { self.spacing.min(WIDEST_GAP) } else { USUAL_GAP }
+    }
+
+    /// How much harder a dab presses for the gap it is laid at (1 at the usual gap and anywhere narrower than 0.6 radii). A mark laid every two radii has
+    /// none of its neighbours overlapping it to build it up, so it presses about three times as hard and stands up as a stitch, not a dimple.
+    pub fn gain(&self) -> f32 {
+        (self.gap() / USUAL_GAP * 0.25).max(1.0)
+    }
+
     /// The stroke's stamp, if it has one.
     pub fn stamp(&self) -> Option<&Stamp> {
         self.tip.as_ref().map(|t| &*t.stamp)

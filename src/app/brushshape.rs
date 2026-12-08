@@ -12,7 +12,7 @@ use super::BarroApp;
 use crate::brush::Tool;
 use crate::pencurve::Curve;
 use crate::penprefs::{Axes, curve_editor_for};
-use crate::shape::{Falloff, Made, Profile, Shape, Spin, Tip, TipId};
+use crate::shape::{Falloff, Made, Profile, Shape, Spin, Tip, TipId, USUAL_GAP, WIDEST_GAP};
 use crate::theme::{self, pal};
 
 /// What is saved for one brush.
@@ -22,6 +22,8 @@ struct Saved {
     falloff: Vec<[f32; 2]>,
     tip: Option<String>,
     spin: Spin,
+    /// The gap between dabs in radii (0: the usual).
+    spacing: f32,
 }
 
 /// Every brush's shape, and the panel's own state.
@@ -54,7 +56,8 @@ impl Shapes {
 
     /// What the window starts with: yours, or (when benching, so a bench is the same on any machine) every brush plain.
     /// `BARRO_FALLOFF=<smooth|sphere|linear|sharp|flat>` sets every brush's falloff, `BARRO_TIP=<name or path to a PNG>` gives the
-    /// stamping brushes a tip and `BARRO_TIP_SPIN=view` keeps it square to the view; none of these is saved.
+    /// stamping brushes a tip, `BARRO_TIP_SPIN=view` keeps it square to the view and `BARRO_TIP_GAP=<radii>` spaces the dabs (a stitch tip
+    /// is spaced as it is picked, so this is for another tip or another gap); none of these is saved.
     pub fn from_env(bench: bool) -> Shapes {
         let mut s = if bench { Shapes::default() } else { Shapes::load() };
         if let Some(p) = std::env::var("BARRO_FALLOFF").ok().and_then(|n| Profile::ALL.into_iter().find(|p| p.name().eq_ignore_ascii_case(&n))) {
@@ -65,8 +68,10 @@ impl Shapes {
         if let Some(id) = std::env::var("BARRO_TIP").ok().and_then(|n| TipId::parse(&n)) {
             match Tip::load(id) {
                 Ok(tip) => {
+                    let gap = crate::tips::suggested_gap(&tip.id);
                     for t in Tool::ALL.into_iter().filter(|t| t.takes_tip()) {
                         s.per[t as usize].tip = Some(tip.clone());
+                        s.per[t as usize].spacing = gap;
                     }
                 }
                 Err(e) => log::warn!("BARRO_TIP: {e:#}"),
@@ -75,6 +80,11 @@ impl Shapes {
         if std::env::var("BARRO_TIP_SPIN").is_ok_and(|v| v.eq_ignore_ascii_case("view")) {
             for shape in &mut s.per {
                 shape.spin = Spin::View;
+            }
+        }
+        if let Some(gap) = std::env::var("BARRO_TIP_GAP").ok().and_then(|v| v.parse::<f32>().ok()) {
+            for shape in &mut s.per {
+                shape.spacing = gap.clamp(0.0, WIDEST_GAP);
             }
         }
         s
@@ -94,6 +104,7 @@ impl Shapes {
                 shape.falloff = Falloff::new(Curve { points: v.falloff.clone() });
             }
             shape.spin = v.spin;
+            shape.spacing = if v.spacing.is_finite() { v.spacing.clamp(0.0, WIDEST_GAP) } else { 0.0 };
             if t.takes_tip()
                 && let Some(id) = v.tip.as_deref().and_then(TipId::parse)
             {
@@ -114,7 +125,7 @@ impl Shapes {
             .filter_map(|t| {
                 let shape = &self.per[t as usize];
                 let tip = shape.tip.as_ref().map(|t| t.id.text());
-                (shape.falloff != plain.falloff || tip.is_some() || shape.spin != plain.spin).then(|| (t.name().to_string(), Saved { falloff: shape.falloff.curve.points.clone(), tip, spin: shape.spin }))
+                (shape.falloff != plain.falloff || tip.is_some() || shape.spin != plain.spin || shape.spacing != plain.spacing).then(|| (t.name().to_string(), Saved { falloff: shape.falloff.curve.points.clone(), tip, spin: shape.spin, spacing: shape.spacing }))
             })
             .collect()
     }
@@ -129,13 +140,26 @@ impl Shapes {
     }
 
     /// Puts `tip` (or the round dab, with none) on `tool`, or on every brush that takes a tip when `all` is set or `tool` takes none. Saved at once.
+    /// A tip made to be laid as a row of marks (a stitch) sets the brush's spacing to its own; leaving one for a tip that isn't takes the spacing off again,
+    /// while a spacing you set yourself stays through the other tips.
     pub fn put_tip(&mut self, tool: Tool, tip: Option<Tip>, all: bool) {
+        self.set_tip(tool, tip, all);
+        self.save();
+    }
+
+    /// `put_tip` without the saving.
+    fn set_tip(&mut self, tool: Tool, tip: Option<Tip>, all: bool) {
+        let gap = tip.as_ref().map_or(0.0, |t| crate::tips::suggested_gap(&t.id));
         for t in Tool::ALL.into_iter().filter(|t| t.takes_tip()) {
             if t == tool || all || !tool.takes_tip() {
-                self.per[t as usize].tip = tip.clone();
+                let shape = &mut self.per[t as usize];
+                let was = shape.tip.as_ref().map_or(0.0, |t| crate::tips::suggested_gap(&t.id));
+                if gap > 0.0 || was > 0.0 {
+                    shape.spacing = gap;
+                }
+                shape.tip = tip.clone();
             }
         }
-        self.save();
     }
 
     /// How `tool` weighs a dab.
@@ -269,7 +293,7 @@ impl BarroApp {
                             }
                         }
                         ui.separator();
-                        if ui.button("Browse the library...").on_hover_text("Sixty more tips with thumbnails, groups, search and favourites, in the Tips and stamps panel").clicked() {
+                        if ui.button("Browse the library...").on_hover_text("Over forty more tips with thumbnails, groups, search and favourites, in the Tips and stamps panel").clicked() {
                             browse = true;
                         }
                         if ui.add_enabled(!busy, egui::Button::new("Open a picture...")).on_hover_text("A greyscale PNG: white lays or takes the full amount, black leaves the clay alone").clicked() {
@@ -285,6 +309,15 @@ impl BarroApp {
                         });
                         if spin != shape.spin {
                             shape.spin = spin;
+                            changed = true;
+                        }
+                    }
+                    if !tool.drags() {
+                        // 0 is the usual, which the slider shows as its least: dabs 0.15 radii apart run into a line.
+                        let mut gap = shape.gap();
+                        let resp = ui.add(egui::Slider::new(&mut gap, USUAL_GAP..=WIDEST_GAP).text("Spacing").custom_formatter(|v, _| if v <= USUAL_GAP as f64 + 1e-6 { "Line".to_string() } else { format!("{v:.1} r") }).custom_parser(|t| t.trim().trim_end_matches('r').trim().parse::<f64>().ok())).on_hover_text("How far apart the dabs are laid along the stroke, in radii. A line at the least; wider and a tip comes out as a row of separate marks, each turned to follow the stroke (stitches, rivets, beads)");
+                        if resp.changed() {
+                            shape.spacing = if gap <= USUAL_GAP + 1e-4 { 0.0 } else { gap };
                             changed = true;
                         }
                     }
@@ -309,6 +342,7 @@ impl BarroApp {
 pub(super) fn shape_summary(shape: &Shape, tool: Tool) -> String {
     let fall = if !tool.takes_falloff() { "Own shape".to_string() } else { shape.falloff.profile().map_or("Custom falloff", Profile::name).to_string() };
     match (&shape.tip, tool.takes_tip()) {
+        (Some(t), true) if shape.spacing > USUAL_GAP => format!("{fall}, {}, every {:.1} r", t.id.name(), shape.gap()),
         (Some(t), true) => format!("{fall}, {}", t.id.name()),
         _ => fall,
     }
@@ -336,6 +370,41 @@ mod tests {
         assert_eq!(back.of(Tool::Clay).spin, Spin::View);
         assert_eq!(back.of(Tool::Smooth).falloff.profile(), Some(Profile::Smooth));
         assert_eq!(text.matches("falloff").count(), 2, "{text}");
+    }
+
+    #[test]
+    fn a_spacing_is_saved_with_the_brush_and_comes_back_and_an_old_file_has_none() {
+        let mut s = Shapes::default();
+        s.per[Tool::Draw as usize].tip = Some(Tip::load(TipId::Gen("runstitch")).unwrap());
+        s.per[Tool::Draw as usize].spacing = 2.0;
+        s.per[Tool::Inflate as usize].spacing = 0.7;
+        let text = serde_json::to_string(&s.encode()).unwrap();
+        let back = Shapes::decode(&serde_json::from_str(&text).unwrap());
+        assert_eq!(back.of(Tool::Draw).spacing, 2.0);
+        assert_eq!(back.of(Tool::Draw).tip.as_ref().map(|t| t.id.clone()), Some(TipId::Gen("runstitch")));
+        assert_eq!(back.of(Tool::Inflate).spacing, 0.7, "a spacing with no tip is kept too");
+        assert_eq!(back.of(Tool::Clay).spacing, 0.0);
+        assert_eq!(text.matches("spacing").count(), 2, "{text}");
+        // A file from before spacing existed, and one with nonsense in it.
+        let old: BTreeMap<String, Saved> = serde_json::from_str(r#"{"Draw": {"tip": "star"}, "Clay": {"spacing": 99.0}, "Smooth": {"spacing": -3.0}}"#).unwrap();
+        let s = Shapes::decode(&old);
+        assert_eq!(s.of(Tool::Draw).spacing, 0.0);
+        assert_eq!(s.of(Tool::Clay).spacing, WIDEST_GAP);
+        assert_eq!(s.of(Tool::Smooth).spacing, 0.0);
+    }
+
+    #[test]
+    fn picking_a_stitch_spaces_the_brush_and_leaving_it_takes_the_spacing_off_but_yours_stays() {
+        let mut s = Shapes::default();
+        let stitch = Tip::load(TipId::Gen("runstitch")).unwrap();
+        s.set_tip(Tool::Draw, Some(stitch), false);
+        assert_eq!(s.of(Tool::Draw).spacing, 2.0);
+        assert_eq!(s.of(Tool::Clay).spacing, 0.0, "only the brush asked");
+        s.set_tip(Tool::Draw, Some(Tip::made(Made::Star)), false);
+        assert_eq!(s.of(Tool::Draw).spacing, 0.0, "a tip that is laid as a line has no gap");
+        s.per[Tool::Draw as usize].spacing = 0.8;
+        s.set_tip(Tool::Draw, Some(Tip::load(TipId::Gen("pores")).unwrap()), false);
+        assert_eq!(s.of(Tool::Draw).spacing, 0.8, "a gap you set yourself stays");
     }
 
     #[test]

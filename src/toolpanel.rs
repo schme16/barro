@@ -42,7 +42,7 @@ impl Tool {
         match self {
             Tool::Draw | Tool::Clay | Tool::ClayBuildup | Tool::Inflate => Group::Build,
             Tool::Smooth | Tool::Flatten | Tool::Scrape | Tool::Polish | Tool::Pinch => Group::Shape,
-            Tool::DamStandard | Tool::Crease | Tool::Stamp => Group::Carve,
+            Tool::DamStandard | Tool::Crease | Tool::Seam | Tool::Stamp => Group::Carve,
             Tool::Grab | Tool::ElasticGrab | Tool::SnakeHook | Tool::Mask | Tool::FaceSet | Tool::History => Group::Move,
             Tool::Cut => Group::Cut,
             Tool::Tube | Tool::Lathe => Group::Curves,
@@ -61,6 +61,7 @@ impl Tool {
             Tool::Mask => "Paints the mask, and masked clay stays put. Hold Ctrl with any brush to paint the mask; Ctrl+Alt rubs it out",
             Tool::DamStandard => "Cuts a channel along the stroke with a lip either side; hold Alt for a ridge",
             Tool::Crease => "A sharp line cut along the stroke; hold Alt to raise it",
+            Tool::Seam => "A seam along the stroke: a narrow groove with a puffed lip either side, for plush and felt; hold Alt for a piped ridge. Pick a stitch tip on Draw to sew along it",
             Tool::Stamp => "Lays a whole stamp, a horn, an ear or a boss, sideways as well as up: press for one at the ring's size, or drag out from its middle to size and turn it. Pick one in the Tips and stamps panel; hold Alt to press it in",
             Tool::Grab => "Drags what was under the brush when the stroke began",
             Tool::ElasticGrab => "Drags a broad area the way rubber gives: the middle follows the pointer and the clay round it follows less and less, reaching about two rings out, with no pinching and no change in volume. For changing proportions, not detail",

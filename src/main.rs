@@ -48,6 +48,8 @@ mod history;
 #[cfg(test)]
 mod skinundo_tests;
 #[cfg(test)]
+mod stitch_tests;
+#[cfg(test)]
 mod testwait;
 mod icon;
 mod mask;

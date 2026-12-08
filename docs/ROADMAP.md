@@ -180,7 +180,7 @@ stack, its look and its lessons (`docs/LESSONS.md`).
   pressure, hardest press, lean, readings a second, the last four seconds as a line)
 - `src/stabiliser.rs`: the lazy string the brush trails the pen on
 - `src/vdm.rs`: vector displacement stamps (`Vdm`: a square of 3D offsets in the tip's frame, in half sides; read from an EXR or Barro's `.bvdm`, written as either; four made in code; `from_surface` cuts one from the model)
-- `src/tips.rs`: the tip library (36 tips made in code with their groups and search words, the groups, favourites and your own files in the config folder's `tips/` and `stamps/`, kept in `tips.json`); `src/tipspanel.rs` draws it (the Tips and stamps panel in the stack); `src/app/tipwork.rs` is its window side and the Stamp brush's stroke (drag out, cut from the model)
+- `src/tips.rs`: the tip library (43 tips made in code with their groups and search words, the groups, favourites and your own files in the config folder's `tips/` and `stamps/`, kept in `tips.json`); `src/tipspanel.rs` draws it (the Tips and stamps panel in the stack); `src/app/tipwork.rs` is its window side and the Stamp brush's stroke (drag out, cut from the model)
 - `src/sizemode.rs`: the brush size on the screen or in the world (the ranges, converting between them, how it's written)
 - `src/units.rs`: what one unit in the scene is (mm, cm, m, in), how lengths are written, the maths behind **Set size** (the scale that gives a typed side, scaling about a pivot) and parsing "2.8 cm"
 - `src/figures.rs`: the scale figures (28 mm and 32 mm miniatures, a coin, a hand): flat silhouettes with thickness, built in millimetres by ear clipping and an extrusion, and where each stands beside the model
@@ -1186,7 +1186,7 @@ against the code and sets the order. The board holds every task from both, tagge
 Start a ball, sculpt it with a pen, add detail, save, open again, export to Blender.
 
 - Brushes: Draw, Clay (builds to a height and stops), Clay buildup (square soft tip), Inflate, Smooth, Flatten,
-  Pinch, Scrape (optional locked plane), Polish (edge-keeping, volume-keeping), Dam standard, Crease, Grab, Mask (done, first pass; Scrape is R, Polish is P); Snake hook, Elastic grab, falloff curves and tips (done, see **Snake hook, Elastic grab, falloff and tips**); Move.
+  Pinch, Scrape (optional locked plane), Polish (edge-keeping, volume-keeping), Dam standard, Crease, Seam, Grab, Mask (done, first pass; Scrape is R, Polish is P); Snake hook, Elastic grab, falloff curves and tips (done, see **Snake hook, Elastic grab, falloff and tips**); Move.
 - Pressure for size and strength, a stabiliser, sub-frame pen samples, tilt (done: per brush curves are not).
 - Detail: multiresolution subdivision (done, Loop levels you can step between, see **Levels**), then dynamic
   topology (done, first pass: local split, collapse and flip under the brush, Nomad and Sculptris style; see **Dynamic topology**).
@@ -1300,6 +1300,17 @@ upright when you draw to the right. The search reaches 1.415 radii so the corner
 The brushes that take one are Draw, Clay, Inflate, Smooth, Flatten, Scrape, Polish, Pinch, Mask, History and Grab (Grab takes hold in the tip's shape, laid square to the view or turned by the pen's lean as no heading exists yet at a press; Mask and History reach 1.415 radii like the rest). The ring draws the tip's half-strength line as one smooth loop (marching squares over the preview's cells, `surfring::tip_outline`) and tints it smoothly. Brush settings (falloffs, tips) are saved in `brush-shapes.json`
 in the config folder as they change, not in the project. `BARRO_FALLOFF=<shape>`, `BARRO_TIP=<name or png path>` and `BARRO_TIP_SPIN=view` set every brush's for a bench or a capture, unsaved.
 
+**Spacing, stitches and seams** (task 160, plush and felt props). Each brush that takes a tip also has a **Spacing** (`Shape::spacing`, kept in `brush-shapes.json` beside the falloff and tip, 0 for the usual): the gap between dabs
+along the stroke in radii, 0.15 as Barro comes (`shape::USUAL_GAP`) up to 4 (`WIDEST_GAP`). The Walker already laid dabs a set distance apart along the pen's path in screen space; `App::stroke_gap` hands it the brush's gap
+instead of the fixed 0.15 (`lay_along`, `lay_along_to`), and `dab_at` presses a wide-spaced dab harder by `Shape::gain` (the gap over 0.15, a quarter of that, at least 1: three times at two radii), uncapped for Draw and
+Inflate, capped at the whole way for the brushes that go part of the way to a target, through `set_merged` for Clay. With **Turn with the stroke** each mark is turned to the stroke's heading as any tip is, so a tip laid at a gap
+is a row of separate marks each following the path round a bend. Picking a tip made to be laid that way (`tips::suggested_gap`: Running stitch 2, Cross stitch 1.6, Blanket stitch 1.8) sets the spacing to its own; picking
+one that isn't takes a spacing the last tip set off again, and a spacing you set yourself stays. The slider reads **Line** at its least. `BARRO_TIP_GAP=<radii>` sets every brush's, unsaved. Fabric gained seven tips:
+Running stitch, Cross stitch, Blanket stitch (one mark each, the loop of the blanket stitch fading at its ends so a row's loops join), **Seam** (a puffed lip either side of a bare channel, for Draw), and the fold tips Folds
+(wandering drape ridges), Pleats (a gentle rise and a sharp crease) and Gathers (ridges fanning out from a tight seam on the left). A tip can only lay (0 to 1), so the groove of a seam is a brush of its own, **Seam**
+(Carve group, no key: S is Silhouette's; `carve` in `brush.rs` with a groove 0.3 of the half width, lips standing 0.9 of a layer and a width of 0.8 radii; Alt raises a piped ridge with a dip either side). It follows the
+stroke's heading as Dam standard and Crease do, so it waits for a little travel. Sew along it with Draw and a stitch tip at the seam's edge. `src/stitch_tests.rs` has the tests (see TESTING.md).
+
 Brush ms at level 9 (5.2 million triangles; median over the five wavy strokes, then the fast zigzags; the machine was shared, so read the
 spread): Draw 1.9 and 9.6 before, 1.9 and 6.0 after (no cost for the falloff or the tip's existence); Draw with the Star tip 1.1 and 6.2; Elastic grab 1.3 and 2.7
 (a press of 21 ms for the first, 3 to 5 after, normals 7.5 median); Snake hook 0.55 and 5.6; Snake hook with dynamic topology (detail 28) 2.1 and 8.3.
@@ -1343,7 +1354,7 @@ spread): Draw 1.9 and 9.6 before, 1.9 and 6.0 after (no cost for the falloff or 
 on the brush in hand (Shift+click, or any brush that takes none, puts it on every brush that does), **Round (no tip)** takes it off. Groups: Shapes (the first seven), Skin, Stone, Fabric, Scales, Wood,
 Ornament and Mine (yours). The search box finds by name, group and words a person would use (`lizard`, `denim`, `timber`, `rivets` finding Rivet). Hover a tile and click its star to favourite it; a right click on
 one of yours moves it to another group, renames it or deletes it. **Bring in a picture...** reads a greyscale PNG (8 or 16 bit), EXR or TIFF (8, 16 bit or float; a colour one by its brightness) on a worker and keeps it
-in Mine as a 16-bit PNG no bigger than 256 across (`tips/` in the config folder), so a huge picture is read once. The falloff and tip panel's tip list has **Browse the library...**. Thirty-six tips are made in code
+in Mine as a 16-bit PNG no bigger than 256 across (`tips/` in the config folder), so a huge picture is read once. The falloff and tip panel's tip list has **Browse the library...**. Forty-three tips are made in code
 (`tips::GENERATED`, each a function of x and y that is nothing at its edge; `cargo test --release tips` checks that each has something in it and is nothing at the rim, and
 `BARRO_SHEET=<png> cargo test --release contact_sheet -- --ignored` draws them all on one sheet to look at), so nothing needs a licence. A tip's weight is how much the brush does: Pores, Cracks and Craters are dots and lines that Draw raises and Alt digs in.
 

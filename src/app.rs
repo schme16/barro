@@ -910,13 +910,18 @@ impl BarroApp {
     fn dab_at(&mut self, rect: Rect, p: Pos2, invert: bool, spot: &Spot, boost: f32, site: Option<(Vec3, f32)>, ahead: Vec<Option<Reach>>) {
         let Some((centre, radius)) = site.or_else(|| self.dab_site(rect, p, spot)) else { return };
         let lean = self.lean(spot.tilt);
+        let gain = self.active.as_ref().map_or(1.0, |a| self.gap_of(a.stroke.tool).1);
         if let Some(a) = &mut self.active {
             let strength = self.strengths[a.stroke.tool as usize] * spot.pressure;
             // Dabs merged to keep the frame in budget press harder, so the stroke lays what it would have.
             // Clay and Clay buildup's strength is the layer's height, so they go further instead (see `Stroke::merged`).
             let caps = a.stroke.tool.caps_height();
-            let dab = Dab { centre, radius, strength: if caps { strength } else { (strength * boost).min(1.0).max(strength) }, invert };
-            a.stroke.set_merged(if caps { boost } else { 1.0 });
+            let merged = (strength * boost).min(1.0).max(strength);
+            // A tip laid at a wide spacing presses harder to stand up on its own (`Shape::gain`): Draw and Inflate take it as it is, the brushes that go
+            // part of the way to a target (Smooth, Flatten) no further than the whole way.
+            let gained = if matches!(a.stroke.tool, Tool::Draw | Tool::Inflate) { merged * gain } else { (merged * gain).min(1.0).max(merged) };
+            let dab = Dab { centre, radius, strength: if caps { strength } else { gained }, invert };
+            a.stroke.set_merged(if caps { boost * gain } else { 1.0 });
             a.stroke.set_lean(lean);
             if a.gpu {
                 let job = a.stroke.gpu_dab(dab);
@@ -1107,10 +1112,26 @@ impl BarroApp {
         self.lay_along(rect, spots, invert);
     }
 
+    /// How far apart the stroke in hand lays its dabs, in radii, and how much harder each presses for it: the brush's own spacing when it stamps a tip
+    /// (a row of separate stitches), the usual otherwise (`Shape::gap`).
+    fn stroke_gap(&self) -> (f32, f32) {
+        self.active.as_ref().map_or((crate::shape::USUAL_GAP, 1.0), |a| self.gap_of(a.stroke.tool))
+    }
+
+    /// `stroke_gap` for a brush.
+    fn gap_of(&self, tool: Tool) -> (f32, f32) {
+        if tool.takes_tip() && !tool.drags() {
+            let shape = self.shapes.of(tool);
+            (shape.gap(), shape.gain())
+        } else {
+            (crate::shape::USUAL_GAP, 1.0)
+        }
+    }
+
     /// Lays dabs along `spots` (the pen's path, steadied when the stabiliser is on).
     fn lay_along(&mut self, rect: Rect, mut spots: Vec<Spot>, invert: bool) {
         let px = spots.last().map_or(self.radius, |s| self.ring_px(rect, s.at));
-        let spacing = (px * 0.15).max(1.0);
+        let spacing = (px * self.stroke_gap().0).max(1.0);
         if let Some(a) = self.active.as_mut() {
             if let Some(last) = spots.last() {
                 a.pen_spot = *last;
@@ -1174,7 +1195,7 @@ impl BarroApp {
     /// One more spot straight to the pen, the string ignored.
     fn lay_along_to(&mut self, rect: Rect, spot: Spot, invert: bool) {
         let px = self.ring_px(rect, spot.at);
-        let spacing = (px * 0.15).max(1.0);
+        let spacing = (px * self.stroke_gap().0).max(1.0);
         let mut dabs = Vec::new();
         let max = strokepath::dabs_in(DAB_BUDGET_MS, self.dab_ms);
         self.active.as_mut().unwrap().walker.walk(&[spot], spacing, px, max, &mut dabs);
