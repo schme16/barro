@@ -31,6 +31,17 @@
 //!    Two closed objects merged into one mesh without a boolean each carry their skin on inside the other, and that skin is no part of the
 //!    union's surface, so before step 1 the skin that lies inside another shell (`bury`: the winding number just off its outer side) is left out
 //!    of the lists, and a triangle that crosses the crease is not snapped to a place on it that is buried. A mesh with one shell never builds the tree.
+//!    Rounded, a crease (the two balls' seam) came out a sawtooth: no point sits on it, the points beside it snap to one side or the other, and the
+//!    triangles bridging it stand off the clay unevenly (0.1 of a voxel by the root mean square, 0.3 at worst, and up to a voxel and a half along the
+//!    surface). Any cell whose corners' distances change slope across it (`bends`: about 15 degrees of bend) marks its block, and the blocks round those
+//!    are made again with the fit above (`make_cells` with `fit`), where a point on a crease sharp enough (the planes' second eigenvalue a tenth to
+//!    three tenths of the first, 40 to 60 degrees) is held `CREASE_ROUND` (0.4 of a voxel) off it along the bisector, into the solid at an edge and
+//!    out of it in a valley (`crease_offset`), and not snapped back, so the crease is one small fillet all the way along (0.02 of a voxel of sawtooth).
+//!    A smooth surface has no such cell and costs what it did, and a cube's edges and corners come out 0.4 of a voxel in, even, where the mean left them up
+//!    to 0.9.
+//!
+//!    Each quad is cut in two along its shorter diagonal, unless that leaves a half a sliver or folds the quad (`cut_through`), which a quad with three or
+//!    four points along a crease has all the time with `sharp` set: then the other, or the cut that keeps both halves facing the way the old surface did.
 //!
 //! Each new point also remembers the old triangle it sits nearest and where on it (`Carry`), which is how
 //! the mask goes across, and how colour and face sets will.
@@ -66,6 +77,13 @@ const SHARP_SAME: f32 = 0.966;
 /// point cuts a dent across the edge (0.3 to 0.45 of a voxel on a cube turned off the lattice; at a quarter voxel still 0.05 to 0.2). The
 /// quads join cells, not places, so the mesh is as closed and manifold as ever.
 const SHARP_REACH: f32 = 0.5;
+/// Rounded points: a cell whose corners' distances change slope across it by more than this (a component of the field's unit gradient, so about
+/// 15 degrees of bend) is looked at for a crease; a sphere of 5 voxels' radius is under it and a gentle fold of the surface passes.
+const CREASE_SLOPE: f32 = 0.25;
+/// Rounded points: how far (in voxels) a point that sits on a crease is held off it, on the bisector of its planes (into the solid at an edge, out
+/// of it in a valley), so the crease comes out as a small fillet the same all the way along it. The mean of the crossings is a fillet too, but of
+/// whatever depth the lattice leaves, and the triangles bridging it read as a sawtooth (up to 0.6 voxel from one cell to the next).
+const CREASE_ROUND: f32 = 0.4;
 /// The most blocks the dense table may hold (4 bytes each).
 pub(crate) const MAX_TABLE: u64 = 24_000_000;
 /// Triangles made for each square of surface one voxel across, measured on spheres and bumpy blobs (see the tests).
@@ -537,6 +555,8 @@ struct Cells {
     at: Vec<u16>,
     pos: Vec<Vec3>,
     carry: Vec<Carry>,
+    /// Whether any cell of the block has a crease through it (`bends`).
+    bent: bool,
 }
 
 const NONE: u16 = u16::MAX;
@@ -565,8 +585,8 @@ impl Sign {
 /// mean of the points (where the result leans when the planes don't settle it). Least squares of the distances to the planes, which
 /// is `A x = b` with `A` the sum of `n n^T`; `A` is split into its eigenvectors (Jacobi turns, a few sweeps on a 3 by 3) and each one
 /// whose eigenvalue is under `SHARP_CUT` of the biggest is left out of the solve, so a flat patch (one direction of normals) moves the point
-/// only along its normal and a crease (two) only across it, and what the planes don't say stays at the mean.
-pub(crate) fn qef_point(planes: &[(Vec3, Vec3)], mean: Vec3) -> Vec3 {
+/// only along its normal and a crease (two) only across it, and what the planes don't say stays at the mean. Also returns how many directions were kept and the second eigenvalue over the first (0 for a flat patch, 1 at a right angle).
+pub(crate) fn qef_point(planes: &[(Vec3, Vec3)], mean: Vec3) -> (Vec3, usize, f32) {
     let mut a = [[0f32; 3]; 3];
     let mut b = [0f32; 3];
     for &(p, n) in planes {
@@ -609,16 +629,51 @@ pub(crate) fn qef_point(planes: &[(Vec3, Vec3)], mean: Vec3) -> Vec3 {
     }
     let top = a[0][0].max(a[1][1]).max(a[2][2]);
     if !(top > 1e-6) {
-        return mean;
+        return (mean, 0, 0.0);
     }
     let mut x = mean;
+    let mut rank = 0;
     for k in 0..3 {
         if a[k][k] > SHARP_CUT * top {
+            rank += 1;
             let e = Vec3::new(v[0][k], v[1][k], v[2][k]);
             x += e * (e.dot(Vec3::from_array(b)) / a[k][k]);
         }
     }
-    x
+    let mut eig = [a[0][0], a[1][1], a[2][2]];
+    eig.sort_by(|p, q| q.total_cmp(p));
+    (x, rank, eig[1] / top)
+}
+
+/// Whether the field's slope changes across a cell by `CREASE_SLOPE`: of the four edges of the cell along each axis, the differences of the distance at
+/// their ends (the field's gradient is a unit vector, so these are the same on a flat face and differ by the sine of the bend at a crease).
+fn bends(vals: &[f32; 8]) -> bool {
+    [[(0, 1), (2, 3), (4, 5), (6, 7)], [(0, 2), (1, 3), (4, 6), (5, 7)], [(0, 4), (1, 5), (2, 6), (3, 7)]].iter().any(|axis| {
+        let d = axis.map(|(a, b)| vals[b] - vals[a]);
+        d.iter().cloned().fold(f32::MIN, f32::max) - d.iter().cloned().fold(f32::MAX, f32::min) > CREASE_SLOPE
+    })
+}
+
+/// How far, and which way, a rounded point on a crease (the fit `at`, in the cell `cell`, of `planes`) is held off it: along the sum of the planes'
+/// normals, out of the solid in a valley (the field is the lower of the planes' distances, as a union's is) and into it at an edge (the higher), by
+/// `CREASE_ROUND` voxels once the crease is sharp enough (`ratio`: the planes' second eigenvalue over the first, 0.1 is the fit's own cut and 0.3 is
+/// 60 degrees) and the cell's corners say which it is. Both ramp in, so the fillet's depth goes from none to full along a crease that bends more
+/// and more without a step.
+fn crease_offset(planes: &[(Vec3, Vec3)], cell: Vec3, vals: &[f32; 8], ratio: f32) -> Vec3 {
+    let bend = ((ratio - SHARP_CUT) / 0.2).clamp(0.0, 1.0);
+    let bisector = planes.iter().fold(Vec3::ZERO, |a, p| a + p.1);
+    if bend <= 0.0 || bisector.length_squared() < 1e-6 {
+        return Vec3::ZERO;
+    }
+    let (mut to_low, mut to_high) = (0.0, 0.0);
+    for k in 0..8 {
+        let c = cell + Vec3::new((k & 1) as f32, ((k >> 1) & 1) as f32, (k >> 2) as f32);
+        let (lo, hi) = planes.iter().fold((f32::MAX, f32::MIN), |(lo, hi), &(x, n)| (lo.min(n.dot(c - x)), hi.max(n.dot(c - x))));
+        to_low += (vals[k] - lo).abs();
+        to_high += (vals[k] - hi).abs();
+    }
+    let sure = ((to_high - to_low).abs() / (to_high + to_low).max(1e-6) / 0.3).clamp(0.0, 1.0);
+    bisector.normalize() * (CREASE_ROUND * bend * sure * if to_low < to_high { 1.0 } else { -1.0 })
 }
 
 /// For a sharp remesh: of one block's old triangles (`keys` low 32 bits, as the block's list is kept; `at` gives a triangle's corners in lattice
@@ -819,6 +874,41 @@ fn bury(pos: &[Vec3], tris: &[[u32; 3]], size: f32, flip: bool) -> Option<(Vec<S
     skin.iter().any(|&k| k != Skin::Exposed).then(|| (skin, tree))
 }
 
+/// Which way to cut the quad `p` (its four points in order round it) in two: `true` for the diagonal from the first point to the third, `false` for
+/// the second to the fourth. The shorter diagonal, which on a bent quad (a crease between two cells' points) is the one along the crease and so
+/// the one that leaves it straight, unless that cut folds the quad (the halves facing against each other, which a point that crossed its neighbours
+/// does) or leaves a half a sliver (three points along a crease, which a crease's quad has all the time with `sharp` on): then the other, if that is
+/// sound, and if neither is the cut that keeps both halves facing the way the old surface did, `normal` giving that for each point by its number
+/// (the halves' areas projected on the mean of their points' normals, the worse of the two the larger). `tiny` is the area under which a half has no
+/// say in which way the other faces.
+fn cut_through(p: &[Vec3; 4], tiny: f32, normal: &dyn Fn(usize) -> Vec3) -> bool {
+    let area = |a: usize, b: usize, c: usize| (p[b] - p[a]).cross(p[c] - p[a]) * 0.5;
+    let halves = [[area(0, 1, 2), area(0, 2, 3)], [area(0, 1, 3), area(1, 2, 3)]];
+    let short = ((p[0] - p[2]).length_squared() > (p[1] - p[3]).length_squared()) as usize;
+    let folds = |h: [Vec3; 2]| h[0].length().min(h[1].length()) > tiny && h[0].dot(h[1]) < 0.0;
+    let sliver = |h: [Vec3; 2]| h[0].length().min(h[1].length()) < 0.1 * (h[0].length() + h[1].length()) * 0.5;
+    let sound = |k: usize| !folds(halves[k]) && !sliver(halves[k]);
+    if sound(short) {
+        return short == 0;
+    }
+    if sound(1 - short) {
+        return short == 1;
+    }
+    let facing = |h: [Vec3; 2], ids: [[usize; 3]; 2]| {
+        let along = |a: Vec3, ids: [usize; 3]| a.dot((normal(ids[0]) + normal(ids[1]) + normal(ids[2])).normalize_or_zero());
+        along(h[0], ids[0]).min(along(h[1], ids[1]))
+    };
+    match (folds(halves[0]), folds(halves[1])) {
+        (true, false) => false,
+        (false, true) => true,
+        _ => {
+            let s0 = facing(halves[0], [[0, 1, 2], [0, 2, 3]]);
+            let s1 = facing(halves[1], [[0, 1, 3], [1, 2, 3]]);
+            s0 > s1 || (s0 == s1 && short == 0)
+        }
+    }
+}
+
 /// Which triangles touch a hole: the ones with a point that has an edge only one triangle uses (the rim of a hole, or a
 /// loose flap) or more than two do. A point of a watertight surface has as many neighbours as triangles.
 pub fn rim_triangles(adj: &Adjacency, tris: &[[u32; 3]], n: usize) -> Vec<bool> {
@@ -842,7 +932,8 @@ pub fn remesh_with(pos: &[Vec3], tris: &[[u32; 3]], adj: &Adjacency, size: f32, 
 
 /// The same, with `sharp` to keep the old surface's edges and corners (each point at the least squares fit to the planes of the old
 /// triangles at the cell, see `cell_planes` and `qef_point`) instead of rounding them to the voxel size. Costs a little more per cell on the
-/// surface and nothing off it.
+/// surface and nothing off it. Without it a smooth surface is as it was, and a crease is fitted and held a small fillet off (`CREASE_ROUND`) so
+/// it comes out even.
 pub fn remesh_opts(pos: &[Vec3], tris: &[[u32; 3]], adj: &Adjacency, size: f32, sign: Sign, sharp: bool, ctl: &Ctl) -> Result<Remeshed, Stop> {
     let fail = |s: &str| Err(Stop::Failed(s.to_string()));
     if !(size > 0.0) || !size.is_finite() {
@@ -1073,8 +1164,8 @@ pub fn remesh_opts(pos: &[Vec3], tris: &[[u32; 3]], adj: &Adjacency, size: f32, 
     // 4. Surface nets: a point in each cell the surface goes through.
     let done = AtomicUsize::new(0);
     // A block's points, and the cells in it that two sheets of surface go through (`critical`).
-    let make_cells = |bi: usize, dist: &[f32], which: &[u32]| -> (Cells, Vec<IVec3>) {
-        let mut out = Cells { at: vec![NONE; B3], pos: Vec::new(), carry: Vec::new() };
+    let make_cells = |bi: usize, dist: &[f32], which: &[u32], fit: bool| -> (Cells, Vec<IVec3>) {
+        let mut out = Cells { at: vec![NONE; B3], pos: Vec::new(), carry: Vec::new(), bent: false };
         let mut pinched: Vec<IVec3> = Vec::new();
         if ctl.stopped() {
             return (out, pinched);
@@ -1082,7 +1173,8 @@ pub fn remesh_opts(pos: &[Vec3], tris: &[[u32; 3]], adj: &Adjacency, size: f32, 
         let (v, tid) = gather(bi, dist, which);
         let o = grid.block_coords(groups[bi].0 as usize) * B as i32;
         // For a sharp remesh, the old triangles whose box reaches each cell of the block, so a cell can look at the surface the points of its box lie on.
-        let (bins, bin_at) = if sharp { cell_bins(&keys[groups[bi].1..groups[bi].2], &|ti| tris[ti as usize].map(lat), o.as_vec3()) } else { (Vec::new(), Vec::new()) };
+        // A rounded remesh fits its points to the planes only in the blocks `fit` names (those by a crease, `Cells::bent`), so smooth surface costs what it did.
+        let (bins, bin_at) = if sharp || fit { cell_bins(&keys[groups[bi].1..groups[bi].2], &|ti| tris[ti as usize].map(lat), o.as_vec3()) } else { (Vec::new(), Vec::new()) };
         for cz in 0..B {
             for cy in 0..B {
                 for cx in 0..B {
@@ -1111,6 +1203,7 @@ pub fn remesh_opts(pos: &[Vec3], tris: &[[u32; 3]], adj: &Adjacency, size: f32, 
                         pinched.push(o + IVec3::new(cx as i32, cy as i32, cz as i32));
                     }
                     let cell = (o + IVec3::new(cx as i32, cy as i32, cz as i32)).as_vec3();
+                    out.bent |= bends(&vals);
                     let mut sum = Vec3::ZERO;
                     let mut n = 0.0;
                     for (a, b) in EDGES {
@@ -1147,14 +1240,23 @@ pub fn remesh_opts(pos: &[Vec3], tris: &[[u32; 3]], adj: &Adjacency, size: f32, 
                     let mut best = nearest(lat_p);
                     // A point more than a voxel and a half from any old triangle is the cap of a hole: it stays where the field put it.
                     let mut planes = [(Vec3::ZERO, Vec3::ZERO); SHARP_PLANES];
-                    let np = if sharp && best.0 <= 2.25 {
+                    let np = if (sharp || fit) && best.0 <= 2.25 {
                         let ci = (cz * B + cy) * B + cx;
                         cell_planes(&bins[bin_at[ci] as usize..bin_at[ci + 1] as usize], &|ti| tris[ti as usize].map(lat), cell, &mut planes)
                     } else {
                         0
                     };
+                    // On a crease the rounded point is the fit held `CREASE_ROUND` off it, and stays there (snapped to the old surface it would land on
+                    // one side or the other, which is the sawtooth).
+                    let mut held = false;
                     if np > 0 {
-                        lat_p = qef_point(&planes[..np], lat_p).clamp(cell - Vec3::splat(SHARP_REACH), cell + Vec3::splat(1.0 + SHARP_REACH));
+                        let (x, rank, ratio) = qef_point(&planes[..np], lat_p);
+                        lat_p = x.clamp(cell - Vec3::splat(SHARP_REACH), cell + Vec3::splat(1.0 + SHARP_REACH));
+                        if !sharp && rank >= 2 {
+                            let off = crease_offset(&planes[..np], cell, &vals, ratio);
+                            held = off != Vec3::ZERO;
+                            lat_p += off;
+                        }
                         best = nearest(lat_p);
                     }
                     let (d2, ti, q, w) = best;
@@ -1166,7 +1268,7 @@ pub fn remesh_opts(pos: &[Vec3], tris: &[[u32; 3]], adj: &Adjacency, size: f32, 
                             b.1.at((q + grid.lo.as_vec3()) * size + nn).abs() > 0.5
                         }
                     });
-                    let step = if d2 > 2.25 || buried_q { Vec3::ZERO } else { (q - lat_p).clamp_length_max(SNAP) };
+                    let step = if d2 > 2.25 || buried_q || held { Vec3::ZERO } else { (q - lat_p).clamp_length_max(SNAP) };
                     out.at[(cz * B + cy) * B + cx] = out.pos.len() as u16;
                     out.pos.push((lat_p + step + grid.lo.as_vec3()) * size);
                     out.carry.push(Carry { tri: ti, bary: w });
@@ -1179,17 +1281,44 @@ pub fn remesh_opts(pos: &[Vec3], tris: &[[u32; 3]], adj: &Adjacency, size: f32, 
         }
         (out, pinched)
     };
-    let (mut cells, pinched): (Vec<Cells>, Vec<Vec<IVec3>>) = (0..nb).into_par_iter().map(|bi| make_cells(bi, &dist, &which)).unzip();
+    let (mut cells, pinched): (Vec<Cells>, Vec<Vec<IVec3>>) = (0..nb).into_par_iter().map(|bi| make_cells(bi, &dist, &which, false)).unzip();
     ctl.check()?;
     // Where two sheets of the scan touch (lids, lips, toes) the field is turned so they join, and the blocks that changed are made again.
     let pinched: Vec<IVec3> = pinched.into_iter().flatten().collect();
     if !pinched.is_empty() {
         let again = repair_field(&mut dist, &table, &grid, dims, nb, pinched, rim_triangles(adj, tris, pos.len()).is_empty());
-        let fresh: Vec<(usize, Cells)> = again.par_iter().map(|&bi| (bi, make_cells(bi, &dist, &which).0)).collect();
+        let fresh: Vec<(usize, Cells)> = again.par_iter().map(|&bi| (bi, make_cells(bi, &dist, &which, false).0)).collect();
         for (bi, c) in fresh {
             cells[bi] = c;
         }
         ctl.check()?;
+    }
+    // A rounded remesh fits the points of the blocks by a crease (and the blocks round those) to the planes, so the crease is a line of points and
+    // not a run of triangles bridging it unevenly; the rest of the surface is as it was made.
+    if !sharp {
+        let bent: Vec<bool> = cells.iter().map(|c| c.bent).collect();
+        if bent.iter().any(|&b| b) {
+            let mut fit = vec![false; nb];
+            for bi in (0..nb).filter(|&bi| bent[bi]) {
+                let bc = grid.block_coords(groups[bi].0 as usize);
+                for d in 0..27 {
+                    let c = bc + IVec3::new(d % 3 - 1, d / 3 % 3 - 1, d / 9 - 1);
+                    if c.cmplt(IVec3::ZERO).any() || (c * B as i32).cmpge(dims).any() {
+                        continue;
+                    }
+                    let n = table[grid.block_index(c)];
+                    if n != u32::MAX {
+                        fit[n as usize] = true;
+                    }
+                }
+            }
+            let todo: Vec<usize> = (0..nb).filter(|&bi| fit[bi]).collect();
+            let fresh: Vec<(usize, Cells)> = todo.par_iter().map(|&bi| (bi, make_cells(bi, &dist, &which, true).0)).collect();
+            for (bi, c) in fresh {
+                cells[bi] = c;
+            }
+            ctl.check()?;
+        }
     }
     let mut base = Vec::with_capacity(nb);
     let mut count = 0usize;
@@ -1220,6 +1349,11 @@ pub fn remesh_opts(pos: &[Vec3], tris: &[[u32; 3]], adj: &Adjacency, size: f32, 
         let l = c % B as i32;
         let at = cells[bi as usize].at[((l.z as usize * B) + l.y as usize) * B + l.x as usize];
         (at != NONE).then(|| base[bi as usize] + at as u32)
+    };
+    // The outward normal of an old triangle, which is what a new point's surface faces (`cut_through` asks it of a quad that is bent).
+    let old_normal = |ti: u32| {
+        let [t0, t1, t2] = tris[ti as usize].map(|v| pos[v as usize]);
+        (t1 - t0).cross(t2 - t0).normalize_or_zero() * if flip { -1.0 } else { 1.0 }
     };
     let done = AtomicUsize::new(0);
     let quads: Vec<Vec<[u32; 3]>> = (0..nb)
@@ -1259,8 +1393,7 @@ pub fn remesh_opts(pos: &[Vec3], tris: &[[u32; 3]], adj: &Adjacency, size: f32, 
                             // Outwards is where the distance grows: the edge points that way if it starts inside.
                             let (q0, q1, q2, q3) = if v0 < 0.0 { (i0, i1, i2, i3) } else { (i0, i3, i2, i1) };
                             let (a, b, c, d) = (new_pos[q0 as usize], new_pos[q1 as usize], new_pos[q2 as usize], new_pos[q3 as usize]);
-                            // Cut along the shorter diagonal.
-                            if (a - c).length_squared() <= (b - d).length_squared() {
+                            if cut_through(&[a, b, c, d], 0.01 * size * size, &|k| old_normal(source[[q0, q1, q2, q3][k] as usize].tri)) {
                                 out.push([q0, q1, q2]);
                                 out.push([q0, q2, q3]);
                             } else {
@@ -1507,10 +1640,13 @@ mod tests {
                 let (worst, over, crease) = union_report(&r, size);
                 println!("size {size} sharp {sharp}: {} points, worst {worst:.3} voxel, {over} over a quarter, worst by the crease {crease:.3}", r.pos.len());
                 // Before the buried skin was left out: worst 0.04 and 0.26 voxel rounded, 0.47 and 0.50 sharp, with 0, 2, 8 and 26 points over a quarter.
-                // Rounded, the mean at the crease is up to about a fifth of a voxel off (it cuts the corner); sharp, the fit lands on it.
-                assert_eq!(over, 0, "{over} points over a quarter of a voxel off the union at {size}, sharp {sharp}");
-                assert!(worst < if sharp { 0.05 } else { 0.25 }, "worst {worst} voxel at {size}, sharp {sharp}");
-                assert!(crease < if sharp { 0.05 } else { 0.25 }, "worst by the crease {crease} voxel at {size}, sharp {sharp}");
+                // Rounded, the points on the crease are held 0.4 of a voxel off it (a fillet), which is up to 0.3 of a voxel off the union's surface (the mean
+                // was up to 0.2 off); sharp, the fit lands on it.
+                if sharp {
+                    assert_eq!(over, 0, "{over} points over a quarter of a voxel off the union at {size}, sharp {sharp}");
+                }
+                assert!(worst < if sharp { 0.05 } else { 0.35 }, "worst {worst} voxel at {size}, sharp {sharp}");
+                assert!(crease < if sharp { 0.05 } else { 0.35 }, "worst by the crease {crease} voxel at {size}, sharp {sharp}");
                 assert_eq!(edge_problems(&r.tris), (0, 0), "at {size}, sharp {sharp}");
                 assert_eq!(euler(&r), 2, "one closed surface at {size}, sharp {sharp}");
             }
@@ -1551,6 +1687,147 @@ mod tests {
                 assert!(gap < if sharp { 0.7 } else { 1.25 }, "{gap} voxel from the circle at {size}, sharp {sharp}");
             }
         }
+    }
+
+    /// What the seam of two merged balls is like, in voxels (`seam_report`).
+    struct Seam {
+        /// Edges whose two triangles face more than a right angle apart, and of those the ones where neither triangle is under a hundredth of a
+        /// voxel squared (the others are slivers: four points along the crease, a strip with no area to show anything).
+        folded: usize,
+        folded_real: usize,
+        /// Edges bent over 60 degrees more than two voxels from the crease circle, where the union's surface is smooth.
+        bent_off: usize,
+        /// The standard deviation, and the worst minus the best, of the distance from 360 places round the crease circle to the remesh.
+        spread: f32,
+        range: f32,
+        /// The sawtooth: the root mean square, and the worst, of that distance against the mean of those within two voxels along the circle (the
+        /// crease bends from 30 to 87 degrees round it, and the fillet's depth with it, so it is what changes faster than that which is ragged).
+        rough: f32,
+        rough_max: f32,
+        /// Triangles within two voxels of the circle with an angle under 15 degrees.
+        thin: usize,
+    }
+
+    fn seam_report(r: &Remeshed, size: f32) -> Seam {
+        let ring = crease_circle(360);
+        let near_ring = |p: Vec3| ring.iter().map(|&c| (p - c).length()).fold(f32::MAX, f32::min);
+        let cross = |t: [u32; 3]| (r.pos[t[1] as usize] - r.pos[t[0] as usize]).cross(r.pos[t[2] as usize] - r.pos[t[0] as usize]);
+        let mut seen: HashMap<(u32, u32), (Vec3, f32)> = HashMap::new();
+        let mut seam = Seam { folded: 0, folded_real: 0, bent_off: 0, spread: 0.0, range: 0.0, rough: 0.0, rough_max: 0.0, thin: 0 };
+        for &t in r.tris.iter() {
+            let (n, area) = (cross(t).normalize_or_zero(), cross(t).length() * 0.5 / (size * size));
+            let [a, b, c] = t.map(|i| r.pos[i as usize]);
+            if near_ring((a + b + c) / 3.0) < 2.0 * size {
+                let angle = |p: Vec3, q: Vec3, s: Vec3| (q - p).normalize_or_zero().dot((s - p).normalize_or_zero()).clamp(-1.0, 1.0).acos().to_degrees();
+                seam.thin += (angle(a, b, c).min(angle(b, c, a)).min(angle(c, a, b)) < 15.0) as usize;
+            }
+            for k in 0..3 {
+                let (i, j) = (t[k], t[(k + 1) % 3]);
+                if let Some(&(m, other)) = seen.get(&(j, i)) {
+                    let d = n.dot(m);
+                    seam.folded += (d < 0.0) as usize;
+                    seam.folded_real += (d < 0.0 && area.min(other) >= 0.01) as usize;
+                    seam.bent_off += (d < 0.5 && near_ring((r.pos[i as usize] + r.pos[j as usize]) * 0.5) > 2.0 * size) as usize;
+                }
+                seen.insert((i, j), (n, area));
+            }
+        }
+        let depth: Vec<f32> = ring
+            .iter()
+            .map(|&c| r.tris.iter().map(|&t| closest(c, r.pos[t[0] as usize], r.pos[t[1] as usize], r.pos[t[2] as usize]).2).fold(f32::MAX, f32::min).sqrt() / size)
+            .collect();
+        let n = depth.len();
+        let mean = depth.iter().sum::<f32>() / n as f32;
+        seam.spread = (depth.iter().map(|d| (d - mean) * (d - mean)).sum::<f32>() / n as f32).sqrt();
+        seam.range = depth.iter().cloned().fold(f32::MIN, f32::max) - depth.iter().cloned().fold(f32::MAX, f32::min);
+        let w = ((2.0 * size / (ring[1] - ring[0]).length()).round() as usize).max(2);
+        let resid: Vec<f32> = (0..n).map(|i| depth[i] - (0..=2 * w).map(|k| depth[(i + n + k - w) % n]).sum::<f32>() / (2 * w + 1) as f32).collect();
+        seam.rough = (resid.iter().map(|d| d * d).sum::<f32>() / n as f32).sqrt();
+        seam.rough_max = resid.iter().fold(0f32, |a, d| a.max(d.abs()));
+        seam
+    }
+
+    /// Prints the seam's numbers for both modes at both sizes: `cargo test --release seam_numbers -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn seam_numbers() {
+        let m = body_and_head();
+        for size in [0.04f32, 0.07] {
+            for sharp in [false, true] {
+                let r = run_with(&m, size, sharp);
+                let s = seam_report(&r, size);
+                let (worst, over, _) = union_report(&r, size);
+                println!(
+                    "size {size} sharp {sharp}: folded {} ({} over a hundredth of a voxel squared), bent off the crease {}, depth spread {:.3} range {:.3}, sawtooth {:.3} worst {:.3}, thin {}, worst off the union {worst:.3} ({over} over a quarter), {} triangles",
+                    s.folded, s.folded_real, s.bent_off, s.spread, s.range, s.rough, s.rough_max, s.thin, r.tris.len()
+                );
+            }
+        }
+    }
+
+    /// With Keep sharp edges the points sit on the crease, so a quad round a lattice edge the crease crosses has three or four points along a line, and
+    /// cut along the shorter diagonal that is a sliver, or folds. Before the cut looked at that, the two merged balls had 8 and 10 edges whose triangles
+    /// face more than a right angle apart that were not slivers (at 0.04 and 0.07); now 8 and 2 (the four that stay at 0.04 are strips a few hundredths
+    /// of a voxel across, a half of each under 0.05 of a voxel squared), and none bent off the crease. Trying to take them out by putting the points of
+    /// such a strip back to where the mean puts them moved the corner points of a cube, and points of the figures over a voxel off, so it is not done.
+    #[test]
+    fn the_sharp_seam_of_two_merged_balls_has_next_to_no_folded_triangles() {
+        let m = body_and_head();
+        for (size, most) in [(0.04f32, 8), (0.07, 4)] {
+            let s = seam_report(&run_with(&m, size, true), size);
+            println!("size {size}: {} edges folded, {} of them over a hundredth of a voxel squared, {} bent off the crease", s.folded, s.folded_real, s.bent_off);
+            assert!(s.folded_real <= most, "{} folded edges with some area at {size}", s.folded_real);
+            assert_eq!(s.bent_off, 0, "edges bent over 60 degrees away from the crease at {size}");
+        }
+    }
+
+    /// Rounded, the mean of where the surface crosses a cell's edges puts no point on a crease between two balls, the points near it snap to one side
+    /// or the other, and triangles bridge it unevenly: a sawtooth of triangles standing off the clay, about 1.4 voxels long (it measures 0.10 and 0.11 of
+    /// a voxel by the root mean square of the depth against its running mean, 0.29 and 0.30 at worst). The blocks by a crease now have their points fitted
+    /// to the old planes as Keep sharp edges does, and the points that sit on a crease sharp enough (the eigenvalue ratio from 0.1 to 0.3) held 0.4 of
+    /// a voxel off it, out in a valley and in at an edge, so the crease is the same small fillet all the way round: 0.02 and 0.025, 0.13 and 0.16 worst.
+    /// The fillet is why a point of the crease is up to 0.3 of a voxel off the union's surface, where it was 0.1 and 0.2.
+    #[test]
+    fn the_rounded_seam_of_two_merged_balls_is_an_even_fillet() {
+        let m = body_and_head();
+        for size in [0.04f32, 0.07] {
+            let r = run_with(&m, size, false);
+            let s = seam_report(&r, size);
+            println!("size {size}: sawtooth {:.3} worst {:.3}, depth spread {:.3} range {:.3}, {} thin, {} folded ({} with area)", s.rough, s.rough_max, s.spread, s.range, s.thin, s.folded, s.folded_real);
+            assert!(s.rough < 0.04, "sawtooth {} of a voxel at {size}", s.rough);
+            assert!(s.rough_max < 0.2, "worst {} of a voxel off the running mean at {size}", s.rough_max);
+            assert!(s.spread < 0.07, "the fillet's depth varies by {} of a voxel at {size}", s.spread);
+            assert!(s.folded_real <= 6, "{} folded edges with some area at {size}", s.folded_real);
+            assert_eq!(s.bent_off, 0);
+            assert_eq!(edge_problems(&r.tris), (0, 0));
+            assert_eq!(euler(&r), 2);
+        }
+    }
+
+    /// A smooth surface is not fitted: a ball has no cell with a bend in it at 0.04 and 0.07, so no block takes the fit's cost and every point is
+    /// where the mean (snapped) put it, on the sphere to a hundredth of a voxel.
+    #[test]
+    fn a_ball_is_not_fitted_and_stays_on_its_sphere() {
+        let m = SculptMesh::icosphere(5, 1.0);
+        for size in [0.04f32, 0.07] {
+            let r = run(&m, size);
+            let worst = r.pos.iter().map(|p| (p.length() - 1.0).abs()).fold(0f32, f32::max) / size;
+            assert!(worst < 0.02, "worst {worst} of a voxel off the sphere at {size}");
+        }
+    }
+
+    /// A quad of three points along a line (a crease's, with Keep sharp edges) cut along its shorter diagonal is a sliver and is cut the other way; a
+    /// dart (a point pushed in past the line of the two beside it) is cut along the diagonal inside it, which can be the longer.
+    #[test]
+    fn a_quad_is_cut_so_that_neither_half_is_a_sliver_or_folded() {
+        let up = |_: usize| Vec3::Z;
+        let v = |x: f32, y: f32| Vec3::new(x, y, 0.0);
+        // Points 0, 1 and 2 nearly in line: 0 to 2 is the shorter diagonal and leaves a sliver 0, 1, 2.
+        assert!(!cut_through(&[v(0.0, 0.0), v(1.0, 0.05), v(2.0, 0.0), v(1.0, 3.0)], 1e-4, &up));
+        // A square: the shorter diagonal (a tie goes to the first).
+        assert!(cut_through(&[v(0.0, 0.0), v(1.0, 0.0), v(1.0, 1.0), v(0.0, 1.0)], 1e-4, &up));
+        // A dart: point 2 is in past the line from 1 to 3, so the diagonal 1 to 3 (the shorter) lies outside and folds; 0 to 2 is inside.
+        assert!(cut_through(&[v(0.0, 0.0), v(3.0, -0.9), v(2.5, 0.0), v(3.0, 0.9)], 1e-4, &up));
     }
 
     /// The skin inside the other ball is found (a third of a ball's skin and more, with some that crosses the crease), and a mesh of one shell, or of
