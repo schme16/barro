@@ -554,6 +554,8 @@ pub struct Shape {
     pub falloff: Falloff,
     pub tip: Option<Tip>,
     pub spin: Spin,
+    /// Snake hook only: how much the hook narrows as it is pulled, 0 (not at all) to 1 (to a point), so a pulled tuft or horn comes to a tip.
+    pub taper: f32,
 }
 
 impl Shape {

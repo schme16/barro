@@ -1277,6 +1277,9 @@ middle goes with the hook and what's round it is drawn after, so the pull is a t
 needs are made where it's stretched. With it off (no points to make) the hook stops `HOOK_LIMIT`, three radii, from where it began, so a long drag
 can't stretch a few triangles into slivers. A frame lays no more dabs than the dab budget allows (`strokepath::dabs_in`), and a long move in few dabs
 takes longer steps instead. Strength is how much of the step the middle takes (1 by default, so the middle goes exactly with the hook).
+The hook's **Taper** (`Shape.taper`, kept per brush in `brush-shapes.json` with the falloff, set in the falloff and tip panel) narrows the dabs as the hook goes: `hook_radius` takes the radius
+straight down to `HOOK_TIP_LEAST` (0.12) of itself at `HOOK_LIMIT` radii from where it began, and the dabs' spacing follows the smallest radius of a frame's span, so a pulled tuft or horn comes to a point
+(`a_hook_with_taper_draws_out_a_tendril_that_is_narrower_at_its_point_than_at_its_root`).
 
 **Elastic grab** (`E`). Grab's hold, with the regularised Kelvinlet of de Goes and James (2017) in place of the falloff: the
 bi-scale form, the answer to a point load on an elastic solid at Poisson ratio a half (it can't change volume), with the slow 1/distance

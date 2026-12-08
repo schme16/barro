@@ -120,11 +120,17 @@ fn off_the_clock() -> Box<crate::topo::Topo> {
 
 /// A hook taken from the top of a ball up and out `length` radii, with dynamic topology on or off.
 fn hooked(level: u32, radius: f32, length: f32, topo: bool, mirror: bool) -> (SculptMesh, Vec<Vec3>, usize) {
+    hooked_with(level, radius, length, topo, mirror, 0.0)
+}
+
+/// The same, with the hook narrowing by `taper` as it goes.
+fn hooked_with(level: u32, radius: f32, length: f32, topo: bool, mirror: bool, taper: f32) -> (SculptMesh, Vec<Vec3>, usize) {
     let (mut m, mut d) = fresh(level);
     let start = m.pos.clone();
     let c = Vec3::new(0.0, 0.0, 1.0);
     let mut s = Stroke::begin(Tool::SnakeHook, &m, Before::default());
     s.symmetry(Symmetry { mirror: [mirror, false, false], ..Symmetry::default() }.copies(Affine3A::IDENTITY));
+    s.shaped(Shape { taper, ..Shape::default() }, Vec3::X);
     if topo {
         s.dyntopo(crate::topo::Settings { on: true, detail: 28.0, ..Default::default() }, off_the_clock(), &mut m);
     }
@@ -164,6 +170,45 @@ fn with_dynamic_topology_the_pull_goes_as_far_as_the_pointer_and_makes_the_point
     let (m, _, _) = hooked(6, 0.25, 8.0, true, false);
     assert!(highest(&m) > 1.0 + 0.25 * 8.0 * 0.6, "top at {}", highest(&m));
     assert!(m.tris.len() > before, "no triangles were added");
+}
+
+/// How wide the pulled tendril is in a slab of heights: the furthest any point of it is from the axis through the hook's start.
+fn width_between(m: &SculptMesh, lo: f32, hi: f32) -> f32 {
+    (0..m.pos.len()).filter(|&v| m.alive(v) && m.pos[v].z >= lo && m.pos[v].z < hi).map(|v| m.pos[v].truncate().length()).fold(0.0, f32::max)
+}
+
+#[test]
+fn a_hook_with_taper_draws_out_a_tendril_that_is_narrower_at_its_point_than_at_its_root() {
+    let radius = 0.25;
+    let (plain, _, _) = hooked_with(6, radius, 6.0, true, false, 0.0);
+    let (tapered, _, _) = hooked_with(6, radius, 6.0, true, false, 1.0);
+    // The ball's top was a unit up; the tendril stands from there. Compare a slab near its root with one just under its point.
+    for (name, m) in [("plain", &plain), ("tapered", &tapered)] {
+        let top = highest(m);
+        assert!(top > 1.0 + radius * 3.5, "{name} only went to {top}");
+    }
+    let (root_lo, root_hi) = (1.0 + radius * 0.8, 1.0 + radius * 1.1);
+    let tip = |m: &SculptMesh| (highest(m) - radius * 0.9, highest(m) - radius * 0.3);
+    let (t_root, t_tip) = (width_between(&tapered, root_lo, root_hi), width_between(&tapered, tip(&tapered).0, tip(&tapered).1));
+    let (p_root, p_tip) = (width_between(&plain, root_lo, root_hi), width_between(&plain, tip(&plain).0, tip(&plain).1));
+    assert!(t_tip < t_root * 0.7, "tapered: {t_root} at its root and {t_tip} at its point");
+    assert!(t_tip < p_tip * 0.7, "the point is {t_tip} tapered and {p_tip} plain");
+    // With no taper the tendril keeps its girth (it does not grow or shrink much along its length).
+    assert!(p_tip > p_root * 0.6, "plain: {p_root} at its root and {p_tip} at its point");
+}
+
+#[test]
+fn the_hooks_radius_goes_down_a_straight_line_to_its_least_and_no_taper_leaves_it_alone() {
+    for pulled in [0.0, 0.1, 0.5, 2.0, 9.0] {
+        assert_eq!(hook_radius(0.25, 0.0, pulled), 0.25);
+    }
+    assert_eq!(hook_radius(0.25, 1.0, 0.0), 0.25);
+    let mid = hook_radius(0.25, 1.0, 0.25 * HOOK_LIMIT * 0.5);
+    assert!((mid - 0.25 * 0.5).abs() < 1e-6, "{mid}");
+    assert!((hook_radius(0.25, 1.0, 0.25 * HOOK_LIMIT) - 0.25 * HOOK_TIP_LEAST).abs() < 1e-6);
+    assert!((hook_radius(0.25, 1.0, 100.0) - 0.25 * HOOK_TIP_LEAST).abs() < 1e-6, "it stops narrowing at its least");
+    // Half the taper goes half as far in.
+    assert!((hook_radius(0.25, 0.5, 0.25 * HOOK_LIMIT * 0.5) - 0.25 * 0.75).abs() < 1e-6);
 }
 
 #[test]
@@ -267,7 +312,7 @@ fn a_tip_lays_only_where_its_picture_is_and_turns_with_the_stroke() {
     // Left half bright, right half dark.
     let half = Arc::new(Stamp::from_grey(2, 1, &[255, 0]));
     let tip = Tip { id: TipId::Made(Made::Square), stamp: half };
-    let shape = Shape { falloff: Falloff::default(), tip: Some(tip), spin: Spin::View };
+    let shape = Shape { falloff: Falloff::default(), tip: Some(tip), spin: Spin::View, taper: 0.0 };
     // Square to a view whose right is +X: the left, -X, is laid.
     let (m, start) = drawn(shape.clone(), Vec3::X);
     let (left, right) = (Vec3::new(-0.15, 0.0, 1.0).normalize(), Vec3::new(0.15, 0.0, 1.0).normalize());
@@ -282,7 +327,7 @@ fn a_tip_lays_only_where_its_picture_is_and_turns_with_the_stroke() {
 fn a_tip_is_the_right_way_up_when_the_stroke_goes_right() {
     // Top row bright, bottom dark; on the view with +Z towards you and +Y up, the bright row is the +Y side.
     let top = Arc::new(Stamp::from_grey(1, 2, &[255, 0]));
-    let shape = Shape { falloff: Falloff::default(), tip: Some(Tip { id: TipId::Made(Made::Square), stamp: top }), spin: Spin::View };
+    let shape = Shape { falloff: Falloff::default(), tip: Some(Tip { id: TipId::Made(Made::Square), stamp: top }), spin: Spin::View, taper: 0.0 };
     let (m, start) = drawn(shape, Vec3::X);
     let (up, down) = (Vec3::new(0.0, 0.15, 1.0).normalize(), Vec3::new(0.0, -0.15, 1.0).normalize());
     assert!(lift(&m, &start, up) > 0.01 && lift(&m, &start, down) < 0.002, "{} {}", lift(&m, &start, up), lift(&m, &start, down));
@@ -290,7 +335,7 @@ fn a_tip_is_the_right_way_up_when_the_stroke_goes_right() {
 
 #[test]
 fn a_square_tip_reaches_its_corners_past_the_ring() {
-    let shape = Shape { falloff: Falloff::default(), tip: Some(Tip::made(Made::Square)), spin: Spin::View };
+    let shape = Shape { falloff: Falloff::default(), tip: Some(Tip::made(Made::Square)), spin: Spin::View, taper: 0.0 };
     let (m, start) = drawn(shape, Vec3::X);
     // At 1.1 radii along a diagonal (the ring's own edge is nearer than that), the square is still laying.
     let corner = Vec3::new(0.3 * 0.78, 0.3 * 0.78, 1.0).normalize();
@@ -347,7 +392,7 @@ fn elastic_timing() {
 
 /// A tip whose top row is bright and bottom row dark: on a view with +Z towards you and +Y up, it lays on the +Y side.
 fn top_tip() -> Shape {
-    Shape { falloff: Falloff::default(), tip: Some(Tip { id: TipId::Made(Made::Square), stamp: Arc::new(Stamp::from_grey(1, 2, &[255, 0])) }), spin: Spin::View }
+    Shape { falloff: Falloff::default(), tip: Some(Tip { id: TipId::Made(Made::Square), stamp: Arc::new(Stamp::from_grey(1, 2, &[255, 0])) }), spin: Spin::View, taper: 0.0 }
 }
 
 fn nearest(m: &SculptMesh, at: Vec3) -> usize {
