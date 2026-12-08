@@ -222,6 +222,8 @@ pub struct Bake {
     pub triangles: Option<usize>,
     pub quads: Option<usize>,
     pub side: Option<u32>,
+    /// About how many UV islands the low is cut into (`islands`); 0 keeps the planar charts a re-bake makes. With none, the dialog's own (10).
+    pub islands: Option<usize>,
     pub explode: bool,
     /// The parts are the objects only, whatever face sets they have (`"split": "objects"`), not each face set of each object when there are sets.
     pub objects_only: bool,
@@ -560,6 +562,9 @@ impl Step {
                 if raw.side.is_some_and(|s| ![512, 1024, 2048, 4096].contains(&s)) {
                     return Err("`side` is the map's width, 512, 1024, 2048 or 4096".to_string());
                 }
+                if raw.islands.is_some_and(|n| n > 1000) {
+                    return Err("`islands` is about how many UV islands to cut the low into, 1 to 1000 (0 for the planar charts a re-bake makes)".to_string());
+                }
                 let objects_only = match raw.split.as_deref().map(|s| s.trim().to_lowercase().replace([' ', '-'], "_")).as_deref() {
                     None | Some("face_sets") | Some("sets") => false,
                     Some("objects") | Some("object") => true,
@@ -579,7 +584,7 @@ impl Step {
                 if let Some((name, _)) = budgets.iter().find(|(_, n)| *n < 24) {
                     return Err(format!("`budgets` gives {name} under 24: a low can't be under 24 triangles or quads"));
                 }
-                Ok(Step::Bake(Bake { path, triangles: raw.triangles, quads: raw.quads, side: raw.side, explode: raw.explode, unit, height: raw.height, min_triangles: raw.min_triangles, budgets, objects_only }))
+                Ok(Step::Bake(Bake { path, triangles: raw.triangles, quads: raw.quads, side: raw.side, islands: raw.islands, explode: raw.explode, unit, height: raw.height, min_triangles: raw.min_triangles, budgets, objects_only }))
             }
             other => Err(format!("there is no step called \"{other}\" (the steps are {})", KINDS.join(", "))),
         }
@@ -735,6 +740,7 @@ struct BakeRaw {
     triangles: Option<usize>,
     quads: Option<usize>,
     side: Option<u32>,
+    islands: Option<usize>,
     #[serde(default)]
     explode: bool,
     /// `objects` or `face_sets`: what a part is.
