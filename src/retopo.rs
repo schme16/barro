@@ -44,6 +44,14 @@ const SQUARE_AT_WORST: f32 = 62.0;
 const QUAD_FLAT: f32 = 0.6;
 /// A feature line turning by more than this many degrees at a point has a corner there.
 const CORNER_DEG: f32 = 50.0;
+/// A corner is looked for on the line smoothed over this many lattice steps (more than a line is smoothed for, so a border that wanders is not taken for a corner).
+const CORNER_BLUR: f32 = 1.6;
+/// A closed feature line (a pupil, an eye's iris) is held to at least this many nodes, so a small one still comes out a ring of edges however few lattice steps round it.
+const MIN_RING: usize = 8;
+/// A closed feature line shorter than this many lattice steps is let go of (it is too small for a quad to follow).
+const MIN_LOOP: f32 = 2.0;
+/// A feature line is resampled this many times a lattice step before it is smoothed.
+const LINE_SAMPLES: f32 = 10.0;
 /// How much the curvature prior counts: nothing until the surface's two principal curvatures differ by this much (in lattice steps), then this much more for each step more, never above `CURVE_MOST`.
 const CURVE_FROM: f32 = 0.4;
 const CURVE_GAIN: f32 = 0.8;
@@ -382,6 +390,10 @@ impl Rows {
 struct Edges {
     all: Vec<(u32, u32)>,
     feature: Vec<(u32, u32)>,
+    /// For an edge between two face sets, keyed by its two points (lower first): the set of the triangle that runs from the lower to the higher (on its left), and the other.
+    sides: HashMap<(u32, u32), (u16, u16)>,
+    /// The edges of the model's own rim (and any edge three triangles or more share): these are held to exactly, where a border between face sets is smoothed.
+    open: HashSet<(u32, u32)>,
 }
 
 fn classify(w: &Work, nrm: &[Vec3], input: &Input, opts: &Options) -> Edges {
@@ -397,6 +409,8 @@ fn classify(w: &Work, nrm: &[Vec3], input: &Input, opts: &Options) -> Edges {
     let set = |t: u32| if input.sets.is_empty() { 0 } else { input.sets[w.orig[t as usize] as usize] };
     let hid = |t: u32| !input.hidden.is_empty() && input.hidden.get(w.orig[t as usize] as usize / 64).is_some_and(|b| b >> (w.orig[t as usize] % 64) & 1 == 1);
     let (mut all, mut feature) = (Vec::new(), Vec::new());
+    let mut sides: HashMap<(u32, u32), (u16, u16)> = HashMap::new();
+    let mut open: HashSet<(u32, u32)> = HashSet::new();
     let mut at = 0;
     while at < keyed.len() {
         let key = keyed[at].0;
@@ -408,16 +422,27 @@ fn classify(w: &Work, nrm: &[Vec3], input: &Input, opts: &Options) -> Edges {
         all.push(e);
         let sharp = match at - from {
             2 => {
-                let (t0, t1) = (keyed[from].1, keyed[from + 1].1);
+                let (mut t0, mut t1) = (keyed[from].1, keyed[from + 1].1);
+                if !input.sets.is_empty() && set(t0) != set(t1) {
+                    // `t0` is made the triangle that has the edge running from the lower point to the higher.
+                    let runs = w.tris[t0 as usize].iter().zip(w.tris[t0 as usize].iter().cycle().skip(1)).any(|(&p, &q)| (p, q) == e);
+                    if !runs {
+                        std::mem::swap(&mut t0, &mut t1);
+                    }
+                    sides.insert(e, (set(t0), set(t1)));
+                }
                 (opts.follow_sets && (set(t0) != set(t1) || hid(t0) != hid(t1))) || (opts.follow_creases && nrm[t0 as usize].dot(nrm[t1 as usize]) < cos)
             }
-            _ => true,
+            _ => {
+                open.insert(e);
+                true
+            }
         };
         if sharp {
             feature.push(e);
         }
     }
-    Edges { all, feature }
+    Edges { all, feature, sides, open }
 }
 
 /// The points of the model with the fields' constraints (`Level` 0 without the fields).
@@ -430,6 +455,17 @@ struct Prepared {
     edge: f32,
     /// The evenly spaced nodes along every feature line, and the lattice step there.
     chain_nodes: Vec<(Vec3, f32)>,
+    /// The line that parts face sets, point by point, and which set is on which side.
+    rails: Vec<Rail>,
+}
+
+/// A point on the smoothed line along a border between face sets, and which set lies on each side of it.
+struct Rail {
+    p: Vec3,
+    /// Along the surface, at right angles to the line, towards `left`.
+    side: Vec3,
+    left: u16,
+    right: u16,
 }
 
 fn prepare(w: &Work, input: &Input, opts: &Options) -> Prepared {
@@ -518,21 +554,22 @@ fn prepare(w: &Work, input: &Input, opts: &Options) -> Prepared {
             l0.cw[v] = 0.0;
         }
     }
-    let chain_nodes = space_chains(&mut l0, &feat);
+    let (chain_nodes, rails) = space_chains(&mut l0, &feat, &edges.sides, &edges.open);
     // The principal curvature, leant along where the surface bends one way more than the other.
     if opts.curvature {
         let soft: Vec<Vec3> = (0..nv).into_par_iter().map(|v| if feat.list(v).is_empty() { curvature_prior(&l0, &links, v, edge) } else { Vec3::ZERO }).collect();
         l0.soft = soft;
     }
-    Prepared { l0, on_line, feat, edge, chain_nodes }
+    Prepared { l0, on_line, feat, edge, chain_nodes, rails }
 }
 
 /// Walks each feature line from corner to corner (or once round, for a loop) and gives its points to evenly spaced lattice nodes: the line is cut
 /// into as many equal parts as are nearest a lattice step, and every point of it is held to the node it is nearest. So the rows along a feature
 /// line are evenly spaced and a corner always has a node, and the lattice beside the line lines up with them.
-fn space_chains(l: &mut Level, feat: &Rows) -> Vec<(Vec3, f32)> {
+fn space_chains(l: &mut Level, feat: &Rows, sides: &HashMap<(u32, u32), (u16, u16)>, open: &HashSet<(u32, u32)>) -> (Vec<(Vec3, f32)>, Vec<Rail>) {
     let n = l.len();
     let mut nodes: Vec<(Vec3, f32)> = Vec::new();
+    let mut rails: Vec<Rail> = Vec::new();
     let mut seen: HashSet<(u32, u32)> = HashSet::new();
     let is_end = |_: &Level, v: usize| feat.list(v).len() != 2;
     let mut chains: Vec<Vec<u32>> = Vec::new();
@@ -574,37 +611,79 @@ fn space_chains(l: &mut Level, feat: &Rows) -> Vec<(Vec3, f32)> {
     }
     let mut pieces: Vec<Vec<u32>> = Vec::new();
     for chain in chains {
-        split_at_corners(l, chain, &mut pieces);
+        split_at_corners(l, chain, open, &mut pieces);
+    }
+    // A closed line with fewer than a ring's steps round it (a small pupil) makes the lattice finer round it, so the ring has its edges and the quads beside it
+    // are the size of its own: the rows at the line's own step, falling back to the model's over two of the model's steps.
+    for chain in &pieces {
+        if chain.first() != chain.last() {
+            continue;
+        }
+        let raw: Vec<Vec3> = chain.iter().map(|&v| l.p[v as usize]).collect();
+        let mut raw_cum = vec![0.0f32];
+        for k in 1..raw.len() {
+            raw_cum.push(raw_cum[k - 1] + (raw[k] - raw[k - 1]).length());
+        }
+        let step = chain.iter().map(|&v| l.scale[v as usize]).sum::<f32>() / chain.len() as f32;
+        let total = *evened(&raw, &raw_cum, true, step, !exact_line(chain, open)).1.last().unwrap();
+        if total >= MIN_LOOP * step && total < MIN_RING as f32 * step {
+            finer_round(l, chain, total / MIN_RING as f32, 2.0 * step);
+        }
     }
     for chain in pieces {
-        let pts: Vec<Vec3> = chain.iter().map(|&v| l.p[v as usize]).collect();
-        let mut cum = vec![0.0f32];
-        for k in 1..pts.len() {
-            cum.push(cum[k - 1] + (pts[k] - pts[k - 1]).length());
+        let raw: Vec<Vec3> = chain.iter().map(|&v| l.p[v as usize]).collect();
+        let mut raw_cum = vec![0.0f32];
+        for k in 1..raw.len() {
+            raw_cum.push(raw_cum[k - 1] + (raw[k] - raw[k - 1]).length());
         }
-        let total = *cum.last().unwrap();
         let step = chain.iter().map(|&v| l.scale[v as usize]).sum::<f32>() / chain.len() as f32;
         let closed = chain.first() == chain.last();
-        let parts = ((total / step).round() as usize).max(if closed { 3 } else { 1 });
+        // The line the lattice follows is the model's border made smooth: a border carried across a remesh or painted by hand steps along the
+        // model's triangles, and rows cut along every step of that would be a zigzag.
+        let (pts, cum, held, ds) = evened(&raw, &raw_cum, closed, step, !exact_line(&chain, open));
+        let total = *cum.last().unwrap();
+        // A closed line smaller than a couple of lattice steps round (a single triangle of another set, left by a border carried across a remesh) is
+        // too small for a quad to follow, and a site of its own would only pull the border beside it out of line.
+        if closed && total < MIN_LOOP * step {
+            continue;
+        }
+        // A closed line has at least a ring of eight, however small it is (a pupil).
+        let parts = ((total / step).round() as usize).max(if closed { MIN_RING } else { 1 });
         let each = total / parts as f32;
         if each <= 0.0 {
             continue;
         }
-        let at = |a: f32| along(&pts, &cum, a);
+        let at =|a: f32| if closed { along(&pts, &cum, a.rem_euclid(total)) } else { along(&pts, &cum, a.clamp(0.0, total)) };
         for k in 0..=parts {
             if closed && k == parts {
                 break;
             }
             nodes.push((at((k as f32 * each).min(total)), step));
         }
+        // Which set lies on each side of the line, from the model's own border edges it was walked along: left of the way the line runs, or right.
+        if !sides.is_empty() {
+            let samples = if closed { pts.len() - 1 } else { pts.len() };
+            for i in 0..samples {
+                let k = raw_cum.partition_point(|&c| c <= i as f32 * ds).saturating_sub(1).min(chain.len() - 2);
+                let (u, w) = (chain[k], chain[k + 1]);
+                let Some(&(lower, higher)) = sides.get(&(u.min(w), u.max(w))) else { continue };
+                let (left, right) = if u < w { (lower, higher) } else { (higher, lower) };
+                let (before, after) = (if i > 0 { i - 1 } else if closed { samples - 1 } else { 0 }, if i + 1 < samples { i + 1 } else if closed { 0 } else { samples - 1 });
+                let side = l.n[u as usize].cross(pts[after] - pts[before]).normalize_or_zero();
+                if left != right && side != Vec3::ZERO {
+                    rails.push(Rail { p: pts[i], side, left, right });
+                }
+            }
+        }
         for (k, &v) in chain.iter().enumerate() {
             let v = v as usize;
             if l.cw[v] <= 0.0 && l.kind[v] == FREE {
                 continue;
             }
-            let node = (cum[k] / each).round() * each;
+            let here = held[k];
+            let node = (here / each).round() * each;
             let reach = 0.75 * step;
-            let t = at((cum[k] + reach).min(total)) - at((cum[k] - reach).max(0.0));
+            let t = at(here + reach) - at(here - reach);
             let t = (t - l.n[v] * l.n[v].dot(t)).normalize_or_zero();
             if t != Vec3::ZERO {
                 l.hard[v] = t;
@@ -615,7 +694,7 @@ fn space_chains(l: &mut Level, feat: &Rows) -> Vec<(Vec3, f32)> {
             l.cw[v] = 1.0;
         }
     }
-    nodes
+    (nodes, rails)
 }
 
 /// The point `a` along a polyline whose running lengths are `cum`.
@@ -625,9 +704,112 @@ fn along(pts: &[Vec3], cum: &[f32], a: f32) -> Vec3 {
     pts[k - 1] + (pts[k] - pts[k - 1]) * t
 }
 
-/// Cuts a feature line where it turns sharply, measured over a lattice step either side so the ragged edges of the model's own border don't
-/// count as corners (only a true turn, past `CORNER_DEG`, and the sharpest of a run of them).
-fn split_at_corners(l: &Level, chain: Vec<u32>, out: &mut Vec<Vec<u32>>) {
+/// Makes the lattice finer round a feature line: `fine` at the line, the model's own step again `reach` away (found over the model's edges).
+fn finer_round(l: &mut Level, chain: &[u32], fine: f32, reach: f32) {
+    let mut dist: HashMap<u32, f32> = chain.iter().map(|&v| (v, 0.0)).collect();
+    let mut heap: BinaryHeap<Reverse<(u32, u32)>> = chain.iter().map(|&v| Reverse((0, v))).collect();
+    while let Some(Reverse((d, v))) = heap.pop() {
+        let d = f32::from_bits(d);
+        if d > dist[&v] {
+            continue;
+        }
+        for e in l.start[v as usize] as usize..l.start[v as usize + 1] as usize {
+            let u = l.nbr[e];
+            let nd = d + (l.p[u as usize] - l.p[v as usize]).length();
+            if nd < reach && nd < dist.get(&u).copied().unwrap_or(f32::MAX) {
+                dist.insert(u, nd);
+                heap.push(Reverse((nd.to_bits(), u)));
+            }
+        }
+    }
+    for (&v, &d) in &dist {
+        let w = 1.0 - d / reach;
+        l.scale[v as usize] = l.scale[v as usize].min(l.scale[v as usize] * (1.0 - w) + fine * w);
+    }
+}
+
+/// Whether a feature line is the model's own rim all along (so it is held to exactly, and not smoothed).
+fn exact_line(chain: &[u32], open: &HashSet<(u32, u32)>) -> bool {
+    chain.windows(2).all(|w| open.contains(&(w[0].min(w[1]), w[0].max(w[1]))))
+}
+
+/// A feature line made smooth and even: resampled every `LINE_SAMPLES`th of a lattice step, then smoothed, so the steps of the model's own border go and its bends stay. The ends of an open line stay where they are (a corner is
+/// exactly where it was). Gives the points, their running lengths (a closed line's last point is its first), and for each of `raw`'s points
+/// how far along the new line it stands.
+fn evened(raw: &[Vec3], raw_cum: &[f32], closed: bool, step: f32, smooth: bool) -> (Vec<Vec3>, Vec<f32>, Vec<f32>, f32) {
+    let total = *raw_cum.last().unwrap();
+    let segs = ((total * LINE_SAMPLES / step).ceil() as usize).max(if closed { 8 } else { 2 });
+    let ds = total / segs as f32;
+    let n = if closed { segs } else { segs + 1 };
+    let mut s: Vec<Vec3> = (0..n).map(|i| along(raw, raw_cum, i as f32 * ds)).collect();
+    // Averaged over a window a lattice step wide, three times over (a bell that has no say over bends longer than a few steps and none at all over
+    // steps shorter than one), and the part it took off the bends put back (twice what the average is, less the average of the average) so a round line
+    // stays as round as it was, where a plain average would shrink it. The ends of an open line stay.
+    let half = ((0.5 * step / ds).round() as usize).clamp(1, (n / 4).max(1));
+    let blur = |from: &[Vec3]| -> Vec<Vec3> {
+        let mut s = from.to_vec();
+        for _ in 0..3 {
+            let prev = s.clone();
+            for i in 0..n {
+                let h = if closed { half } else { half.min(i).min(n - 1 - i) };
+                let mut sum = Vec3::ZERO;
+                for d in 0..=2 * h {
+                    sum += prev[if closed { (i + n + d - h) % n } else { i + d - h }];
+                }
+                s[i] = sum / (2 * h + 1) as f32;
+            }
+        }
+        s
+    };
+    if smooth {
+        let once = blur(&s);
+        let twice = blur(&once);
+        for i in 0..n {
+            s[i] = once[i] * 2.0 - twice[i];
+        }
+    }
+    if closed {
+        s.push(s[0]);
+    }
+    // The new line is shorter than the old (the steps are gone), so its running lengths are worked out again.
+    let mut cum = vec![0.0f32];
+    for i in 1..s.len() {
+        cum.push(cum[i - 1] + (s[i] - s[i - 1]).length());
+    }
+    // Each original point stands at the nearest sample of the new line within reach of where it was, by its share of the way along.
+    let reach = (n / 8).max(12);
+    let held: Vec<f32> = (0..raw.len())
+        .map(|k| {
+            let guess = (raw_cum[k] / total.max(1e-30) * segs as f32).round() as i64;
+            let mut best = (f32::MAX, guess.rem_euclid(n as i64) as usize);
+            for d in -(reach as i64)..=reach as i64 {
+                let j = if closed { (guess + d).rem_euclid(n as i64) as usize } else { (guess + d).clamp(0, n as i64 - 1) as usize };
+                let dist = (s[j] - raw[k]).length_squared();
+                if dist < best.0 {
+                    best = (dist, j);
+                }
+            }
+            // Between that sample and its neighbours, where on the segments it lies, so a straight line keeps every point where it was along it.
+            let mut at = (f32::MAX, cum[best.1]);
+            let (lo, hi) = (best.1.saturating_sub(1), (best.1 + 1).min(s.len() - 1));
+            for a in lo..hi {
+                let ab = s[a + 1] - s[a];
+                let t = if ab.length_squared() > 0.0 { ((raw[k] - s[a]).dot(ab) / ab.length_squared()).clamp(0.0, 1.0) } else { 0.0 };
+                let dist = (s[a] + ab * t - raw[k]).length_squared();
+                if dist < at.0 {
+                    at = (dist, cum[a] + (cum[a + 1] - cum[a]) * t);
+                }
+            }
+            at.1
+        })
+        .collect();
+    (s, cum, held, ds)
+}
+
+/// Cuts a feature line where it turns sharply, measured over a lattice step either side on the line made smooth (`evened`), so the ragged edges of the
+/// model's own border (one carried across a remesh steps back and forth by a triangle or two) don't count as corners: only a true turn, past
+/// `CORNER_DEG`, and the sharpest of a run of them, cut at the point that turns most on the line as it is.
+fn split_at_corners(l: &Level, chain: Vec<u32>, open: &HashSet<(u32, u32)>, out: &mut Vec<Vec<u32>>) {
     let pts: Vec<Vec3> = chain.iter().map(|&v| l.p[v as usize]).collect();
     let mut cum = vec![0.0f32];
     for k in 1..pts.len() {
@@ -640,22 +822,37 @@ fn split_at_corners(l: &Level, chain: Vec<u32>, out: &mut Vec<Vec<u32>>) {
         out.push(chain);
         return;
     }
+    let (smooth, scum, held, _) = evened(&pts, &cum, chain.first() == chain.last(), step * CORNER_BLUR, !exact_line(&chain, open));
+    let stotal = *scum.last().unwrap();
+    // A loop that goes round in fewer steps than a ring has edges is a round thing (a pupil), not a polygon; a bigger one has to turn by more than a
+    // good part of what a circle of its size does over the same stretch before it has a corner.
+    let closed = chain.first() == chain.last();
+    if closed && stotal < MIN_RING as f32 * step {
+        out.push(chain);
+        return;
+    }
+    let limit = if closed { CORNER_DEG + 0.5 * 360.0 * 2.0 * reach / stotal } else { CORNER_DEG };
+    let angle =|a: Vec3, b: Vec3, c: Vec3| (b - a).normalize_or_zero().dot((c - b).normalize_or_zero()).clamp(-1.0, 1.0).acos().to_degrees();
     let turn: Vec<f32> = (0..pts.len())
         .map(|k| {
-            if cum[k] < reach || cum[k] + reach > total {
+            if held[k] < reach || held[k] + reach > stotal {
                 return 0.0;
             }
-            let u = (pts[k] - along(&pts, &cum, cum[k] - reach)).normalize_or_zero();
-            let v = (along(&pts, &cum, cum[k] + reach) - pts[k]).normalize_or_zero();
-            u.dot(v).clamp(-1.0, 1.0).acos().to_degrees()
+            angle(along(&smooth, &scum, held[k] - reach), along(&smooth, &scum, held[k]), along(&smooth, &scum, held[k] + reach))
         })
+        .collect();
+    let exact: Vec<f32> = (0..pts.len())
+        .map(|k| if cum[k] < reach || cum[k] + reach > total { 0.0 } else { angle(along(&pts, &cum, cum[k] - reach), pts[k], along(&pts, &cum, cum[k] + reach)) })
         .collect();
     let mut cuts: Vec<usize> = Vec::new();
     for k in 0..pts.len() {
-        if turn[k] > CORNER_DEG && (0..pts.len()).all(|j| (cum[j] - cum[k]).abs() >= reach || turn[j] < turn[k] || (turn[j] == turn[k] && j >= k)) {
-            cuts.push(k);
+        if turn[k] > limit && (0..pts.len()).all(|j| (held[j] - held[k]).abs() >= reach || turn[j] < turn[k] || (turn[j] == turn[k] && j >= k)) {
+            let at = (0..pts.len()).filter(|&j| (cum[j] - cum[k]).abs() <= 0.5 * reach && exact[j] > 0.0).max_by(|&a, &b| exact[a].total_cmp(&exact[b]).then(b.cmp(&a))).unwrap_or(k);
+            cuts.push(at);
         }
     }
+    cuts.sort_unstable();
+    cuts.dedup();
     let mut from = 0;
     for k in cuts {
         out.push(chain[from..=k].to_vec());
@@ -1192,6 +1389,7 @@ pub fn quadrangulate(input: &Input, opts: &Options, ctl: &Ctl) -> Result<Quadded
     let on_line = std::mem::take(&mut prep.on_line);
     let edge = prep.edge;
     let chain_nodes = std::mem::take(&mut prep.chain_nodes);
+    let rails = std::mem::take(&mut prep.rails);
     let feat = std::mem::replace(&mut prep.feat, Rows { start: vec![0], items: Vec::new() });
     let l = field::solve(prep.l0, ctl, 0.03, 0.62)?;
     ctl.check()?;
@@ -1367,10 +1565,30 @@ pub fn quadrangulate(input: &Input, opts: &Options, ctl: &Ctl) -> Result<Quadded
         }
         bvh.nearest(p, f32::MAX, |_| false).map_or(0, |h| input.sets[w.orig[h.tri as usize] as usize])
     };
+    // Close to a border, which side a point is on is told by the smoothed line the border was held to (and which set is on each side of it), not by
+    // the model's own border, which steps back and forth where it was carried across a remesh.
+    let mut rail_grid = Grid::new(max_scale);
+    for (i, r) in rails.iter().enumerate() {
+        rail_grid.add(r.p, i as u32);
+    }
+    let side_set = |p: Vec3, reach: f32| -> Option<u16> {
+        let mut best = (f32::MAX, NONE);
+        rail_grid.each(p, reach, |i| {
+            let d = (rails[i as usize].p - p).length_squared();
+            if d < best.0 {
+                best = (d, i);
+            }
+        });
+        (best.1 != NONE && best.0 <= reach * reach).then(|| {
+            let r = &rails[best.1 as usize];
+            if (p - r.p).dot(r.side) >= 0.0 { r.left } else { r.right }
+        })
+    };
     let sets: Vec<u16> = if input.sets.is_empty() {
         Vec::new()
     } else {
-        let vote: Vec<u16> = (0..pos.len()).into_par_iter().map(|p| if fixed_pt[p] { u16::MAX } else { live_set(pos[p]) }).collect();
+        let railed: Vec<Option<u16>> = (0..pos.len()).into_par_iter().map(|p| if fixed_pt[p] { None } else { side_set(pos[p], 0.75 * sites.scale[site_idx[p]]) }).collect();
+        let vote: Vec<u16> = (0..pos.len()).into_par_iter().map(|p| if fixed_pt[p] { u16::MAX } else { railed[p].unwrap_or_else(|| live_set(pos[p])) }).collect();
         let sure: Vec<bool> = (0..pos.len()).map(|p| !fixed_pt[p] && line_distance(pos[p], sites.scale[site_idx[p]]) >= 0.5 * sites.scale[site_idx[p]]).collect();
         let mut dsu = Dsu((0..pos.len() as u32).collect());
         for t in &tris {
@@ -1404,7 +1622,7 @@ pub fn quadrangulate(input: &Input, opts: &Options, ctl: &Ctl) -> Result<Quadded
                 (rest * 25 <= total).then_some((r, v[0].0))
             })
             .collect();
-        let point_set: Vec<u16> = (0..pos.len()).map(|p| if fixed_pt[p] { u16::MAX } else { region.get(&dsu.find(p as u32)).copied().unwrap_or(vote[p]) }).collect();
+        let point_set: Vec<u16> = (0..pos.len()).map(|p| if fixed_pt[p] { u16::MAX } else if let Some(s) = railed[p] { s } else { region.get(&dsu.find(p as u32)).copied().unwrap_or(vote[p]) }).collect();
         tris.iter()
             .map(|t| {
                 let votes: Vec<u16> = t.iter().map(|&v| point_set[v as usize]).filter(|&s| s != u16::MAX).collect();
@@ -1412,7 +1630,7 @@ pub fn quadrangulate(input: &Input, opts: &Options, ctl: &Ctl) -> Result<Quadded
                 match first {
                     Some(f) if votes.iter().filter(|&&x| x == f).count() * 2 > votes.len() => f,
                     Some(_) if votes.len() == 3 => { let mut v = votes.clone(); v.sort_unstable(); v[1] }
-                    _ => live_set((pos[t[0] as usize] + pos[t[1] as usize] + pos[t[2] as usize]) / 3.0),
+                    _ => { let c = (pos[t[0] as usize] + pos[t[1] as usize] + pos[t[2] as usize]) / 3.0; side_set(c, max_scale).unwrap_or_else(|| live_set(c)) }
                 }
             })
             .collect()

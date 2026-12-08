@@ -57,7 +57,8 @@ stack, its look and its lessons (`docs/LESSONS.md`).
   put back together; GPU-free, on a worker, and `decimate_copy` is the call for an exporter that wants a thinned copy
 - `src/retopo.rs`, `src/retopofield.rs`: quad retopology (task 156): the model remade as quads at a target count, kept as pairs of triangles; fields on a hierarchy
   (`retopofield.rs`), then sites, cells, the dual mended into one surface, quads, settling (`retopo.rs`); GPU-free, on a worker; `quad_copy` and `QuadLow` are for the game export;
-  `retopo::Quads` is the pairing kept with a mesh (`SculptMesh::quads`, task 161), saved as the `qpar` chunk, drawn as quads by the wireframe and written as quads to an `.obj`
+  `retopo::Quads` is the pairing kept with a mesh (`SculptMesh::quads`, task 161), saved as the `qpar` chunk, drawn as quads by the wireframe and written as quads to an `.obj`;
+  `src/retopo_eye_tests.rs` is the test of the face sets of an eye's retopology (task 166)
 - `src/cut.rs`: cutting along an outline drawn on the screen: the outline as a polygon (a line is a half plane cut to a
   polygon; self-crossings made into corners), every triangle it passes through split exactly, each crossing of a mesh edge
   one shared point so the pieces stay watertight, and each piece told inside from outside; GPU-free, a pass per symmetry copy
@@ -1007,8 +1008,15 @@ The pipeline is Instant Meshes' (Jakob et al. 2015) with a simpler extraction; n
 - **Fields** (`retopofield.rs`). A 4-RoSy direction field and a field of lattice positions a quad's width apart, smoothed by Gauss-Seidel on a hierarchy (points paired off
   with the neighbour they face most, 40 sweeps on the coarsest level, 6 on each finer one; coarse to fine, directions then positions). A point takes the neighbours'
   directions, each turned to the quarter turn that suits it, and the nearest lattice nodes of their lattices. **Feature lines** are hard constraints: the direction runs
-  along the line and the line is cut into equal parts (`space_chains`) whose nodes the position field is held to, so the lattice beside a line lines up with them; a line
-  is cut at a corner where it turns by more than 50 degrees over a lattice step (measured over a step, so a ragged border doesn't count) and a corner always has a node.
+  along the line and the line is cut into equal parts (`space_chains`) whose nodes the position field is held to, so the lattice beside a line lines up with them. A line
+  (a border between face sets, a crease, a guide) is **made smooth first** (`evened`, task 166): resampled ten times a lattice step and averaged over a step three times over, with what that takes off the
+  bends put back (so a circle keeps its radius), because a border carried across a remesh steps along the model's triangles by a voxel or two and a line a third as long
+  again would have a third as many nodes again, a zigzag in the result (an eye's iris came out 90 edges round for the circle's 46). A model's own rim is held to exactly and
+  not smoothed. A line is cut at a corner where the smoothed line (over 1.6 steps) turns by more than 50 degrees over a lattice step, at the point that turns most on the
+  line as it was, and a corner always has a node; a loop that goes round in fewer than 8 steps is a round thing with no corners, and a bigger one has to turn by 50 degrees
+  more than half what a circle of its size does. A closed line has at least a ring of 8 nodes (`MIN_RING`), and one of fewer than 8 steps round (a small pupil) makes the
+  lattice finer round it (`finer_round`: the ring's own step at the line, back to the model's over two steps), so its ring has its edges and the quads beside it are its size;
+  one shorter than 2 steps (a single stray triangle of another set) is let go of.
   Feature lines are the borders of face sets and of what's hidden, the rims of holes and creases past the crease angle (45 by default). **Curvature** is a soft prior:
   the shape operator is fitted to each point's ring, and where the two principal curvatures differ by more than 0.4 of a lattice step the direction leans along the larger
   (capped at 0.3 of the pull), so a ball and noisy clay have no say and a limb or a ring does. Density is a lattice spacing per point (`edge / density`), where the edge
@@ -1024,8 +1032,15 @@ The pipeline is Instant Meshes' (Jakob et al. 2015) with a simpler extraction; n
 - **Settling.** Three rounds of: pair, move each free point to the mean of its neighbours (not across a quad's diagonal) and back onto the old surface (never into a fold),
   flip every edge that isn't Delaunay (same set, same side), pair again; then four more rounds of settling. Points on a feature line stay.
 - **Face sets and the rest.** A new triangle's set is its region's: the points off the lines are joined by the edges between them into regions, and a region is the set most
-  of it lies in (one plainly in two, where a line has a gap, goes point by point), so a border is exactly the line of points on it. A quad is never across a border. Hidden
-  bits go by the old triangle nearest each new one; the mask and colour by where each new point sits on the old surface (`Carry`).
+  of it lies in (one plainly in two, where a line has a gap, goes point by point), so a border is exactly the line of points on it. Close to a border (within three
+  quarters of a step) a point's set is told by **which side of the smoothed line it is on** (`Rail`: a sample every tenth of a step along each border, with the sets to its left
+  and right, read off the model's own border edges as the triangles that run along and against the way the line was walked), not by the model's own jagged border, and the same
+  for a triangle all of whose points are on lines. A quad is never across a border. Hidden bits go by the old triangle nearest each new one; the mask and colour by where
+  each new point sits on the old surface (`Carry`).
+  Measured on the Eye shape (iris 35, pupil 14 degrees, face sets 1, 2, 3) at 2000 quads with the defaults, task 166: the shape's own mesh (15120 triangles) gave 46 and 16 edges
+  round the iris and pupil before and after; made clay by Remesh at 14800 triangles it gave **90 and 24 edges** (1.59 and 1.32 times the circle's length) before and **47 and 17
+  edges** (1.00 and 1.02) after, the points on the model's own border to within 0.16 of an edge (they were on it, on its steps), 97 per cent quads either way, 0.06 s. A pupil of 5
+  degrees (6.7 steps round) was 6 edges and is 8; one of 3 degrees is 10.
 - **For the game export.** `retopo::quad_copy(pos, tris, target, ctl)` works on slices and gives points, triangles and the pairing; `retopo::QuadLow` is a
   `baking::LowMaker`, and the **For baking** dialog has **a quad retopology** (quads for each object) among the low's sources. The export's `Piece` carries the pairing (`pair`,
   empty for none; `Piece::tidy` renumbers it, and a pair a face-set split cuts apart is two triangles on their own), and the glTF writer puts each pair's two triangles next to each
