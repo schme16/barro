@@ -287,7 +287,7 @@ fn surface_of(h: Hit, d: vec3<f32>) -> Surface {
     if P.crease.x > 0.0 && dot(ng, ng) > 1e-24 {
         var nf = normalize(ng);
         if dot(nf, n) < 0.0 { nf = -nf; }
-        n = normalize(mix(nf, n, smoothstep(cos(0.6 * P.crease.x), cos(0.25 * P.crease.x), dot(n, nf))));
+        n = normalize(mix(nf, n, smoothstep(cos(0.2 * P.crease.x), cos(0.08 * P.crease.x), dot(n, nf))));
     }
     // Both faces show: the normal faces the ray.
     if dot(n, d) > 0.0 { n = -n; }

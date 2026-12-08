@@ -1511,7 +1511,7 @@ for the captures) keeps a crease sharp where faces meet at more than that. Two h
   the brushes work from what they always did). A point whose faces all lie within half the angle of their average is as it was. Otherwise its faces are grouped across
   edges that pass the angle and it keeps the normal of one group, the one with a curve in it (the side of a round digit), then the biggest.
 - **At the pixels** (`autosmooth` in `clay.wgsl`, the same in `trace.wgsl`; the angle is `g.look.w` and the tracer's `crease.x`): where a triangle's own face and the normal its points
-  gave it part by more than a quarter of the angle, the face takes over, fully at six tenths of it.
+  gave it part by more than 0.08 of the angle, the face takes over, fully at 0.2 of it (it started at a quarter, which left a faint ridge a triangle in from every edge of a remeshed cube: task 165).
 
 It reads the same in the clay looks, the Painted look and the ray-traced picture. Changing the slider makes every model's normals again (the one in hand by the usual dirty
 points, the parked ones by being sent again).

@@ -423,7 +423,7 @@ fn voxel_grid(col: vec3<f32>, p_world: vec3<f32>) -> vec3<f32> {
 }
 
 // Auto-smooth (see `smooth.rs`): where a triangle's own face and the normal it was given by its points part by more than the smooth angle (`g.look.w`,
-// in radians, 0 when off), the face wins, fading in over the last stretch (from a quarter of the angle to six tenths of it) so there is no seam. Smooth surfaces never get that far apart.
+// in radians, 0 when off), the face wins, fading in from 0.08 of the angle to 0.2 of it so there is no seam (see `FADE_FROM` in `smooth.rs`: a ridge shows where it starts, so it starts low). A smooth surface keeps its points' normal (its triangles lean a few degrees off them).
 // Derivatives, so it is called where every pixel of a quad does.
 fn autosmooth(n: vec3<f32>, p_view: vec3<f32>) -> vec3<f32> {
     let t = g.look.w;
@@ -431,7 +431,7 @@ fn autosmooth(n: vec3<f32>, p_view: vec3<f32>) -> vec3<f32> {
     if t <= 0.0 || dot(nf, nf) < 1e-24 { return n; }
     nf = normalize(nf);
     if dot(nf, n) < 0.0 { nf = -nf; }
-    let k = smoothstep(cos(0.6 * t), cos(0.25 * t), dot(normalize(n), nf));
+    let k = smoothstep(cos(0.2 * t), cos(0.08 * t), dot(normalize(n), nf));
     return normalize(mix(nf, n, k));
 }
 

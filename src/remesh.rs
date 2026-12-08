@@ -1575,6 +1575,55 @@ mod tests {
         }
     }
 
+    /// For a remeshed turned cube shaded at the smooth angle `deg` (task 165): of the triangles lying within 3 degrees of one of the cube's six face
+    /// planes, how far the shader (`autosmooth`, see `smooth::smooth_share`) leaves its worst pixel from the flat face, the point normals interpolated
+    /// at 861 places over the triangle: `(triangles on a face, how many are shaded more than 2 degrees off flat somewhere, how many more than 5, the
+    /// worst in degrees, how many have a point normal at the angle or more off the face)`.
+    fn outline_counts(r: &Remeshed, deg: f32) -> (usize, usize, usize, f32, usize) {
+        let q = glam::Quat::from_euler(glam::EulerRot::YXZ, 35f32.to_radians(), 25f32.to_radians(), 0.0);
+        let planes: Vec<Vec3> = [Vec3::X, Vec3::Y, Vec3::Z].iter().flat_map(|&a| [q * a, q * -a]).collect();
+        let m = SculptMesh::new(r.pos.clone(), r.tris.clone());
+        let lim = crate::smooth::Limits::at(deg);
+        let nrm: Vec<Vec3> = (0..m.pos.len()).map(|v| m.shading_normal(v, lim)).collect();
+        let t = deg.to_radians();
+        let (mut on, mut over2, mut over5, mut worst, mut far) = (0, 0, 0, 0f32, 0);
+        for tri in m.tris.iter() {
+            let [a, b, c] = tri.map(|i| m.pos[i as usize]);
+            let Some(f) = (b - a).cross(c - a).try_normalize() else { continue };
+            if !planes.iter().any(|p| p.dot(f) > 3f32.to_radians().cos()) {
+                continue;
+            }
+            on += 1;
+            let [na, nb, nc] = tri.map(|i| nrm[i as usize]);
+            far += [na, nb, nc].iter().any(|n| n.dot(f) < t.cos()) as usize;
+            let off = crate::smooth::worst_off_flat(f, [na, nb, nc], t, 40);
+            worst = worst.max(off);
+            over2 += (off > 2.0) as usize;
+            over5 += (off > 5.0) as usize;
+        }
+        (on, over2, over5, worst, far)
+    }
+
+    /// A cube turned 35 and 25 degrees off the lattice and remeshed with Keep sharp edges at about 20 voxels across, shaded at 40 degrees (task 165):
+    /// the point on an edge has one side's normal, so a triangle of the other side that touches it has a point normal 90 degrees off its face, and
+    /// the shader's fade from the point's normal to the face's passed through a ridge there. It rose to 12.5 degrees off flat (the shader gave the
+    /// smooth normal up from a quarter of the angle): 666 of 7110 triangles on the faces at 20 across, a faint zigzag a triangle in from each edge.
+    /// Now the fade starts at a twelfth of the angle and the ridge peaks at about four degrees, which nothing shows. Sliver triangles at the edges
+    /// (a millionth of their neighbours' area, pointing anywhere) used to give a point a wrong, "curved" group about one point in fifty.
+    #[test]
+    fn a_sharp_remeshed_turned_cube_has_only_a_faint_ridge_on_its_faces() {
+        for (name, m, _) in turned_shapes().into_iter().filter(|s| s.0 == "cube") {
+            for cells in [14.0f32, 20.0, 22.0, 40.0] {
+                let sharp = run_sharp(&m, 2.0 / cells);
+                let (on, o2, o5, worst, far) = outline_counts(&sharp, 40.0);
+                println!("{name} at {cells} across: {on} triangles on the faces, {o2} shaded 2+ degrees off flat, {o5} 5+, worst {worst:.1} degrees, {far} with a point normal 40+ off");
+                assert!(far > 0 && far < on / 5, "{far} of {on} triangles have a crease point");
+                assert_eq!(o5, 0, "{o5} of {on} triangles at {cells} across are shaded 5+ degrees off their flat face");
+                assert!(worst < 5.0, "{worst} degrees off flat at {cells} across");
+            }
+        }
+    }
+
     /// How many of a remesh's edges are folded over (the two triangles that share it turned more than a right angle from each other: a point
     /// that crossed its neighbours leaves a pleat like that), and how far the new points are, the worst, from the old surface in voxels.
     fn folds(old: &SculptMesh, r: &Remeshed, size: f32) -> (usize, f32) {
