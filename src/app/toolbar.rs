@@ -85,6 +85,10 @@ impl BarroApp {
                     ui.label(RichText::new("Alt takes the other side. More in the Cut menu").font(theme::medium(11.0)).color(pal().text_3));
                     return;
                 }
+                Tool::Lines => {
+                    self.lines_bar(ui);
+                    return;
+                }
                 Tool::Tube | Tool::Lathe | Tool::Trace | Tool::Rig => {
                     ui.label(RichText::new(if tool == Tool::Rig { "Its panel is at the right" } else { "Its settings are in the panel at the right" }).font(theme::medium(11.0)).color(pal().text_3));
                     return;

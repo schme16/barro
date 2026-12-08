@@ -57,6 +57,8 @@ pub struct Retopo {
     pub follow_creases: bool,
     pub crease: f32,
     pub curvature: bool,
+    /// Loops follow the guide lines drawn on the model (the Lines tool).
+    pub follow_guides: bool,
     /// Asking whether to drop the levels before going on.
     confirm: bool,
     /// What the last one did, said for a few seconds after it lands.
@@ -71,7 +73,7 @@ pub struct Retopo {
 impl Default for Retopo {
     fn default() -> Retopo {
         let o = Options::default();
-        Retopo { job: None, quads: 2000, density: Vec::new(), mask_density: 1.0, follow_sets: o.follow_sets, follow_creases: o.follow_creases, crease: o.crease_deg, curvature: o.curvature, confirm: false, said: None, ids: None, pairs: None, last: None }
+        Retopo { job: None, quads: 2000, density: Vec::new(), mask_density: 1.0, follow_sets: o.follow_sets, follow_creases: o.follow_creases, crease: o.crease_deg, curvature: o.curvature, follow_guides: true, confirm: false, said: None, ids: None, pairs: None, last: None }
     }
 }
 
@@ -159,7 +161,7 @@ impl BarroApp {
             return false;
         }
         let asked = self.retopo_target();
-        let opts = Options { target: asked, density: self.retopo.density.clone(), mask_density: self.retopo.mask_density, follow_sets: self.retopo.follow_sets, follow_creases: self.retopo.follow_creases, crease_deg: self.retopo.crease, curvature: self.retopo.curvature };
+        let opts = Options { target: asked, density: self.retopo.density.clone(), mask_density: self.retopo.mask_density, follow_sets: self.retopo.follow_sets, follow_creases: self.retopo.follow_creases, crease_deg: self.retopo.crease, curvature: self.retopo.curvature, guides: self.guide_polylines() };
         let snap = self.snapshot_active();
         let multi = self.mesh.multi.clone();
         let keep = self.painting_kept();
@@ -269,6 +271,9 @@ impl BarroApp {
                 ui.label(RichText::new(format!("{:.0}\u{b0}", self.retopo.crease)).font(theme::mono(12.0)).color(pal().text));
             });
         }
+        let guides = self.lines_count(crate::lines::Purpose::Guide);
+        ui.add_enabled(guides > 0, egui::Checkbox::new(&mut self.retopo.follow_guides, if guides > 0 { format!("Follow guide lines ({guides})") } else { "Follow guide lines".to_string() }))
+            .on_hover_text("An edge loop runs along each guide line drawn on the model with the Lines tool, so the quads follow a mouth, an eye or a crease you chose. With no lines drawn, this is off: pick the Lines tool, Guide, and drag on the model");
         ui.checkbox(&mut self.retopo.curvature, "Lean along the curve").on_hover_text("Where a limb or a ring bends one way more than the other, the quads' rows run round it and along it, as an animator would cut it");
         if !self.mesh.mask.is_empty() {
             ui.horizontal(|ui| {

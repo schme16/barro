@@ -68,11 +68,14 @@ pub struct Options {
     pub crease_deg: f32,
     /// Lean the quads along the way the surface bends most.
     pub curvature: bool,
+    /// Guide lines drawn on the model (`lines.rs`), as polylines in space: each is laid on this mesh as a path of its edges and held to like a
+    /// face set's border, so a loop runs along it. A stretch of one further than a couple of edges from the surface is left out.
+    pub guides: Vec<Vec<Vec3>>,
 }
 
 impl Default for Options {
     fn default() -> Options {
-        Options { target: 2000, density: Vec::new(), mask_density: 1.0, follow_sets: true, follow_creases: true, crease_deg: 45.0, curvature: true }
+        Options { target: 2000, density: Vec::new(), mask_density: 1.0, follow_sets: true, follow_creases: true, crease_deg: 45.0, curvature: true, guides: Vec::new() }
     }
 }
 
@@ -338,7 +341,16 @@ fn prepare(w: &Work, input: &Input, opts: &Options) -> Prepared {
         }
     }
     let n: Vec<Vec3> = n.iter().map(|v| v.try_normalize().unwrap_or(Vec3::Z)).collect();
-    let edges = classify(w, &tri_nrm, input, opts);
+    let mut edges = classify(w, &tri_nrm, input, opts);
+    // The guide lines drawn on the model are feature lines too.
+    if !opts.guides.is_empty() {
+        let net = crate::lines::Plain::of(&w.pos, &w.tris);
+        let paths: Vec<Vec<u32>> = opts.guides.iter().flat_map(|g| crate::lines::snap(&net, g, net.edge * 0.5, net.edge * crate::lines::REACH_EDGES)).collect();
+        let have: HashSet<(u32, u32)> = edges.feature.iter().copied().collect();
+        let mut more: Vec<(u32, u32)> = crate::lines::edges_of(paths.iter().map(|p| &p[..])).into_iter().filter(|e| !have.contains(e)).collect();
+        more.sort_unstable();
+        edges.feature.extend(more);
+    }
     // Links, both ways.
     let both: Vec<(u32, u32)> = edges.all.iter().flat_map(|&(a, b)| [(a, b), (b, a)]).collect();
     let links = Rows::of(nv, &both);
@@ -1787,6 +1799,45 @@ mod tests {
         let want_band = (2.0 * 6.16 / o.stats.edge) as usize;
         assert!(band > want_band * 7 / 10 && band < want_band * 14 / 10, "{band} band points for about {want_band}");
         assert!(patch >= 6, "the patch has {patch} points");
+    }
+
+    /// A closed polyline on the ball: a tilted circle (so no latitude of the model's own lies on it), drawn as it would be by hand, a point every so often.
+    fn tilted_circle(radius: f32) -> Vec<Vec3> {
+        let (u, v) = (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 0.8, 0.6));
+        (0..=96).map(|i| { let a = i as f32 / 96.0 * std::f32::consts::TAU; (u * a.cos() + v * a.sin()) * radius }).collect()
+    }
+
+    #[test]
+    fn a_guide_line_becomes_a_chain_of_edges_along_it() {
+        let (pos, tris) = ball(5);
+        let guide = tilted_circle(1.0);
+        let o = run(&pos, &tris, &[], Options { target: 700, guides: vec![guide.clone()], ..Default::default() });
+        let r = analyse(&o, &pos, &tris);
+        assert_good("ball with a guide", &o, &r, 700, 2, 0.85);
+        // The new points within a fifth of an edge of the guide.
+        let near = |q: Vec3| guide.windows(2).map(|w| (on_segment(q, w[0], w[1]) - q).length()).fold(f32::MAX, f32::min);
+        let on: HashSet<u32> = (0..o.pos.len() as u32).filter(|&v| near(o.pos[v as usize]) < 0.2 * o.stats.edge).collect();
+        // They join up along the new mesh's own edges into one loop: every one has two neighbours on the guide.
+        let mut degree: HashMap<u32, usize> = HashMap::new();
+        for t in &o.tris {
+            for k in 0..3 {
+                let (a, b) = (t[k], t[(k + 1) % 3]);
+                if a < b && on.contains(&a) && on.contains(&b) {
+                    *degree.entry(a).or_default() += 1;
+                    *degree.entry(b).or_default() += 1;
+                }
+            }
+        }
+        // (A quad's diagonal is an edge of the triangles too, so a chain point can have a third where a diagonal runs along it; the loop is the points with two or more.)
+        let chain = degree.values().filter(|&&d| d >= 2).count();
+        let want = (std::f32::consts::TAU / o.stats.edge) as usize;
+        println!("guide: {chain} chain points for about {want}, edge {}", o.stats.edge);
+        assert!(chain * 10 >= want * 8 && chain <= want * 14 / 10, "{chain} points along the guide, about {want} expected");
+        assert!(degree.values().all(|&d| d >= 2), "the chain has loose ends");
+        // Without the guide nothing runs along it: the loop is a guide's doing.
+        let free = run(&pos, &tris, &[], Options { target: 700, ..Default::default() });
+        let free_on = (0..free.pos.len()).filter(|&v| near(free.pos[v]) < 0.2 * free.stats.edge).count();
+        assert!(free_on * 2 < chain, "{free_on} points are on the guide without it, {chain} with");
     }
 
     #[test]

@@ -311,6 +311,8 @@ pub struct SculptMesh {
     pub heat: Option<Arc<Vec<u8>>>,
     /// The maps and UVs of a model painted somewhere else, laid on the triangles it was made for (see `skin.rs` and [`SculptMesh::skin`]).
     pub skin: Option<Arc<crate::skin::Skin>>,
+    /// Lines drawn on the clay, by point number (see `lines.rs`): guides for the quad retopology and seams for the bake export. Shared, so a save and an undo step hold them without copying.
+    pub lines: Arc<Vec<crate::lines::Line>>,
 }
 
 impl SculptMesh {
@@ -421,6 +423,7 @@ impl SculptMesh {
             sets: Default::default(),
             multi: None,
             heat: None,
+            lines: Arc::default(),
             skin: None,
         };
         let (pages, tri_pages) = {

@@ -197,6 +197,8 @@ pub struct Delta {
     pub weights: Option<Arc<crate::skeleton::WeightXor>>,
     /// A rig was made, or taken away (Rig it): the skeleton and skin on the other side, swapped with the window's (`rig.rs`).
     pub rig: Option<Arc<crate::rig::Edit>>,
+    /// Lines drawn on the clay were added, taken away or cleared: the model's lines on the other side, swapped with its own (`lines.rs`).
+    pub lines: Option<Arc<crate::lines::Edit>>,
 }
 
 /// A placement as the twelve numbers of its columns, for the xor a step keeps.
@@ -250,7 +252,7 @@ impl Delta {
             let now = mesh.tris[*s as usize];
             *t = [t[0] ^ now[0], t[1] ^ now[1], t[2] ^ now[2]];
         }
-        Delta { verts, pos, mask, colour, hide: Change::default(), sets: crate::faceset::Change { tris: sets_tris, xor }, tris, tri, layers, place: None, edit: None, skel: None, weights: None, rig: None }
+        Delta { verts, pos, mask, colour, hide: Change::default(), sets: crate::faceset::Change { tris: sets_tris, xor }, tris, tri, layers, place: None, edit: None, skel: None, weights: None, rig: None, lines: None }
     }
 
     /// Takes the mesh to the other side of the step, whole. The changes join this frame's `dirty`.
@@ -331,6 +333,9 @@ impl Delta {
         if let Some(r) = &self.rig {
             dirty.rig.push(r.clone());
         }
+        if let Some(l) = &self.lines {
+            l.apply(mesh);
+        }
         if !self.sets.is_empty() {
             for v in mesh.apply_face_sets(&self.sets) {
                 dirty.note_set(v);
@@ -389,7 +394,7 @@ impl Delta {
     }
 
     pub fn bytes(&self) -> usize {
-        self.verts.len() * 4 + self.pos.len() * 12 + self.mask.len() * 4 + self.colour.len() * 4 + self.layers.len() * 4 + self.edit.as_ref().map_or(0, |e| e.bytes()) + self.hide.bytes() + self.sets.bytes() + self.tris.len() * 16 + self.weights.as_ref().map_or(0, |w| w.words.len() * 12 + w.swap.as_ref().map_or(0, |s| s.a.bytes() + s.b.bytes())) + self.rig.as_ref().map_or(0, |r| r.bytes())
+        self.verts.len() * 4 + self.pos.len() * 12 + self.mask.len() * 4 + self.colour.len() * 4 + self.layers.len() * 4 + self.edit.as_ref().map_or(0, |e| e.bytes()) + self.hide.bytes() + self.sets.bytes() + self.tris.len() * 16 + self.weights.as_ref().map_or(0, |w| w.words.len() * 12 + w.swap.as_ref().map_or(0, |s| s.a.bytes() + s.b.bytes())) + self.rig.as_ref().map_or(0, |r| r.bytes()) + self.lines.as_ref().map_or(0, |l| l.bytes())
     }
 }
 
@@ -418,12 +423,14 @@ pub struct PackedStep {
     weights: Option<Arc<crate::skeleton::WeightXor>>,
     /// A rig made or taken away (kept as it is: the skeleton and the shared skin).
     rig: Option<Arc<crate::rig::Edit>>,
+    /// Lines drawn on the clay, added or taken away (kept as they are: a few numbers).
+    lines: Option<Arc<crate::lines::Edit>>,
 }
 
 impl PackedStep {
     pub fn pack(step: Delta) -> PackedStep {
         let n = step.verts.len();
-        let Delta { mut verts, mut pos, mut mask, mut colour, hide, sets, mut tris, mut tri, mut layers, place, edit, skel, weights, rig } = step;
+        let Delta { mut verts, mut pos, mut mask, mut colour, hide, sets, mut tris, mut tri, mut layers, place, edit, skel, weights, rig, lines } = step;
         if !tris.windows(2).all(|w| w[0] < w[1]) {
             let mut order: Vec<u32> = (0..tris.len() as u32).collect();
             order.sort_unstable_by_key(|&i| tris[i as usize]);
@@ -481,6 +488,7 @@ impl PackedStep {
             skel,
             weights,
             rig,
+            lines,
         }
     }
 
@@ -559,7 +567,7 @@ impl PackedStep {
             }
             None => Vec::new(),
         };
-        (verts.len() == self.n && (colour.is_empty() || colour.len() == self.n)).then_some(Delta { verts, pos, mask, colour, hide, sets, tris, tri, layers, place: self.place, edit: self.edit.clone(), skel: self.skel.clone(), weights: self.weights.clone(), rig: self.rig.clone() })
+        (verts.len() == self.n && (colour.is_empty() || colour.len() == self.n)).then_some(Delta { verts, pos, mask, colour, hide, sets, tris, tri, layers, place: self.place, edit: self.edit.clone(), skel: self.skel.clone(), weights: self.weights.clone(), rig: self.rig.clone(), lines: self.lines.clone() })
     }
 
     pub fn bytes(&self) -> usize {
@@ -1207,6 +1215,18 @@ impl History {
     pub fn push_rig(&mut self, other: crate::rig::Snap, name: &str) {
         self.new_work();
         let step = Delta { rig: Some(Arc::new(crate::rig::Edit::new(other))), ..Delta::default() };
+        let bytes = step.bytes() + 64;
+        let id = self.id();
+        self.undo.push_back(Entry { id, name: name.to_string(), flips: false, topo_prev: 0, body: Body::Hot(step), bytes });
+        self.tidy();
+        self.enforce();
+    }
+
+    /// Lines on the clay were drawn or taken away (already on the model): one step, undone by the model's lines going back to `before`.
+    pub fn push_lines(&mut self, before: Arc<Vec<crate::lines::Line>>, name: &str) {
+        self.new_work();
+        let edit = crate::lines::Edit::new(before);
+        let step = Delta { lines: Some(Arc::new(edit)), ..Delta::default() };
         let bytes = step.bytes() + 64;
         let id = self.id();
         self.undo.push_back(Entry { id, name: name.to_string(), flips: false, topo_prev: 0, body: Body::Hot(step), bytes });
@@ -3203,6 +3223,42 @@ mod tests {
         let n = h.stats().undo;
         h.push_place(object, object, "Move");
         assert_eq!(h.stats().undo, n);
+    }
+
+    #[test]
+    fn drawing_and_taking_away_lines_are_steps_undone_and_redone_with_the_model_keeping_the_right_lines() {
+        use crate::lines::{Line, Purpose, edge_path};
+        let mut mesh = SculptMesh::icosphere(3, 1.0);
+        let mut dirty = Dirty::default();
+        dirty.begin(mesh.pos.len());
+        let mut h = crate::testwait::history(64 << 20);
+        let a = Line::new(Purpose::Seam, edge_path(&mesh, 0, 40).unwrap(), &mesh);
+        let b = Line::new(Purpose::Guide, edge_path(&mesh, 3, 60).unwrap(), &mesh);
+        // Draw a (one step), draw b (one step), then clear the seams (one step), the window putting its lines on first as it does.
+        for (now, name) in [(vec![a.clone()], "Draw a seam line"), (vec![a.clone(), b.clone()], "Draw a guide line"), (vec![b.clone()], "Clear seam lines")] {
+            let before = std::mem::replace(&mut mesh.lines, std::sync::Arc::new(now));
+            h.push_lines(before, name);
+        }
+        assert_eq!(h.stats().undo, 3);
+        fn press(h: &mut History, mesh: &mut SculptMesh, dirty: &mut Dirty, redo: bool) {
+            h.request(redo);
+            settle(h, mesh, dirty);
+        }
+        press(&mut h, &mut mesh, &mut dirty, false);
+        assert_eq!(*mesh.lines, vec![a.clone(), b.clone()], "undo of the clear brings the seam back");
+        press(&mut h, &mut mesh, &mut dirty, false);
+        assert_eq!(*mesh.lines, vec![a.clone()], "undo of the guide takes it away");
+        press(&mut h, &mut mesh, &mut dirty, false);
+        assert!(mesh.lines.is_empty(), "undo of the first line leaves none");
+        press(&mut h, &mut mesh, &mut dirty, true);
+        press(&mut h, &mut mesh, &mut dirty, true);
+        press(&mut h, &mut mesh, &mut dirty, true);
+        assert_eq!(*mesh.lines, vec![b.clone()], "redo all the way gives the model as it was");
+        // A stroke's own undo leaves the lines alone.
+        let step = nudge(&mut mesh, &mut dirty, Tool::Draw, Vec3::Z, 0.3);
+        h.push(step, &mesh);
+        press(&mut h, &mut mesh, &mut dirty, false);
+        assert_eq!(*mesh.lines, vec![b], "undoing a stroke keeps the lines");
     }
 
     #[test]

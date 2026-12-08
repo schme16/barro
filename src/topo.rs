@@ -1096,6 +1096,31 @@ mod tests {
     }
 
     #[test]
+    fn a_line_over_edges_that_dynamic_topology_splits_is_snapped_again_along_the_new_edges() {
+        use crate::lines::{Line, Net, Purpose, edge_path, mended};
+        let mut m = SculptMesh::icosphere(3, 1.0);
+        let a = m.nearest(Vec3::new(0.0, 0.0, 1.0)).unwrap().0;
+        let b = m.nearest(Vec3::new(1.0, 0.0, 0.2).normalize()).unwrap().0;
+        let line = Line::new(Purpose::Guide, edge_path(&m, a, b).unwrap(), &m);
+        m.lines = std::sync::Arc::new(vec![line.clone()]);
+        assert!(mended(&m).is_none(), "an untouched line needs nothing");
+        let (mut topo, mut before, mut dirty) = begin(&mut m);
+        for _ in 0..3 {
+            dab(&mut m, &mut topo, &mut before, &mut dirty, Vec3::new(0.5, 0.0, 0.85).normalize(), 0.6, 0.06, true);
+        }
+        check(&m);
+        assert!(!m.lines[0].intact(&m), "the edges under the brush were split, so the line has gaps");
+        let fixed = mended(&m).expect("the line needs mending");
+        assert_eq!(fixed.len(), 1);
+        m.lines = std::sync::Arc::new(fixed);
+        assert!(m.lines[0].intact(&m), "it runs along edges again");
+        assert!(mended(&m).is_none(), "and needs nothing more");
+        // It still joins the places it joined, and follows the same way.
+        let (s, e) = (m.lines[0].polyline(&m)[0], *m.lines[0].polyline(&m).last().unwrap());
+        assert!((s - line.stood()[0]).length() < 0.1 && (e - *line.stood().last().unwrap()).length() < 0.1, "the ends moved");
+    }
+
+    #[test]
     fn a_stroke_of_topology_undoes_and_redoes_exactly() {
         let mut m = SculptMesh::icosphere(4, 1.0);
         m.mask.ensure(m.pos.len());

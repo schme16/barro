@@ -46,6 +46,7 @@ mod cutparts;
 mod cutspecks;
 mod cuttool;
 mod decimate;
+mod lines;
 mod retopo;
 mod retopofield;
 mod history;

@@ -107,7 +107,7 @@ impl BarroApp {
 
     /// Brushes that move the clay work on a layer; the mask and face sets don't.
     fn tool_moves_clay(tool: Tool) -> bool {
-        !matches!(tool, Tool::Mask | Tool::FaceSet | Tool::Cut | Tool::Tube | Tool::Lathe | Tool::Trace | Tool::Rig)
+        !matches!(tool, Tool::Mask | Tool::FaceSet | Tool::Cut | Tool::Tube | Tool::Lathe | Tool::Trace | Tool::Rig | Tool::Lines)
     }
 
     /// Whether a stroke of `tool` may begin: not while the points follow a number, and not on a layer that is turned off (it would

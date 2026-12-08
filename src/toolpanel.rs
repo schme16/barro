@@ -45,7 +45,7 @@ impl Tool {
             Tool::DamStandard | Tool::Crease | Tool::Seam | Tool::Stamp => Group::Carve,
             Tool::Grab | Tool::ElasticGrab | Tool::SnakeHook | Tool::Mask | Tool::Paint | Tool::FaceSet | Tool::History => Group::Move,
             Tool::Cut => Group::Cut,
-            Tool::Tube | Tool::Lathe | Tool::Trace => Group::Curves,
+            Tool::Tube | Tool::Lathe | Tool::Trace | Tool::Lines => Group::Curves,
             Tool::Rig => Group::Rig,
         }
     }
@@ -71,6 +71,7 @@ impl Tool {
             Tool::Tube => "Draws a curve on the model or in the air and builds a tube along it, with a radius and a profile for each point you can change afterwards: hair, ropes, hoses, jewellery, trim. Make it clay adds the tube as an object of its own",
             Tool::Trace => "Draws an outline round something, a picture laid on a view most often, and makes it a slab of clay with a rounded edge, as thick as you like: a silhouette to sculpt from, for shapes a lathe can't spin. Make it clay adds it as an object of its own",
             Tool::Lathe => "Draws a side outline and spins it about an axis into a closed surface with even triangles: vases, columns, bowls, helmets. Make it clay adds it as an object of its own",
+            Tool::Lines => "Draws lines on the model that follow its edges: a guide, which Quad retopology runs a loop of quads along (round a mouth or an eye), or a seam, which the bake export cuts the UVs along. Drag to draw, or click points and press Enter; Alt+click a line takes it away",
             Tool::Rig => "Poses the model like a puppet. Press Rig it in the panel at the right and it works out what this is (a person, an animal, a bird...), puts a skeleton in and skins it. Then drag a hand, a foot or the head and the arm, leg or neck follows; drag the hips to move the whole body with the feet planted. Nothing sculpts while it is in hand",
             Tool::Cut => "Draws a lasso, a line or a box through the model along the way you look, and trims what's inside, slices it in two or splits it off as an object of its own; the hole is capped. Alt takes the other side. Choose which in the Cut menu or below",
             Tool::Scrape => "Planes off what stands above the plane under the brush and leaves hollows alone, for rock, armour and hair; hold Alt to fill hollows instead. Lock plane (at the panel's foot) holds the plane from where the stroke began",

@@ -78,6 +78,7 @@ mod cut;
 mod cut_bench;
 mod decimate;
 mod retopo;
+mod lines;
 mod decimate_bench;
 mod extract;
 mod extract_bench;
@@ -196,6 +197,8 @@ pub struct BarroApp {
     decimate: decimate::Decimate,
     /// Quad retopology: how many quads, what the loops follow, and one under way on a worker (`app/retopo.rs`).
     retopo: retopo::Retopo,
+    /// The Lines tool: guide and seam lines drawn on the clay (`app/lines.rs`).
+    lines: lines::LinesUi,
     /// The Cut tool: what's chosen, the outline being drawn, and a cut under way on a worker (`app/cut.rs`).
     cut: cut::Cut,
     /// The Tube and the Lathe: curves drawn in the view, built into surfaces with a live preview (`app/curve.rs`).
@@ -483,6 +486,7 @@ impl BarroApp {
             remesh: crate::app::remesh::Remesh::with_sharp(std::env::var("BARRO_REMESH_SHARP").is_ok_and(|v| v == "1")),
             decimate: Default::default(),
             retopo: Default::default(),
+            lines: Default::default(),
             cut: Default::default(),
             curve: Default::default(),
             extract: Default::default(),
@@ -1801,6 +1805,12 @@ impl BarroApp {
                 if self.editable() {
                     self.cut.tool.press(p);
                 }
+            } else if self.tool == Tool::Lines && !space && !self.gizmo.on && self.lines_press(rect, p, mods.alt) {
+                // The Lines tool: the press took hold of the model (or took a line away), and nothing sculpts.
+            } else if self.tool == Tool::Lines && !space && !self.gizmo.on {
+                // Off the model: the view turns, as it does anywhere the tool has no use for a press.
+                self.nav = preset.off_model(device, kmods);
+                self.nav_alt = mods.alt;
             } else if self.tool == Tool::Rig && !space && !self.gizmo.on && self.rig_press(&ctx, rect, p) {
                 // The Rig tool: the press took hold of a part of the body (or was a click of the guided way), and nothing sculpts.
             } else if self.tool == Tool::Rig && !space && !self.gizmo.on {
@@ -1845,6 +1855,10 @@ impl BarroApp {
             if !down && let Some(drawn) = self.cut.tool.release() {
                 self.cut_drawn(&ctx, rect, drawn, mods.alt);
             }
+        }
+        if self.lines.dragging() {
+            let at = ctx.input(|i| i.pointer.latest_pos()).unwrap_or(rect.center());
+            self.lines_drag(rect, at, down);
         }
         if self.curve.dragging() {
             let at = ctx.input(|i| i.pointer.latest_pos()).unwrap_or(rect.center());
@@ -2198,8 +2212,8 @@ impl BarroApp {
         // The brush ring, lying on the clay where it would land, and a fainter one at each symmetry copy.
         let proj = surfring::Projector::new(&self.ocam(), rect);
         let toward = self.ocam().view().row(0).truncate();
-        let shown = hover.is_some() && !self.quick.active() && (!self.gizmo.on || mods.ctrl || self.tool == Tool::Mask) && !self.gizmo.posing() && !(self.brushes.over || (self.objpanel.over || self.layers.panel.over)) && !self.camui.gizmo.over && !self.corner.over && self.nav.is_none() && !self.mask_tools.dragging() && !self.adjust.live() && self.tool != Tool::Cut && self.tool != Tool::Rig && self.curve_kind().is_none() && !self.tips.cutting;
-        if self.tool == Tool::Cut && hover.is_some() && !(self.brushes.over || (self.objpanel.over || self.layers.panel.over)) && self.nav.is_none() {
+        let shown = hover.is_some() && !self.quick.active() && (!self.gizmo.on || mods.ctrl || self.tool == Tool::Mask) && !self.gizmo.posing() && !(self.brushes.over || (self.objpanel.over || self.layers.panel.over)) && !self.camui.gizmo.over && !self.corner.over && self.nav.is_none() && !self.mask_tools.dragging() && !self.adjust.live() && self.tool != Tool::Cut && self.tool != Tool::Rig && self.tool != Tool::Lines && self.curve_kind().is_none() && !self.tips.cutting;
+        if (self.tool == Tool::Cut || self.tool == Tool::Lines) && hover.is_some() && !(self.brushes.over || (self.objpanel.over || self.layers.panel.over)) && self.nav.is_none() {
             ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
         }
         let hover_hit = hover.filter(|_| shown).and_then(|p| self.hit(rect, p));
@@ -2255,6 +2269,7 @@ impl BarroApp {
         self.gizmo_paint(ui, rect, hover);
         self.cut.tool.paint(ui.painter(), rect, mods.alt);
         self.curve_paint(ui, rect, hover);
+        self.lines_paint(&ui.painter().with_clip_rect(rect), rect, hover, mods.alt);
         self.rig_paint(ui, rect, hover);
         self.tips_cut_paint(ui, rect, hover);
         self.boolean_paint(ui.painter(), rect);
@@ -2497,6 +2512,7 @@ impl eframe::App for BarroApp {
         self.remesh_frame(&ctx);
         self.decimate_frame(&ctx);
         self.retopo_frame(&ctx);
+        self.lines_frame(&ctx);
         self.painting_frame(&ctx);
         self.cut_frame(&ctx);
         self.compose_frame(&ctx);

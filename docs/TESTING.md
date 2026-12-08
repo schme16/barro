@@ -288,6 +288,8 @@ reading back as quads and loose triangles, and cancelling (before it starts and 
 `cargo test --release retopo::tests::timing -- --ignored --nocapture` times a 200k triangle torus to 2k, 8k and 30k quads, with the progress marks. `cargo test baking` has
 the retopology through the export too (names that pair, UVs in the square).
 
+Lines on the clay (`lines.rs`) are tested without a window: `cargo test lines::` (the edge path is joined and the shortest against a plain Dijkstra, snapping a polyline, snapping again on a new mesh, the undo swap), `cargo test a_guide_line` (a guide becomes a chain of edges in the quad retopology), `cargo test seam_line` (the bake low's charts don't cross a seam line, and are left alone on another object), `cargo test drawing_and_taking_away` (undo and redo), `cargo test lines_drawn_on_objects` (the `.barro` round trip) and `cargo test a_line_over_edges` (dynamic topology).
+
 The game export pair (`baking.rs`) is tested without a window: `cargo test baking` (names, UVs, seams, the same surface, paint, parts, levels, a retopology stand-in, exploding, the files read back through the importer) and `cargo test rebake`; `cargo test --release timing_the_unwrap -- --ignored --nocapture` times the unwrap on 1.3 and 5.2 million triangles and the whole job from a 1.3 million triangle high.
 
 `BARRO_PAINT_ANSWER=<keep|drop|ask>` (with `BARRO_PRINTFIT=...+plan+go` on a painted model, `BARRO_LOOK=painted`) answers the painting question Split to fit asks (Keep by default; `ask` leaves it on screen to shoot).

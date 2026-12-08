@@ -17,15 +17,16 @@
 //!
 //! **The UVs** come from the one unwrap Barro has (`rebake::unwrap`), grown to respect seams: a chart never crosses the border between two face sets (even when
 //! the sets stay together as one part), nor an edge named in [`Seams`](crate::rebake::Seams). All the parts' charts are packed together at one size, so the
-//! texels are the same size on every part. There's no tool in the window to choose edges yet, so the only chosen seams are the face sets' borders; the unwrap
-//! takes any list of edges the day there is.
+//! texels are the same size on every part. The edges named are the **seam lines** drawn on the model with the Lines tool (`lines.rs`): each is a path of the
+//! high's edges, so it is laid on the low by where it runs (`lines::snap`: each stretch of it within a couple of the low's edges is joined by the shortest edge
+//! path between the low's nearest points), and a stretch of it that isn't near a part's low is left to the part it is near.
 //!
 //! **Exploded**, each part (its low and its high together, by the same amount) is moved away from the middle of the model until its box clears every other,
 //! so a baker that ignores names can't catch a neighbour's surface. Left in place, the names alone do the matching.
 //!
 //! Nothing here touches the window or the GPU: the app takes a [`Scene`] (a copy of the objects) and a worker calls [`export`].
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -91,6 +92,8 @@ pub struct Options {
     pub side: u32,
     /// A chart stops at the border between two face sets.
     pub sets_as_seams: bool,
+    /// A chart stops along the seam lines drawn on the model (`lines.rs`), laid on the low by where they run.
+    pub seam_lines: bool,
     /// Leave out the triangles that are hidden.
     pub visible_only: bool,
     /// The scene's unit, and the file's (glTF says metres).
@@ -100,7 +103,7 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Options {
-        Options { parts: Parts::Objects, high: HighFrom::TopLevel, low: LowFrom::Decimate(Target::Tris(10_000)), explode: None, side: 2048, sets_as_seams: true, visible_only: true, from: Unit::Mm, to: Unit::M }
+        Options { parts: Parts::Objects, high: HighFrom::TopLevel, low: LowFrom::Decimate(Target::Tris(10_000)), explode: None, side: 2048, sets_as_seams: true, seam_lines: true, visible_only: true, from: Unit::Mm, to: Unit::M }
     }
 }
 
@@ -299,6 +302,8 @@ struct Object {
     name: String,
     high: Piece,
     low: Option<Piece>,
+    /// The seam lines drawn on it, as polylines in space where the object stands.
+    seams: Vec<Vec<Vec3>>,
 }
 
 fn objects_of(scene: &Scene, opts: &Options, ctl: &Ctl, notes: &mut Vec<String>) -> Result<Vec<Object>, Stop> {
@@ -335,7 +340,9 @@ fn objects_of(scene: &Scene, opts: &Options, ctl: &Ctl, notes: &mut Vec<String>)
             notes.push(format!("{name} has nothing to write (all of it is hidden), so it was left out"));
             continue;
         }
-        out.push(Object { name, high, low });
+        // The seam lines, where the object stands (its lines were drawn on the model in its own space).
+        let seams = if opts.seam_lines { s.lines.iter().filter(|l| l.purpose == crate::lines::Purpose::Seam).map(|l| l.stood().into_iter().map(|p| m.transform_point3(p)).collect()).collect() } else { Vec::new() };
+        out.push(Object { name, high, low, seams });
     }
     if out.is_empty() {
         return Err(failed("there is nothing to write: every triangle is hidden or left out"));
@@ -403,13 +410,16 @@ pub(crate) fn unique_name(wanted: &str, taken: &mut BTreeSet<String>) -> String 
 // Parts
 
 /// Splits each object's high and low into the parts asked for, and names them.
-fn split(objects: Vec<Object>, lows: Vec<Piece>, opts: &Options, notes: &mut Vec<String>) -> Vec<(String, Piece, Piece)> {
+fn split(objects: Vec<Object>, lows: Vec<Piece>, opts: &Options, notes: &mut Vec<String>, owners: &mut Vec<usize>) -> Vec<(String, Piece, Piece)> {
     let mut taken = BTreeSet::new();
     let mut out = Vec::new();
-    for (o, low) in objects.into_iter().zip(lows) {
+    for (k, (o, low)) in objects.into_iter().zip(lows).enumerate() {
+        // Each part made below is owned by this object, which is whose seam lines it takes.
+        let owned = |out: &Vec<(String, Piece, Piece)>, owners: &mut Vec<usize>| owners.resize(out.len(), k);
         let by_sets = opts.parts == Parts::FaceSets && (o.high.sets.iter().any(|&s| s != 0) || low.sets.iter().any(|&s| s != 0));
         if !by_sets {
             out.push((unique_name(&o.name, &mut taken), low, o.high));
+            owned(&out, owners);
             continue;
         }
         let (in_high, in_low) = (o.high.set_ids(), low.set_ids());
@@ -420,6 +430,7 @@ fn split(objects: Vec<Object>, lows: Vec<Piece>, opts: &Options, notes: &mut Vec
             }
             let label = if *id == 0 { format!("{}_rest", o.name) } else { format!("{}_set{id}", o.name) };
             out.push((unique_name(&label, &mut taken), low.select(|t| low.sets[t] == *id), o.high.select(|t| o.high.sets[t] == *id)));
+            owned(&out, owners);
         }
     }
     out
@@ -429,17 +440,24 @@ fn split(objects: Vec<Object>, lows: Vec<Piece>, opts: &Options, notes: &mut Vec
 // UVs
 
 /// Unwraps every part's low into one square: charts that stop at the seams, packed at one size.
-fn unwrap_lows(parts: &[(String, Piece, Piece)], opts: &Options, ctl: &Ctl) -> Result<(Vec<Vec<[f32; 2]>>, usize, f32), Stop> {
+fn unwrap_lows(parts: &[(String, Piece, Piece)], seam_lines: &[Vec<Vec<Vec3>>], owners: &[usize], opts: &Options, ctl: &Ctl) -> Result<(Vec<Vec<[f32; 2]>>, usize, f32), Stop> {
     // The parts side by side in one mesh, so one packing covers them (they share no points, so no chart joins two parts).
     let (mut pos, mut tris, mut sets) = (Vec::new(), Vec::new(), Vec::new());
-    for (_, low, _) in parts.iter() {
+    // The seam lines, laid on each part's own low (a line is laid only where it runs beside the low), in the numbers of the whole.
+    let mut cuts: HashSet<(u32, u32)> = HashSet::new();
+    for (k, (_, low, _)) in parts.iter().enumerate() {
         let base = pos.len() as u32;
+        if let Some(lines) = owners.get(k).and_then(|&o| seam_lines.get(o)).filter(|l| !l.is_empty()) {
+            let net = crate::lines::Plain::of(&low.pos, &low.tris);
+            let paths: Vec<Vec<u32>> = lines.iter().flat_map(|l| crate::lines::snap(&net, l, net.edge * 0.5, net.edge * crate::lines::REACH_EDGES)).collect();
+            cuts.extend(crate::lines::edges_of(paths.iter().map(|p| &p[..])).into_iter().map(|(a, b)| (a + base, b + base)));
+        }
         pos.extend_from_slice(&low.pos);
         tris.extend(low.tris.iter().map(|t| t.map(|v| v + base)));
         sets.extend(if low.sets.len() == low.tris.len() { low.sets.clone() } else { vec![0; low.tris.len()] });
     }
     let seam_sets: &[u16] = if opts.sets_as_seams && sets.iter().any(|&s| s != 0) { &sets } else { &[] };
-    let got = rebake::unwrap_seamed(&pos, &tris, opts.side, &Seams { sets: seam_sets, edges: None }, ctl)?;
+    let got = rebake::unwrap_seamed(&pos, &tris, opts.side, &Seams { sets: seam_sets, edges: (!cuts.is_empty()).then_some(&cuts) }, ctl)?;
     let mut uvs = Vec::with_capacity(parts.len());
     let mut at = 0;
     for (_, low, _) in parts.iter() {
@@ -517,12 +535,14 @@ pub fn build(scene: &Scene, opts: &Options, ctl: &Ctl) -> Result<Built, Stop> {
     (ctl.say)(0.4);
     let lows = lows(&mut objects, opts, ctl)?;
     (ctl.say)(0.7);
-    let split = split(objects, lows, opts, &mut notes);
+    let seam_lines: Vec<Vec<Vec<Vec3>>> = objects.iter().map(|o| o.seams.clone()).collect();
+    let mut owners = Vec::new();
+    let split = split(objects, lows, opts, &mut notes, &mut owners);
     if split.is_empty() {
         return Err(failed("no part has both a high and a low to write"));
     }
     let after = Ctl { say: &|f| (ctl.say)(0.7 + 0.2 * f), cancel: ctl.cancel };
-    let (uvs, charts, area) = unwrap_lows(&split, opts, &after)?;
+    let (uvs, charts, area) = unwrap_lows(&split, &seam_lines, &owners, opts, &after)?;
     let mut parts: Vec<Part> = split.into_iter().zip(uvs).map(|((name, low, high), uv)| Part { name, low, uv, high }).collect();
     if let Some(gap) = opts.explode {
         explode(&mut parts, gap);
