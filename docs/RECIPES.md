@@ -123,20 +123,78 @@ The recipe's own camera step sets the view where it says at once, so in practice
 | `tool` | a brush's name, as the brush panel and `BARRO_TOOL` have it (`draw`, `clay`, `clay buildup`, `inflate`, `smooth`, `flatten`, `scrape`, `polish`, `pinch`, `dam standard`, `crease`, `seam`, `grab`, `elastic grab`, `snake hook`, `mask`, `paint`, `face set`, `history`, `stamp`). Case, spaces and dashes don't matter. The tools that draw an outline or a curve (`cut`, `tube`, `lathe`, `trace`, `rig`, `lines`) aren't strokes |
 | `radius` | the ring's size in points of the screen, as the Size slider has it. Or `world_radius`: in model units, as with World on. One of the two |
 | `strength` | 0 to 1 (the brush's own if left out) |
-| `path` | points on the model, each `[x, y, z]` **in the scene's space**, projected to the screen through the camera. Or `screen`: points of the view, each `[across, down]` from 0 to 1. One of the two |
+| `path` | points on the model, each `[x, y, z]` **in the scene's space**, projected to the screen through the camera. Or `screen`: points of the view, each `[across, down]` from 0 to 1. Or `surface`: points on the clay with no camera (see below). One of the three |
 | `pressure` | a number from 0 to 1 for each point, or one number for all. Eased between the points. Turns the pen on for this stroke and every stroke after it (a stroke with no `pressure` then presses at 1) |
 | `spacing` | points of the screen the pointer moves a frame (6 unless said, 0.5 to 200). It was called `step`, which is the key that says what a step is, so it could not be set: use `spacing` (the same in `paint`, `face_set` and `fur`) |
 | `invert` | Alt held: Draw digs, Paint rubs colour off |
 | `trim` | `true` or `false`: Flatten's and Scrape's Trim for this stroke, a flat facet cut to the plane under the start of the stroke (the window's own if left out, and it stays as set for the strokes after) |
 | `object` | the object to work on |
-| `allow_miss` | the first point may be off the clay (a Grab that begins on it is fine without) |
+| `allow_miss` | points that miss the clay no longer fail the step: they are left out and the stroke begins at the first point that is on the clay (see below) |
 
 The pointer rests on the first point for a frame, presses, goes along the path a frame at a time and lets go: the real stroke, undo step and all. The run checks the points first. The first
 point has to be on the clay as the camera sees it, or the stroke would never begin, so the step fails and says so. Later points that are off the clay, or hidden behind other clay (the point is on the
 model but the camera sees something nearer), are noted on the step's line. A stroke that begins and changes nothing is noted too.
 
+**`allow_miss`.** A long path with one bad point (a ray that slid off the edge of the model) need not stop the run. With `"allow_miss": true` a point of a `path` or `screen` that finds no clay
+under the pen, or a `path` point that is out of the view altogether, is left out, and the pointer goes straight on from the point before it to the one after (a `pressure` list drops the same
+points' numbers). The stroke begins at the first point that is on the clay. The step's line says how many were left out: `(3 of 41 points off the clay, skipped)`. Points hidden behind other clay
+are still noted and kept. If none of the points is on the clay the step still fails. Without `allow_miss` the old strictness stays: the first point must be on the clay, and later misses are
+only noted.
+
+### A path given on the surface: `surface`
+
+A `stroke`, `paint` or `face_set` step may give its path on the clay itself instead of through the screen, for an agent that has already worked out where the points are (a ray-cast
+outside Barro, say) and doesn't want the camera to have to see them:
+
+```json
+{ "step": "paint", "colour": "#cc5533", "world_radius": 0.06, "strength": 0.8,
+  "surface": [[0.10, 0.52, 0.80, 0.1, 0.2, 0.97], [0.25, 0.50, 0.77]], "pressure": [0.4, 1.0] }
+```
+
+Each point is `[x, y, z]` or `[x, y, z, nx, ny, nz]`, in the scene's space, on or near the model. The step needs no `camera` step and the points may be on the far side, behind other clay, or off
+the view: nothing is projected. It does not press a pointer either. Barro goes along the line through the points, lays a dab every share of the radius that the brush spaces its dabs by in the
+window (the same gap), puts each on the nearest clay, and applies the brush there through the brush's own code, as one stroke and one undo step, with the symmetry, auto masks and Trim as set.
+A few dabs a frame, so a long path takes a moment.
+
+- **Size.** `world_radius` is required, in model units (the object's own, as with World on). `radius` (points of the screen) means nothing without a view, so giving it with `surface` fails the step
+  when the recipe is read, and says so. `spacing` is points of the screen too, so it fails the same way. `strength`, `pressure` (one for each point, eased along the line), `invert` and `trim`
+  work as in any stroke.
+- **The normal** is optional. With it, a point looks first at the clay that faces that way, so a thin part (an ear, a wing, a fin) is taken from the side it was aimed at and not from the
+  nearer other side of it. Between two points that both have normals the normal is eased too.
+- **Near the model.** A point has to be within `world_radius` of the clay (nearer than the brush could touch). A point further off fails the step, naming it and how far it is; with `allow_miss`
+  it is left out (noted on the line) and the line goes on to the next. The dabs between points are put on the nearest clay however far the line strays.
+- **Sculpting brushes** follow the clay as the strokes before them in the same step moved it: each dab is put where the clay now is, along the way it faced, as the pointer would find it.
+- **Which brushes.** All the brushes of the list above except Grab, Elastic grab, Snake hook and Stamp, which take hold under the pointer and drag along the screen (they need `path` or `screen`).
+  `fur` has no `surface` form (it draws a curve with the Tube tool from the pen, which needs the camera).
+- **A path of at most 20000 dabs** (a speck of a radius along a long line fails, and says how many it would take).
+- The step's line is `N dabs along M points`.
+
 `paint` is a stroke with the Paint brush (colour is for scripts and agents, and is not in the window): it needs `"colour": "#rrggbb"` (or `"#rgb"`, or `[red, green, blue]`).
 `face_set` is a stroke with the Face set brush: it needs `"set": <number from 1>` (with `invert` it takes the clay out of any set). Both take the other fields of a stroke.
+
+### `fill`: colour a whole region at once
+
+```json
+{ "step": "fill", "colour": "#e8a96a", "object": "creature" }
+{ "step": "fill", "colour": "#202020", "face_set": 3 }
+{ "step": "fill", "colour": "#fff", "face_set": [2, 5], "strength": 0.5 }
+{ "step": "fill", "colour": "#cc3333", "mask": true }
+```
+
+Colours a region in one go, a stroke's worth of paint with no strokes (390 strokes over 12 cameras become a handful of steps), as one undo step. It is the Paint bar's **Fill** (the same code) with
+the region chosen by the step:
+
+| field | meaning |
+| --- | --- |
+| `colour` | `"#rrggbb"`, `"#rgb"` or `[red, green, blue]`; `color` works too |
+| `object` | the object to fill (the one in hand if left out) |
+| `face_set` | a set's number, or a list of them: every point of a triangle in one of the sets (0 is the clay in no set). A point on the border of two sets is in both, so it takes whichever fills last. A set the object doesn't have fails the step and lists the sets it has |
+| `mask` | `true`: where the mask is, **weighted by it** (a half-masked point takes half the way to the colour). `"outside"`: where it isn't (what the mask leaves free), which is exactly what the window's Fill does. An object with no mask fails the step |
+| `strength` | 0 to 1 (1 if left out): how far each point goes towards the colour. 1 is the colour outright; 0.5 on bare clay is the colour at half the paint, on painted clay the half way between |
+
+Give at most one of `face_set` and `mask`. With neither, **all of the object** is filled, whatever the mask says (the window's Fill leaves masked clay alone: use `"mask": "outside"` for that).
+A fill by face set ignores the mask. The step's line says how many points changed, and a fill of what is already that colour says it changed none. Filling over paint blends as the brush does: the
+colour moves each point towards itself by `strength`, and the amount of paint towards full.
 
 ### `lids`: fit lids to an eye
 
@@ -201,7 +259,7 @@ A `budgets` count is at least 24, and a name no object has is noted in the log.
 ## What a recipe can't do
 
 - Place an object with a non-uniform scale (no object has one in Barro): make the shape the size and proportion it should be (`size`, `radius`), then use `scale` for all-round.
-- Hold a brush still, or stroke on the far side of the model: the camera has to see the points. Turn it with a `camera` step between strokes.
+- Hold a brush still, or stroke through the screen on the far side of the model: a `path` has to be seen by the camera (turn it with a `camera` step between strokes), or give the path as a `surface`, which needs no view.
 - Anything Barro asks a question about (the dialog that asks whether to drop levels, a painted model's keep or drop): a recipe works on clay from its own shapes, and a question that comes up is a failed step.
 
 ## Where it is in the code

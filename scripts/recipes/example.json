@@ -1,4 +1,4 @@
-// A small creature, sculpted with no hands: two spheres joined, rebuilt as even clay, cheeks, a smile, a smoothed neck, some colour, and the files.
+// A small creature, sculpted with no hands: two spheres joined, rebuilt as even clay, cheeks, a smile, a smoothed neck, some colour (a fill and strokes), and the files.
 //
 // Run it on a hidden display, so nothing opens on your desktop, and read the lines it prints (one for each step; a step that can't be done
 // stops the run with its number, kind and why, and a non-zero exit):
@@ -32,9 +32,13 @@
     // Smooth where the head meets the body.
     { "step": "stroke", "tool": "smooth", "radius": 55, "strength": 0.6, "path": [[0, 0.8, 0.834], [0, 0.7, 0.759], [0, 0.6, 0.8]], "pressure": 1.0 },
 
-    // Colour: a pale belly, a warm forehead.
+    // Colour: all of it a warm tan at once (a fill, one undo step), then a pale belly and a warm forehead stroked on the front.
+    { "step": "fill", "colour": "#c9a27a" },
     { "step": "paint", "colour": "#f2dcb0", "radius": 70, "strength": 1.0, "path": [[0, 0.2, 0.98], [0, -0.1, 0.995], [0, -0.3, 0.954]], "pressure": 1.0 },
     { "step": "paint", "colour": "#e8a96a", "radius": 40, "strength": 1.0, "path": [[-0.3, 1.5, 0.8185], [0, 1.6, 0.834], [0.3, 1.5, 0.8185]], "pressure": 1.0 },
+
+    // A dark stripe down the back, given on the clay itself (`surface`, in the scene's space, with a `world_radius` in model units): no camera sees it, nothing is projected.
+    { "step": "paint", "colour": "#4a3a2a", "world_radius": 0.08, "strength": 1.0, "surface": [[-0.3, 0.2, -0.933], [0, 0.3, -0.954], [0.3, 0.2, -0.933]] },
 
     // A picture of the finished clay from the front (just the model, no panels), 800 pixels across.
     { "step": "shot", "path": "target/recipes/example_front.png", "width": 800 },

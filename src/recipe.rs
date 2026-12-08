@@ -16,6 +16,7 @@ use serde_json::{Map, Value};
 use crate::blobs::{Ball, MAX_BALLS};
 use crate::brush::Tool;
 use crate::primitives::{Kind, Settings};
+use crate::surfacepath::Point;
 
 /// How long a step may take before the run gives up on it, in seconds, unless the recipe says otherwise.
 pub const DEFAULT_TIMEOUT: f32 = 600.0;
@@ -49,6 +50,7 @@ pub enum Step {
     FaceSets(FaceSets),
     Wait(Wait),
     Shot(Shot),
+    Fill(Fill),
 }
 
 impl Step {
@@ -69,6 +71,7 @@ impl Step {
             Step::FaceSets(_) => "face_sets",
             Step::Wait(_) => "wait",
             Step::Shot(_) => "shot",
+            Step::Fill(_) => "fill",
         }
     }
 }
@@ -141,6 +144,8 @@ pub enum Route {
     Model(Vec<Vec3>),
     /// Points of the view, each 0 to 1 across and down it.
     Screen(Vec<[f32; 2]>),
+    /// Points on (or near) the clay in the scene's space, with no camera: the brush is laid there directly (`surfacepath.rs`), and the size is `Size::World`.
+    Surface(Vec<Point>),
 }
 
 impl Route {
@@ -148,6 +153,7 @@ impl Route {
         match self {
             Route::Model(p) => p.len(),
             Route::Screen(p) => p.len(),
+            Route::Surface(p) => p.len(),
         }
     }
 }
@@ -254,6 +260,27 @@ pub struct FaceSets {
     pub what: SetsDo,
 }
 
+/// Where a `fill` puts its colour.
+#[derive(Clone, PartialEq, Debug)]
+pub enum Region {
+    /// All of the object, whatever the mask says.
+    Object,
+    /// The points of the triangles in these face sets (0 is the clay in no set).
+    FaceSets(Vec<u16>),
+    /// Where the mask is, by how much it is (`"mask": true`), or (`outside`) what the mask leaves free, as the Paint bar's Fill does.
+    Mask { outside: bool },
+}
+
+/// Colours a whole region at once, as the Paint bar's Fill does the free clay: one undo step.
+#[derive(Clone, Debug)]
+pub struct Fill {
+    pub object: Option<String>,
+    pub colour: [u8; 3],
+    pub region: Region,
+    /// How far each point goes towards the colour, 0 to 1 (1: all the way).
+    pub strength: f32,
+}
+
 /// Lets the run go a while with nothing asked of the window.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Wait {
@@ -321,7 +348,7 @@ impl Recipe {
     }
 }
 
-const KINDS: [&str; 16] = ["primitive", "merge", "remesh", "select", "camera", "stroke", "paint", "face_set", "face_sets", "lids", "fur", "open", "save", "bake", "wait", "shot"];
+const KINDS: [&str; 17] = ["primitive", "merge", "remesh", "select", "camera", "stroke", "paint", "face_set", "face_sets", "lids", "fur", "open", "save", "bake", "wait", "shot", "fill"];
 
 /// Reads a step's other fields as `T`, with the words serde gives for a field that is missing, unknown or the wrong kind of value.
 fn fields<T: for<'de> Deserialize<'de>>(mut map: Map<String, Value>) -> Result<T, String> {
@@ -505,6 +532,7 @@ impl Step {
                 };
                 Ok(Step::FaceSets(FaceSets { object: raw.object, what }))
             }
+            "fill" => Fill::read(map, names).map(Step::Fill),
             "wait" => {
                 let raw: WaitRaw = fields(map)?;
                 let wait = match (raw.seconds, raw.frames) {
@@ -649,6 +677,17 @@ struct CameraRaw {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct FillRaw {
+    object: Option<String>,
+    colour: Option<Value>,
+    color: Option<Value>,
+    face_set: Option<Value>,
+    mask: Option<Value>,
+    strength: Option<f32>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct StrokeRaw {
     object: Option<String>,
     tool: Option<String>,
@@ -657,6 +696,7 @@ struct StrokeRaw {
     strength: Option<f32>,
     path: Option<Vec<[f32; 3]>>,
     screen: Option<Vec<[f32; 2]>>,
+    surface: Option<Vec<Vec<f32>>>,
     pressure: Option<Value>,
     spacing: Option<f32>,
     #[serde(default)]
@@ -888,6 +928,55 @@ pub fn placement(position: Vec3, rotation_degrees: [f32; 3], scale: f32) -> Affi
     Affine3A::from_scale_rotation_translation(Vec3::splat(scale), Quat::from_euler(glam::EulerRot::ZYX, z, y, x), position)
 }
 
+impl Fill {
+    fn read(map: Map<String, Value>, names: &Names) -> Result<Fill, String> {
+        let raw: FillRaw = fields(map)?;
+        names.check(&raw.object)?;
+        let colour = match raw.colour.or(raw.color) {
+            Some(v) => colour_of(&v)?,
+            None => return Err("it needs a `colour`, \"#rrggbb\" or [red, green, blue]".to_string()),
+        };
+        if raw.strength.is_some_and(|s| !s.is_finite() || !(0.0..=1.0).contains(&s)) {
+            return Err("`strength` has to be between 0 (nothing) and 1 (all the way to the colour)".to_string());
+        }
+        let sets = match raw.face_set {
+            None => None,
+            Some(Value::Number(n)) => Some(vec![set_number(&n)?]),
+            Some(Value::Array(a)) => {
+                if a.is_empty() {
+                    return Err("`face_set` is a list with no numbers".to_string());
+                }
+                let mut list = Vec::new();
+                for v in &a {
+                    let Value::Number(n) = v else { return Err("`face_set` has to be a set's number, or a list of them".to_string()) };
+                    list.push(set_number(n)?);
+                }
+                Some(list)
+            }
+            Some(_) => return Err("`face_set` has to be a set's number, or a list of them".to_string()),
+        };
+        let mask = match raw.mask {
+            None | Some(Value::Bool(false)) => None,
+            Some(Value::Bool(true)) => Some(false),
+            Some(Value::String(s)) if s.trim().eq_ignore_ascii_case("outside") => Some(true),
+            Some(Value::String(s)) if s.trim().eq_ignore_ascii_case("inside") => Some(false),
+            Some(_) => return Err("`mask` is true (where the mask is, weighted by it) or \"outside\" (where it isn't, as the Paint bar's Fill does)".to_string()),
+        };
+        let region = match (sets, mask) {
+            (Some(_), Some(_)) => return Err("give `face_set` (the points of a set) or `mask`, not both: a fill has one region".to_string()),
+            (Some(sets), None) => Region::FaceSets(sets),
+            (None, Some(outside)) => Region::Mask { outside },
+            (None, None) => Region::Object,
+        };
+        Ok(Fill { object: raw.object, colour, region, strength: raw.strength.unwrap_or(1.0) })
+    }
+}
+
+/// A face set's number in a `fill`: 0 (the clay in no set) up to what a set can be.
+fn set_number(n: &serde_json::Number) -> Result<u16, String> {
+    n.as_u64().and_then(|v| u16::try_from(v).ok()).ok_or_else(|| format!("`face_set` has {n}, which isn't a set's number (0 is the clay in no set, then 1 and up)"))
+}
+
 impl Stroke {
     fn read(kind: &str, map: Map<String, Value>, names: &Names) -> Result<Stroke, String> {
         let raw: StrokeRaw = fields(map)?;
@@ -909,6 +998,16 @@ impl Stroke {
         if kind == "paint" && tool != Tool::Paint || kind == "face_set" && tool != Tool::FaceSet {
             return Err(format!("this step uses the {} brush, not {}", if kind == "paint" { "Paint" } else { "Face set" }, tool.name()));
         }
+        let surface = raw.surface.is_some();
+        if surface && raw.radius.is_some() {
+            return Err("a `surface` path needs `world_radius` (in model units), not `radius`: a radius in points of the screen means nothing when there is no view of the path".to_string());
+        }
+        if surface && raw.spacing.is_some() {
+            return Err("`spacing` is points of the screen, which a `surface` path has none of: its dabs are spaced as the brush spaces them, a share of the radius".to_string());
+        }
+        if surface && (tool.drags() || tool == Tool::Stamp) {
+            return Err(format!("{} can't follow a `surface` path: it takes hold of the clay and drags it along the screen, so it needs a `path` or a `screen` the camera sees", tool.name()));
+        }
         let size = match (raw.radius, raw.world_radius) {
             (Some(r), None) => {
                 if !r.is_finite() || !(1.0..=1000.0).contains(&r) {
@@ -921,16 +1020,19 @@ impl Stroke {
                 Size::World(r)
             }
             (Some(_), Some(_)) => return Err("give `radius` (points of the screen) or `world_radius` (model units), not both".to_string()),
+            (None, None) if surface => return Err("a `surface` path needs a `world_radius` (model units): the brush's size on the clay".to_string()),
             (None, None) => return Err("it needs a `radius` (points of the screen) or a `world_radius` (model units)".to_string()),
         };
         if raw.strength.is_some_and(|s| !s.is_finite() || !(0.0..=1.0).contains(&s)) {
             return Err("`strength` has to be between 0 and 1".to_string());
         }
-        let path = match (raw.path, raw.screen) {
-            (Some(p), None) => Route::Model(p.into_iter().map(Vec3::from_array).collect()),
-            (None, Some(p)) => Route::Screen(p),
-            (Some(_), Some(_)) => return Err("give `path` (points on the model) or `screen` (points of the view), not both".to_string()),
-            (None, None) => return Err("it needs a `path` (points on the model, each [x, y, z]) or a `screen` (points of the view, each [across, down], 0 to 1)".to_string()),
+        let path = match (raw.path, raw.screen, raw.surface) {
+            (Some(p), None, None) => Route::Model(p.into_iter().map(Vec3::from_array).collect()),
+            (None, Some(p), None) => Route::Screen(p),
+            (None, None, Some(p)) => Route::Surface(surface_points(&p)?),
+            (None, None, None) => return Err("it needs a `path` (points on the model, each [x, y, z], seen through the camera), a `screen` (points of the view, each [across, down], 0 to 1) or a `surface` (points on the clay in the scene's space, each [x, y, z] or [x, y, z, nx, ny, nz])".to_string()),
+            (Some(_), Some(_), None) => return Err("give `path` (points on the model) or `screen` (points of the view), not both".to_string()),
+            _ => return Err("give one of `path` (points on the model, seen through the camera), `screen` (points of the view) or `surface` (points on the clay, no camera), not more than one".to_string()),
         };
         if path.len() == 0 {
             return Err("the path has no points".to_string());
@@ -938,6 +1040,7 @@ impl Stroke {
         let bad = match &path {
             Route::Model(p) => p.iter().position(|p| !p.is_finite()),
             Route::Screen(p) => p.iter().position(|p| p.iter().any(|v| !v.is_finite() || !(-0.5..=1.5).contains(v))),
+            Route::Surface(_) => None,
         };
         if let Some(i) = bad {
             return Err(format!("point {} of the path isn't a usable place (a screen point is 0 to 1 across and down the view)", i + 1));
@@ -975,6 +1078,37 @@ impl Stroke {
         };
         Ok(Stroke { label, object: raw.object, tool, size, strength: raw.strength, path, pressure, spacing: spacing_of(raw.spacing)?, invert: raw.invert, trim: raw.trim, colour, set, allow_miss: raw.allow_miss })
     }
+}
+
+/// What is left of a path's points (or the pressures that go with them) once the ones that found no clay (`missed`) are left out, in order: with `allow_miss`
+/// the stroke then begins at the first point that is on the clay and goes straight on from one to the next.
+pub fn keep_hits<T: Copy>(items: &[T], missed: &[bool]) -> Vec<T> {
+    items.iter().zip(missed).filter(|(_, m)| !**m).map(|(v, _)| *v).collect()
+}
+
+/// A `surface` path's points: `[x, y, z]` or `[x, y, z, nx, ny, nz]`, with the way the clay faces there.
+fn surface_points(list: &[Vec<f32>]) -> Result<Vec<Point>, String> {
+    list.iter()
+        .enumerate()
+        .map(|(i, p)| {
+            if p.len() != 3 && p.len() != 6 {
+                return Err(format!("point {} of `surface` has {} numbers: give [x, y, z], or [x, y, z, nx, ny, nz] with the clay's normal", i + 1, p.len()));
+            }
+            if p.iter().any(|v| !v.is_finite()) {
+                return Err(format!("point {} of `surface` isn't a usable place", i + 1));
+            }
+            let normal = if p.len() == 6 {
+                let n = Vec3::new(p[3], p[4], p[5]);
+                if n.length() < 1e-6 {
+                    return Err(format!("point {} of `surface` has a normal of no length ([nx, ny, nz] can't be 0, 0, 0)", i + 1));
+                }
+                Some(n.normalize())
+            } else {
+                None
+            };
+            Ok(Point { at: Vec3::new(p[0], p[1], p[2]), normal })
+        })
+        .collect()
 }
 
 /// The brushes a stroke can use: the ones that sculpt, paint or mark the clay under the pen (not the tools that draw an outline or a curve).
@@ -1304,6 +1438,84 @@ mod tests {
     }
 
     #[test]
+    fn fills_are_read_and_checked() {
+        let fill = |extra: &str| format!(r##"[ {{ "step": "fill", {extra} }} ]"##);
+        let read = |extra: &str| match parse(&fill(extra)).unwrap().steps.remove(0) {
+            Step::Fill(f) => f,
+            _ => panic!("not a fill"),
+        };
+        // No region is all of the object; the colour is a hex string or three numbers, `color` too.
+        let f = read(r##""colour": "#e8a96a""##);
+        assert_eq!((f.colour, f.region.clone(), f.strength, f.object.clone()), ([0xe8, 0xa9, 0x6a], Region::Object, 1.0, None));
+        assert_eq!(read(r#""color": [1, 2, 3], "object": "Sphere", "strength": 0.25"#).strength, 0.25);
+        // A face set is a number or a list of them, 0 being the clay in no set.
+        assert_eq!(read(r##""colour": "#fff", "face_set": 3"##).region, Region::FaceSets(vec![3]));
+        assert_eq!(read(r##""colour": "#fff", "face_set": [2, 0, 5]"##).region, Region::FaceSets(vec![2, 0, 5]));
+        // The mask: where it is, or (outside) where it isn't.
+        assert_eq!(read(r##""colour": "#fff", "mask": true"##).region, Region::Mask { outside: false });
+        assert_eq!(read(r##""colour": "#fff", "mask": "outside""##).region, Region::Mask { outside: true });
+        assert_eq!(read(r##""colour": "#fff", "mask": false"##).region, Region::Object);
+        fails(&fill(r#""face_set": 2"#), &["step 1 (fill)", "needs a `colour`"]);
+        fails(&fill(r##""colour": "#ggg""##), &["step 1 (fill)", "isn't \"#rrggbb\""]);
+        fails(&fill(r##""colour": "#fff", "strength": 1.5"##), &["`strength`", "0 (nothing) and 1"]);
+        fails(&fill(r##""colour": "#fff", "face_set": 2, "mask": true"##), &["`face_set`", "`mask`", "not both"]);
+        fails(&fill(r##""colour": "#fff", "face_set": []"##), &["`face_set` is a list with no numbers"]);
+        fails(&fill(r##""colour": "#fff", "face_set": -1"##), &["`face_set` has -1", "isn't a set's number"]);
+        fails(&fill(r##""colour": "#fff", "face_set": 70000"##), &["`face_set` has 70000"]);
+        fails(&fill(r##""colour": "#fff", "face_set": "head""##), &["`face_set` has to be a set's number"]);
+        fails(&fill(r##""colour": "#fff", "face_set": [1, "x"]"##), &["`face_set` has to be a set's number"]);
+        fails(&fill(r##""colour": "#fff", "mask": "inverted""##), &["`mask` is true", "\"outside\""]);
+        fails(&fill(r##""colour": "#fff", "object": "ghost""##), &["step 1 (fill)", "no object called \"ghost\""]);
+        fails(&fill(r##""colour": "#fff", "radius": 3"##), &["step 1 (fill)", "unknown field `radius`"]);
+    }
+
+    #[test]
+    fn surface_paths_are_read_and_checked() {
+        let stroke = |extra: &str| format!(r#"[ {{ "step": "stroke", "tool": "inflate", {extra} }} ]"#);
+        let read = |extra: &str| match parse(&stroke(extra)).unwrap().steps.remove(0) {
+            Step::Stroke(s) => s,
+            _ => panic!("not a stroke"),
+        };
+        // Three numbers a point, or six with the clay's normal (which is made a unit length).
+        let s = read(r#""world_radius": 0.1, "surface": [[0, 0, 1], [0, 2, 0, 0, 0, 3]]"#);
+        assert_eq!(s.size, Size::World(0.1));
+        let Route::Surface(p) = &s.path else { panic!("not a surface path") };
+        assert_eq!((p.len(), p[0].normal, p[1].at, p[1].normal), (2, None, Vec3::new(0.0, 2.0, 0.0), Some(Vec3::Z)));
+        assert_eq!(s.path.len(), 2);
+        // The paint and face set steps take one too, and pressure goes with the points.
+        let paint = parse(r##"[ { "step": "paint", "colour": "#fff", "world_radius": 0.1, "surface": [[0, 0, 1], [0, 1, 1]], "pressure": [0.2, 1], "allow_miss": true } ]"##).unwrap();
+        let Step::Stroke(p) = &paint.steps[0] else { panic!("not a stroke") };
+        assert!(matches!(p.path, Route::Surface(_)) && p.allow_miss && p.pressure == vec![0.2, 1.0] && p.tool == Tool::Paint);
+        parse(r#"[ { "step": "face_set", "set": 2, "world_radius": 0.1, "surface": [[0, 0, 1]] } ]"#).unwrap();
+        // The size has to be in model units: there is no view for a radius in points to mean anything in.
+        fails(&stroke(r#""radius": 30, "surface": [[0, 0, 1]]"#), &["step 1 (stroke)", "`surface`", "needs `world_radius`", "points of the screen means nothing"]);
+        fails(&stroke(r#""surface": [[0, 0, 1]]"#), &["`surface`", "needs a `world_radius`"]);
+        fails(&stroke(r#""world_radius": 0.1, "surface": [[0, 0, 1]], "spacing": 4"#), &["`spacing`", "`surface`"]);
+        fails(&stroke(r#""world_radius": 0.1, "surface": [[0, 0, 1]], "path": [[0, 0, 1]]"#), &["not more than one"]);
+        fails(&stroke(r#""world_radius": 0.1, "surface": [[0, 0, 1]], "screen": [[0.5, 0.5]]"#), &["not more than one"]);
+        fails(&stroke(r#""world_radius": 0.1, "surface": []"#), &["no points"]);
+        fails(&stroke(r#""world_radius": 0.1, "surface": [[0, 0]]"#), &["point 1 of `surface` has 2 numbers", "[x, y, z, nx, ny, nz]"]);
+        fails(&stroke(r#""world_radius": 0.1, "surface": [[0, 0, 1], [0, 0, 1, 0, 1]]"#), &["point 2 of `surface` has 5 numbers"]);
+        fails(&stroke(r#""world_radius": 0.1, "surface": [[0, 0, 1, 0, 0, 0]]"#), &["point 1 of `surface`", "normal of no length"]);
+        fails(&stroke(r#""world_radius": 0.1, "surface": [[0, 0, 1], [0, 0, 1]], "pressure": [1]"#), &["1 numbers for 2 points"]);
+        fails(&stroke(r#""world_radius": 0.1, "surface": [["a", 0, 1]]"#), &["step 1 (stroke)", "invalid type"]);
+        fails(r#"[ { "step": "stroke", "tool": "grab", "world_radius": 0.1, "surface": [[0, 0, 1]] } ]"#, &["Grab can't follow a `surface` path"]);
+        fails(r#"[ { "step": "stroke", "tool": "snake hook", "world_radius": 0.1, "surface": [[0, 0, 1]] } ]"#, &["can't follow a `surface` path"]);
+        // The screen's own paths still need their own words, and still say so.
+        fails(&stroke(r#""radius": 20"#), &["needs a `path`", "`surface`"]);
+        let m = read(r#""radius": 20, "path": [[0, 0, 1], [0, 1, 1]], "allow_miss": true"#);
+        assert!(m.allow_miss && matches!(m.path, Route::Model(_)));
+    }
+
+    #[test]
+    fn allow_miss_leaves_out_the_points_that_miss_and_begins_at_the_first_that_is_on_the_clay() {
+        let missed = [true, true, false, true, false, false];
+        assert_eq!(keep_hits(&[0.1, 0.2, 0.3, 0.4, 0.5, 0.6], &missed), vec![0.3, 0.5, 0.6]);
+        assert_eq!(keep_hits(&[1, 2], &[false, false]), vec![1, 2]);
+        assert!(keep_hits(&[1, 2], &[true, true]).is_empty());
+    }
+
+    #[test]
     fn strokes_are_checked() {
         let stroke = |extra: &str| format!(r#"[ {{ "step": "stroke", {extra} }} ]"#);
         let ok = r#""tool": "draw", "radius": 20, "path": [[0, 0, 1]]"#;
@@ -1431,10 +1643,10 @@ mod tests {
     #[test]
     fn every_kind_is_listed_and_every_listed_kind_is_read() {
         // The words that list the steps are the ones the reader knows, bake and the new ones included.
-        for want in ["primitive", "merge", "remesh", "select", "camera", "stroke", "paint", "face_set", "face_sets", "lids", "fur", "open", "save", "bake", "wait", "shot"] {
+        for want in ["primitive", "merge", "remesh", "select", "camera", "stroke", "paint", "face_set", "face_sets", "lids", "fur", "open", "save", "bake", "wait", "shot", "fill"] {
             assert!(KINDS.contains(&want), "{want} is missing from the list of steps");
         }
-        assert_eq!(KINDS.len(), 16);
+        assert_eq!(KINDS.len(), 17);
         for kind in KINDS {
             // Whatever is wrong with an empty step, it isn't that the step is unknown.
             let why = parse(&format!(r#"[ {{ "step": "{kind}" }} ]"#)).err().unwrap_or_default();

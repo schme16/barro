@@ -992,6 +992,30 @@ impl BarroApp {
         ctx.input(|i| i.modifiers.alt) || (self.prefs.eraser_inverts && self.active.as_ref().is_some_and(|a| a.eraser))
     }
 
+    /// A stroke of `tool` as the window's settings have it: symmetry, the auto masks, Lock plane, Trim, the colour, the set (a new one when none is in hand), the
+    /// tip's shape, and the pin the History brush paints from. The window's press and a recipe's surface path both begin one this way.
+    pub(super) fn fresh_stroke(&mut self, tool: Tool, pin: Option<std::sync::Arc<Vec<Vec3>>>) -> Stroke {
+        let before = std::mem::take(&mut self.spare);
+        let mut stroke = Stroke::begin(tool, &self.mesh, before);
+        stroke.auto_mask(self.auto, &self.mesh);
+        stroke.symmetry(self.sym.copies_in(self.object));
+        stroke.lock_plane = self.lock_plane;
+        stroke.trim = self.trim;
+        stroke.paint = self.paint;
+        stroke.shaped(self.shapes.of(tool).clone(), self.ocam().view().row(0).truncate());
+        if let Some(pin) = pin {
+            stroke.pinned(pin);
+        }
+        if tool == Tool::FaceSet {
+            // Painting with no set in hand is painting a new one.
+            if self.sets.current == 0 {
+                self.sets.current = self.next_set();
+            }
+            stroke.set_id = self.sets.current;
+        }
+        stroke
+    }
+
     fn begin_stroke(&mut self, ctx: &egui::Context, rect: Rect, p: Pos2) {
         let tool = self.stroke_tool(ctx);
         // A stroke on the card that is still waiting for its last pages to come back (the pen was lifted and put down again within a few frames)
@@ -1027,24 +1051,7 @@ impl BarroApp {
         if tool == Tool::Stamp && !self.stamp_ready() {
             return;
         }
-        let before = std::mem::take(&mut self.spare);
-        let mut stroke = Stroke::begin(tool, &self.mesh, before);
-        stroke.auto_mask(self.auto, &self.mesh);
-        stroke.symmetry(self.sym.copies_in(self.object));
-        stroke.lock_plane = self.lock_plane;
-        stroke.trim = self.trim;
-        stroke.paint = self.paint;
-        stroke.shaped(self.shapes.of(tool).clone(), self.ocam().view().row(0).truncate());
-        if let Some(pin) = pin {
-            stroke.pinned(pin);
-        }
-        if tool == Tool::FaceSet {
-            // Painting with no set in hand is painting a new one.
-            if self.sets.current == 0 {
-                self.sets.current = self.next_set();
-            }
-            stroke.set_id = self.sets.current;
-        }
+        let mut stroke = self.fresh_stroke(tool, pin);
         // Big enough models sculpt on the card where they can (`gpubrush.rs`), and take no dynamic topology there.
         let mut on_card = self.gpu_stroke_ok(&stroke, tool);
         if !on_card {
@@ -1884,7 +1891,8 @@ impl BarroApp {
         self.stamp_tick(&ctx);
         if !down {
             self.catch_up(&ctx, rect);
-            if self.stamp_release(&ctx) {
+            // A recipe's surface stroke has no pointer to hold down: it is laid over several frames and ends when its last dab is in.
+            if self.stamp_release(&ctx) && !self.recipe_laying() {
                 self.end_stroke();
             }
             if self.nav.is_some() && !ctx.input(|i| i.pointer.any_down()) {

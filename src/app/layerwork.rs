@@ -106,7 +106,7 @@ impl BarroApp {
     }
 
     /// Brushes that move the clay work on a layer; the mask and face sets don't.
-    fn tool_moves_clay(tool: Tool) -> bool {
+    pub(super) fn tool_moves_clay(tool: Tool) -> bool {
         !matches!(tool, Tool::Mask | Tool::FaceSet | Tool::Cut | Tool::Tube | Tool::Lathe | Tool::Trace | Tool::Rig | Tool::Lines)
     }
 

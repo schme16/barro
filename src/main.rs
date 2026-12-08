@@ -104,6 +104,7 @@ mod smooth;
 mod remesh;
 mod rings;
 mod strokepath;
+mod surfacepath;
 mod sym_ui;
 mod shape;
 mod tips;

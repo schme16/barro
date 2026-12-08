@@ -137,13 +137,42 @@ impl Colour {
 /// Paints every point the mask leaves free with `rgb` (as far as it is free), or with `None` rubs the paint off them, as one undo step: the points
 /// changed and the colours they had. A colour left with no paint anywhere is dropped.
 pub fn fill(mesh: &mut crate::mesh::SculptMesh, dirty: &mut crate::brush::Dirty, rgb: Option<[u8; 3]>) -> Option<crate::brush::Step> {
+    fill_reach(mesh, dirty, rgb, &Reach::Free, 1.0)
+}
+
+/// Which points a fill reaches, and how much of the way to the colour each is taken.
+pub enum Reach<'a> {
+    /// What the mask leaves free (the Paint bar's Fill): a point masked all the way is left alone.
+    Free,
+    /// Every point, whatever the mask says.
+    All,
+    /// Only where the mask is, by how much it is (a recipe's `"mask": true`).
+    Masked,
+    /// Exactly the points flagged (a face set's points, say), whatever the mask says.
+    Flags(&'a [bool]),
+}
+
+impl Reach<'_> {
+    #[inline]
+    fn weight(&self, mesh: &crate::mesh::SculptMesh, v: usize) -> f32 {
+        match self {
+            Reach::Free => mesh.mask.free(v),
+            Reach::All => 1.0,
+            Reach::Masked => mesh.mask.get(v),
+            Reach::Flags(f) => f.get(v).map_or(0.0, |&on| if on { 1.0 } else { 0.0 }),
+        }
+    }
+}
+
+/// `fill` for any of the places `Reach` names, each point taken `strength` (0 to 1) of the way it would be (1 is all the way, the colour outright).
+pub fn fill_reach(mesh: &mut crate::mesh::SculptMesh, dirty: &mut crate::brush::Dirty, rgb: Option<[u8; 3]>, reach: &Reach, strength: f32) -> Option<crate::brush::Step> {
     if rgb.is_none() && mesh.colour.is_empty() {
         return None;
     }
     mesh.colour.ensure(mesh.pos.len());
     let (mut verts, mut old) = (Vec::new(), Vec::new());
     for v in 0..mesh.pos.len() {
-        let (w, was) = (mesh.mask.free(v), mesh.colour.get(v));
+        let (w, was) = (reach.weight(mesh, v) * strength, mesh.colour.get(v));
         if w <= 0.0 {
             continue;
         }
@@ -162,6 +191,18 @@ pub fn fill(mesh: &mut crate::mesh::SculptMesh, dirty: &mut crate::brush::Dirty,
         mesh.colour.clear();
     }
     (!verts.is_empty()).then(|| crate::brush::Step { verts, colour: old, ..Default::default() })
+}
+
+/// The points that have a triangle in any of `sets` round them (set 0 is the clay in no set): a point on the border of two sets is in both.
+pub fn set_points(mesh: &crate::mesh::SculptMesh, sets: &[u16]) -> Vec<bool> {
+    let n = mesh.pos.len();
+    let mut on = vec![false; n];
+    for &set in sets {
+        for (o, t) in on.iter_mut().zip(crate::faceset::touching(mesh.sets.ids(), &mesh.adj, n, set)) {
+            *o |= t;
+        }
+    }
+    on
 }
 
 /// How much paint a colour has, 0 to 255.
@@ -411,6 +452,85 @@ mod tests {
         let back = from_floats(&to_floats(&v), 3).unwrap();
         assert_eq!(back, v);
         assert!(from_floats(&to_floats(&v), 4).is_none());
+    }
+
+    /// A sphere whose triangles on the +X side (their middle at x > 0) are set 2 and the rest set 1.
+    fn two_sets() -> crate::mesh::SculptMesh {
+        let mut m = crate::mesh::SculptMesh::icosphere(4, 1.0);
+        let ids: Vec<u16> = m.tris.iter().map(|t| if t.iter().map(|&v| m.pos[v as usize].x).sum::<f32>() > 0.0 { 2 } else { 1 }).collect();
+        m.set_face_sets(ids);
+        m
+    }
+
+    #[test]
+    fn a_fill_by_face_set_colours_exactly_the_points_of_that_set() {
+        let mut m = two_sets();
+        let mut d = crate::brush::Dirty::default();
+        d.begin(m.pos.len());
+        let on = set_points(&m, &[2]);
+        let mut step = fill_reach(&mut m, &mut d, Some([10, 200, 30]), &Reach::Flags(&on), 1.0).unwrap();
+        let in_two: Vec<bool> = (0..m.pos.len()).map(|v| m.tris_of(v as u32).iter().any(|&t| m.sets.id(t as usize) == 2)).collect();
+        assert!(in_two.iter().any(|&b| b) && in_two.iter().any(|&b| !b));
+        for v in 0..m.pos.len() {
+            assert_eq!(m.colour.get(v), if in_two[v] { pack([10, 200, 30, 255]) } else { BARE }, "point {v}");
+        }
+        assert_eq!(step.verts.len(), in_two.iter().filter(|&&b| b).count());
+        // The clay in set 1 away from the border is untouched, and the whole thing is one undo step.
+        let deep = (0..m.pos.len()).find(|&v| m.pos[v].x < -0.8).unwrap();
+        assert_eq!(m.colour.get(deep), BARE);
+        step.swap(&mut m, &mut d);
+        assert!(m.colour.is_empty() || m.colour.values().iter().all(|&c| c == BARE));
+        // A list of sets is the points of either; set 0 is the clay in no set (none here).
+        assert!(set_points(&m, &[0]).iter().all(|&b| !b));
+        let both = set_points(&m, &[1, 2]);
+        assert!(both.iter().all(|&b| b));
+    }
+
+    #[test]
+    fn a_fill_by_mask_is_weighted_by_it_or_by_what_is_not_masked() {
+        let mut m = crate::mesh::SculptMesh::icosphere(4, 1.0);
+        m.mask.install(m.pos.iter().map(|p| if p.x > 0.0 { 0.5 } else { 0.0 }).collect());
+        let mut d = crate::brush::Dirty::default();
+        d.begin(m.pos.len());
+        // Where the mask is, by how much: half way from bare clay is the colour outright and half the paint.
+        let step = fill_reach(&mut m, &mut d, Some([100, 100, 100]), &Reach::Masked, 1.0).unwrap();
+        for (v, p) in m.pos.iter().enumerate() {
+            let c = unpack(m.colour.get(v));
+            if p.x > 0.0 {
+                assert_eq!(c, [100, 100, 100, 128]);
+            } else {
+                assert_eq!(m.colour.get(v), BARE);
+            }
+        }
+        let mut step = step;
+        step.swap(&mut m, &mut d);
+        // Outside it is the window's Fill: the free clay, which is all the unmasked and half the masked.
+        fill_reach(&mut m, &mut d, Some([100, 100, 100]), &Reach::Free, 1.0).unwrap();
+        for (v, p) in m.pos.iter().enumerate() {
+            assert_eq!(unpack(m.colour.get(v)), if p.x > 0.0 { [100, 100, 100, 128] } else { [100, 100, 100, 255] });
+        }
+        // The window's Fill is `fill`, the same.
+        let mut w = crate::mesh::SculptMesh::icosphere(4, 1.0);
+        w.mask.install(m.mask.values().to_vec());
+        fill(&mut w, &mut d, Some([100, 100, 100])).unwrap();
+        assert_eq!(w.colour.values(), m.colour.values());
+    }
+
+    #[test]
+    fn a_fill_with_a_strength_goes_that_far_over_what_is_there() {
+        let mut m = crate::mesh::SculptMesh::icosphere(3, 1.0);
+        let mut d = crate::brush::Dirty::default();
+        d.begin(m.pos.len());
+        fill_reach(&mut m, &mut d, Some([0, 0, 0]), &Reach::All, 1.0).unwrap();
+        fill_reach(&mut m, &mut d, Some([200, 100, 0]), &Reach::All, 0.5).unwrap();
+        assert!(m.colour.values().iter().all(|&c| unpack(c) == [100, 50, 0, 255]), "half way from black to the colour");
+        // Bare clay takes the colour itself and a share of the paint, as one dab of the brush does.
+        let mut b = crate::mesh::SculptMesh::icosphere(3, 1.0);
+        fill_reach(&mut b, &mut d, Some([200, 100, 0]), &Reach::All, 0.25).unwrap();
+        assert!(b.colour.values().iter().all(|&c| unpack(c) == [200, 100, 0, 64]));
+        // A strength of 0 changes nothing.
+        let mut z = crate::mesh::SculptMesh::icosphere(3, 1.0);
+        assert!(fill_reach(&mut z, &mut d, Some([1, 2, 3]), &Reach::All, 0.0).is_none());
     }
 
     #[test]

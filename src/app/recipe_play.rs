@@ -18,13 +18,24 @@ use super::curve::With;
 use crate::brush::Tool;
 use crate::camera::OrbitCamera;
 use crate::pen::PenSample;
-use crate::recipe::{self, Frame, Fur, Recipe, Route, Sample, Size, Step, Stroke};
+use crate::recipe::{self, Fill, Frame, Fur, Recipe, Region, Route, Sample, Size, Step, Stroke};
+use crate::strokepath::{Spot, Walker};
+use crate::surfacepath::{self, Site};
 use crate::rings::Profile;
 
 /// Frames the window has to be quiet for, between one step and the next and before a step is called done.
 const CALM: u32 = 3;
 /// Frames the pointer rests over a stroke's first point before it presses, as a hand does (a Grab reads the clay under it ahead of the press).
 const HOVER: usize = 1;
+
+/// A path on the screen: where its points are, where the model's points are meant to be (for a path given on the model), which of the path's points
+/// they are (some may be out of the view) and how many were left out for that.
+struct ScreenPath {
+    points: Vec<Pos2>,
+    wanted: Vec<Vec3>,
+    kept: Vec<usize>,
+    off_view: usize,
+}
 
 /// What a stroke puts into one frame: the pointer's moves and presses, and the pen's reading.
 #[derive(Clone, Debug)]
@@ -76,6 +87,29 @@ struct Playing {
     fur: bool,
 }
 
+/// Dabs a frame a surface stroke lays: about what the window lays in a frame (`strokepath::MIN_DABS_PER_FRAME` and up), so a dab sees the clay the ones before it left.
+const LAID_A_FRAME: usize = 24;
+/// A frame of a surface stroke stops laying after this long, however few it has laid (the rest wait for the next frame).
+const LAID_FOR: Duration = Duration::from_millis(40);
+
+/// A surface stroke being laid: the dabs' places on the clay, and how far along it is.
+struct Laying {
+    sites: Vec<Site>,
+    at: usize,
+    tool: Tool,
+    /// The brush's size on the clay, in the object's units (`self.radius` with World on).
+    radius: f32,
+    /// The stroke has been made and is in hand (`BarroApp::active`).
+    begun: bool,
+    invert: bool,
+    /// Pressure is read through the pen's curves, as a pen's would be.
+    pen: bool,
+    steps_before: usize,
+    /// Notes for the step's line: points that were too far from the clay.
+    note: Vec<String>,
+    points: usize,
+}
+
 /// What a step started that has to finish before it is done.
 enum Work {
     Primitive { name: String },
@@ -99,6 +133,8 @@ enum Phase {
     /// A few frames to let a change (another object in hand, a new tool) reach the window, then `Start` again.
     Pause(u32),
     Playing(Playing),
+    /// A surface path being laid dab by dab, a few a frame, with no pointer (`surfacepath.rs`).
+    Laying(Laying),
     Working(Work),
     /// Waits until the window has been quiet for a few frames, then the step is done.
     Settle,
@@ -140,6 +176,13 @@ impl Play {
     }
 }
 
+impl Play {
+    /// A surface stroke is in the middle of being laid: the window leaves the stroke in hand between its frames.
+    pub fn laying(&self) -> bool {
+        self.run.as_ref().is_some_and(|r| matches!(r.phase, Phase::Laying(_)))
+    }
+}
+
 /// What a step of the driver came to.
 enum Flow {
     Go,
@@ -151,6 +194,11 @@ fn short(path: &std::path::Path) -> String {
 }
 
 impl BarroApp {
+    /// A recipe's surface stroke is being laid, so the stroke in hand is not over though no pointer is down.
+    pub(super) fn recipe_laying(&self) -> bool {
+        self.recipe_play.as_ref().is_some_and(Play::laying)
+    }
+
     /// Nothing is under way anywhere: no stroke, no worker, no mesh on its way to the card.
     fn recipe_idle(&self) -> bool {
         self.active.is_none()
@@ -298,6 +346,17 @@ impl BarroApp {
                 }
                 Ok(false)
             }
+            Phase::Laying(mut l) => {
+                if self.recipe_lay(&mut l, rect)? {
+                    run.line = format!("{} dabs along {} points{}", l.sites.len(), l.points, if l.note.is_empty() { String::new() } else { format!(" ({})", l.note.join(", ")) });
+                    run.stroke = Some((true, l.steps_before));
+                    // The window ends the stroke in hand on the next frame, and the undo step is looked at once it has.
+                    run.phase = Phase::Settle;
+                } else {
+                    run.phase = Phase::Laying(l);
+                }
+                Ok(false)
+            }
             Phase::Working(work) => self.recipe_work(p, run, step, work, ctx),
             Phase::Settle => {
                 if p.calm < CALM {
@@ -392,8 +451,21 @@ impl BarroApp {
                     run.phase = Phase::Pause(2);
                     return Ok(());
                 }
+                if let Route::Surface(_) = s.path {
+                    let l = self.recipe_surface(s)?;
+                    run.phase = Phase::Laying(l);
+                    return Ok(());
+                }
                 let pl = self.recipe_stroke(p, s, rect)?;
                 run.phase = Phase::Playing(pl);
+            }
+            Step::Fill(f) => {
+                if self.recipe_use(f.object.as_ref())? {
+                    run.phase = Phase::Pause(2);
+                    return Ok(());
+                }
+                run.line = self.recipe_fill(f)?;
+                run.phase = Phase::Settle;
             }
             Step::Lids(l) => {
                 if self.recipe_use(l.object.as_ref())? {
@@ -514,11 +586,8 @@ impl BarroApp {
         self.objs.list.iter().find(|o| o.name == name).map(|o| o.id).ok_or_else(|| format!("there is no object called \"{name}\" in the scene"))
     }
 
-    /// Sets the brush up for a stroke and lays its path out on the screen.
-    fn recipe_stroke(&mut self, p: &mut Play, s: &Stroke, rect: Rect) -> Result<Playing, String> {
-        if let Some(why) = self.objs.why_not() {
-            return Err(why.to_string());
-        }
+    /// Sets the brush up for a stroke as the step says (the tool, its size, strength, Trim, the colour and the set). Gives the notes for the step's line.
+    fn recipe_brush(&mut self, s: &Stroke) -> Vec<String> {
         let mut note = Vec::new();
         self.tool = s.tool;
         match s.size {
@@ -547,29 +616,164 @@ impl BarroApp {
         if let Some(set) = s.set {
             self.sets.current = set;
         }
-        let (points, wanted) = self.recipe_points(&s.path, rect)?;
-        let (hidden, missed) = self.recipe_check(&points, wanted.as_deref(), rect);
-        if missed > 0 && (missed == points.len() || points.first().is_some_and(|f| self.hit(rect, *f).is_none()) && !s.allow_miss) {
-            return Err(if missed == points.len() { "none of the path is on the clay as the camera sees it (point the camera at it with a `camera` step, or check the points are on the model)".to_string() } else { "the path's first point isn't on the clay as the camera sees it, so the stroke would never begin (`allow_miss` lets it)".to_string() });
+        note
+    }
+
+    /// Sets the brush up for a stroke and lays its path out on the screen.
+    fn recipe_stroke(&mut self, p: &mut Play, s: &Stroke, rect: Rect) -> Result<Playing, String> {
+        if let Some(why) = self.objs.why_not() {
+            return Err(why.to_string());
         }
-        if missed > 0 {
-            note.push(format!("{missed} of {} points off the clay", points.len()));
+        let mut note = self.recipe_brush(s);
+        let total = s.path.len();
+        let screen = self.recipe_points(&s.path, rect, s.allow_miss)?;
+        let (hidden, flags) = self.recipe_check(&screen.points, (!screen.wanted.is_empty()).then(|| screen.wanted.as_slice()), rect);
+        let missed = flags.iter().filter(|&&m| m).count() + screen.off_view;
+        let mut points = screen.points;
+        let mut pressure: Vec<f32> = if s.pressure.is_empty() { Vec::new() } else { screen.kept.iter().map(|&i| s.pressure[i]).collect() };
+        if s.allow_miss {
+            // The stroke begins at the first point that is on the clay, and the ones that miss are left out: the pen goes straight on to the next.
+            if flags.iter().all(|&m| m) {
+                return Err("none of the path is on the clay as the camera sees it (point the camera at it with a `camera` step, or check the points are on the model)".to_string());
+            }
+            if !pressure.is_empty() {
+                pressure = recipe::keep_hits(&pressure, &flags);
+            }
+            points = recipe::keep_hits(&points, &flags);
+            if missed > 0 {
+                note.push(format!("{missed} of {total} points off the clay, skipped"));
+            }
+        } else {
+            let first_misses = flags.first().copied().unwrap_or(false);
+            if missed > 0 && (flags.iter().all(|&m| m) || first_misses) {
+                return Err(if flags.iter().all(|&m| m) { "none of the path is on the clay as the camera sees it (point the camera at it with a `camera` step, or check the points are on the model)".to_string() } else { "the path's first point isn't on the clay as the camera sees it, so the stroke would never begin (`allow_miss` lets it begin at the first point that is)".to_string() });
+            }
+            if missed > 0 {
+                note.push(format!("{missed} of {total} points off the clay"));
+            }
         }
         if hidden > 0 {
-            note.push(format!("{hidden} of {} points hidden behind other clay", points.len()));
+            note.push(format!("{hidden} of {total} points hidden behind other clay"));
         }
         if !s.pressure.is_empty() {
             p.pen_used = true;
         }
-        let samples = recipe::plan(&points, &s.pressure, s.spacing);
+        let samples = recipe::plan(&points, &pressure, s.spacing);
         let frames = input_frames(&samples, p.pen_used, s.invert);
         Ok(Playing { frames, at: 0, began: false, steps_before: self.history.len(), note, fur: false })
     }
 
+    /// Sets the brush up for a stroke given on the surface and works out where its dabs go on the clay. Nothing is laid yet (`recipe_lay` does that).
+    fn recipe_surface(&mut self, s: &Stroke) -> Result<Laying, String> {
+        if let Some(why) = self.objs.why_not() {
+            return Err(why.to_string());
+        }
+        let Route::Surface(points) = &s.path else { return Err("this stroke has no surface path".to_string()) };
+        let note = self.recipe_brush(s);
+        let radius = self.radius;
+        let spacing = radius * self.gap_of(s.tool).0;
+        let plan = surfacepath::plan(&self.mesh, &self.object.inverse(), points, &s.pressure, spacing, radius, s.allow_miss)?;
+        let mut note = note;
+        if !plan.skipped.is_empty() {
+            note.push(format!("point{} {} more than {radius:.3} from the clay, skipped", if plan.skipped.len() == 1 { "" } else { "s" }, plan.skipped.iter().map(usize::to_string).collect::<Vec<_>>().join(", ")));
+        }
+        if plan.sites.is_empty() {
+            return Err("the path found no clay to lay a dab on".to_string());
+        }
+        Ok(Laying { sites: plan.sites, at: 0, tool: s.tool, radius, begun: false, invert: s.invert, pen: !s.pressure.is_empty(), steps_before: self.history.len(), note, points: points.len() })
+    }
+
+    /// Lays the next few dabs of a surface stroke, beginning the stroke first. True when the last is in.
+    fn recipe_lay(&mut self, l: &mut Laying, rect: Rect) -> Result<bool, String> {
+        if !l.begun {
+            // As the window's press does it, for a stroke that runs here and not on the card.
+            self.finish_now();
+            self.prim_commit();
+            if !self.layers_allow_stroke(l.tool) {
+                return Err("a layer is in the way of the stroke (turned off, or at 0%, or the points are following a number)".to_string());
+            }
+            let pin = if l.tool == Tool::History {
+                Some(self.history_pin().ok_or("the History brush has nothing to paint from (pin a point in the timeline first)")?)
+            } else {
+                None
+            };
+            let mut stroke = self.fresh_stroke(l.tool, pin);
+            self.dyntopo_begin(&mut stroke, l.tool);
+            let spot = Spot { at: Pos2::ZERO, pressure: 1.0, size: 1.0, tilt: [0.0, 0.0] };
+            self.active = Some(super::Active { stroke, walker: Walker::new(spot), grab_depth: 0.0, lazy: None, pen_spot: spot, eraser: false, gpu: false });
+            l.begun = true;
+        }
+        if self.active.is_none() {
+            return Err("the stroke in hand was ended before its last dab was laid".to_string());
+        }
+        let timed = Instant::now();
+        let end = (l.at + LAID_A_FRAME).min(l.sites.len());
+        let moves = Self::tool_moves_clay(l.tool);
+        let mut batch = Vec::with_capacity(end - l.at);
+        for site in &l.sites[l.at..end] {
+            let reading = if l.pen { self.through_curves(site.pressure.unwrap_or(1.0), [0.0, 0.0]) } else { crate::strokepath::Reading::PLAIN };
+            let radius = l.radius * reading.size;
+            let centre = if moves { surfacepath::reseat(&self.mesh, site, radius) } else { site.centre };
+            batch.push((Spot { at: Pos2::ZERO, pressure: reading.strength, size: reading.size, tilt: [0.0, 0.0] }, (centre, radius)));
+        }
+        // With Topological on, every dab's reach along the surface is walked ahead, as the window does for a frame's dabs.
+        let mut ahead = match &self.active {
+            Some(a) if self.auto.topological => a.stroke.walks_ahead(&self.mesh, &batch.iter().map(|(_, site)| Some(*site)).collect::<Vec<_>>()),
+            _ => (0..batch.len()).map(|_| Vec::new()).collect(),
+        };
+        for (i, (spot, site)) in batch.iter().enumerate() {
+            self.dab_at(rect, Pos2::ZERO, l.invert, spot, 1.0, Some(*site), std::mem::take(&mut ahead[i]));
+            l.at += 1;
+            if timed.elapsed() > LAID_FOR {
+                break;
+            }
+        }
+        Ok(l.at >= l.sites.len())
+    }
+
+    /// A `fill`: colours a region at once, through the code the Paint bar's Fill uses. Says what it did.
+    fn recipe_fill(&mut self, f: &Fill) -> Result<String, String> {
+        if let Some(why) = self.objs.why_not() {
+            return Err(why.to_string());
+        }
+        let flags;
+        let (reach, what) = match &f.region {
+            Region::Object => (crate::colour::Reach::All, "all of the object".to_string()),
+            Region::FaceSets(sets) => {
+                let have = crate::faceset::tally(self.mesh.sets.ids());
+                if let Some(missing) = sets.iter().find(|s| **s != 0 && !have.iter().any(|(h, _)| *h == **s)) {
+                    let list = have.iter().map(|(h, n)| format!("{h} ({n} triangles)")).collect::<Vec<_>>().join(", ");
+                    return Err(format!("the object has no face set {missing}{}", if have.is_empty() { " (it has no face sets at all: paint some with the face_set brush, or make a shape that has them)".to_string() } else { format!(" (its sets are {list})") }));
+                }
+                flags = crate::colour::set_points(&self.mesh, sets);
+                (crate::colour::Reach::Flags(&flags), format!("face set{} {}", if sets.len() == 1 { "" } else { "s" }, sets.iter().map(u16::to_string).collect::<Vec<_>>().join(", ")))
+            }
+            Region::Mask { outside } => {
+                if self.mesh.mask.is_empty() {
+                    return Err("the object has no mask, so there is no region to fill (mask the clay first)".to_string());
+                }
+                if *outside { (crate::colour::Reach::Free, "outside the mask".to_string()) } else { (crate::colour::Reach::Masked, "the mask".to_string()) }
+            }
+        };
+        let [r, g, b] = f.colour;
+        let step = crate::colour::fill_reach(&mut self.mesh, &mut self.dirty, Some(f.colour), &reach, f.strength);
+        let said = match step {
+            Some(step) => {
+                let n = step.verts.len();
+                self.keep_step(step);
+                format!("{n} points coloured #{r:02x}{g:02x}{b:02x} in {what}")
+            }
+            None => format!("no point of {what} changed (it was that colour already, or nothing is there)"),
+        };
+        Ok(said)
+    }
+
     /// A clump's path on the screen.
     fn recipe_fur(&mut self, p: &mut Play, f: &Fur, rect: Rect) -> Result<Playing, String> {
-        let (points, wanted) = self.recipe_points(&Route::Model(f.path.clone()), rect)?;
-        let (hidden, missed) = self.recipe_check(&points, wanted.as_deref(), rect);
+        let screen = self.recipe_points(&Route::Model(f.path.clone()), rect, false)?;
+        let points = screen.points;
+        let (hidden, flags) = self.recipe_check(&points, Some(&screen.wanted), rect);
+        let missed = flags.iter().filter(|&&m| m).count();
         if missed > 0 || hidden > 0 {
             return Err(format!("{} of the {} points of the path aren't on the clay as the camera sees it: a clump is drawn on the clay under the pen (its point is {})", missed + hidden, points.len(), if missed > 0 { "off the model" } else { "hidden behind other clay" }));
         }
@@ -579,33 +783,41 @@ impl BarroApp {
         Ok(Playing { frames, at: 0, began: false, steps_before: self.history.len(), note: Vec::new(), fur: true })
     }
 
-    /// The screen points of a path, and where the model's points are meant to be (for a check that the pen finds them).
-    fn recipe_points(&self, path: &Route, rect: Rect) -> Result<(Vec<Pos2>, Option<Vec<Vec3>>), String> {
+    /// The screen points of a path, and where the model's points are meant to be (for a check that the pen finds them). A point of a path on the model that
+    /// is out of the view (behind the camera, or off its edge) fails the step, or with `tolerant` (`allow_miss`) is counted and left out.
+    fn recipe_points(&self, path: &Route, rect: Rect, tolerant: bool) -> Result<ScreenPath, String> {
         match path {
             Route::Model(pts) => {
                 let space = crate::gizmo::Space::new(&self.cam, rect);
-                let mut out = Vec::with_capacity(pts.len());
+                let mut out = ScreenPath { points: Vec::with_capacity(pts.len()), wanted: Vec::with_capacity(pts.len()), kept: Vec::with_capacity(pts.len()), off_view: 0 };
                 for (i, p) in pts.iter().enumerate() {
                     match space.at(*p).filter(|s| rect.contains(*s)) {
-                        Some(s) => out.push(s),
+                        Some(s) => {
+                            out.points.push(s);
+                            out.wanted.push(*p);
+                            out.kept.push(i);
+                        }
+                        None if tolerant => out.off_view += 1,
                         None => return Err(format!("point {} ({:.3}, {:.3}, {:.3}) is out of the view (behind the camera, or off the edge of it): aim the camera with a `camera` step", i + 1, p.x, p.y, p.z)),
                     }
                 }
-                Ok((out, Some(pts.clone())))
+                Ok(out)
             }
-            Route::Screen(pts) => Ok((pts.iter().map(|[u, v]| rect.min + Vec2::new(u * rect.width(), v * rect.height())).collect(), None)),
+            Route::Screen(pts) => Ok(ScreenPath { points: pts.iter().map(|[u, v]| rect.min + Vec2::new(u * rect.width(), v * rect.height())).collect(), wanted: Vec::new(), kept: (0..pts.len()).collect(), off_view: 0 }),
+            Route::Surface(_) => Err("a surface path has no screen points".to_string()),
         }
     }
 
-    /// How many of the points find no clay under the pen, and (for points given on the model) how many find clay that is not where the point is,
+    /// For each point, whether it finds no clay under the pen; and (for points given on the model) how many find clay that is not where the point is,
     /// because other clay is in front of it.
-    fn recipe_check(&self, points: &[Pos2], wanted: Option<&[Vec3]>, rect: Rect) -> (usize, usize) {
+    fn recipe_check(&self, points: &[Pos2], wanted: Option<&[Vec3]>, rect: Rect) -> (usize, Vec<bool>) {
         let reach = self.scene_bounds().radius().max(1e-3);
-        let (mut hidden, mut missed) = (0, 0);
+        let (mut hidden, mut missed) = (0, Vec::with_capacity(points.len()));
         for (i, at) in points.iter().enumerate() {
             match self.hit(rect, *at) {
-                None => missed += 1,
+                None => missed.push(true),
                 Some(h) => {
+                    missed.push(false);
                     if let Some(w) = wanted.and_then(|w| w.get(i)) {
                         if (self.object.transform_point3(h) - *w).length() > reach * 0.08 {
                             hidden += 1;

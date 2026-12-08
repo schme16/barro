@@ -329,7 +329,7 @@ pub fn hide_bits(ids: &[u16], n: usize, hidden: &[u64], set: u16, only: bool) ->
 }
 
 /// The point flags of a set: true where any triangle round the point is in it.
-fn touching(ids: &[u16], adj: &Adjacency, n_verts: usize, set: u16) -> Vec<bool> {
+pub fn touching(ids: &[u16], adj: &Adjacency, n_verts: usize, set: u16) -> Vec<bool> {
     (0..n_verts as u32).into_par_iter().map(|v| adj.tris_of(v).iter().any(|&t| ids.get(t as usize).copied().unwrap_or(0) == set)).collect()
 }
 
