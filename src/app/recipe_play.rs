@@ -485,6 +485,9 @@ impl BarroApp {
         if let Some(strength) = s.strength {
             self.strengths[s.tool as usize] = strength;
         }
+        if let Some(trim) = s.trim {
+            self.trim = trim;
+        }
         if let Some(c) = s.colour {
             self.paint = c;
         }

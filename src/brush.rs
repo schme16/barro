@@ -525,6 +525,10 @@ pub struct Stroke {
     /// measuring one under every dab, and the plane held so far. Each copy of a dab gets it carried
     /// through that copy's own symmetry.
     pub lock_plane: bool,
+    /// Flatten and Scrape: Trim. The plane is held from the stroke's first contact (as `lock_plane` holds it, a Flatten's with the pen's lean
+    /// taken in once) and the clay on its outer side goes onto it, the middle of the tip all the way and never past, so one pass leaves a
+    /// crisp flat facet. Clay on the plane's inner side is left alone (inverted: the other way round).
+    pub trim: bool,
     /// Face set: the set the stroke paints.
     pub set_id: u16,
     /// Paint: the colour it lays, red, green and blue (sRGB).
@@ -919,7 +923,7 @@ impl Stroke {
     pub fn begin(tool: Tool, mesh: &SculptMesh, before: Before) -> Stroke {
         let mut before = before;
         before.begin(mesh.pos.len(), matches!(tool, Tool::Clay | Tool::ClayBuildup | Tool::Scrape | Tool::Stamp));
-        Stroke { tool, merged: 1.0, before, grabbed: Vec::new(), grab_origin: Vec3::ZERO, heading: Vec3::ZERO, last_centre: None, lean: None, lock_plane: false, set_id: 0, paint: [200, 60, 50], locked: None, auto: Auto::default(), held: Vec::new(), size: 1.0, copies: vec![Affine3A::IDENTITY], pin: None, topo: None, shape: Shape::default(), view_way: None, hook: None, vdm: None, turn: None, sweep: None, laid: Vec::new(), sliced: false, refined: Vec::new(), stamp_normals: Vec::new() }
+        Stroke { tool, merged: 1.0, before, grabbed: Vec::new(), grab_origin: Vec3::ZERO, heading: Vec3::ZERO, last_centre: None, lean: None, lock_plane: false, trim: false, set_id: 0, paint: [200, 60, 50], locked: None, auto: Auto::default(), held: Vec::new(), size: 1.0, copies: vec![Affine3A::IDENTITY], pin: None, topo: None, shape: Shape::default(), view_way: None, hook: None, vdm: None, turn: None, sweep: None, laid: Vec::new(), sliced: false, refined: Vec::new(), stamp_normals: Vec::new() }
     }
 
     /// Turns on dynamic topology for the stroke: under each dab (and each symmetry copy of it) edges are split or collapsed to the settings' detail. Set once, as the stroke begins.
@@ -1247,11 +1251,17 @@ impl Stroke {
     /// notes (auto-masks, dynamic topology), a tip at most, and no more copies than a pass holds.
     pub fn gpu_ok(&self) -> bool {
         crate::gpubrush::supports(self.tool)
+            && !self.trims()
             && !self.auto.is_on()
             && self.topo.is_none()
             && self.copies.len() <= crate::gpubrush::MAXC
             && self.pin.is_none()
             && (self.tool != Tool::Grab || self.shape.stamp().is_none())
+    }
+
+    /// Trim is on for a brush that takes it (Flatten and Scrape). Its plane is held on the processor: the card's Flatten measures its own.
+    fn trims(&self) -> bool {
+        self.trim && matches!(self.tool, Tool::Flatten | Tool::Scrape)
     }
 
     /// What the card is told of a copy of a dab at `c`: where it lands and which way things turn there.
@@ -1369,11 +1379,15 @@ impl Stroke {
             self.before.grow(mesh.pos.len());
             dirty.grow(mesh.pos.len());
         }
-        // Scrape's locked plane is taken at the stroke's first contact and carried through each copy's symmetry.
-        if self.tool == Tool::Scrape && self.lock_plane && self.locked.is_none() {
+        // Scrape's locked plane (and Trim's, for Flatten too) is taken at the stroke's first contact and carried through each copy's symmetry.
+        if (self.tool == Tool::Scrape && self.lock_plane || self.trims()) && self.locked.is_none() {
             let pages = mesh.pages_near(dab.centre, dab.radius);
             let reach = self.auto.topological.then(|| Reach::walk(mesh, &pages, dab.centre, dab.radius));
             self.locked = self.surface(mesh, &pages, dab, reach.as_ref());
+            // A Flatten's plane leans with the pen as it began, and holds that lean.
+            if self.tool == Tool::Flatten && let (Some(l), Some((n, p))) = (self.lean, self.locked) {
+                self.locked = Some(((n + (l - n * l.dot(n)) * PLANE_LEAN).normalize_or(n), p));
+            }
         }
         // Every copy reads the mesh as the dab found it, so none of them works on another's result.
         let tip_way = self.tip_way();
@@ -1392,7 +1406,7 @@ impl Stroke {
                 }
             }
         }
-        let mut lists: Vec<Vec<Move>> = landings.iter().zip(ahead).map(|(&(k, centre), walked)| self.moves(mesh, Dab { centre, ..dab }, self.held.get(k).copied().flatten(), self.copies[k].transform_vector3(tip_way), self.copies[k].matrix3.determinant() < 0.0, self.lean.map(|l| self.copies[k].transform_vector3(l)), self.locked.filter(|_| self.lock_plane).map(|(n, p)| (self.copies[k].transform_vector3(n).normalize_or(n), self.copies[k].transform_point3(p))), walked)).collect();
+        let mut lists: Vec<Vec<Move>> = landings.iter().zip(ahead).map(|(&(k, centre), walked)| self.moves(mesh, Dab { centre, ..dab }, self.held.get(k).copied().flatten(), self.copies[k].transform_vector3(tip_way), self.copies[k].matrix3.determinant() < 0.0, self.lean.map(|l| self.copies[k].transform_vector3(l)), self.locked.filter(|_| self.lock_plane || self.trims()).map(|(n, p)| (self.copies[k].transform_vector3(n).normalize_or(n), self.copies[k].transform_point3(p))), walked)).collect();
         // Copies that reach one another (a dab near a plane) are merged, so the seam isn't done twice.
         let search = dab.radius * self.reach_of();
         let reaching = landings.iter().enumerate().any(|(i, a)| landings[i + 1..].iter().any(|b| a.1.distance(b.1) < search * 2.0));
@@ -1482,9 +1496,10 @@ impl Stroke {
             return Vec::new();
         };
         // Scrape with its plane locked cuts to the one held from the stroke's first contact.
-        let (normal, plane) = if self.tool == Tool::Scrape { lock.unwrap_or((normal, measured)) } else { (normal, measured) };
-        // A leaning pen tilts the plane Flatten presses to, towards where the pen leans.
-        let plane_normal = lean.map_or(normal, |l| (normal + (l - normal * l.dot(normal)) * PLANE_LEAN).normalize_or(normal));
+        let trim = self.trims();
+        let (normal, plane) = if self.tool == Tool::Scrape || trim { lock.unwrap_or((normal, measured)) } else { (normal, measured) };
+        // A leaning pen tilts the plane Flatten presses to, towards where the pen leans (a Trim held that lean from its first dab).
+        let plane_normal = if trim { normal } else { lean.map_or(normal, |l| (normal + (l - normal * l.dot(normal)) * PLANE_LEAN).normalize_or(normal)) };
         let before = &self.before;
 
         // How far a full-strength dab moves the surface: a fraction of the radius, so the brush
@@ -1580,6 +1595,12 @@ impl Stroke {
                         let rise = (pos - before.start(v, pos)).dot(normal) * sign;
                         let goal = layer * w;
                         if rise >= goal { continue } else { pos + normal * (sign * (goal - rise)) }
+                    }
+                    Tool::Flatten | Tool::Scrape if trim => {
+                        // Trim: what stands past the plane goes onto it, the middle of the tip all the way in one dab and the rim by its falloff, so a
+                        // point that has reached the plane stays and nothing goes under it. Strength widens the middle that goes all the way.
+                        let h = (pos - plane).dot(normal) * sign;
+                        if h <= 0.0 { continue } else { pos - normal * (h * sign * (w * (dab.strength * 2.0).max(1.0)).min(1.0)) }
                     }
                     Tool::Flatten => {
                         let h = (pos - plane).dot(plane_normal);
@@ -2542,6 +2563,128 @@ mod tests {
         dabs(Tool::Scrape, &mut locked, &path, 0.25, false, true, false);
         let lowered = |m: &SculptMesh| m.pos.iter().zip(&start).map(|(p, s)| (s.z - p.z).max(0.0)).sum::<f32>();
         assert!(lowered(&locked) > 0.0 && lowered(&locked) < lowered(&free) * 0.6, "locked {} against following {}", lowered(&locked), lowered(&free));
+    }
+
+    /// A stroke with Trim on over `path`, walked `laps` times by the one stroke: the stroke, to read its plane from.
+    fn trimmed(tool: Tool, m: &mut SculptMesh, path: &[Vec3], radius: f32, invert: bool, laps: usize) -> Stroke {
+        let mut s = Stroke::begin(tool, m, Before::default());
+        s.trim = true;
+        s.symmetry(Symmetry::default().copies(Affine3A::IDENTITY));
+        walk_path(&mut s, m, path, radius, invert, laps);
+        s
+    }
+
+    /// Dabs of `s` along `path`, `laps` times over.
+    fn walk_path(s: &mut Stroke, m: &mut SculptMesh, path: &[Vec3], radius: f32, invert: bool, laps: usize) {
+        let mut dirty = Dirty::default();
+        dirty.begin(m.pos.len());
+        for _ in 0..laps {
+            for &centre in path {
+                s.dab(m, Dab { centre, radius, strength: 1.0, invert }, &mut dirty);
+                dirty.finish(m);
+                dirty.begin(m.pos.len());
+            }
+        }
+    }
+
+    /// Dabs along the top of the unit sphere, the first held a few times as a press does.
+    fn trim_path() -> Vec<Vec3> {
+        let along = (0..8).map(|i| { let x = 0.04 * i as f32; Vec3::new(x, 0.0, (1.0 - x * x).sqrt()) });
+        std::iter::repeat_n(Vec3::new(0.0, 0.0, 1.0), 4).chain(along).collect()
+    }
+
+    #[test]
+    fn trim_takes_what_stands_above_the_plane_onto_it_and_never_past() {
+        let radius = 0.4;
+        for tool in [Tool::Scrape, Tool::Flatten] {
+            let mut m = SculptMesh::icosphere(6, 1.0);
+            let start = m.pos.clone();
+            let path = trim_path();
+            let mut s = trimmed(tool, &mut m, &path, radius, false, 1);
+            let (n, p) = s.locked.expect("the plane was held");
+            let height = |v: Vec3| (v - p).dot(n);
+            let near = |v: Vec3, within: f32| path.iter().any(|c| v.distance(*c) < within);
+            let mut cut = 0;
+            for (i, (&was, &now)) in start.iter().zip(&m.pos).enumerate() {
+                if height(was) <= 0.0 {
+                    assert_eq!(was, now, "{tool:?}: a point below the plane moved (vertex {i})");
+                    continue;
+                }
+                // Reached by the tip's middle: on the plane. Anything the stroke reached: not above it.
+                if near(was, radius * 0.25) {
+                    assert!(height(now).abs() <= 1e-4 * radius, "{tool:?}: a point in the middle is {} off the plane", height(now));
+                    cut += 1;
+                }
+                if near(was, radius * 0.6) {
+                    assert!(height(now) <= 1e-4 * radius, "{tool:?}: a point the stroke reached stands {} above the plane", height(now));
+                }
+                assert!(height(now) >= -1e-4 * radius, "{tool:?}: a point went {} past the plane", height(now));
+            }
+            assert!(cut > 10, "{tool:?}: the plane cut only {cut} points");
+            // The same stroke over the same path again has nothing left to take.
+            let again = m.pos.clone();
+            walk_path(&mut s, &mut m, &path, radius, false, 1);
+            let moved = again.iter().zip(&m.pos).map(|(a, b)| a.distance(*b)).fold(0.0, f32::max);
+            assert!(moved <= 1e-4 * radius, "{tool:?}: a second pass moved a point {moved}");
+        }
+    }
+
+    #[test]
+    fn a_second_trim_stroke_barely_changes_a_facet_the_first_cut() {
+        let radius = 0.4;
+        let mut m = SculptMesh::icosphere(6, 1.0);
+        let start = m.pos.clone();
+        trimmed(Tool::Scrape, &mut m, &trim_path(), radius, false, 1);
+        let first = m.pos.clone();
+        trimmed(Tool::Scrape, &mut m, &trim_path(), radius, false, 1);
+        let depth = |a: &[Vec3], b: &[Vec3]| a.iter().zip(b).map(|(a, b)| a.distance(*b)).fold(0.0, f32::max);
+        let (cut, again) = (depth(&start, &first), depth(&first, &m.pos));
+        // The new stroke measures its plane afresh under the flat facet and the clay round it, so it lies a little lower: a trim of a trim, not a second cut.
+        assert!(again < cut * 0.5, "the first cut took {cut}, a second stroke {again} more");
+    }
+
+    #[test]
+    fn inverted_trim_fills_up_to_the_plane_and_never_past() {
+        let radius = 0.4;
+        let mut m = fine_bumps(12.0);
+        let start = m.pos.clone();
+        let path = trim_path();
+        let s = trimmed(Tool::Scrape, &mut m, &path, radius, true, 2);
+        let (n, p) = s.locked.expect("the plane was held");
+        let height = |v: Vec3| (v - p).dot(n);
+        let mut raised = 0;
+        for (&was, &now) in start.iter().zip(&m.pos) {
+            if height(was) >= 0.0 {
+                assert_eq!(was, now, "a point above the plane moved");
+            } else {
+                assert!(height(now) <= 1e-4 * radius, "a point went {} past the plane", height(now));
+                if was != now {
+                    raised += 1;
+                }
+            }
+        }
+        assert!(raised > 0, "nothing was filled");
+    }
+
+    #[test]
+    fn trim_off_leaves_scrape_and_flatten_as_they_were() {
+        for tool in [Tool::Scrape, Tool::Flatten] {
+            let (mut a, mut b) = (bumpy_sphere(), bumpy_sphere());
+            dabs(tool, &mut a, &top(), 0.4, false, false, false);
+            let mut s = Stroke::begin(tool, &b, Before::default());
+            s.trim = false;
+            walk_path(&mut s, &mut b, &top(), 0.4, false, 1);
+            assert_eq!(a.pos, b.pos, "{tool:?}");
+            assert!(s.locked.is_none(), "{tool:?}");
+            assert_eq!(s.gpu_ok(), tool == Tool::Flatten, "{tool:?}");
+        }
+        // With Trim on, neither goes to the card, which has no plane to hold.
+        for tool in [Tool::Scrape, Tool::Flatten] {
+            let m = bumpy_sphere();
+            let mut s = Stroke::begin(tool, &m, Before::default());
+            s.trim = true;
+            assert!(!s.gpu_ok(), "{tool:?}");
+        }
     }
 
     #[test]

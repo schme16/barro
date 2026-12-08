@@ -57,6 +57,11 @@ impl BarroApp {
             match tool {
                 Tool::Scrape => {
                     ui.toggle_value(&mut self.lock_plane, "Lock plane").on_hover_text("Hold the plane from where the stroke began, so a drag cuts one flat facet; off, the plane follows the surface under the brush");
+                    ui.toggle_value(&mut self.trim, "Trim").on_hover_text("Hold the plane from where the stroke began and take the clay that stands above it down onto it, never past: the middle of the tip lands on the plane and the rim blends, so one pass leaves a crisp flat facet whose edge is where the plane leaves the clay. Clay below the plane is left alone");
+                    divider(ui);
+                }
+                Tool::Flatten => {
+                    ui.toggle_value(&mut self.trim, "Trim").on_hover_text("Hold the plane from where the stroke began and take the clay that stands above it down onto it, never past: the middle of the tip lands on the plane and the rim blends, so one pass leaves a crisp flat facet whose edge is where the plane leaves the clay. Clay below the plane is left alone");
                     divider(ui);
                 }
                 Tool::Paint => {

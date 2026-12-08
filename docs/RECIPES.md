@@ -124,6 +124,7 @@ A stroke's model points are projected through the camera as it is then, so aim i
 | `pressure` | a number from 0 to 1 for each point, or one number for all. Eased between the points. Turns the pen on for this stroke and every stroke after it (a stroke with no `pressure` then presses at 1) |
 | `step` | points of the screen the pointer moves a frame (6 unless said) |
 | `invert` | Alt held: Draw digs, Paint rubs colour off |
+| `trim` | `true` or `false`: Flatten's and Scrape's Trim for this stroke, a flat facet cut to the plane under the start of the stroke (the window's own if left out, and it stays as set for the strokes after) |
 | `object` | the object to work on |
 | `allow_miss` | the first point may be off the clay (a Grab that begins on it is fine without) |
 

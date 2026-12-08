@@ -155,6 +155,8 @@ pub struct Stroke {
     pub step: f32,
     /// Alt held: what the brush adds it takes away, and Paint rubs colour off.
     pub invert: bool,
+    /// Flatten and Scrape: Trim on or off for this stroke (the window's own if left out).
+    pub trim: Option<bool>,
     /// The Paint brush's colour.
     pub colour: Option<[u8; 3]>,
     /// The Face set brush's set.
@@ -483,6 +485,7 @@ struct StrokeRaw {
     step: Option<f32>,
     #[serde(default)]
     invert: bool,
+    trim: Option<bool>,
     colour: Option<Value>,
     color: Option<Value>,
     set: Option<u16>,
@@ -715,7 +718,7 @@ impl Stroke {
             (None, Tool::FaceSet) => return Err("the Face set brush needs a `set`, the number of the set to paint".to_string()),
             (None, _) => None,
         };
-        Ok(Stroke { label, object: raw.object, tool, size, strength: raw.strength, path, pressure, step: step_of(raw.step)?, invert: raw.invert, colour, set, allow_miss: raw.allow_miss })
+        Ok(Stroke { label, object: raw.object, tool, size, strength: raw.strength, path, pressure, step: step_of(raw.step)?, invert: raw.invert, trim: raw.trim, colour, set, allow_miss: raw.allow_miss })
     }
 }
 
@@ -1066,6 +1069,8 @@ mod tests {
         fails(&stroke(r#""tool": "draw", "radius": 20, "path": [[0, 0, 1]], "step": 0"#), &["`step`"]);
         fails(&stroke(r##""tool": "draw", "radius": 20, "path": [[0, 0, 1]], "colour": "#fff""##), &["Paint brush"]);
         parse(&stroke(r#""tool": "draw", "radius": 20, "path": [[0, 0, 1]], "pressure": 0.5"#)).unwrap();
+        let Step::Stroke(t) = &parse(&stroke(r#""tool": "scrape", "radius": 20, "path": [[0, 0, 1]], "trim": true"#)).unwrap().steps[0] else { panic!("not a stroke") };
+        assert_eq!(t.trim, Some(true));
     }
 
     #[test]

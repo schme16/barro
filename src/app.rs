@@ -303,6 +303,8 @@ pub struct BarroApp {
     rest: prewalk::Rest,
     /// Scrape: hold the plane from where the stroke began.
     lock_plane: bool,
+    /// Flatten and Scrape: Trim, a flat facet cut to a plane held from the stroke's first contact.
+    trim: bool,
     /// The Paint brush's colour, sRGB.
     paint: [u8; 3],
     /// What a stroke protects for itself (backface, cavity, peaks), apart from the painted mask.
@@ -546,6 +548,8 @@ impl BarroApp {
             tool: std::env::var("BARRO_TOOL").ok().and_then(|n| Tool::parse(&n)).unwrap_or(Tool::Draw),
             // BARRO_LOCK_PLANE=1 opens with Scrape's plane locked.
             lock_plane: std::env::var("BARRO_LOCK_PLANE").is_ok(),
+            // BARRO_TRIM=1 opens with Trim on for Flatten and Scrape.
+            trim: std::env::var("BARRO_TRIM").is_ok(),
             // BARRO_PAINT=r,g,b opens with that colour on the Paint brush (the captures use it).
             paint: std::env::var("BARRO_PAINT").ok().and_then(|s| { let v: Vec<u8> = s.split(',').filter_map(|x| x.trim().parse().ok()).collect(); (v.len() == 3).then(|| [v[0], v[1], v[2]]) }).unwrap_or([200, 60, 50]),
             // BARRO_WORLD_SIZE=1 opens with the size kept in the world, at a tenth of the model's reach (the captures use it).
@@ -1028,6 +1032,7 @@ impl BarroApp {
         stroke.auto_mask(self.auto, &self.mesh);
         stroke.symmetry(self.sym.copies_in(self.object));
         stroke.lock_plane = self.lock_plane;
+        stroke.trim = self.trim;
         stroke.paint = self.paint;
         stroke.shaped(self.shapes.of(tool).clone(), self.ocam().view().row(0).truncate());
         if let Some(pin) = pin {
