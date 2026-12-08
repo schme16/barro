@@ -157,6 +157,7 @@ stack, its look and its lessons (`docs/LESSONS.md`).
   dynamic topology, a pose and replacing with a shape bake them first as a step of their own (`app/layerwork.rs`, no question). The subdivision levels
   carry them (`multilayers.rs`): the level maths runs on the base, each layer's offsets are prolonged up and what a step down leaves is kept per level
   and layer id (`Level::layers`, `MLYR` chunks in the `.barro`)
+- `src/io/morph.rs`: sculpt layers as glTF morph targets, out and in (task 157, below).
 - `src/layerpanel.rs`, `src/app/layerwork.rs`: the Layers panel (above the Objects panel) and the window's side of it; while a slider is dragged the
   card adds `strength - s_buf` of the layer's offsets (a packed word a point, sent a few pages a frame) to the points as it draws
   (`layer_a` in `clay.wgsl`, shaded from the screen slope meanwhile), and on release the points go into the mesh in order, 40 pages a frame
@@ -255,6 +256,7 @@ stack, its look and its lessons (`docs/LESSONS.md`).
   sculpt of a mesh sent with its Subdivision Surface or Multires applied and makes it the displacement of the Multires level with that many points
   (`multires_reshape` from a copy of the sent mesh moved to the reply's points), leaving the base mesh as it was
 - `src/umber.rs`, `src/app/umber.rs`, `src/io/painted.rs`, `src/transfer.rs`: Umber (task 109; its unwrap is `rebake::unwrap`); `src/skincarry.rs`: a painting through level steps and splits (task 116), see **Painted models**
+- `src/baking.rs`, `src/io/baking.rs`, `src/app/bakeexport.rs`, `src/baking_tests.rs`: the game export pair (task 153), see **Game export pair**
 - `src/app/levels.rs`: the **Levels** menu, D, Shift+D, Ctrl+D and Ctrl+Shift+D, the worker, the swap into the window;
   `levels_bench.rs` is its bench (`BARRO_BENCH_LEVELS`); `open_bench.rs` benches opening a file and a new sphere
   (`BARRO_BENCH_OPEN`, `BARRO_BENCH_NEW`)
@@ -525,7 +527,7 @@ older Barro refuses the file rather than lose it); a small letter is skippable.
 - **Open and import:** `.barro`, OBJ, STL (binary and text) and glTF/GLB. Imports weld points at
   the same place, drop broken triangles and say so. Everything goes through the same paging as
   the sphere (`SculptMesh::new`; a `.barro` is already in page order, so it skips the sort).
-- **Export:** OBJ (with normals), binary STL and GLB.
+- **Export:** OBJ (with normals), binary STL and GLB (with the sculpt layers as morph targets: see "Sculpt layers as blend shapes" below).
 - **The picture in a project:** a save from the window asks the next draw for a small picture of the view
   (`Renderer::render_thumb`, 256 pixels wide, the view's own aspect, drawn through the corner's globals into targets of its own and
   copied into a buffer the card maps; `thumb_take` polls without waiting, so nothing stalls). The worker joining the points waits
@@ -1277,6 +1279,59 @@ transforms, a second set of UVs, alpha cut-outs.
   of a painted model writes the maps, UVs and materials (`io/painted.rs`; not when thinned or joined into one object, and face sets give way to the painting).
   `docs/UMBER.md` says what Umber could change to make this smoother.
 - **Not built**: re-baking after a level step or a split.
+
+## Sculpt layers as blend shapes (`io/morph.rs`, task 157)
+
+An expression made as a sculpt layer (smile, blink, brow up) leaves in a `.glb` as a glTF morph target, so Blender (shape keys), Umber and game engines get blend shapes.
+
+- **What goes out.** A layer holds each point's offset in the point's own frame; a target holds the move in the world at weight 1. `morph::Source` (from a mesh, or from a scene's `sl.*`
+  per-point layers, so it runs on the export worker) carries every layer to the world through the frames of the base (`multires::frame`, `sculptlayers::to_world`, a point a core),
+  the same carrying the card does for a strength slider. **`POSITION` is the base, the clay under every layer**, not what is on screen: weight 0 is the neutral clay, weight 1 the layer as
+  sculpted (a layer at 150 per cent is 1.5), and the layers add, as morph targets do. `mesh.weights` is all 0 (one line to change if the strengths shown should be the defaults) and
+  `mesh.extras.targetNames` the layers' names (made unique and never empty, "Smile 2"). The points are the file's own, so a lower multires level exports the layers as carried down to it
+  (`multilayers.rs`: a kept point keeps its offset), through that level's own frames.
+- **How a target is written.** `morph::encode` writes a float `VEC3` `POSITION` accessor with `min` and `max` set (the box of the deltas, with the zero of the points it leaves still when it
+  doesn't reach them all). A layer reaching under half the points is a sparse accessor (4 bytes of index and 12 of delta a point it moves); an empty layer is a sparse accessor of one zero,
+  because a reader refuses an accessor with no data. No `NORMAL` deltas: engines blend the base normals, Blender ignores them, and they would double the file.
+- **Where.** All four glTF writers: `glb::write` (the generic export, several objects joined by `morph::joined`), `print::write_glb` (the Export dialog's: per object, in the file's unit and way
+  up, shared by a mesh's face-set primitives, merged by name when objects are merged; **thinning leaves them out**, the new points having no layers), `painted::write` (a seam's copies of a point
+  all take its delta) and `glbskin::write` (the rigged export, beside the skin: `rigit.rs` takes the layers off the points at rest, which are shown, to get the clay). Send to Umber writes none.
+- **What comes in.** `glb::parse_painted` reads the targets (sparse and empty ones too) by `targetNames` (mesh or primitive extras, else "Morph 1"), the mesh's or node's `weights` as the
+  strengths, through each node's transform, joined by name across primitives; at most 16 (`MAX_LAYERS`) and the rest are counted. They go through the weld like `COLOR_0` (the file's triangles
+  kept to follow the corners), then `morph::open` puts each delta in the point's frame and makes the scene's `sl.*` layers, with the model shown at the weights. Points at one place are joined by the weld, so a
+  target that tears a seam apart closes it. Notes on landing say how many came in and how many were left out.
+- Tests (GPU free, in `io/morph.rs` and `multilayers.rs`): exact deltas and names out and back as layers, two layers, no layers writes no targets, a lower level's targets are the layer carried down, a file from
+  outside (dense, sparse, empty, welded, weighted), unnamed and too many, the Export dialog's file (unit, z up, face sets, merged, thinned), the painted and rigged writers, several objects joined.
+
+## Game export pair (`baking.rs`, `io/baking.rs`, `app/bakeexport.rs`; task 153)
+
+**File > Export > For baking (low and high)...** writes `name_low.glb` and `name_high.glb` for Umber's high-to-low bake, which matches the two by part name.
+The low has a node for each part called `<part>` with points, normals, UVs and the paint (`COLOR_0`); the high has `<part>_high`, with points, normals and the paint.
+Everything is in metres and y up (a glTF's own), and each object stands where it is placed.
+
+- **Parts.** An object, or each face set of an object (`Arm_set2`, with what is in no set as `Arm_rest`). Names are made safe for Umber's matcher (`highpoly::match_name`: it
+  drops a trailing `.001` and a `_low`, `_high`, `-lp`, ` hp`... ending), so a `.` becomes `_`, a name that ends like a marker gets `_part`, and no two names are alike in any case.
+- **The high** is the sculpt as it is, or the top level of its levels (an object standing lower is stepped up on the worker with `multires::raise`).
+- **The low** is a level of the levels (the same level for every object; an object with none below the high is thinned to a quarter and the toast says so), the high thinned
+  (`decimate.rs`, face set borders held, folds held only past 70 degrees so sculpted detail doesn't stop it short of the target, `Target::Tris` shared out by each high's size),
+  or a **`LowMaker`**: the hook for task 156's quad retopology. A maker gets one object's high (`Piece`: points, triangles, face sets, paint) and gives back a triangle mesh
+  (split a quad mesh first); a low with no face sets takes each triangle's from the nearest triangle of the high (`sets_from_nearest`), and one with no paint takes it from the
+  nearest place on the high (`colour::carry_nearest`). Add a variant of the dialog's low choice that builds `LowFrom::Made(Arc::new(..))`; nothing else changes.
+- **UVs** are `rebake::unwrap`'s charts grown to respect seams (`rebake::unwrap_seamed`, `Seams`): a chart never crosses the border between two face sets (when the sets are one part
+  it still cuts there, **Cut the UVs along face set borders**) nor an edge named in `Seams::edges` (a list of point pairs; nothing in the window chooses edges yet, so only
+  face set borders are chosen today). All the parts' charts are packed into one square at one texel size, with a gap round each, for maps of 512 to 4096 a side. The unwrap now
+  also checks each chart for crossing itself (the fan of triangles round a rough point can turn more than a full turn flat while every triangle faces the same way) with a grid
+  and a separating-axis test on its flat triangles, and grows a chart that does again at tighter angle limits (`REGROW`), in the end triangle by triangle. That check runs for
+  Send to Umber and the re-bake too.
+- **Exploded**: each part (its low and high by the same amount) is moved away from the middle of the model until its box, with a tenth of its own size round it, clears every box
+  placed before it, the biggest first; parts at the middle go out along spread-out directions. Off, the names do the matching.
+- **Not done**: no quad low yet (task 156); no way in the window to choose seam edges; a model with sculpt layers steps its levels from the surface as shown, not from the clay
+  under the layers; the high's normals are smooth by point (a hard edge is smoothed in the high's file, as in every other export).
+- Tests (`baking_tests.rs`, no card): names pair up under Umber's own rule, UVs inside the square with no two triangles overlapping, equal texel size across parts, seams on face set borders
+  (and not with the option off), chosen edges cut, high and low the same surface (boxes, area, nearest distances both ways), paint on both, face sets as parts, a level as the low and the
+  top as the high, a retopology stand-in through `LowMaker`, exploding, hidden triangles, placed and mirrored objects, a spiral that winds twice cut where it would cross itself, and the
+  files read back through `glb::parse_painted`. `cargo test --release timing_the_unwrap -- --ignored --nocapture` times the unwrap and the whole job: on 1.3 million triangles the unwrap
+  takes 0.25 to 0.9 s (16 charts), on 5.2 million 1.8 to 2.7 s, and the whole pair from a 1.3 million triangle high to a 10 000 triangle low takes 1.2 to 3.2 s (the machine was shared).
 
 ## Auto-smooth (`smooth.rs`, `app/smoothwork.rs`)
 

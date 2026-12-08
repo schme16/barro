@@ -74,6 +74,11 @@ pub struct Timing {
 }
 
 impl Remesh {
+    /// A remesh that starts with Keep sharp edges set as given.
+    pub fn with_sharp(sharp: bool) -> Remesh {
+        Remesh { sharp, ..Default::default() }
+    }
+
     pub fn busy(&self) -> bool {
         self.job.is_some()
     }

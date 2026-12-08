@@ -197,4 +197,51 @@ mod tests {
         let worst = down.layers.channel(1).values.iter().zip(&m.layers.channel(1).values).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
         assert!(worst < 1e-6, "the lower level has its own offsets back");
     }
+
+    /// On a lower level the layer goes out as it was carried down to that level's points (a kept point keeps its offset), so the targets in the file are those
+    /// offsets through the lower base's frames, and not the upper level's deltas thinned.
+    #[test]
+    fn a_lower_levels_morph_targets_are_the_layer_carried_down() {
+        use crate::io::{Progress, Scene, morph};
+        let m = layered(2);
+        let base = base_of(&m);
+        let mut up = subdivide_with(&source(&base, &m), Rule::Loop, &quiet()).unwrap();
+        subdivided(&m.layers, &mut up);
+        // A finer bump on the layer up here, which comes down as detail and not as offsets.
+        let n = up.pos.len();
+        up.layers.channel_mut(1).values[(n / 2) * 3 + 2] += 0.05;
+        let base_up = base_of(&up);
+        let mut down = lower(&source(&base_up, &up), &quiet()).unwrap();
+        lowered(&up.layers, up.multi.as_ref().unwrap(), &mut down);
+        let scene = Scene { name: "lower".into(), pos: down.pos.clone(), tris: down.tris.clone(), layers: sl::export(&down), multires: down.multi.clone(), ..Default::default() };
+        let path = std::env::temp_dir().join(format!("barro-multi-{}.glb", std::process::id()));
+        crate::io::export(&path, &scene, &Progress::default()).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let g = gltf::Gltf::from_slice(&bytes).unwrap();
+        let blob = g.blob.clone().unwrap();
+        let prim = g.meshes().next().unwrap().primitives().next().unwrap();
+        let points: Vec<glam::Vec3> = prim.reader(|_| Some(&blob[..])).read_positions().unwrap().map(glam::Vec3::from_array).collect();
+        assert_eq!(points.len(), m.pos.len());
+        assert_eq!(points, base_of(&down), "the clay of the level");
+        let read: Vec<Vec<glam::Vec3>> = prim.reader(|_| Some(&blob[..])).read_morph_targets().map(|(p, _, _)| p.unwrap().map(glam::Vec3::from_array).collect()).collect();
+        assert_eq!(read.len(), 1);
+        // The offsets the lower level holds are the upper level's at the points it kept; through the lower base's frames they are the target.
+        let parents = &up.multi.as_ref().unwrap().levels[up.multi.as_ref().unwrap().current].parent;
+        let (o_up, o_down) = (&up.layers.channel(1).values, &down.layers.channel(1).values);
+        let mut checked = 0;
+        for (v, p) in parents.iter().enumerate() {
+            if p.is_kept() {
+                let a = p.a as usize;
+                assert!((0..3).all(|c| (o_down[a * 3 + c] - o_up[v * 3 + c]).abs() < 1e-6), "the kept point {a} keeps its offset");
+                let want = sl::to_world(&crate::multires::frame(&base_of(&down), &down.tris, &down.adj, a as u32), glam::Vec3::new(o_down[a * 3], o_down[a * 3 + 1], o_down[a * 3 + 2]));
+                assert!((read[0][a] - want).length() < 1e-6, "point {a}");
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, m.pos.len());
+        assert!(read[0].iter().any(|d| d.length() > 1e-3), "and the layer is not nothing");
+        // The same through the module the window uses.
+        assert_eq!(morph::Source::of_mesh(&down).unwrap().morphs().targets[0].delta, read[0]);
+    }
 }

@@ -61,6 +61,9 @@ pub struct Part {
     pub sets: Vec<u16>,
     /// The maps and UVs of a model painted somewhere else, for the triangles in `tris` (a glTF writes them; the other formats have nowhere to put them).
     pub paint: Option<crate::skin::Painting>,
+    /// The object's sculpt layers as morph targets for a glTF (`morph.rs`), a delta for each of `pos`'s points in the file's unit and way up; `pos` is then the clay
+    /// under the layers. Empty for none, and for a thinned object (thinning makes new points, which have no layers).
+    pub morphs: Vec<super::morph::Target>,
 }
 
 impl Part {
@@ -94,7 +97,23 @@ fn part_of(s: &Scene, name: String, opts: &Options, progress: &Progress, share: 
     let keep: Vec<u32> = (0..s.tris.len() as u32).filter(|&t| !crate::mesh::is_blank(s.tris[t as usize]) && !hidden_at(t as usize)).collect();
     let mut tris: Vec<[u32; 3]> = keep.iter().map(|&t| s.tris[t as usize]).collect();
     let mut sets: Vec<u16> = if has_sets { keep.iter().map(|&t| s.sets[t as usize]).collect() } else { Vec::new() };
-    let mut pos: Vec<Vec3> = s.pos.clone();
+    let thinning = opts.decimate.is_some_and(|p| p < 99.5);
+    // A glTF takes the sculpt layers as morph targets on the clay under them; the other formats are the model as it shows.
+    let layers = if thinning { None } else { super::morph::Source::of_scene(s).map(|src| src.morphs()) };
+    let mut pos: Vec<Vec3> = layers.as_ref().map_or_else(|| s.pos.clone(), |m| m.base.clone());
+    let mut morphs: Vec<super::morph::Target> = layers.map(|m| m.targets).unwrap_or_default();
+    if !morphs.is_empty() {
+        // The points no triangle uses go, and the targets' with them.
+        let mut used = vec![false; pos.len()];
+        for t in &tris {
+            for &c in t {
+                used[c as usize] = true;
+            }
+        }
+        for t in &mut morphs {
+            t.delta = t.delta.iter().zip(&used).filter(|(_, u)| **u).map(|(d, _)| *d).collect();
+        }
+    }
     compact(&mut pos, &mut tris);
     if let Some(percent) = opts.decimate.filter(|p| *p < 99.5) {
         let say = |f: f32| progress.set(0.7 * (share.0 + (share.1 - share.0) * f));
@@ -121,7 +140,13 @@ fn part_of(s: &Scene, name: String, opts: &Options, progress: &Progress, share: 
         // y-up to z-up is a quarter turn about x: what was up is now back, and what was back is now down.
         *p = if opts.z_up { Vec3::new(q.x, -q.z, q.y) } else { q };
     }
-    Ok(Part { name, pos, tris, sets, paint })
+    for t in &mut morphs {
+        for d in &mut t.delta {
+            let q = *d * scale;
+            *d = if opts.z_up { Vec3::new(q.x, -q.z, q.y) } else { q };
+        }
+    }
+    Ok(Part { name, pos, tris, sets, paint, morphs })
 }
 
 /// Drops the points no triangle uses and renumbers the rest, in order.
@@ -161,6 +186,8 @@ pub fn merged(parts: &[Part], name: &str) -> Part {
             out.sets.extend(if p.sets.is_empty() { vec![0; p.tris.len()] } else { p.sets.clone() });
         }
     }
+    let each: Vec<(&[super::morph::Target], usize)> = parts.iter().map(|p| (&p.morphs[..], p.pos.len())).collect();
+    out.morphs = if parts.iter().any(|p| !p.morphs.is_empty()) { super::morph::merge(&each) } else { Vec::new() };
     out
 }
 
@@ -338,6 +365,8 @@ pub fn write_glb(w: &mut impl Write, parts: &[Part], sets: bool, title: &str, pr
         })
         .collect();
     let (mut views, mut accessors, mut meshes, mut nodes) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    // Each part's sculpt layers as morph targets, written after its points and triangles.
+    let mut morph_bytes: Vec<Vec<u8>> = vec![Vec::new(); parts.len()];
     let mut at = 0usize;
     for (k, p) in parts.iter().enumerate() {
         let bounds = crate::mesh::Bounds::of(p.pos.iter().copied());
@@ -364,7 +393,16 @@ pub fn write_glb(w: &mut impl Write, parts: &[Part], sets: bool, title: &str, pr
             prims.push(prim);
             at += list.len() * 4;
         }
-        meshes.push(serde_json::json!({ "name": p.name, "primitives": prims }));
+        let mut mesh = serde_json::json!({ "name": p.name, "primitives": prims });
+        if !p.morphs.is_empty() {
+            let enc = super::morph::encode(&p.morphs, None, p.pos.len(), views.len(), accessors.len(), at);
+            views.extend(enc.views.iter().cloned());
+            accessors.extend(enc.accessors.iter().cloned());
+            super::morph::attach(&mut mesh, &enc, &p.morphs.iter().map(|t| t.name.clone()).collect::<Vec<_>>());
+            at += enc.bytes.len();
+            morph_bytes[k] = enc.bytes;
+        }
+        meshes.push(mesh);
         nodes.push(serde_json::json!({ "mesh": k, "name": p.name }));
     }
     let materials: Vec<serde_json::Value> = ids
@@ -410,6 +448,8 @@ pub fn write_glb(w: &mut impl Write, parts: &[Part], sets: bool, title: &str, pr
             w.write_all(bytemuck::cast_slice(list))?;
             written += list.len() * 4;
         }
+        w.write_all(&morph_bytes[k])?;
+        written += morph_bytes[k].len();
         progress.set(0.7 + 0.3 * written as f32 / all);
     }
     Ok(())
@@ -454,7 +494,7 @@ fn write_kind(w: &mut std::io::BufWriter<std::fs::File>, kind: Kind, parts: &[Pa
         // A painted model goes out with its maps, UVs and materials (no face sets then: a primitive's material is its painting's). Merged into one, it has nowhere
         // to keep each object's maps, so only the unmerged file carries them.
         Kind::Gltf if parts.iter().any(|p| p.paint.is_some()) && !(opts.merge && parts.len() > 1) => {
-            let list: Vec<super::painted::Part> = parts.iter().map(|p| super::painted::Part { name: &p.name, pos: &p.pos, tris: &p.tris, paint: p.paint.as_ref() }).collect();
+            let list: Vec<super::painted::Part> = parts.iter().map(|p| super::painted::Part { name: &p.name, pos: &p.pos, tris: &p.tris, paint: p.paint.as_ref(), morphs: &p.morphs }).collect();
             super::painted::write(w, &list, progress)
         }
         Kind::Gltf => {

@@ -40,6 +40,7 @@ mod brushshape;
 mod cameraview;
 mod dyntopo;
 mod files;
+mod bakeexport;
 mod transform;
 mod levels;
 mod layerwork;
@@ -433,6 +434,11 @@ impl BarroApp {
         if bench.is_some() {
             crate::hide::hide_half_for_bench(&mut mesh);
             crate::faceset::paint_for_bench(&mut mesh);
+            // BARRO_BENCH_PAINT=1 paints the whole model in bands of colour, so the bench measures the painted draw and its page updates.
+            if std::env::var("BARRO_BENCH_PAINT").is_ok_and(|v| v == "1") {
+                let bands: Vec<u32> = mesh.pos.iter().map(|p| crate::colour::pack(if (p.y * 6.0).floor() as i32 % 2 == 0 { [200, 60, 50, 255] } else { [60, 120, 200, 160] })).collect();
+                mesh.colour.install(bands);
+            }
         }
         let mut cam = OrbitCamera::default();
         let b = mesh.bounds();
@@ -470,7 +476,8 @@ impl BarroApp {
             rig: Default::default(),
             pose_demo: pose_demo::PoseDemo::from_env(),
             layers_bench: None,
-            remesh: Default::default(),
+            // BARRO_REMESH_SHARP=1 ticks Keep sharp edges from the start, for captures and the bench.
+            remesh: crate::app::remesh::Remesh::with_sharp(std::env::var("BARRO_REMESH_SHARP").is_ok_and(|v| v == "1")),
             decimate: Default::default(),
             cut: Default::default(),
             curve: Default::default(),

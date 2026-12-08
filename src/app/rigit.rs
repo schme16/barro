@@ -103,6 +103,8 @@ struct ExportData {
     words: Arc<crate::pose::Skin>,
     skel: Skeleton,
     scale: f32,
+    /// The model's sculpt layers, to go out as morph targets on the rig (`io::morph`); carried to the world on the worker.
+    layers: Option<crate::io::morph::Source>,
 }
 
 fn config_file() -> Option<std::path::PathBuf> {
@@ -835,7 +837,7 @@ impl BarroApp {
         let Some((skin, rest)) = self.skel_ready() else { return };
         let name = self.objs.current().name.clone();
         let pos = if self.gizmo.skel.skel.posed() { (*rest).clone() } else { self.mesh.pos.clone() };
-        self.rig.export_data = Some(ExportData { name: name.clone(), pos, tris: self.mesh.tris.clone(), words: skin, skel: self.gizmo.skel.skel.clone(), scale: self.print.unit.mm() * 0.001 });
+        self.rig.export_data = Some(ExportData { name: name.clone(), pos, tris: self.mesh.tris.clone(), words: skin, skel: self.gizmo.skel.skel.clone(), scale: self.print.unit.mm() * 0.001, layers: crate::io::morph::Source::of_mesh(&self.mesh) });
         let (tx, rx) = channel();
         let (ctx2, dir) = (ctx.clone(), self.files.dir.clone());
         std::thread::spawn(move || {
@@ -857,7 +859,15 @@ impl BarroApp {
         std::thread::spawn(move || {
             let bones = crate::io::glbskin::bones_of(&data.skel);
             let progress = crate::io::Progress::default();
-            let done = crate::io::atomic::write(&path, false, |w| crate::io::glbskin::write(w, &data.name, &data.pos, &data.tris, &data.words.words, &bones, data.scale, &progress)).map(|_| path.clone()).map_err(|e| format!("{e:#}"));
+            // The sculpt layers go out as morph targets on the clay under them, so the points at rest lose what the layers add as they stand.
+            let (mut pos, mut targets) = (data.pos, Vec::new());
+            if let Some(m) = data.layers.as_ref().map(|l| l.morphs()).filter(|m| m.base.len() == pos.len()) {
+                for (p, s) in pos.iter_mut().zip(m.shown_sum()) {
+                    *p -= s;
+                }
+                targets = m.targets;
+            }
+            let done = crate::io::atomic::write(&path, false, |w| crate::io::glbskin::write(w, &data.name, &pos, &data.tris, &data.words.words, &bones, data.scale, &targets, &progress)).map(|_| path.clone()).map_err(|e| format!("{e:#}"));
             let _ = tx.send(done);
             ctx2.request_repaint();
         });

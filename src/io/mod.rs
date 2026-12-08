@@ -8,10 +8,12 @@
 //! A project is a 3D scene, with the reference pictures it was modelled from kept beside it (`refpics.rs`); no format here turns a flat picture into a model.
 
 pub mod atomic;
+pub mod baking;
 pub mod barro;
 pub mod deskthumb;
 pub mod glb;
 pub mod glbskin;
+pub mod morph;
 pub mod obj;
 pub mod painted;
 pub mod png;
@@ -239,6 +241,8 @@ pub fn open(path: &Path, progress: &Progress) -> Result<Opened> {
     let mut layout = None;
     let mut material_names = Vec::new();
     let mut colour: Vec<u32> = Vec::new();
+    let mut morphs: Vec<(morph::Target, f32)> = Vec::new();
+    let mut morphs_left = 0;
     let scene = match format {
         Format::Barro => barro::read(path, progress).with_context(|| format!("couldn't open {}", path.display()))?,
         Format::Obj | Format::Stl | Format::Gltf | Format::Threemf => {
@@ -246,11 +250,13 @@ pub fn open(path: &Path, progress: &Progress) -> Result<Opened> {
                 Format::Obj => obj::read(path, progress).map(|(p, t)| (p, t, None, false, (None, Vec::new())))?,
                 Format::Stl => stl::read(path, progress).map(|(p, t)| (p, t, None, false, (None, Vec::new())))?,
                 Format::Threemf => unreachable!(),
-                _ => glb::read(path, progress).map(|g| { colour = g.colour; (g.pos, g.tris, g.painting, g.numbered, (g.layout, g.material_names)) })?,
+                _ => glb::read(path, progress).map(|g| { colour = g.colour; morphs = g.morphs; morphs_left = g.morphs_left; (g.pos, g.tris, g.painting, g.numbered, (g.layout, g.material_names)) })?,
             };
             progress.set(0.7);
             // The colour goes by the triangles' corners, which the weld keeps in order, so it follows the points it merges.
             let corner_colour: Vec<u32> = if colour.is_empty() { Vec::new() } else { tris.iter().flat_map(|t: &[u32; 3]| t.map(|i| colour[i as usize])).collect() };
+            // The morph targets are by point, so they follow the weld by the triangles' corners as the colour does; the file's own triangles are kept for it.
+            let old_tris: Vec<[u32; 3]> = if morphs.is_empty() { Vec::new() } else { tris.clone() };
             let (pos, tris, report, from) = if numbered {
                 let (pos, tris, report, from, was) = weld::clean_numbered(pos, tris)?;
                 numbers = Some(was);
@@ -279,7 +285,21 @@ pub fn open(path: &Path, progress: &Progress) -> Result<Opened> {
                     }
                 }
             }
-            Scene { name, pos, tris: Arc::new(tris), painting, colour: Arc::new(point_colour), ..Scene::default() }
+            // Each target becomes a sculpt layer on the welded points (`morph.rs`), named as the file names it and as strong as its weight.
+            let mut pos = pos;
+            let mut layers = Vec::new();
+            if !morphs.is_empty() {
+                let found: Vec<(morph::Target, f32)> = morphs.into_iter().map(|(t, w)| (morph::Target { delta: morph::follow_weld(&t.delta, &old_tris, &tris, &from, pos.len()), ..t }, w)).collect();
+                let made = morph::open(&mut pos, &tris, found);
+                if made.kept > 0 {
+                    notes.push(format!("{} morph {} came in as sculpt layers (turn them up in the Layers panel)", made.kept, if made.kept == 1 { "target" } else { "targets" }));
+                }
+                if made.left > 0 || morphs_left > 0 {
+                    notes.push(format!("{} more morph targets were left out: a model holds {} layers at most", made.left + morphs_left, crate::sculptlayers::MAX_LAYERS));
+                }
+                layers = made.layers;
+            }
+            Scene { name, pos, tris: Arc::new(tris), layers, painting, colour: Arc::new(point_colour), ..Scene::default() }
         }
     };
     progress.set(1.0);
@@ -317,7 +337,7 @@ pub fn export(path: &Path, scene: &Scene, progress: &Progress) -> Result<()> {
         // OBJ keeps the objects apart; the others hold one mesh, so the objects are joined into it.
         Format::Obj => obj::write(w, scene, progress),
         Format::Stl => stl::write(w, &scene.joined(), progress),
-        Format::Gltf => glb::write(w, &scene.joined(), progress),
+        Format::Gltf => glb::write_with(w, &scene.joined(), morph::joined(scene).as_ref(), progress),
         Format::Barro | Format::Threemf => barro::write(w, scene, progress),
     })
     .with_context(|| format!("couldn't write {}", path.display()))
