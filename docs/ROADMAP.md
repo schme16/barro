@@ -50,7 +50,7 @@ stack, its look and its lessons (`docs/LESSONS.md`).
   detail kept as offsets in each point's own frame, and cutting the stack down (see **Levels**); GPU-free, run on a worker
 - `src/winding.rs`: the winding number of a mesh at a point, from a tree of dipoles; the remesh signs its field with it
   next to a hole
-- `src/remesh.rs`: the voxel remesh: signed distance in a narrow band of blocks, surface nets, each new point's
+- `src/remesh.rs`: the voxel remesh: signed distance in a narrow band of blocks, surface nets (with an option that keeps sharp edges), each new point's
   place on the old surface kept so the mask, the face sets (`faceset::carry_remesh`) and later colour can go across; GPU-free, on a worker
 - `src/decimate.rs`: decimate: quadric error edge collapse that keeps sharp edges (creases, the rims of holes, the borders of
   face sets and of what's hidden), optionally holding the mask still or thinning only it; cut into regions for the cores and
@@ -852,7 +852,27 @@ It is for after heavy pulling has stretched the triangles, or to make the mesh e
   leaves of 4) where a branch twice its radius away stands in as one dipole, so a query is a few hundred node tests, not a
   million-triangle sum. A closed mesh has no such triangle, builds no tree and costs what it did. A hole wider than about
   seven voxels stays open (a bigger voxel closes it). `BARRO_REMESH_SIGN=local` turns it off, for comparing.
-- **Where it runs.** `app/remesh.rs` takes the model the way a save does, runs `remesh::remesh` on the levels pool (half the
+- **Keep sharp edges.** The mean of a cell's crossings rounds every edge and corner off: on a cube of side 2 the
+  corners come out up to 0.88 of a voxel in and the edges up to 0.5, depending on where they fall in their cells (the
+  half voxel snap back to the old surface hides it when the mean happens to land close, 0.1 at some sizes). The **Keep sharp
+  edges** box in the **Remesh** menu (`Remesh::sharp`, off by default, `remesh_opts`) puts each point at the least squares
+  fit to the old surface's planes at the cell's crossings instead, the way dual contouring does (`qef_point`). Each
+  crossing is found exactly: the cell's old triangles (the nearest ones of its eight corners) are tested against the
+  lattice edge, the hit nearest the linear guess giving the point and its triangle's normal (the field is the distance to the
+  edge near a crease, so the linear guess is off there); an edge no triangle crosses (a thin or open place) uses the nearer
+  corner's triangle and the linear point. The three by three system `sum(n n^T) x = sum(n n^T p)`, taken about the mean, is
+  split into eigenvectors by Jacobi turns, and any whose eigenvalue is under a tenth of the biggest is dropped (`SHARP_CUT`):
+  a flat or gently bent patch has one direction of normals so keeps the mean, a crease has two and goes to the line,
+  a corner has three and goes to the corner. The point is held inside its cell (`SHARP_REACH` is 0: the quads' order, and so
+  the manifold, rests on it), a cell more than a voxel and a half from any old triangle (the cap of a hole) keeps the mean,
+  and the half voxel snap runs after as before. Measured on a cube at five voxel sizes the corners and edges come out
+  within 0.000 of a voxel (the default 0.085 to 0.88), on a box turned off the lattice the volume is 0.9988 of true against
+  0.9891, and on a sphere nothing moves (same points to the last digit at 0.14, 0.07 and 0.035). Closed, manifold and the
+  same Euler number as the default on every starter figure at 48 to 260 voxels along, on balls that cross and on a
+  box with holes. It runs on the same worker with the same pool; on a 1.3 million triangle model (level 8 sphere with bumps)
+  a remesh at 0.005 (1.58 million triangles) took 1.7 and 1.9 s sharp against 1.5 and 2.3 s default, on a busy machine,
+  so inside the noise (`cargo test --release remesh_timing -- --ignored --nocapture` runs them back to back).
+- **Where it runs.** `app/remesh.rs` takes the model the way a save does, runs `remesh::remesh_opts` on the levels pool (half the
   cores), reports progress and watches a cancel flag between blocks, builds the finished `SculptMesh` there, and hands it
   and both sides to `adopt_mesh` (shared with a level step), which swaps it in, pushes the topology step and starts the
   8 MB a frame stream to the card. Sculpting waits for it (`BarroApp::swapping`).
