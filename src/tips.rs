@@ -1,6 +1,6 @@
 //! The library of brush tips and stamps: what there is, in what group, and what you have added. Tips are greyscale
 //! pictures a brush lays in place of its round dab (`shape.rs`); stamps are vector displacement stamps (`vdm.rs`) that the
-//! Stamp brush lays whole. Forty-two tips and four stamps are made in code, so nothing needs a licence; the rest are
+//! Stamp brush lays whole. Forty-nine tips and four stamps are made in code, so nothing needs a licence; the rest are
 //! files in the config folder (`tips/` and `stamps/`), each in a group of your own choosing, with favourites kept beside them in `tips.json`.
 //!
 //! No window or card is touched here: `tipspanel.rs` draws it.
@@ -222,6 +222,64 @@ fn stitches(x: f32, y: f32) -> f32 {
     let t = ((ap.0 * ab.0 + ap.1 * ab.1) / (ab.0 * ab.0 + ab.1 * ab.1)).clamp(0.0, 1.0);
     let d = ((px - a.0 - ab.0 * t).powi(2) + (py - a.1 - ab.1 * t).powi(2)).sqrt();
     (1.0 - sstep(0.06, 0.14, d)) * (1.0 - sstep(0.75, 1.0, x.abs()))
+}
+
+/// Distance from `(px, py)` to the line segment `a` to `b`.
+fn seg_dist(px: f32, py: f32, a: (f32, f32), b: (f32, f32)) -> f32 {
+    let (ab, ap) = ((b.0 - a.0, b.1 - a.1), (px - a.0, py - a.1));
+    let t = ((ap.0 * ab.0 + ap.1 * ab.1) / (ab.0 * ab.0 + ab.1 * ab.1)).clamp(0.0, 1.0);
+    ((px - a.0 - ab.0 * t).powi(2) + (py - a.1 - ab.1 * t).powi(2)).sqrt()
+}
+
+/// A round thread's height across its width: 1 on its line, 0 `half` away, rounded like a cord lying on the cloth.
+fn thread(d: f32, half: f32) -> f32 {
+    (PI * 0.5 * (d / half).min(1.0)).cos()
+}
+
+/// One running stitch, the picture's x along the stroke: a short thread lying on the cloth. Laid with a gap of two radii the stitches stand one dash and one dash apart.
+fn running_stitch(x: f32, y: f32) -> f32 {
+    thread(seg_dist(x, y, (-0.5, 0.0), (0.5, 0.0)), 0.22)
+}
+
+/// One cross stitch: two threads crossing in an X. Laid with a gap of about one and a half radii they make a row of crosses.
+fn cross_stitch(x: f32, y: f32) -> f32 {
+    let down = thread(seg_dist(x, y, (-0.45, -0.45), (0.45, 0.45)), 0.2);
+    let up = thread(seg_dist(x, y, (-0.45, 0.45), (0.45, -0.45)), 0.2);
+    // The second thread crosses over the first.
+    down.max(up)
+}
+
+/// One blanket stitch: a leg standing across the edge and the loop along it that joins it to its neighbours, fading out at the ends so the loops of a row run on into each other.
+fn blanket_stitch(x: f32, y: f32) -> f32 {
+    let leg = thread(seg_dist(x, y, (0.0, -0.6), (0.0, 0.55)), 0.15);
+    let hem = thread((y - 0.55).abs(), 0.17) * (1.0 - sstep(0.8, 1.0, x.abs()));
+    leg.max(hem)
+}
+
+/// A seam: a puffed lip either side of a channel that is left as it is (with Alt the lips dig in instead; the Seam brush cuts the channel itself).
+fn seam(x: f32, y: f32) -> f32 {
+    let lip = thread((y.abs() - 0.5).abs(), 0.32);
+    lip * (1.0 - sstep(0.7, 1.0, x.abs())) * (1.0 - sstep(0.85, 1.0, y.abs()))
+}
+
+/// Soft drape folds: rounded ridges that wander and flare as they run along the stroke.
+fn folds(x: f32, y: f32) -> f32 {
+    let t = y * 1.4 + 0.25 * (x * 2.2).sin() + 0.18 * x;
+    (0.5 + 0.5 * (2.0 * PI * t).cos()).powf(1.5) * square_win(x, y, 0.75)
+}
+
+/// Knife pleats: each rises gently and drops away to a sharp crease, all facing one way.
+fn pleats(x: f32, y: f32) -> f32 {
+    let t = fract(y * 3.0 + 0.5);
+    let rise = (t / 0.7).min(1.0);
+    let drop = 1.0 - sstep(0.82, 0.98, t);
+    rise * drop * (0.92 + 0.08 * (0.5 + 0.5 * (x * 4.0).sin())) * square_win(x, y, 0.8)
+}
+
+/// Gathers: ridges fanning out from a tight seam on the left, narrow and low there and broad and full where the cloth is let go.
+fn gathers(x: f32, y: f32) -> f32 {
+    let fan = y / (x + 1.4);
+    (0.5 + 0.5 * (2.0 * PI * fan * 2.2).cos()) * sstep(-0.9, -0.2, x) * square_win(x, y, 0.7)
 }
 
 fn quilt(x: f32, y: f32) -> f32 {
@@ -454,6 +512,13 @@ pub static GENERATED: &[Gen] = gens! {
     "canvas", "Canvas", Fabric, "cloth fine linen sacking crosshatch", "A fine crossing of threads, as linen or canvas", canvas;
     "knit", "Knit", Fabric, "cloth wool jumper sweater stitches v loops", "Rows of little Vs, as knitting makes", knit;
     "stitches", "Stitches", Fabric, "cloth sewing thread seam dashes running", "A row of slanted stitches", stitches;
+    "runstitch", "Running stitch", Fabric, "cloth sewing thread dash hand seam laid spaced", "One short thread lying on the cloth; picked, it sets a gap of two radii and lays a row of separate stitches, each turned to follow the stroke", running_stitch;
+    "crossstitch", "Cross stitch", Fabric, "cloth sewing thread x embroidery crosses spaced", "One small X of two threads; picked, it lays a row of crosses along the stroke", cross_stitch;
+    "blanketstitch", "Blanket stitch", Fabric, "cloth sewing thread edge hem legs loops spaced", "A leg across the edge with the loop along it that joins it to the next, for the edge of a blanket or a felt toy", blanket_stitch;
+    "seam", "Seam", Fabric, "cloth sewn join pillow puffed plush padded lips piping", "A puffed lip either side of the stroke with the channel between left alone; the Seam brush cuts the channel as well", seam;
+    "folds", "Folds", Fabric, "cloth drape curtain wrinkles creases soft", "Soft ridges that wander and flare along the stroke, as drapes and sleeves fall", folds;
+    "pleats", "Pleats", Fabric, "cloth skirt kilt knife creased folded", "Pleats all facing one way: a gentle rise and a sharp crease", pleats;
+    "gathers", "Gathers", Fabric, "cloth ruffle frill cuff tight fan puckered", "Ridges fanning out from a tight seam on the left, as a gathered cuff or frill hangs", gathers;
     "quilt", "Quilt", Fabric, "cloth padded puffer diamonds cushion", "Padded diamonds with seams between", quilt;
     "corduroy", "Corduroy", Fabric, "cloth ribs wales stripes velvet", "Straight ribs side by side", corduroy;
     "fishscales", "Fish scales", Scales, "fish overlapping arcs mermaid shingle", "Round scales overlapping down the picture", fish_scales;
@@ -480,6 +545,16 @@ pub static GENERATED: &[Gen] = gens! {
     "bark", "Bark", Wood, "tree trunk furrows rough ridges", "Deep furrows with broad, rough ridges between", bark;
     "knot", "Knot", Wood, "wood timber rings eye", "The rings round a knot in a plank", knot;
 };
+
+/// The gap (in radii) a tip is made to be laid at, so that picking it lays a row of separate marks: 0 for a tip that is laid continuously. The brush's spacing is set to it when the tip is picked.
+pub fn suggested_gap(id: &TipId) -> f32 {
+    match id {
+        TipId::Gen("runstitch") => 2.0,
+        TipId::Gen("crossstitch") => 1.6,
+        TipId::Gen("blanketstitch") => 1.8,
+        _ => 0.0,
+    }
+}
 
 // ---- The library ----
 
