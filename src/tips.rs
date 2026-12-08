@@ -256,24 +256,36 @@ fn blanket_stitch(x: f32, y: f32) -> f32 {
     leg.max(hem)
 }
 
-/// A seam: a puffed lip either side of a channel that is left as it is (with Alt the lips dig in instead; the Seam brush cuts the channel itself).
+/// A round-topped lip across the stroke: 1 at `centre`, easing to 0 (and flat there) `half` either side.
+fn lip(y: f32, centre: f32, half: f32) -> f32 {
+    let d = ((y - centre).abs() / half).min(1.0);
+    0.5 + 0.5 * (PI * d).cos()
+}
+
+/// How a line-like tip runs along the stroke: level for the middle of its length and easing to nothing at both ends, so the dabs of a stroke (laid a fraction of a radius apart and summed) run on into one level ridge, and its ends round off.
+fn along_the_stroke(x: f32) -> f32 {
+    1.0 - sstep(0.45, 1.0, x.abs())
+}
+
+/// A seam: a round puffed lip either side of a bare channel, the same all along its length (with Alt the lips dig in instead; the Seam brush cuts the channel itself). A stroke sums the tip at each dab, so what runs along the stroke is
+/// level and only what is across it is drawn: a channel 0.4 of a radius wide with a lip each side of it a third of a radius across, and the rim left bare.
 fn seam(x: f32, y: f32) -> f32 {
-    let lip = thread((y.abs() - 0.5).abs(), 0.32);
-    lip * (1.0 - sstep(0.7, 1.0, x.abs())) * (1.0 - sstep(0.85, 1.0, y.abs()))
+    lip(y.abs(), 0.58, 0.36) * along_the_stroke(x)
 }
 
-/// Soft drape folds: rounded ridges that wander and flare as they run along the stroke.
+/// Soft drape folds: three broad rounded ridges side by side along the stroke, one wide and full, one narrower and lower each side, running into each other with a soft hollow between. The folds differ across the stroke and not along it, which a tip summed at every dab could only blur.
 fn folds(x: f32, y: f32) -> f32 {
-    let t = y * 1.4 + 0.25 * (x * 2.2).sin() + 0.18 * x;
-    (0.5 + 0.5 * (2.0 * PI * t).cos()).powf(1.5) * square_win(x, y, 0.75)
+    let ridges = 0.75 * lip(y, -0.58, 0.42) + lip(y, 0.0, 0.5) + 0.85 * lip(y, 0.6, 0.4);
+    ridges.min(1.0) * along_the_stroke(x)
 }
 
-/// Knife pleats: each rises gently and drops away to a sharp crease, all facing one way.
+/// Knife pleats: three, side by side along the stroke and all facing one way, each a smooth ramp up to a crest and a crisp drop to the foot of the next. The outer two fade out at the sides so a turn of the stroke, which swings them about the dab, doesn't scatter them.
 fn pleats(x: f32, y: f32) -> f32 {
-    let t = fract(y * 3.0 + 0.5);
-    let rise = (t / 0.7).min(1.0);
-    let drop = 1.0 - sstep(0.82, 0.98, t);
-    rise * drop * (0.92 + 0.08 * (0.5 + 0.5 * (x * 4.0).sin())) * square_win(x, y, 0.8)
+    let t = fract((y + 1.0) / (2.0 / 3.0));
+    let u = (t / 0.8).min(1.0);
+    let rise = 0.5 * u + 0.5 * sstep(0.0, 1.0, u);
+    let drop = 1.0 - sstep(0.8, 0.96, t);
+    rise * drop * (1.0 - sstep(0.75, 1.0, y.abs())) * along_the_stroke(x)
 }
 
 /// Gathers: ridges fanning out from a tight seam on the left, narrow and low there and broad and full where the cloth is let go.
@@ -515,9 +527,9 @@ pub static GENERATED: &[Gen] = gens! {
     "runstitch", "Running stitch", Fabric, "cloth sewing thread dash hand seam laid spaced", "One short thread lying on the cloth; picked, it sets a gap of two radii and lays a row of separate stitches, each turned to follow the stroke", running_stitch;
     "crossstitch", "Cross stitch", Fabric, "cloth sewing thread x embroidery crosses spaced", "One small X of two threads; picked, it lays a row of crosses along the stroke", cross_stitch;
     "blanketstitch", "Blanket stitch", Fabric, "cloth sewing thread edge hem legs loops spaced", "A leg across the edge with the loop along it that joins it to the next, for the edge of a blanket or a felt toy", blanket_stitch;
-    "seam", "Seam", Fabric, "cloth sewn join pillow puffed plush padded lips piping", "A puffed lip either side of the stroke with the channel between left alone; the Seam brush cuts the channel as well", seam;
-    "folds", "Folds", Fabric, "cloth drape curtain wrinkles creases soft", "Soft ridges that wander and flare along the stroke, as drapes and sleeves fall", folds;
-    "pleats", "Pleats", Fabric, "cloth skirt kilt knife creased folded", "Pleats all facing one way: a gentle rise and a sharp crease", pleats;
+    "seam", "Seam", Fabric, "cloth sewn join pillow puffed plush padded lips piping", "A round puffed lip either side of a bare channel, level all along the stroke; the Seam brush cuts the channel as well", seam;
+    "folds", "Folds", Fabric, "cloth drape curtain wrinkles creases soft", "Three broad soft ridges side by side along the stroke, of different widths, as drapes and sleeves fall", folds;
+    "pleats", "Pleats", Fabric, "cloth skirt kilt knife creased folded", "Three pleats side by side along the stroke, all facing one way: a smooth rise and a crisp crease", pleats;
     "gathers", "Gathers", Fabric, "cloth ruffle frill cuff tight fan puckered", "Ridges fanning out from a tight seam on the left, as a gathered cuff or frill hangs", gathers;
     "quilt", "Quilt", Fabric, "cloth padded puffer diamonds cushion", "Padded diamonds with seams between", quilt;
     "corduroy", "Corduroy", Fabric, "cloth ribs wales stripes velvet", "Straight ribs side by side", corduroy;
@@ -554,6 +566,11 @@ pub fn suggested_gap(id: &TipId) -> f32 {
         TipId::Gen("blanketstitch") => 1.8,
         _ => 0.0,
     }
+}
+
+/// Whether a tip is a line that runs along the stroke (a seam, folds, pleats) and so is only laid once the stroke has a heading to turn it by: the first dabs, square to the view, would leave a stub across its start.
+pub fn lays_along(id: &TipId) -> bool {
+    matches!(id, TipId::Gen("seam" | "folds" | "pleats"))
 }
 
 // ---- The library ----

@@ -1216,6 +1216,14 @@ impl Stroke {
         }
     }
 
+    /// Whether a dab has to wait for the stroke to have a heading, `way` being which way the tip would point: the carving lines (which wait when they have no way to point), and a tip
+    /// that is a line along the stroke (`tips::lays_along`: a seam, folds, pleats) turned to follow it, which laid square to the view for the first dabs would leave a stub across
+    /// the start of the stroke. A leaning pen turns the tip without a heading.
+    fn waits_for_heading(&self, way: Vec3) -> bool {
+        (self.tool.follows_heading() && way == Vec3::ZERO)
+            || (self.heading == Vec3::ZERO && self.lean.is_none() && self.stamping() && self.shape.spin == Spin::Stroke && self.shape.tip.as_ref().is_some_and(|t| crate::tips::lays_along(&t.id)))
+    }
+
     /// Which way the tip of the dab about to be laid points.
     fn tip_way(&self) -> Vec3 {
         // A leaning pen turns the square tip by where it leans, where the stroke's own heading
@@ -1258,7 +1266,9 @@ impl Stroke {
     pub fn gpu_dab(&mut self, dab: Dab) -> crate::gpubrush::Job {
         self.track_heading(dab);
         let way = self.tip_way();
-        crate::gpubrush::Job::Dab(crate::gpubrush::DabJob { tool: self.tool, dab, copies: self.gpu_copies(dab.centre, dab.radius, way), stamped: self.stamping(), merged: self.merged })
+        // A dab that waits for the heading has no copies to lay (the processor's `moves` leaves it bare the same way).
+        let copies = if self.waits_for_heading(way) { Vec::new() } else { self.gpu_copies(dab.centre, dab.radius, way) };
+        crate::gpubrush::Job::Dab(crate::gpubrush::DabJob { tool: self.tool, dab, copies, stamped: self.stamping(), merged: self.merged })
     }
 
     /// Grab for the card: it takes hold of the pages under each copy of its first dab, and holds them as they stand. None when it would hold more pages than a pass lists.
@@ -1283,7 +1293,7 @@ impl Stroke {
     pub fn walks_ahead(&self, mesh: &SculptMesh, dabs: &[Option<(Vec3, f32)>]) -> Vec<Vec<Option<Reach>>> {
         // Not for the tools that don't walk (Grab walks once, as it begins), nor a tip still waiting for its heading,
         // nor while dynamic topology is splitting and collapsing the very edges the walks run along.
-        let walks = self.auto.topological && self.topo.is_none() && !matches!(self.tool, Tool::Grab | Tool::FaceSet) && !(self.tool.follows_heading() && self.heading == Vec3::ZERO);
+        let walks = self.auto.topological && self.topo.is_none() && !matches!(self.tool, Tool::Grab | Tool::FaceSet) && !self.waits_for_heading(self.heading);
         if !walks || dabs.len() < 2 {
             return (0..dabs.len()).map(|_| Vec::new()).collect();
         }
@@ -1434,7 +1444,7 @@ impl Stroke {
     fn moves(&self, mesh: &SculptMesh, dab: Dab, held: Option<u16>, heading: Vec3, mirrored: bool, lean: Option<Vec3>, lock: Option<(Vec3, Vec3)>, walked: Option<Reach>) -> Vec<Move> {
         // The square tip and the carving lines need to know which way the stroke goes, so they wait
         // for the first bit of travel (buildup's tip reaches back past it, so nothing is left bare).
-        if self.tool.follows_heading() && heading == Vec3::ZERO {
+        if self.waits_for_heading(heading) {
             return Vec::new();
         }
         // The square tip reaches past the radius at its corners.

@@ -1607,8 +1607,17 @@ instead of the fixed 0.15 (`lay_along`, `lay_along_to`), and `dab_at` presses a 
 Inflate, capped at the whole way for the brushes that go part of the way to a target, through `set_merged` for Clay. With **Turn with the stroke** each mark is turned to the stroke's heading as any tip is, so a tip laid at a gap
 is a row of separate marks each following the path round a bend. Picking a tip made to be laid that way (`tips::suggested_gap`: Running stitch 2, Cross stitch 1.6, Blanket stitch 1.8) sets the spacing to its own; picking
 one that isn't takes a spacing the last tip set off again, and a spacing you set yourself stays. The slider reads **Line** at its least. `BARRO_TIP_GAP=<radii>` sets every brush's, unsaved. Fabric gained seven tips:
-Running stitch, Cross stitch, Blanket stitch (one mark each, the loop of the blanket stitch fading at its ends so a row's loops join), **Seam** (a puffed lip either side of a bare channel, for Draw), and the fold tips Folds
-(wandering drape ridges), Pleats (a gentle rise and a sharp crease) and Gathers (ridges fanning out from a tight seam on the left). A tip can only lay (0 to 1), so the groove of a seam is a brush of its own, **Seam**
+Running stitch, Cross stitch, Blanket stitch (one mark each, the loop of the blanket stitch fading at its ends so a row's loops join), **Seam** (a round puffed lip either side of a bare channel 0.4 of a radius wide, for Draw), and the fold tips Folds
+(three broad soft ridges of different widths side by side), Pleats (three, each a smooth ramp and a crisp drop, all facing one way) and Gathers (ridges fanning out from a tight seam on the left).
+**Why a line tip is drawn across and not along** (the first Seam, Folds and Pleats looked lumpy, a smear and spiky fins): a stroke lays the tip at every dab, 0.15 of a radius apart, and sums them, so what the tip
+does along the stroke is averaged out (a ridge that wandered along the tip, as Folds did, came out as a smear, and a pattern fixed to the tip's x is just blurred) and only what is across it is read back. So these three are a
+level profile across (`tips::lip`) times a window along that is flat to 0.45 of a radius and eases to nothing at the ends (`along_the_stroke`), which sum to a level ridge with rounded ends. Their features are broad
+(pleats 0.67 of a radius apart with a drop 0.13 across, folds 0.8 to 1 across, the outer pleats faded) so that a mesh a tenth of a radius to an edge and a hand's wobble, which swings the tip about each dab by its heading, don't
+scatter them as the old creases, a third of a radius apart and a twentieth across, were. They are also the tips `tips::lays_along` names, which **wait for the stroke to have a heading** (`Stroke::waits_for_heading`: nothing is laid for the first third of a
+radius, on the card too, which is given a dab with no copies) as Dam standard and Crease do, because the first dabs, square to the view as no heading yet, left a stub across the start. A pen that leans turns the tip at once and
+lays from the first dab. What the tip can't do is vary along the stroke (folds that widen as they go): that would need the stroke's own length handed to the tip, on the card as well. `src/tipcheck_tests.rs` has the checks and
+the pictures (see TESTING.md).
+A tip can only lay (0 to 1), so the groove of a seam is a brush of its own, **Seam**
 (Carve group, no key: S is Silhouette's; `carve` in `brush.rs` with a groove 0.3 of the half width, lips standing 0.9 of a layer and a width of 0.8 radii; Alt raises a piped ridge with a dip either side). It follows the
 stroke's heading as Dam standard and Crease do, so it waits for a little travel. Sew along it with Draw and a stitch tip at the seam's edge. `src/stitch_tests.rs` has the tests (see TESTING.md).
 
