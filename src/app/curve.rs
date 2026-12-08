@@ -331,6 +331,16 @@ impl Curve {
         self.tube.dragging() || self.lathe.dragging() || self.trace.dragging()
     }
 
+    /// Why the tube the curve asks for can't be built, once the build has been tried (a recipe waits for the preview and would wait for ever).
+    pub fn failed(&self) -> Option<&str> {
+        if self.job.is_some() || self.staged.is_some() { None } else { self.problem.as_deref() }
+    }
+
+    /// Make it clay was pressed and the tube it asks for is being built.
+    pub fn making(&self) -> bool {
+        self.making.is_some()
+    }
+
     /// Puts the card's preview away (and the unfinished one with it).
     pub fn put_away(&mut self) {
         self.job = None;

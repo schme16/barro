@@ -1,0 +1,43 @@
+// A small creature, sculpted with no hands: two spheres joined, rebuilt as even clay, cheeks, a smile, a smoothed neck, some colour, and the files.
+//
+// Run it on a hidden display, so nothing opens on your desktop, and read the lines it prints (one for each step; a step that can't be done
+// stops the run with its number, kind and why, and a non-zero exit):
+//
+//   BIN=target/release/barro OUT=target/recipes scripts/capture.sh scripts/captures/recipe.sh --recipe scripts/recipes/example.json
+//
+// or with a window on the display you are using:  barro --recipe scripts/recipes/example.json   (BARRO_RECIPE=<file> does the same).
+// It writes target/recipes/example.barro, example_low.glb and example_high.glb, relative to where Barro was started.
+// The format is in docs/RECIPES.md. Points of a `path` are in the scene's space, on the model, as the camera sees it: the body is a ball of
+// radius 1 at the middle and the head a ball of radius 0.75 at (0, 1.2, 0.2), so a point on the head's front is (x, y, 0.2 + sqrt(0.5625 - x*x - (y - 1.2)^2)).
+{
+  "steps": [
+    // The first shape replaces the sphere Barro opens on.
+    { "step": "primitive", "shape": "sphere", "name": "body", "radius": 1.0, "level": 5 },
+    { "step": "primitive", "shape": "sphere", "name": "head", "radius": 0.75, "level": 5, "position": [0, 1.2, 0.2] },
+    { "step": "merge", "objects": ["body", "head"], "name": "creature" },
+
+    // One even mesh, the cells 0.04 across, with the seam between the two balls kept sharp.
+    { "step": "remesh", "voxel": 0.04, "keep_sharp": true },
+
+    // Square to the front, a little above, all of it in view.
+    { "step": "camera", "yaw": 0, "pitch": 5, "frame": "scene", "zoom": 0.85 },
+
+    // Cheeks: Inflate along a short line on each side of the face.
+    { "step": "stroke", "tool": "inflate", "radius": 45, "strength": 0.5, "path": [[-0.45, 1.0, 0.766], [-0.35, 0.95, 0.814]] },
+    { "step": "stroke", "tool": "inflate", "radius": 45, "strength": 0.5, "path": [[0.45, 1.0, 0.766], [0.35, 0.95, 0.814]] },
+
+    // A smile: a crease cut in, pressing harder in the middle (a pressure for each point, so the pen is on from here).
+    { "step": "stroke", "tool": "crease", "radius": 14, "strength": 0.6, "path": [[-0.2, 0.92, 0.8664], [0, 0.88, 0.8783], [0.2, 0.92, 0.8664]], "pressure": [0.4, 1.0, 0.4] },
+
+    // Smooth where the head meets the body.
+    { "step": "stroke", "tool": "smooth", "radius": 55, "strength": 0.6, "path": [[0, 0.8, 0.834], [0, 0.7, 0.759], [0, 0.6, 0.8]], "pressure": 1.0 },
+
+    // Colour: a pale belly, a warm forehead.
+    { "step": "paint", "colour": "#f2dcb0", "radius": 70, "strength": 1.0, "path": [[0, 0.2, 0.98], [0, -0.1, 0.995], [0, -0.3, 0.954]], "pressure": 1.0 },
+    { "step": "paint", "colour": "#e8a96a", "radius": 40, "strength": 1.0, "path": [[-0.3, 1.5, 0.8185], [0, 1.6, 0.834], [0.3, 1.5, 0.8185]], "pressure": 1.0 },
+
+    // The project, and the pair for baking: example_low.glb and example_high.glb (the high thinned to about 3000 triangles for the low).
+    { "step": "save", "path": "target/recipes/example.barro" },
+    { "step": "bake", "path": "target/recipes/example", "triangles": 3000, "side": 1024 },
+  ],
+}

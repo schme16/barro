@@ -87,11 +87,13 @@ pub struct Prims {
     ids: Option<(egui::Id, egui::Id)>,
     /// `BARRO_SHAPE=<name>` opens with that shape live (the captures use it).
     startup: Option<Kind>,
+    /// A recipe's shape (`recipe_play.rs`): where the next object made stands and what it is called.
+    recipe_next: Option<(Affine3A, String)>,
 }
 
 impl Default for Prims {
     fn default() -> Prims {
-        Prims { all: Kind::EVERY.map(Settings::starting), live: None, job: None, again: false, menu: None, ids: None, startup: std::env::var("BARRO_SHAPE").ok().and_then(|n| Kind::EVERY.into_iter().find(|k| k.name().eq_ignore_ascii_case(n.trim()))) }
+        Prims { all: Kind::EVERY.map(Settings::starting), live: None, job: None, again: false, menu: None, ids: None, recipe_next: None, startup: std::env::var("BARRO_SHAPE").ok().and_then(|n| Kind::EVERY.into_iter().find(|k| k.name().eq_ignore_ascii_case(n.trim()))) }
     }
 }
 
@@ -109,6 +111,11 @@ impl Prims {
 
     fn settings(&self, kind: Kind) -> Settings {
         self.all[kind as usize]
+    }
+
+    /// What a recipe asks of a shape, kept as the shape's own numbers for the build that follows.
+    fn set_settings(&mut self, s: Settings) {
+        self.all[s.kind as usize] = s.fitted();
     }
 
     /// The same, for a scene in `unit`: a starter figure is a real size, so it takes as many units to the metre as the scene has.
@@ -284,7 +291,14 @@ impl BarroApp {
             Intent::Add { place } => {
                 let slot = self.new_slot(mesh, pos_cache);
                 let at = self.objs.add(kind.name(), slot);
-                self.objs.list[at].transform = Affine3A::from_translation(place);
+                // A recipe says where it stands (turned and scaled too) and what it is called, if that name is free.
+                let wanted = self.prims.recipe_next.take();
+                self.objs.list[at].transform = wanted.as_ref().map_or(Affine3A::from_translation(place), |w| w.0);
+                if let Some((_, name)) = wanted
+                    && self.objs.list.iter().all(|o| o.name != name)
+                {
+                    self.objs.list[at].name = name;
+                }
                 let id = self.objs.list[at].id;
                 let before = self.pick_now();
                 self.note_added(vec![id], before);
@@ -316,7 +330,15 @@ impl BarroApp {
                 self.files.untitled();
                 self.refs_clear();
                 self.prims.live = (live && kind.figure().is_none()).then(|| Live { kind, replaced: false, object: Some(self.objs.current().id), before: None, after, steps: self.history.len() });
-                let b = self.mesh.bounds();
+                // A recipe's first shape stands where it says and is called what it says.
+                let placed = self.prims.recipe_next.take();
+                if let Some((place, name)) = &placed {
+                    self.object = *place;
+                    let o = self.objs.current_mut();
+                    o.transform = *place;
+                    o.name = name.clone();
+                }
+                let b = if placed.is_some() { self.scene_bounds() } else { self.mesh.bounds() };
                 self.cam.frame(b.centre(), b.radius());
             }
         }
@@ -327,6 +349,26 @@ impl BarroApp {
         self.prim_commit();
         self.prims.cancel();
         self.prim_spawn(ctx, kind, Intent::Scene { live: true });
+    }
+
+    /// A shape a recipe asks for, made the way the menus make one (`Intent::Add`, or File > New for the first), standing where it says and called what it says.
+    pub(super) fn prim_recipe(&mut self, ctx: &Context, settings: Settings, transform: Affine3A, name: &str, new_scene: bool) -> Result<(), String> {
+        if self.prims.busy() {
+            return Err("another shape is still being made".to_string());
+        }
+        if !new_scene && let Some(why) = self.switch_blocked() {
+            return Err(why.to_string());
+        }
+        self.prim_commit();
+        self.prims.set_settings(settings);
+        self.prims.recipe_next = Some((transform, name.to_string()));
+        if new_scene {
+            self.prims.cancel();
+            self.prim_spawn(ctx, settings.kind, Intent::Scene { live: false });
+        } else {
+            self.prim_spawn(ctx, settings.kind, Intent::Add { place: Vec3::from(transform.translation) });
+        }
+        Ok(())
     }
 
     /// File > New > Sphere at a level: the sphere Barro starts with, made on a worker, with no popover.

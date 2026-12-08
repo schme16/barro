@@ -600,7 +600,7 @@ impl BarroApp {
         self.start_job(ctx, Kind::Import { path }, move |progress| Ok(Output::Opened(Box::new(load(&p, progress)?))));
     }
 
-    fn start_save(&mut self, ctx: &Context, path: PathBuf, after: Option<After>) {
+    pub(super) fn start_save(&mut self, ctx: &Context, path: PathBuf, after: Option<After>) {
         // A big undo going in over a few frames leaves the model half way; a copy taken now would keep it so.
         if self.history.busy() {
             self.files.say("Wait a moment: the undo is still going in");

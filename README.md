@@ -101,6 +101,7 @@ Barro can also be started from a terminal: `barro --from-blender model.glb --rep
 - `docs/LESSONS.md`: what Umber taught us about rendering and performance, and what it means here
 - `docs/ROADMAP.md`: decisions, architecture and what comes next
 - `docs/TESTING.md`: tests, the bench and screenshots
+- `docs/RECIPES.md`: driving Barro from a file of steps (`barro --recipe <file>`), to sculpt with no hands
 
 Tasks and questions live on Project Boards: https://project-boards.shanegadsby.com (project
 `barro`).

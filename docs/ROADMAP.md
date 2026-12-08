@@ -240,6 +240,7 @@ stack, its look and its lessons (`docs/LESSONS.md`).
 - `src/toolpanel.rs`: the brush panel floating over the view (grouped, the brush in hand lit, folds to just its name), each brush's group and hover words, and the key tests
 - `src/app.rs`: the window, input, top bar, the cost overlay
 - `src/bench.rs`: `BARRO_BENCH=<level>`, scripted strokes through the real input path
+- `src/recipe.rs`, `src/app/recipe_play.rs`: `BARRO_RECIPE=<file>` or `--recipe <file>`, a file of steps Barro plays and then exits (see **Recipes**; `docs/RECIPES.md`)
 - `src/io/`: opening and saving, none of it on the UI thread. `barro.rs` is the project file
   (format written out at the top of it), `atomic.rs` writes through a temporary file and a
   rename, `obj.rs`, `stl.rs` and `glb.rs` are the exchange formats, `print.rs` writes STL, OBJ and 3MF for printers at true size (a unit, y up to z up, leaving out what's hidden, thinning a copy with `decimate`, face sets as OBJ groups and 3MF materials, a 3MF object for each object or one merged), `weld.rs` joins the
@@ -1500,6 +1501,27 @@ for the bake export (the UVs are cut along them).
   an edge of it; a stretch in the air ends a path; lines follow moved points and snap again on a finer mesh; JSON; the undo swap; nearest by pages), `retopo.rs` and `baking_tests.rs` (above), `topo.rs`
   (a line over edges that dynamic topology splits is mended), `history.rs` (draw, draw, clear, then undo and redo all the way, and a stroke's undo leaves the lines) and `io/barro.rs` (lines of two objects
   round-trip, no chunk when none, no new version, bad lines dropped).
+
+## Recipes (`recipe.rs`, `app/recipe_play.rs`; task 167)
+
+`BARRO_RECIPE=<file>` (or `--recipe <file>`) plays a file of steps and exits, so an agent can sculpt a model end to end with no hands. The format is in `docs/RECIPES.md`;
+`scripts/recipes/example.json` makes a small creature and `scripts/captures/recipe.sh` plays it on the hidden display.
+
+- **One path for everything.** The player is the bench's pattern (`bench.rs`): a driver in `BarroApp`'s frame loop (`recipe_step`, after `bench_step`) queues a frame's input (egui events,
+  pen readings) that `raw_input_hook` hands to the window next frame, and calls the methods the menus call: `prim_recipe` (the Add menu's `prim_spawn`, with a recipe's numbers and placement),
+  `merge_picked`, `remesh_start`, `lids_start`, the Tube tool and `curve_make`, `start_save`, `start_bake`. A stroke is the pointer pressing, going along the path a frame at a time and letting go
+  (pen readings paired one to one with the moves, as the bench's fast zigzags are), so it is the real stroke, undo step, symmetry and GPU brush included.
+- **Waiting.** A step starts when nothing is under way (`recipe_idle`: no stroke, no worker of any kind, nothing streaming to the card) for three frames, and is done when what it started
+  has finished and the window has been quiet for three more. A worker's failure is the "That didn't work" question the window would show; the player takes that text as the step's failure.
+- **Read before it runs.** `recipe.rs` reads the whole file in `main`, before a window opens: JSON with `//` comments and trailing commas allowed (serde_json is the one data crate Barro already
+  has), each step checked with its number and kind in the message, names of objects followed through the steps (a merge takes the others away), so a mistake in step 12 stops the run at once
+  with exit 2. A step that fails while playing prints its number, kind and why and exits 1; one line is printed for each step done.
+- **Same on any machine.** A run points `BARRO_CONFIG_DIR` and `BARRO_RECOVERY_DIR` at a scratch folder (removed at the end), uses the bench's defaults for keys, layout, pen and brush settings
+  (`quiet` in `BarroApp::new`), and leaves the updater and Blender's bridge off. Files stay on, since the player saves and exports through them.
+- **Kept out of the window.** The Paint brush is reached by `paint` steps (and `stroke` with `"tool": "paint"`), as before; nothing about it is in the brush panel.
+- Tests: `recipe.rs` (a good recipe; each kind of bad step with its message: top level, unknown step, missing and unknown fields, wrong values, objects not there by then, merges, strokes, paint and
+  face sets, camera, lids, fur, save and bake; comments and trailing commas; the path laid out a frame apiece; the shipped example reads) and `recipe_play.rs` (the frames of a stroke: rest, press,
+  moves, release, a reading for each move). The playing itself needs a window and the card: run the example under `scripts/capture.sh` (see `docs/RECIPES.md`).
 
 ## Auto-smooth (`smooth.rs`, `app/smoothwork.rs`)
 

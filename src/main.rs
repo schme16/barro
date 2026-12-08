@@ -14,6 +14,7 @@ mod journal;
 mod geodesic;
 mod gizmo;
 mod bench;
+mod recipe;
 mod bridge;
 mod boolcdt;
 mod blend;
@@ -192,8 +193,14 @@ fn wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
 
 fn main() -> eframe::Result {
     bench::prepare_env();
+    // A recipe (`BARRO_RECIPE=<file>` or `--recipe <file>`) is read whole before a window opens, so a mistake in it stops the run at once.
+    recipe::prepare_env();
+    if let Some(Err(why)) = recipe::load_requested() {
+        eprintln!("recipe: {why}");
+        std::process::exit(2);
+    }
     // Blender's add-on starts Barro with a model; if one is already running it gets the model instead, so there's only the one window.
-    if std::env::var_os("BARRO_BENCH").is_none() && bridge::forward(&bridge::Args::from_env()).unwrap_or(false) {
+    if std::env::var_os("BARRO_BENCH").is_none() && recipe::loaded().is_none() && bridge::forward(&bridge::Args::from_env()).unwrap_or(false) {
         return Ok(());
     }
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("barro=info,wgpu=warn")).init();
@@ -209,5 +216,6 @@ fn main() -> eframe::Result {
     let tap = pad.tap();
     let app = eframe::create_native("Barro", options, Box::new(move |cc| Ok(Box::new(app::BarroApp::new(cc, pad)))), &event_loop);
     event_loop.run_app(&mut numpad::Watch { app, tap })?;
+    recipe::clean_up();
     Ok(())
 }
