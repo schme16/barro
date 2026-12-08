@@ -50,7 +50,8 @@ stack, its look and its lessons (`docs/LESSONS.md`).
   detail kept as offsets in each point's own frame, and cutting the stack down (see **Levels**); GPU-free, run on a worker
 - `src/winding.rs`: the winding number of a mesh at a point, from a tree of dipoles; the remesh signs its field with it
   next to a hole
-- `src/remesh.rs`: the voxel remesh: signed distance in a narrow band of blocks, surface nets (with an option that keeps sharp edges), each new point's
+- `src/remesh.rs`: the voxel remesh: signed distance in a narrow band of blocks, surface nets (with an option that keeps sharp edges; rounded, a crease is fitted and held a small fillet off so it is even, not a sawtooth; a quad is
+  cut along the diagonal that does not fold it), each new point's
   place on the old surface kept so the mask, the face sets (`faceset::carry_remesh`) and later colour can go across; GPU-free, on a worker
 - `src/decimate.rs`: decimate: quadric error edge collapse that keeps sharp edges (creases, the rims of holes, the borders of
   face sets and of what's hidden), optionally holding the mask still or thinning only it; cut into regions for the cores and
