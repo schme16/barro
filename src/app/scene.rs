@@ -421,6 +421,7 @@ impl BarroApp {
                 Action::Mirror(i, axis, world) => self.mirror_object(ctx, i, axis, world),
                 Action::Merge => self.merge_picked(ctx),
                 Action::JoinSurface(id) => self.boolean.offer_join(id),
+                Action::FitLids(id) => self.lids_offer(id),
                 Action::Group => self.group_picked(),
                 Action::Ungroup(f) => self.arrange("Take objects out of a folder", |objs| {
                     objs.ungroup(f);

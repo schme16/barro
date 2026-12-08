@@ -157,6 +157,12 @@ to be closed whatever its iris, pupil and dish, to have its three face sets as t
 the pupil never touching the sclera), to follow its iris and pupil angles, to dish the iris from the ball's curve through flat to hollow, to have no pole
 (no point with more than eight neighbours), and the cornea to be a closed ball or an open cap with one edge at its angle.
 
+`cargo test --release lids` checks fitting lids to an eye without a window (`src/lids.rs`): a unit sphere head with an Eye pushed half into it leaves no point nearer the
+eye's centre than its radius plus the clearance (the mesh's facets sag a few thousandths of the radius inside it), nothing beyond the reach moved, no triangle folded, every moved point
+moved outwards; the ball and the eye's mesh agree on where the lids go; masked points stay put and half-masked ones go half way; the lift is level, never steps and never lowers a point;
+and (`history::tests`, `a_lid_fit_is_one_step...`) the per-point step undoes to the exact points and redoes to the fitted ones. The panel, the worker and the laying (`src/app/lids.rs`) need
+a window: open a head and an eye as two objects, right-click the eye's row in the Objects panel, **Fit the lids of ... to this eye...**.
+
 `BARRO_BENCH_DECIMATE=<per cent>,<per cent>,...` (with `BARRO_BENCH`) does the same for decimate: it thins the sphere to each share,
 undoing each, and prints the worker's time, the triangles left, the swap on the window and the frame cost while it worked and while
 the card was sent the mesh. `BARRO_BENCH=9 cargo test --release decimate_timing -- --ignored --nocapture` times it alone (no window)

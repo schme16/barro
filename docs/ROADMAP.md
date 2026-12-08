@@ -547,6 +547,19 @@ untouched and one object costs what it always did. Switching waits for a stroke,
   cornea is the same ball with a plain surface, 4% bigger than the eye's starting radius (`CORNEA_OVER`), whole (reach 180) or a cap over the front down to
   the angle **Reach** says, an open bowl with one edge ring. It is a second object to add beside the eye, its radius set a few per cent over the eye's. A pair of
   eyes is one eye, moved to one side and mirrored with **Mirror** (Ctrl+Shift+X across the scene's X), which keeps the face sets.
+- **Lids that fit the eye** (`src/lids.rs`, `src/app/lids.rs`). With a head and an eye as two objects, **Fit the lids of <head> to this eye...** in the eye's
+  right-click menu in the Objects panel (or the **Lids...** button there, which picks the first other object called an eye) opens the **Fit lids to eye** panel:
+  the eye, a **Clearance** and a **Reach**, each as a part of the eye's radius (6% and 30% to start; the cornea is 4% over the eye). The object in hand's clay that
+  is inside the eye, or nearer to its surface than the clearance, is pushed out along the shortest way (for a ball, straight out from its centre) to stand the
+  clearance from it, and clay up to the reach past the clearance is drawn out with it by a parabola that is level where it meets the pushed clay and as steep as the
+  rest where it meets that, so the lids wrap the ball with no step and no dent ring; clay further than the reach does not move. The eye's real surface is used: the
+  eye's mesh is carried into the head's space (both objects' transforms) and asked for the nearest point and which side of it the clay is on (`Bvh::nearest`, so a
+  sculpted eye or a cornea works as well as a plain ball; `Surface::Ball` is the exact ball for tests). Masked and hidden clay stays put and half-masked clay goes half
+  way. The points near the eye are found from the model's pages and copied for a worker, which answers with the moves; they are laid on the clay 10 000 points a
+  frame and kept as one per-point undo step (the same step a stroke keeps, just the points and where they were), labelled "Fit lids to <eye>". The model is held
+  (`swapping`) while it runs, so no stroke or object switch lands in the middle.
+  Tested without a window: a unit sphere head with an Eye pushed half into it (no point nearer the eye's centre than its radius plus the clearance, none beyond the
+  reach moved, none folded, all moved outwards, the ball and the mesh agreeing), masks, the lift's shape, and the undo step restoring the points exactly.
 - Not yet: mirror, merge and folders.
 
 ### Mirror, merge and folders (`combine.rs`, `app/compose.rs`, `objpanel.rs`)

@@ -44,6 +44,8 @@ pub enum Action {
     Merge,
     /// Open the Boolean panel set to join the object in hand with this one, so the two become one watertight surface.
     JoinSurface(u64),
+    /// Open the Fit lids panel, with this object (or the first that looks like an eye) as the eye the object in hand is fitted to.
+    FitLids(Option<u64>),
     /// The picked objects (or the one in hand) into a new folder.
     Group,
     /// The folder goes and its objects stay.
@@ -342,6 +344,9 @@ impl Panel {
                     if n > 1 && ui.small_button("Boolean...").on_hover_text("Join, subtract or intersect the object in hand with another one (with this open, Ctrl+click a row picks the other)").clicked() {
                         out.push(Action::Boolean);
                     }
+                    if n > 1 && ui.small_button("Lids...").on_hover_text("Fit the lids of the object in hand to an eye: its clay inside the eye, or too near it, is pushed out to a clearance (the Fit lids panel; an object's right-click menu opens it for that eye)").clicked() {
+                        out.push(Action::FitLids(None));
+                    }
                     if ui.add_enabled(busy.is_none(), egui::Button::new("Duplicate").small()).on_hover_text(busy.unwrap_or("A copy of the object in hand, as a new object")).clicked() {
                         out.push(Action::Duplicate(a));
                     }
@@ -493,6 +498,12 @@ impl Panel {
                 });
                 if ui.add_enabled(gates.merge.is_none(), egui::Button::new("Merge the picked objects")).on_disabled_hover_text(gates.merge.unwrap_or("")).clicked() {
                     out.push(Action::Merge);
+                    ui.close();
+                }
+                let hand = objs.active;
+                let lids_tip = format!("Pushes the clay of {} that is inside this object, or too near it, out to a set clearance, so its lids wrap this eye", objs.list[hand].name);
+                if ui.add_enabled(i != hand, egui::Button::new(format!("Fit the lids of {} to this eye...", objs.list[hand].name))).on_hover_text(lids_tip).on_disabled_hover_text("The object in hand is the head: pick the eye's row").clicked() {
+                    out.push(Action::FitLids(Some(id)));
                     ui.close();
                 }
                 if ui.button(if picked { "Put the picked objects in a folder" } else { "Put in a new folder" }).clicked() {
