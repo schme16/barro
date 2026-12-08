@@ -8,6 +8,7 @@
 //! A project is a 3D scene, with the reference pictures it was modelled from kept beside it (`refpics.rs`); no format here turns a flat picture into a model.
 
 pub mod atomic;
+pub mod baking;
 pub mod barro;
 pub mod deskthumb;
 pub mod glb;

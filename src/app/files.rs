@@ -42,6 +42,8 @@ enum Purpose {
     Open,
     SaveAs(Option<After>),
     Export(Format),
+    /// Where the pair for baking goes (`bakeexport.rs`).
+    Bake,
     Import,
 }
 
@@ -49,6 +51,8 @@ enum Kind {
     Open { path: PathBuf, recovered: bool },
     Save { path: PathBuf, after: Option<After>, count: u64 },
     Export { path: PathBuf },
+    /// The low and high for baking; the worker leaves a line about what it made for the toast.
+    Bake { path: PathBuf, said: Arc<std::sync::Mutex<String>> },
     Import { path: PathBuf },
     Autosave { count: u64 },
     /// The sculpt written for Blender's add-on to bring back.
@@ -650,6 +654,33 @@ impl BarroApp {
         });
     }
 
+    /// The low and high for baking (`baking.rs`) from what the dialog chose, written beside `path` as `name_low.glb` and `name_high.glb`.
+    pub(super) fn start_bake(&mut self, ctx: &Context, path: PathBuf) {
+        let Some(ask) = self.print.bake.take() else { return };
+        if self.history.busy() {
+            self.files.say("Wait a moment: the undo is still going in");
+            return;
+        }
+        let opts = ask.options(self.print.unit);
+        let snap = self.snapshot_of(|o, i| o.exported(i));
+        let said = Arc::new(std::sync::Mutex::new(String::new()));
+        let (p, line) = (path.clone(), said.clone());
+        self.start_job(ctx, Kind::Bake { path, said }, move |progress| {
+            let (low, high, built) = crate::baking::export(&p, &snap.into_scene(), &opts, progress)?;
+            let mut text = format!("Exported {} and {} ({} parts, {} charts, {:.0}% of the map)", short(&low), short(&high), built.parts.len(), built.charts, built.coverage * 100.0);
+            for note in &built.notes {
+                log::warn!("export for baking: {note}");
+            }
+            if let Some(first) = built.notes.first() {
+                text.push_str(&format!("; {first}"));
+            }
+            if let Ok(mut l) = line.lock() {
+                *l = text;
+            }
+            Ok(Output::Wrote)
+        });
+    }
+
     /// Writes the sculpt for Blender's add-on: `numbers` and `sent` are what the model was when Blender sent it (see `blender.rs`).
     pub(super) fn start_send_back(&mut self, ctx: &Context, path: PathBuf, numbers: Option<Vec<u32>>, sent: Arc<Vec<[u32; 3]>>, layout: Option<Arc<io::reply::Sent>>) {
         if self.history.busy() {
@@ -697,6 +728,7 @@ impl BarroApp {
         let (open, save_as) = (matches!(purpose, Purpose::Open | Purpose::Import), matches!(purpose, Purpose::SaveAs(_)));
         let import = matches!(purpose, Purpose::Import);
         let export = if let Purpose::Export(f) = &purpose { Some(*f) } else { None };
+        let bake = matches!(purpose, Purpose::Bake);
         std::thread::spawn(move || {
             let mut d = crate::dialog::file();
             if let Some(dir) = dir {
@@ -706,6 +738,8 @@ impl BarroApp {
                 d.set_title(if import { "Add a model to the scene" } else { "Open" }).add_filter("Barro projects and 3D models", &["barro", "obj", "stl", "glb", "gltf"]).add_filter("Barro project", &["barro"]).add_filter("OBJ", &["obj"]).add_filter("STL", &["stl"]).add_filter("glTF", &["glb", "gltf"]).pick_file()
             } else if save_as {
                 d.set_title("Save as").add_filter("Barro project", &["barro"]).set_file_name(format!("{name}.barro")).save_file().map(|p| with_extension(p, "barro"))
+            } else if bake {
+                d.set_title("Export the low and high for baking").add_filter("glTF", &["glb"]).set_file_name(format!("{name}.glb")).save_file().map(|p| with_extension(p, "glb"))
             } else {
                 let (title, label, ext) = match export {
                     Some(Format::Obj) => ("Export as OBJ", "OBJ", "obj"),
@@ -724,6 +758,11 @@ impl BarroApp {
     /// Opens the file dialog for an export whose options are already chosen (the export dialog's button).
     pub(super) fn pick_export(&mut self, ctx: &Context, f: Format) {
         self.pick(ctx, Purpose::Export(f));
+    }
+
+    /// Opens the file dialog for the pair for baking, whose options are already chosen (`bakeexport.rs`).
+    pub(super) fn pick_bake(&mut self, ctx: &Context) {
+        self.pick(ctx, Purpose::Bake);
     }
 
     /// Whether a file dialog is open.
@@ -789,6 +828,7 @@ impl BarroApp {
                         Purpose::Open => self.start_open(ctx, path, false),
                         Purpose::SaveAs(after) => self.start_save(ctx, path, after),
                         Purpose::Export(_) => self.start_export(ctx, path),
+                        Purpose::Bake => self.start_bake(ctx, path),
                         Purpose::Import => self.start_import(ctx, path),
                     }
                 }
@@ -867,6 +907,11 @@ impl BarroApp {
             (Kind::Export { path }, Ok(_)) => {
                 self.files.say(format!("Exported {} in {took:.1} s", short(&path)));
             }
+            (Kind::Bake { said, .. }, Ok(_)) => {
+                let line = said.lock().map(|s| s.clone()).unwrap_or_default();
+                self.files.say(format!("{line} in {took:.1} s"));
+            }
+            (Kind::Bake { path, .. }, Err(e)) => self.files.problem = Some(format!("Couldn't export the pair for baking from {}: {e}", short(&path))),
             (Kind::SendBack { .. }, Ok(_)) => self.files.say(format!("Sent back to Blender in {took:.1} s: press Bring back from Barro there")),
             (Kind::SendBack { .. }, Err(e)) => self.files.problem = Some(format!("Couldn't send back to Blender: {e}")),
             (Kind::Autosave { count }, Ok(_)) => {
@@ -1047,6 +1092,7 @@ impl BarroApp {
                 Kind::Open { path, .. } => format!("Opening {}", short(path)),
                 Kind::Save { path, .. } => format!("Saving {}", short(path)),
                 Kind::Export { path } => format!("Exporting {}", short(path)),
+                Kind::Bake { path, .. } => format!("Making the pair for baking from {}", short(path)),
                 Kind::Import { path } => format!("Adding {}", short(path)),
                 Kind::Autosave { .. } => String::new(),
                 Kind::SendBack { .. } => "Sending back to Blender".to_string(),
@@ -1141,6 +1187,11 @@ impl BarroApp {
                             self.export_options_open(f);
                             ui.close();
                         }
+                    }
+                    ui.separator();
+                    if ui.button("For baking (low and high)\u{2026}").on_hover_text("A low mesh with UVs and its high for Umber's bake, one pair of files, each part named so they match; asks about the parts, where the low comes from and whether to move them apart").clicked() {
+                        self.bake_open();
+                        ui.close();
                     }
                 });
             });

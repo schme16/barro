@@ -5,7 +5,9 @@
 //!
 //! 1. **Unwrap.** The new triangles are grouped into charts (a chart is a patch that faces about one way, grown across shared edges while the triangles
 //!    stay within about 45 degrees of the chart's own direction), each chart is flattened along that direction, and the charts are packed side by side
-//!    into one square with a gap round each, at one size for the whole model so the texels stay the same size everywhere.
+//!    into one square with a gap round each, at one size for the whole model so the texels stay the same size everywhere. A chart never grows across a
+//!    **seam** (`Seams`: the border between two face sets, and any edges the caller names), which is how the game export (`baking.rs`) gets UVs that cut
+//!    where the artist's parts do.
 //! 2. **Cover.** Each triangle claims the texels its flat shape covers, and then the texels just outside it (a few, the gutter), so a map that is
 //!    filtered or shrunk never pulls in the empty space between charts.
 //! 3. **Bake.** Each claimed texel works out where it sits on the new surface, finds the nearest point of the old surface (`bvh.rs`), reads the old maps
@@ -68,7 +70,23 @@ struct Charts {
     axes: Vec<Vec3>,
 }
 
-fn charts(pos: &[Vec3], tris: &[[u32; 3]], ctl: &Ctl) -> Result<Charts, Stop> {
+/// Where a chart must stop even though the surface goes on: the borders of face sets, and edges named one by one. Neither costs anything when empty.
+#[derive(Default)]
+pub struct Seams<'a> {
+    /// The face set of each triangle, or empty for none: two triangles in different sets are not joined.
+    pub sets: &'a [u16],
+    /// Edges as their two points' numbers, the lower first: a triangle is not joined to its neighbour across one of these.
+    pub edges: Option<&'a std::collections::HashSet<(u32, u32)>>,
+}
+
+impl Seams<'_> {
+    /// Whether the edge between points `a` and `b`, shared by triangles `x` and `y`, is a seam.
+    fn cuts(&self, x: usize, y: usize, a: u32, b: u32) -> bool {
+        (!self.sets.is_empty() && self.sets[x] != self.sets[y]) || self.edges.is_some_and(|e| e.contains(&(a.min(b), a.max(b))))
+    }
+}
+
+fn charts(pos: &[Vec3], tris: &[[u32; 3]], seams: &Seams, ctl: &Ctl) -> Result<Charts, Stop> {
     let n = tris.len();
     let face: Vec<(Vec3, f32)> = tris
         .par_iter()
@@ -99,7 +117,7 @@ fn charts(pos: &[Vec3], tris: &[[u32; 3]], ctl: &Ctl) -> Result<Charts, Stop> {
     for pair in edges.windows(2) {
         if pair[0].0 == pair[1].0 {
             let (x, y) = (pair[0].1, pair[1].1);
-            if nbr[x as usize] == u32::MAX && nbr[y as usize] == u32::MAX {
+            if nbr[x as usize] == u32::MAX && nbr[y as usize] == u32::MAX && !seams.cuts((x / 3) as usize, (y / 3) as usize, (pair[0].0 >> 32) as u32, pair[0].0 as u32) {
                 nbr[x as usize] = y / 3;
                 nbr[y as usize] = x / 3;
             }
@@ -108,9 +126,59 @@ fn charts(pos: &[Vec3], tris: &[[u32; 3]], ctl: &Ctl) -> Result<Charts, Stop> {
     drop(edges);
     let mut of = vec![u32::MAX; n];
     let mut axes = Vec::new();
+    grow(&face, &nbr, 0..n, |t| !is_blank(tris[t]), (COS_AXIS, COS_SEED), &mut of, &mut axes);
+    ctl.check()?;
+    // A chart that crosses over itself can't be laid flat (a fan of triangles round a rough point can turn more than a full turn in the flat even though
+    // every one faces about the same way): it is grown again with tighter limits until it doesn't, and in the end triangle by triangle.
+    let mut bad = folded_charts(pos, tris, &of, &axes);
+    for &limits in &REGROW {
+        if bad.is_empty() {
+            break;
+        }
+        let before = of.clone();
+        let mut fresh = Vec::new();
+        for &c in &bad {
+            let members: Vec<usize> = (0..n).filter(|&t| before[t] == c).collect();
+            members.iter().for_each(|&t| of[t] = u32::MAX);
+            let first = axes.len();
+            grow(&face, &nbr, members.iter().copied(), |t| before[t] == c, limits, &mut of, &mut axes);
+            fresh.extend(first as u32..axes.len() as u32);
+        }
+        ctl.check()?;
+        bad = folded_charts(pos, tris, &of, &axes).into_iter().filter(|c| fresh.contains(c)).collect();
+    }
+    for &c in &bad {
+        let members: Vec<usize> = (0..n).filter(|&t| of[t] == c).collect();
+        for (k, &t) in members.iter().enumerate() {
+            if k > 0 {
+                of[t] = axes.len() as u32;
+                axes.push(face[t].0);
+            } else {
+                axes[c as usize] = face[t].0;
+            }
+        }
+    }
+    // The charts that are left, numbered from nothing.
+    let mut dense = vec![u32::MAX; axes.len()];
+    let mut kept = Vec::new();
+    for o in of.iter_mut().filter(|o| **o != u32::MAX) {
+        if dense[*o as usize] == u32::MAX {
+            dense[*o as usize] = kept.len() as u32;
+            kept.push(axes[*o as usize]);
+        }
+        *o = dense[*o as usize];
+    }
+    Ok(Charts { of, axes: kept })
+}
+
+/// How far a chart is let grow, as (cosine to its direction so far, cosine to its first triangle), and the tighter limits a chart that folds is grown again at.
+const REGROW: [(f32, f32); 3] = [(0.9, 0.75), (0.97, 0.9), (0.995, 0.97)];
+
+/// Grows charts from the `seeds` in order across the edges `nbr` joins, over the triangles `inside` says yes to that no chart has yet, appending each chart's direction to `axes`.
+fn grow(face: &[(Vec3, f32)], nbr: &[u32], seeds: impl Iterator<Item = usize>, inside: impl Fn(usize) -> bool, limits: (f32, f32), of: &mut [u32], axes: &mut Vec<Vec3>) {
     let mut queue = VecDeque::new();
-    for seed in 0..n {
-        if of[seed] != u32::MAX || is_blank(tris[seed]) {
+    for seed in seeds {
+        if of[seed] != u32::MAX || !inside(seed) {
             continue;
         }
         let id = axes.len() as u32;
@@ -121,11 +189,11 @@ fn charts(pos: &[Vec3], tris: &[[u32; 3]], ctl: &Ctl) -> Result<Charts, Stop> {
         while let Some(t) = queue.pop_front() {
             for k in 0..3 {
                 let nb = nbr[t * 3 + k];
-                if nb == u32::MAX || of[nb as usize] != u32::MAX {
+                if nb == u32::MAX || of[nb as usize] != u32::MAX || !inside(nb as usize) {
                     continue;
                 }
                 let f = face[nb as usize];
-                if f.0.dot(axis) >= COS_AXIS && f.0.dot(seed_n) >= COS_SEED {
+                if f.0.dot(axis) >= limits.0 && f.0.dot(seed_n) >= limits.1 {
                     of[nb as usize] = id;
                     sum += f.0 * f.1.max(1e-20);
                     axis = sum.normalize_or(axis);
@@ -135,7 +203,89 @@ fn charts(pos: &[Vec3], tris: &[[u32; 3]], ctl: &Ctl) -> Result<Charts, Stop> {
         }
         axes.push(axis);
     }
-    Ok(Charts { of, axes })
+}
+
+/// Where a chart of this direction is flattened to: u across and v down, as an artist sees the surface from outside.
+fn basis_of(axis: Vec3) -> (Vec3, Vec3) {
+    let reference = if axis.x.abs() < 0.8 { Vec3::X } else { Vec3::Y };
+    let u = reference.cross(axis).normalize_or(Vec3::X);
+    (u, u.cross(axis))
+}
+
+/// The charts whose flat triangles cross over each other.
+fn folded_charts(pos: &[Vec3], tris: &[[u32; 3]], of: &[u32], axes: &[Vec3]) -> Vec<u32> {
+    // The triangles of each chart together: sorted by chart.
+    let mut order: Vec<u32> = (0..tris.len() as u32).filter(|&t| of[t as usize] != u32::MAX).collect();
+    order.par_sort_unstable_by_key(|&t| of[t as usize]);
+    let mut runs = Vec::new();
+    let mut at = 0;
+    while at < order.len() {
+        let c = of[order[at] as usize];
+        let end = at + order[at..].partition_point(|&t| of[t as usize] == c);
+        runs.push((c, at, end));
+        at = end;
+    }
+    runs.par_iter()
+        .filter(|&&(c, a, b)| {
+            let (u, v) = basis_of(axes[c as usize]);
+            let flat: Vec<[Vec2; 3]> = order[a..b].iter().map(|&t| tris[t as usize].map(|i| { let p = pos[i as usize]; Vec2::new(p.dot(u), p.dot(v)) })).collect();
+            crosses(&flat)
+        })
+        .map(|r| r.0)
+        .collect()
+}
+
+/// Whether any two of the flat triangles overlap (touching along an edge or at a point is fine).
+fn crosses(flat: &[[Vec2; 3]]) -> bool {
+    let n = flat.len();
+    if n < 2 {
+        return false;
+    }
+    let boxes: Vec<(Vec2, Vec2)> = flat.iter().map(|t| (t[0].min(t[1]).min(t[2]), t[0].max(t[1]).max(t[2]))).collect();
+    let (lo, hi) = boxes.iter().fold((Vec2::splat(f32::MAX), Vec2::splat(f32::MIN)), |(l, h), b| (l.min(b.0), h.max(b.1)));
+    let extent = (hi - lo).max_element().max(1e-12);
+    let eps = extent * 1e-5;
+    // A grid of cells about as wide as a triangle, no more than four cells a triangle.
+    let mean = boxes.iter().map(|b| (b.1 - b.0).max_element()).sum::<f32>() / n as f32;
+    let cell = mean.max(extent / ((4 * n + 16) as f32).sqrt()).max(1e-12);
+    let (gx, gy) = (((hi.x - lo.x) / cell) as usize + 1, ((hi.y - lo.y) / cell) as usize + 1);
+    let mut grid: Vec<Vec<u32>> = vec![Vec::new(); gx * gy];
+    for (i, b) in boxes.iter().enumerate() {
+        let (a, z) = (((b.0 - lo) / cell).as_uvec2(), ((b.1 - lo) / cell).as_uvec2());
+        for y in a.y as usize..=(z.y as usize).min(gy - 1) {
+            for x in a.x as usize..=(z.x as usize).min(gx - 1) {
+                grid[y * gx + x].push(i as u32);
+            }
+        }
+    }
+    grid.iter().any(|cell| {
+        cell.iter().enumerate().any(|(k, &i)| {
+            cell[k + 1..].iter().any(|&j| {
+                let (a, b) = (&boxes[i as usize], &boxes[j as usize]);
+                a.0.x < b.1.x - eps && b.0.x < a.1.x - eps && a.0.y < b.1.y - eps && b.0.y < a.1.y - eps && overlap(&flat[i as usize], &flat[j as usize], eps)
+            })
+        })
+    })
+}
+
+/// Whether two flat triangles share some area: no edge of either has the other wholly on its far side.
+fn overlap(a: &[Vec2; 3], b: &[Vec2; 3], eps: f32) -> bool {
+    for t in [a, b] {
+        for k in 0..3 {
+            let e = t[(k + 1) % 3] - t[k];
+            let len = e.length();
+            if len < 1e-20 {
+                continue;
+            }
+            let axis = Vec2::new(-e.y, e.x) / len;
+            let range = |q: &[Vec2; 3]| q.iter().fold((f32::MAX, f32::MIN), |(lo, hi), p| (lo.min(p.dot(axis)), hi.max(p.dot(axis))));
+            let ((a_lo, a_hi), (b_lo, b_hi)) = (range(a), range(b));
+            if a_hi <= b_lo + eps || b_hi <= a_lo + eps {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// Places boxes (in texels, padding included, tallest first) in rows across a square of `side`: where each went, or `None` if they don't fit.
@@ -166,6 +316,8 @@ pub struct Unwrapped {
     pub uv: Vec<[f32; 2]>,
     /// How many charts the surface was cut into.
     pub charts: usize,
+    /// Which chart each triangle is in (`u32::MAX` for a blank slot).
+    pub chart: Vec<u32>,
 }
 
 /// The angles each chart is tried at when it is turned to the tightest box (in tenths of a right angle: a box has the same shape every quarter turn).
@@ -174,18 +326,15 @@ const TURNS: usize = 9;
 /// Lays the new triangles flat in `side` by `side` (a unit square of UVs): three UVs a triangle, every chart at one scale and turned to its tightest box.
 /// This is the one unwrap Barro has: a re-bake uses it, and so does **Send to Umber** for a model that has no UVs.
 pub fn unwrap(pos: &[Vec3], tris: &[[u32; 3]], side: u32, ctl: &Ctl) -> Result<Unwrapped, Stop> {
-    let ch = charts(pos, tris, ctl)?;
+    unwrap_seamed(pos, tris, side, &Seams::default(), ctl)
+}
+
+/// [`unwrap`], with charts that stop at the seams: the game export's UVs.
+pub fn unwrap_seamed(pos: &[Vec3], tris: &[[u32; 3]], side: u32, seams: &Seams, ctl: &Ctl) -> Result<Unwrapped, Stop> {
+    let ch = charts(pos, tris, seams, ctl)?;
     let count = ch.axes.len();
     // Each chart looked at from outside with u to the right and v down the picture, as an artist sees it (a mirrored map reads wrong in any other program).
-    let basis: Vec<(Vec3, Vec3)> = ch
-        .axes
-        .iter()
-        .map(|&a| {
-            let reference = if a.x.abs() < 0.8 { Vec3::X } else { Vec3::Y };
-            let u = reference.cross(a).normalize_or(Vec3::X);
-            (u, u.cross(a))
-        })
-        .collect();
+    let basis: Vec<(Vec3, Vec3)> = ch.axes.iter().map(|&a| basis_of(a)).collect();
     let mut flat = vec![[0.0f32; 2]; tris.len() * 3];
     flat.par_chunks_mut(3).enumerate().for_each(|(t, out)| {
         let c = ch.of[t];
@@ -283,7 +432,7 @@ pub fn unwrap(pos: &[Vec3], tris: &[[u32; 3]], side: u32, ctl: &Ctl) -> Result<U
             q[1] = ((q[1] - lo[c].y) * scale + (y + PAD) as f32) * inv;
         }
     });
-    Ok(Unwrapped { uv: flat, charts: count })
+    Ok(Unwrapped { uv: flat, charts: count, chart: ch.of })
 }
 
 /// Texels between the point and the triangle (zero inside it).

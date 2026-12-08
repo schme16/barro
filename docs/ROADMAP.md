@@ -255,6 +255,7 @@ stack, its look and its lessons (`docs/LESSONS.md`).
   sculpt of a mesh sent with its Subdivision Surface or Multires applied and makes it the displacement of the Multires level with that many points
   (`multires_reshape` from a copy of the sent mesh moved to the reply's points), leaving the base mesh as it was
 - `src/umber.rs`, `src/app/umber.rs`, `src/io/painted.rs`, `src/transfer.rs`: Umber (task 109; its unwrap is `rebake::unwrap`); `src/skincarry.rs`: a painting through level steps and splits (task 116), see **Painted models**
+- `src/baking.rs`, `src/io/baking.rs`, `src/app/bakeexport.rs`, `src/baking_tests.rs`: the game export pair (task 153), see **Game export pair**
 - `src/app/levels.rs`: the **Levels** menu, D, Shift+D, Ctrl+D and Ctrl+Shift+D, the worker, the swap into the window;
   `levels_bench.rs` is its bench (`BARRO_BENCH_LEVELS`); `open_bench.rs` benches opening a file and a new sphere
   (`BARRO_BENCH_OPEN`, `BARRO_BENCH_NEW`)
@@ -1277,6 +1278,36 @@ transforms, a second set of UVs, alpha cut-outs.
   of a painted model writes the maps, UVs and materials (`io/painted.rs`; not when thinned or joined into one object, and face sets give way to the painting).
   `docs/UMBER.md` says what Umber could change to make this smoother.
 - **Not built**: re-baking after a level step or a split.
+
+## Game export pair (`baking.rs`, `io/baking.rs`, `app/bakeexport.rs`; task 153)
+
+**File > Export > For baking (low and high)...** writes `name_low.glb` and `name_high.glb` for Umber's high-to-low bake, which matches the two by part name.
+The low has a node for each part called `<part>` with points, normals, UVs and the paint (`COLOR_0`); the high has `<part>_high`, with points, normals and the paint.
+Everything is in metres and y up (a glTF's own), and each object stands where it is placed.
+
+- **Parts.** An object, or each face set of an object (`Arm_set2`, with what is in no set as `Arm_rest`). Names are made safe for Umber's matcher (`highpoly::match_name`: it
+  drops a trailing `.001` and a `_low`, `_high`, `-lp`, ` hp`... ending), so a `.` becomes `_`, a name that ends like a marker gets `_part`, and no two names are alike in any case.
+- **The high** is the sculpt as it is, or the top level of its levels (an object standing lower is stepped up on the worker with `multires::raise`).
+- **The low** is a level of the levels (the same level for every object; an object with none below the high is thinned to a quarter and the toast says so), the high thinned
+  (`decimate.rs`, face set borders held, folds held only past 70 degrees so sculpted detail doesn't stop it short of the target, `Target::Tris` shared out by each high's size),
+  or a **`LowMaker`**: the hook for task 156's quad retopology. A maker gets one object's high (`Piece`: points, triangles, face sets, paint) and gives back a triangle mesh
+  (split a quad mesh first); a low with no face sets takes each triangle's from the nearest triangle of the high (`sets_from_nearest`), and one with no paint takes it from the
+  nearest place on the high (`colour::carry_nearest`). Add a variant of the dialog's low choice that builds `LowFrom::Made(Arc::new(..))`; nothing else changes.
+- **UVs** are `rebake::unwrap`'s charts grown to respect seams (`rebake::unwrap_seamed`, `Seams`): a chart never crosses the border between two face sets (when the sets are one part
+  it still cuts there, **Cut the UVs along face set borders**) nor an edge named in `Seams::edges` (a list of point pairs; nothing in the window chooses edges yet, so only
+  face set borders are chosen today). All the parts' charts are packed into one square at one texel size, with a gap round each, for maps of 512 to 4096 a side. The unwrap now
+  also checks each chart for crossing itself (the fan of triangles round a rough point can turn more than a full turn flat while every triangle faces the same way) with a grid
+  and a separating-axis test on its flat triangles, and grows a chart that does again at tighter angle limits (`REGROW`), in the end triangle by triangle. That check runs for
+  Send to Umber and the re-bake too.
+- **Exploded**: each part (its low and high by the same amount) is moved away from the middle of the model until its box, with a tenth of its own size round it, clears every box
+  placed before it, the biggest first; parts at the middle go out along spread-out directions. Off, the names do the matching.
+- **Not done**: no quad low yet (task 156); no way in the window to choose seam edges; a model with sculpt layers steps its levels from the surface as shown, not from the clay
+  under the layers; the high's normals are smooth by point (a hard edge is smoothed in the high's file, as in every other export).
+- Tests (`baking_tests.rs`, no card): names pair up under Umber's own rule, UVs inside the square with no two triangles overlapping, equal texel size across parts, seams on face set borders
+  (and not with the option off), chosen edges cut, high and low the same surface (boxes, area, nearest distances both ways), paint on both, face sets as parts, a level as the low and the
+  top as the high, a retopology stand-in through `LowMaker`, exploding, hidden triangles, placed and mirrored objects, a spiral that winds twice cut where it would cross itself, and the
+  files read back through `glb::parse_painted`. `cargo test --release timing_the_unwrap -- --ignored --nocapture` times the unwrap and the whole job: on 1.3 million triangles the unwrap
+  takes 0.25 to 0.9 s (16 charts), on 5.2 million 1.8 to 2.7 s, and the whole pair from a 1.3 million triangle high to a 10 000 triangle low takes 1.2 to 3.2 s (the machine was shared).
 
 ## Auto-smooth (`smooth.rs`, `app/smoothwork.rs`)
 
