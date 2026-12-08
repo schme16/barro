@@ -1,4 +1,4 @@
-//! The shapes a model can start from: sphere, rounded cube, capsule, cylinder, torus and plane, made from the numbers in
+//! The shapes a model can start from: sphere, rounded cube, capsule, cylinder, torus, plane, and the eye and its cornea, made from the numbers in
 //! [`Settings`] so they can be changed live (the window rebuilds on a worker as a slider moves; see `app/primitives.rs`).
 //!
 //! Everything but the sphere is drawn as a grid of quads first, so the density is the same all over and no pole
@@ -6,6 +6,13 @@
 //! quad is then cut into two triangles along its shorter diagonal, which on an even grid is the same way everywhere (every inside
 //! point has six neighbours, which is what Loop subdivision, remesh and the brushes like best) and on a squeezed one is the cut
 //! that leaves the better triangles. The sphere is the icosphere Barro has always started from.
+//!
+//! The eye is a ball with the iris and pupil as face sets of their own (sclera, iris, pupil), for stylised characters. It is the same box
+//! grid as the cylinder, bent into a ball with its axis along +Z (the way the eye looks): a square grid of quads at each end, drawn out to a
+//! disc, and rings of points between them at chosen angles from the front, so no pole gathers triangles, and the ring at the pupil's edge and
+//! the ring at the iris's edge are rings of points, which makes each face set's border a true circle. The cornea is the same ball a few per
+//! cent bigger, whole or only a cap over the front, to be a second object. A pair comes from **Mirror** in the Objects panel (the eye is
+//! built on the middle of the scene, so mirrored across X it stands where its other half would).
 //!
 //! Sizes are in the model's own units (the sphere Barro starts with has a radius of 1). Every shape is made centred on the origin;
 //! where it stands in the scene is the object's own placement.
@@ -24,6 +31,10 @@ pub enum Kind {
     Cylinder,
     Torus,
     Plane,
+    /// A ball with the iris and pupil as face sets, looking along +Z.
+    Eye,
+    /// The clear shell over an eye: a ball a few per cent bigger than it, or a cap of one over its front.
+    Cornea,
     /// The starter figures (`starters.rs`): not shapes with sliders, but bodies to sculpt from.
     Male,
     Female,
@@ -38,18 +49,20 @@ pub enum Kind {
 }
 
 impl Kind {
-    pub const ALL: [Kind; 6] = [Kind::Sphere, Kind::RoundedCube, Kind::Capsule, Kind::Cylinder, Kind::Torus, Kind::Plane];
+    pub const ALL: [Kind; 8] = [Kind::Sphere, Kind::RoundedCube, Kind::Capsule, Kind::Cylinder, Kind::Torus, Kind::Plane, Kind::Eye, Kind::Cornea];
 
     /// The ten starter figures.
     pub const STARTERS: [Kind; 10] = [Kind::Male, Kind::Female, Kind::MaleStylised, Kind::FemaleStylised, Kind::Child, Kind::Head, Kind::Hand, Kind::Dog, Kind::Cat, Kind::Bird];
     /// Every kind there is, shapes first.
-    pub const EVERY: [Kind; 16] = [
+    pub const EVERY: [Kind; 18] = [
         Kind::Sphere,
         Kind::RoundedCube,
         Kind::Capsule,
         Kind::Cylinder,
         Kind::Torus,
         Kind::Plane,
+        Kind::Eye,
+        Kind::Cornea,
         Kind::Male,
         Kind::Female,
         Kind::MaleStylised,
@@ -97,6 +110,8 @@ impl Kind {
             Kind::Cylinder => "Cylinder",
             Kind::Torus => "Torus",
             Kind::Plane => "Plane",
+            Kind::Eye => "Eye",
+            Kind::Cornea => "Cornea",
         }
     }
 
@@ -113,6 +128,8 @@ impl Kind {
             Kind::Cylinder => "A tube with flat ends, or none",
             Kind::Torus => "A ring, like a doughnut",
             Kind::Plane => "A flat sheet, for cloth, walls and ground",
+            Kind::Eye => "An eyeball for a stylised character, looking along +Z, with the iris a gentle dish and its rings of points on the iris's and pupil's edges. Face sets: 1 sclera, 2 iris, 3 pupil. Mirror it across X for the other eye",
+            Kind::Cornea => "The clear shell over an eye: a ball a few per cent bigger than it (the Eye's radius, plus 4%), whole or only a cap over the front",
         }
     }
 
@@ -120,7 +137,7 @@ impl Kind {
     #[cfg(test)]
     pub fn closed(self, caps: bool) -> bool {
         match self {
-            Kind::Plane => false,
+            Kind::Plane | Kind::Cornea => false,
             Kind::Cylinder => caps,
             _ => true,
         }
@@ -147,11 +164,19 @@ pub struct Settings {
     pub caps: bool,
     /// How many scene units a metre is, for the starter figures (they are real sizes: 1000 when the scene is in millimetres, 1 in metres).
     pub per_m: f32,
+    /// The eye's iris, as the angle in degrees from the front to its edge (half the angle it spans).
+    pub iris: f32,
+    /// The eye's pupil, as the angle in degrees from the front to its edge (less than the iris's).
+    pub pupil: f32,
+    /// How far the iris is dished: 0 follows the ball, 1 is flat across, more hollows it.
+    pub dish: f32,
+    /// The cornea's reach in degrees from the front: 180 is a whole ball, less is a cap.
+    pub cap: f32,
 }
 
 impl Settings {
     pub fn new(kind: Kind) -> Settings {
-        Settings { kind, size: Vec3::new(1.6, 1.6, 1.6), rounding: 0.3, radius: 1.0, thickness: 0.35, detail: 24, level: 5, caps: true, per_m: 1.0 }.fitted()
+        Settings { kind, size: Vec3::new(1.6, 1.6, 1.6), rounding: 0.3, radius: 1.0, thickness: 0.35, detail: 24, level: 5, caps: true, per_m: 1.0, iris: 35.0, pupil: 14.0, dish: 1.15, cap: 70.0 }.fitted()
     }
 
     /// The starting numbers of a shape, made to suit it.
@@ -164,6 +189,9 @@ impl Settings {
             Kind::Cylinder => (s.radius, s.size.y) = (0.7, 1.6),
             Kind::Torus => (s.radius, s.thickness) = (1.0, 0.35),
             Kind::Plane => (s.size.x, s.size.z) = (2.4, 2.4),
+            Kind::Eye => (s.radius, s.detail) = (1.0, 48),
+            // A few per cent over the eye's radius, so it stands clear of the iris's dish.
+            Kind::Cornea => (s.radius, s.detail) = (1.0 * CORNEA_OVER, 48),
             _ => {}
         }
         s.fitted()
@@ -178,6 +206,10 @@ impl Settings {
         if self.kind == Kind::Capsule {
             self.size.y = self.size.y.max(self.radius * 2.0);
         }
+        self.iris = self.iris.clamp(5.0, 80.0);
+        self.pupil = self.pupil.clamp(2.0, self.iris * 0.9);
+        self.dish = self.dish.clamp(0.0, 2.0);
+        self.cap = if self.cap > 179.0 { 180.0 } else { self.cap.clamp(15.0, 180.0) };
         self.detail = self.detail.clamp(MIN_DETAIL, MAX_DETAIL);
         self.level = self.level.min(MAX_LEVEL);
         self
@@ -189,7 +221,7 @@ impl Settings {
         let n = n.abs();
         let side = (1.0 - n.y * n.y).max(0.0).sqrt();
         match s.kind {
-            Kind::Sphere => s.radius,
+            Kind::Sphere | Kind::Eye | Kind::Cornea => s.radius,
             Kind::RoundedCube => {
                 let r = s.rounding_now();
                 (s.size * 0.5 - Vec3::splat(r)).max(Vec3::ZERO).dot(n) + r
@@ -224,6 +256,13 @@ impl Settings {
         match s.kind {
             Kind::Sphere => SculptMesh::icosphere(s.level, s.radius),
             k if k.figure().is_some() => crate::starters::build_scaled(k.figure().expect("checked"), s.per_m),
+            Kind::Eye => {
+                let (pos, tris) = raw(&s);
+                let mut mesh = SculptMesh::new(pos, tris);
+                let ids = eye_sets(&mesh.pos, &mesh.tris, s.iris.to_radians(), s.pupil.to_radians());
+                mesh.sets.install(ids, &mesh.tris, &mesh.adj, mesh.pos.len());
+                mesh
+            }
             _ => {
                 let (pos, tris) = raw(&s);
                 SculptMesh::new(pos, tris)
@@ -279,6 +318,15 @@ pub fn raw(s: &Settings) -> (Vec<Vec3>, Vec<[u32; 3]>) {
         Kind::Cylinder => cylinder(s.radius, s.size.y, s.caps, edge(&s)),
         Kind::Torus => torus(s.radius, s.thickness, edge(&s)),
         Kind::Plane => plane(s.size.x, s.size.z, edge(&s)),
+        Kind::Eye => {
+            let (rings, n) = eye_rings(&s);
+            let (iris, dish) = (s.iris.to_radians(), s.dish);
+            ball(&rings, n, true, |t| s.radius * (1.0 - eye_dip(t, iris, dish)))
+        }
+        Kind::Cornea => {
+            let (rings, n) = cornea_rings(&s);
+            ball(&rings, n, s.cap >= 180.0, |_| s.radius)
+        }
         k => crate::starters::solid(k.figure().expect("a figure")),
     }
 }
@@ -292,6 +340,7 @@ fn edge(s: &Settings) -> f32 {
         Kind::Cylinder => s.size.y.max(s.radius * 2.0),
         Kind::Torus => (s.radius + s.thickness) * 2.0,
         Kind::Plane => s.size.x.max(s.size.z),
+        Kind::Eye | Kind::Cornea => s.radius * 2.0,
         _ => 1.0,
     };
     longest / s.detail as f32
@@ -318,6 +367,14 @@ fn shape(s: &Settings) -> Shape {
         }
         Kind::Torus => ring_count(s.radius, e) * ring_count(s.thickness, e),
         Kind::Plane => steps(s.size.x, e) * steps(s.size.z, e),
+        Kind::Eye => {
+            let (rings, n) = eye_rings(&s);
+            ball_quads(&rings, n, true)
+        }
+        Kind::Cornea => {
+            let (rings, n) = cornea_rings(&s);
+            ball_quads(&rings, n, s.cap >= 180.0)
+        }
         k => k.figure().map_or(0, |f| f.triangles() / 2),
     };
     Shape { tris: quads * 2 }
@@ -506,6 +563,125 @@ pub fn plane(w: f32, d: f32, e: f32) -> (Vec<Vec3>, Vec<[u32; 3]>) {
         }
     }
     (pos, tris)
+}
+
+/// How much bigger than the eye its cornea starts out.
+pub const CORNEA_OVER: f32 = 1.04;
+
+/// The most the iris's dish may sink the surface, as a share of the radius (a dish asked for past it is held there, so a wide iris with a deep dish can't turn inside out).
+const MAX_DIP: f32 = 0.4;
+
+/// How far under the ball's surface (as a share of the radius) the eye is at the polar angle `t`: nothing outside the iris, and inside it a bowl
+/// that is deepest in the middle, `dish` times what would make the iris flat across (the sunk middle is as far back as its edge when it is 1).
+fn eye_dip(t: f32, iris: f32, dish: f32) -> f32 {
+    if t >= iris {
+        return 0.0;
+    }
+    let flat = 1.0 - iris.cos();
+    (dish * flat).min(MAX_DIP) * (1.0 - (t / iris) * (t / iris))
+}
+
+/// The polar angles (from the front, ascending) of the rings of points of the eye, and how many quads a quarter turn of them holds. The first
+/// is the pupil's edge and one further on is the iris's: the front cap inside the first is the pupil, the rings out to the second the iris.
+/// The last is the edge of the back cap, which is as wide as the rows of quads there are as long as they are wide.
+fn eye_rings(s: &Settings) -> (Vec<f32>, usize) {
+    let (iris, pupil) = (s.iris.to_radians(), s.pupil.to_radians());
+    let e = edge(s);
+    // A ring is the same number of points all the way down, so the count is for a ring about as wide as the iris's edge and the equator are on average.
+    let share = (1.0 + iris.sin()) * 0.5;
+    let n = ring_quarter(s.radius * share, e);
+    let back = share.asin().clamp(std::f32::consts::FRAC_PI_6, std::f32::consts::FRAC_PI_3);
+    let end = std::f32::consts::PI - back;
+    let (k1, k2) = (steps((iris - pupil) * s.radius, e).max(2), steps((end - iris) * s.radius, e).max(2));
+    let mut rings: Vec<f32> = (0..=k1).map(|i| pupil + (iris - pupil) * i as f32 / k1 as f32).collect();
+    // The iris's edge is where the first run ends, put there rather than worked out again, so the face set borders are exactly on a ring.
+    rings[k1] = iris;
+    rings.extend((1..=k2).map(|i| iris + (end - iris) * i as f32 / k2 as f32));
+    (rings, n)
+}
+
+/// The same for the cornea: a whole ball has its caps 30 degrees wide, a cap of it has the front cap and runs out to the angle `cap` asks for.
+fn cornea_rings(s: &Settings) -> (Vec<f32>, usize) {
+    let cap = s.cap.to_radians();
+    let whole = s.cap >= 180.0;
+    let (front, last) = if whole { (std::f32::consts::FRAC_PI_6, std::f32::consts::PI - std::f32::consts::FRAC_PI_6) } else { ((cap * 0.4).min(std::f32::consts::FRAC_PI_6), cap) };
+    let e = edge(s);
+    let n = ring_quarter(s.radius * ((front + last) * 0.5).sin(), e);
+    let k = steps((last - front) * s.radius, e);
+    ((0..=k).map(|i| front + (last - front) * i as f32 / k as f32).collect(), n)
+}
+
+/// What a ball of these rings comes to in quads: a cap each end (the back one only if `closed`) and the belts between the rings.
+fn ball_quads(rings: &[f32], n: usize, closed: bool) -> usize {
+    n * n * if closed { 2 } else { 1 } + 4 * n * (rings.len() - 1)
+}
+
+/// A ball looking along +Z, from rings of points at these polar angles (ascending, the first the edge of the front cap and the last the edge of the back
+/// one), each of `4 n` points, with a square grid of `n` by `n` quads drawn out to a disc at each end, so no point is a pole. `radius_at` is how far from the
+/// middle the surface is at a polar angle. Not `closed`, the back cap is left off and the ball is a bowl open at the last ring.
+fn ball(rings: &[f32], n: usize, closed: bool, radius_at: impl Fn(f32) -> f32) -> (Vec<Vec3>, Vec<[u32; 3]>) {
+    use std::f32::consts::PI;
+    let (first, last) = (rings[0], *rings.last().expect("a ball has rings"));
+    // The box grid has its second axis going from the back to the front, so what it is given is the angle from the back.
+    let up: Vec<f32> = rings.iter().rev().map(|t| PI - t).collect();
+    let across: Vec<f32> = (0..=n).map(|i| (-std::f32::consts::FRAC_PI_4 + std::f32::consts::FRAC_PI_2 * i as f32 / n as f32).tan()).collect();
+    let (v_front, v_back) = (up[up.len() - 1], up[0]);
+    let (pos, tris) = box_grid(&[across.clone(), up, across], true, |p| {
+        // How far out from the middle of the square the point is, 1 on its rim: along a cap it is what scales the angle, down the belts it is always 1.
+        let flat = glam::Vec2::new(p.x, p.z);
+        let m = flat.x.abs().max(flat.y.abs()).min(1.0);
+        let m = if m > 0.99999 { 1.0 } else { m };
+        let dir = flat.normalize_or_zero();
+        let t = if p.y >= v_front {
+            first * m
+        } else if p.y <= v_back {
+            PI - (PI - last) * m
+        } else {
+            PI - p.y
+        };
+        let r = radius_at(t);
+        // The box's up is the eye's front: turned a quarter about X so that it is +Z (a turn, so the winding stays outwards).
+        let (s, c) = t.sin_cos();
+        Vec3::new(s * dir.x, -s * dir.y, c) * r
+    });
+    if closed {
+        return (pos, tris);
+    }
+    // Open: the triangles of the back cap go (every corner at or past the last ring) and the points nobody uses with them.
+    let angle = |i: u32| (pos[i as usize].z / pos[i as usize].length()).clamp(-1.0, 1.0).acos();
+    let kept: Vec<[u32; 3]> = tris.into_iter().filter(|t| t.iter().any(|&i| angle(i) < last - 1e-4)).collect();
+    let mut remap = vec![u32::MAX; pos.len()];
+    let mut out = Vec::new();
+    for t in &kept {
+        for &i in t {
+            if remap[i as usize] == u32::MAX {
+                remap[i as usize] = out.len() as u32;
+                out.push(pos[i as usize]);
+            }
+        }
+    }
+    (out, kept.into_iter().map(|t| t.map(|i| remap[i as usize])).collect())
+}
+
+/// The face set of each triangle of an eye: 3 the pupil (every corner within `pupil` radians of the front), 2 the iris (every corner within `iris`),
+/// 1 the sclera for the rest. The rings of points lie on those angles, so each border is a ring and the sets don't depend on where a diagonal falls.
+pub fn eye_sets(pos: &[Vec3], tris: &[[u32; 3]], iris: f32, pupil: f32) -> Vec<u16> {
+    let angle = |i: u32| {
+        let p = pos[i as usize];
+        (p.z / p.length().max(1e-12)).clamp(-1.0, 1.0).acos()
+    };
+    tris.iter()
+        .map(|t| {
+            let far = t.iter().map(|&i| angle(i)).fold(0.0, f32::max);
+            if far <= pupil + 1e-3 {
+                3
+            } else if far <= iris + 1e-3 {
+                2
+            } else {
+                1
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -712,6 +888,235 @@ mod tests {
     fn settings_stay_inside_what_a_shape_can_be() {
         let s = Settings { rounding: 5.0, thickness: 9.0, radius: 1.0, size: Vec3::new(1.0, 2.0, 3.0), detail: 100_000, level: 40, ..Settings::starting(Kind::Capsule) }.fitted();
         assert!(s.rounding <= 0.5 && s.thickness < s.radius && s.detail == MAX_DETAIL && s.level == MAX_LEVEL && s.size.y >= s.radius * 2.0);
+    }
+
+    /// The angle from the front (+Z) of a point, as the eye is looked at from its middle.
+    fn from_front(p: Vec3) -> f32 {
+        (p.z / p.length()).clamp(-1.0, 1.0).acos()
+    }
+
+    /// The border between face sets `a` and `b`: the points on it and how many border edges each has, from the edges whose two triangles are in those two sets.
+    fn border(mesh: &SculptMesh, a: u16, b: u16) -> HashMap<u32, Vec<u32>> {
+        let mut by_edge: HashMap<(u32, u32), Vec<u16>> = HashMap::new();
+        for (t, tri) in mesh.tris.iter().enumerate() {
+            for k in 0..3 {
+                let (x, y) = (tri[k], tri[(k + 1) % 3]);
+                by_edge.entry((x.min(y), x.max(y))).or_default().push(mesh.sets.id(t));
+            }
+        }
+        let mut points: HashMap<u32, Vec<u32>> = HashMap::new();
+        for ((x, y), ids) in by_edge {
+            assert_eq!(ids.len(), 2, "an edge of the eye isn't shared by two triangles");
+            if (ids[0] == a && ids[1] == b) || (ids[0] == b && ids[1] == a) {
+                points.entry(x).or_default().push(y);
+                points.entry(y).or_default().push(x);
+            }
+        }
+        points
+    }
+
+    #[test]
+    fn an_eye_is_one_closed_skin_wound_outwards_whatever_its_numbers() {
+        for (iris, pupil, dish, detail) in [(35.0, 14.0, 1.15, 48), (5.0, 2.0, 0.0, 12), (80.0, 70.0, 2.0, 30), (30.0, 10.0, 1.0, 100), (60.0, 5.0, 0.5, 4)] {
+            let s = Settings { iris, pupil, dish, detail, ..Settings::starting(Kind::Eye) };
+            let (pos, tris) = raw(&s);
+            assert_closed(&pos, &tris, &format!("eye iris {iris} pupil {pupil} dish {dish} detail {detail}"));
+            assert!(pos.iter().all(|p| p.is_finite()));
+        }
+    }
+
+    #[test]
+    fn an_eyes_points_are_on_its_ball_but_for_the_dished_iris_and_it_looks_along_z() {
+        let s = Settings { radius: 1.5, iris: 35.0, pupil: 14.0, dish: 1.15, ..Settings::starting(Kind::Eye) };
+        let (pos, tris) = raw(&s);
+        let iris = 35f32.to_radians();
+        for p in &pos {
+            let (r, t) = (p.length(), from_front(*p));
+            if t >= iris - 1e-3 {
+                assert!((r - 1.5).abs() < 1e-3, "{p:?} outside the iris is {r} from the middle");
+            } else {
+                assert!(r < 1.5 && r > 1.5 * 0.6, "{p:?} in the iris is {r} from the middle");
+            }
+        }
+        let b = crate::mesh::Bounds::of(pos.iter().copied());
+        assert!((b.min.z + 1.5).abs() < 1e-4, "the back of the ball is at {}", b.min.z);
+        assert!((b.max.x - 1.5).abs() < 1e-3 && (b.min.x + 1.5).abs() < 1e-3 && (b.max.y - 1.5).abs() < 1e-3 && (b.min.y + 1.5).abs() < 1e-3);
+        // The ball is a little less than a sphere's (the dish took a bite) and a good deal of one.
+        let v = volume(&pos, &tris);
+        let ball = 4.0 / 3.0 * std::f32::consts::PI * 1.5f32.powi(3);
+        assert!(v < ball && v > ball * 0.9, "{v} against {ball}");
+        // Mirrored across X it is the same eye: the points match.
+        let key = |x: f32, y: f32, z: f32| [(x * 1e3).round() as i32, (y * 1e3).round() as i32, (z * 1e3).round() as i32];
+        let have: std::collections::HashSet<[i32; 3]> = pos.iter().map(|p| key(p.x, p.y, p.z)).collect();
+        let near = pos.iter().filter(|p| have.contains(&key(-p.x, p.y, p.z))).count();
+        assert!(near as f32 > pos.len() as f32 * 0.99, "only {near} of {} points have a mirror image", pos.len());
+    }
+
+    #[test]
+    fn the_iris_is_a_dish_that_goes_from_following_the_ball_through_flat_to_hollow() {
+        let front = |dish: f32| {
+            let (pos, _) = raw(&Settings { iris: 35.0, pupil: 14.0, dish, ..Settings::starting(Kind::Eye) });
+            // The point nearest the front: the middle of the pupil (no point is exactly on the axis when the cap's grid has an odd count, but one is within a degree or two of it).
+            let centre = pos.iter().min_by(|a, b| from_front(**a).total_cmp(&from_front(**b))).map_or(0.0, |p| p.z);
+            let edge = pos.iter().filter(|p| (from_front(**p) - 35f32.to_radians()).abs() < 1e-3).map(|p| p.z).fold(f32::MAX, f32::min);
+            (centre, edge)
+        };
+        let (c0, e0) = front(0.0);
+        assert!((c0 - 1.0).abs() < 1e-4 && c0 > e0 + 0.1, "no dish follows the ball: {c0} {e0}");
+        let (c1, e1) = front(1.0);
+        assert!((c1 - e1).abs() < 0.01, "a dish of 1 is flat across (the highest point is a little off the middle, which has no point of its own with an odd count): the middle is at {c1} and the edge at {e1}");
+        let (c2, e2) = front(1.15);
+        assert!(c2 < e2 - 1e-3 && c2 > e2 - 0.05, "a gentle dish is a little hollow: the middle is at {c2} and the edge at {e2}");
+        // And a hollow iris still faces out: the triangles of the dish don't fold back on themselves.
+        let (pos, tris) = raw(&Settings { iris: 35.0, pupil: 14.0, dish: 1.15, ..Settings::starting(Kind::Eye) });
+        for t in &tris {
+            let n = (pos[t[1] as usize] - pos[t[0] as usize]).cross(pos[t[2] as usize] - pos[t[0] as usize]);
+            let c = (pos[t[0] as usize] + pos[t[1] as usize] + pos[t[2] as usize]) / 3.0;
+            assert!(n.dot(c) > 0.0 || n.length() < 1e-9, "a triangle at {c:?} faces in");
+        }
+    }
+
+    #[test]
+    fn an_eye_has_sclera_iris_and_pupil_as_three_rings_of_face_sets() {
+        let s = Settings { iris: 38.0, pupil: 15.0, detail: 40, ..Settings::starting(Kind::Eye) };
+        let mesh = s.build();
+        assert_eq!(mesh.sets.highest(), 3);
+        let ids: Vec<u16> = (0..mesh.tris.len()).map(|t| mesh.sets.id(t)).collect();
+        for set in 1..=3 {
+            assert!(ids.iter().any(|&i| i == set), "no triangle in face set {set}");
+        }
+        assert!(ids.iter().all(|&i| (1..=3).contains(&i)), "a triangle outside the three sets");
+        let (iris, pupil) = (38f32.to_radians(), 15f32.to_radians());
+        for (t, tri) in mesh.tris.iter().enumerate() {
+            let far = tri.iter().map(|&i| from_front(mesh.pos[i as usize])).fold(0.0, f32::max);
+            let near = tri.iter().map(|&i| from_front(mesh.pos[i as usize])).fold(f32::MAX, f32::min);
+            match ids[t] {
+                3 => assert!(far <= pupil + 1e-3, "a pupil triangle reaches {far}"),
+                2 => assert!(far <= iris + 1e-3 && near >= pupil - 1e-3, "an iris triangle runs from {near} to {far}"),
+                _ => assert!(near >= iris - 1e-3, "a sclera triangle reaches in to {near}"),
+            }
+        }
+        // The pupil is inside the iris: nothing in the pupil touches the sclera, so the only borders are sclera to iris and iris to pupil.
+        assert!(border(&mesh, 1, 3).is_empty(), "the pupil touches the sclera");
+        // Each border is one closed loop of points: two border edges each, all at one angle from the front, and walking it comes back having met them all.
+        let (_, around) = eye_rings(&s.fitted());
+        for (a, b, angle) in [(1, 2, iris), (2, 3, pupil)] {
+            let ring = border(&mesh, a, b);
+            assert_eq!(ring.len(), 4 * around, "the border of sets {a} and {b}");
+            assert!(ring.values().all(|next| next.len() == 2), "the border of sets {a} and {b} isn't a simple loop");
+            for &v in ring.keys() {
+                assert!((from_front(mesh.pos[v as usize]) - angle).abs() < 1e-3, "the border of sets {a} and {b} leaves its circle");
+            }
+            let start = *ring.keys().next().unwrap();
+            let (mut seen, mut stack) = (std::collections::HashSet::new(), vec![start]);
+            while let Some(v) = stack.pop() {
+                if seen.insert(v) {
+                    stack.extend(ring[&v].iter().copied());
+                }
+            }
+            assert_eq!(seen.len(), ring.len(), "the border of sets {a} and {b} is in more than one piece");
+        }
+    }
+
+    #[test]
+    fn an_eyes_sizes_follow_its_settings() {
+        let at = |iris: f32, pupil: f32| {
+            let mesh = Settings { iris, pupil, detail: 36, ..Settings::starting(Kind::Eye) }.build();
+            let reach = |set: u16| (0..mesh.tris.len()).filter(|&t| mesh.sets.id(t) == set).flat_map(|t| mesh.tris[t]).map(|i| from_front(mesh.pos[i as usize]).to_degrees()).fold(0.0, f32::max);
+            (reach(3), reach(2))
+        };
+        for (iris, pupil) in [(30.0, 10.0), (45.0, 20.0), (60.0, 30.0)] {
+            let (p, i) = at(iris, pupil);
+            assert!((p - pupil).abs() < 0.05 && (i - iris).abs() < 0.05, "asked for {iris} and {pupil}, got {i} and {p}");
+        }
+        // A pupil asked for as wide as the iris is held inside it, and the sets never lose one.
+        let (p, i) = at(20.0, 40.0);
+        assert!(p < i && p > 0.0);
+        // A wider iris is more triangles in its set.
+        let count = |iris: f32, set: u16| {
+            let mesh = Settings { iris, pupil: 10.0, detail: 36, ..Settings::starting(Kind::Eye) }.build();
+            (0..mesh.tris.len()).filter(|&t| mesh.sets.id(t) == set).count()
+        };
+        assert!(count(50.0, 2) > count(30.0, 2));
+    }
+
+    #[test]
+    fn an_eye_has_no_pole_the_triangles_are_even_and_the_count_is_what_comes_out() {
+        for detail in [8, 24, 48, 90] {
+            let s = Settings { detail, ..Settings::starting(Kind::Eye) };
+            let (pos, tris) = raw(&s);
+            assert_eq!(s.triangles(), tris.len(), "detail {detail}");
+            let mut valence = vec![0u32; pos.len()];
+            for ((a, b), _) in edges(&tris) {
+                valence[a as usize] += 1;
+                valence[b as usize] += 1;
+            }
+            assert!(*valence.iter().max().unwrap() <= 8, "detail {detail}: a point has {} neighbours", valence.iter().max().unwrap());
+            let e = edge(&s.fitted());
+            let worst = tris.iter().flat_map(|t| (0..3).map(move |k| (t[k], t[(k + 1) % 3]))).map(|(a, b)| pos[a as usize].distance(pos[b as usize])).fold(0.0, f32::max);
+            assert!(worst < e * 3.5, "detail {detail}: the longest edge is {worst} for quads of {e}");
+        }
+    }
+
+    #[test]
+    fn a_whole_cornea_is_a_closed_ball_a_few_per_cent_over_the_eye() {
+        let eye = Settings::starting(Kind::Eye);
+        let cornea = Settings { cap: 180.0, ..Settings::starting(Kind::Cornea) };
+        assert!((cornea.radius / eye.radius - CORNEA_OVER).abs() < 1e-6 && CORNEA_OVER > 1.02 && CORNEA_OVER < 1.08);
+        let (pos, tris) = raw(&cornea);
+        assert_closed(&pos, &tris, "cornea");
+        assert!(pos.iter().all(|p| (p.length() - cornea.radius).abs() < 1e-4));
+        assert_eq!(cornea.triangles(), tris.len());
+        // It stands clear of every point of the eye.
+        let (inside, _) = raw(&eye);
+        assert!(inside.iter().all(|p| p.length() < cornea.radius - 0.02));
+        assert!(!cornea.build().sets.any());
+    }
+
+    #[test]
+    fn a_cornea_cap_is_an_open_bowl_over_the_front_with_one_edge_at_its_angle() {
+        for (cap, detail) in [(70.0f32, 48), (15.0, 48), (120.0, 20), (178.0, 30), (179.5, 30), (45.0, 100)] {
+            let s = Settings { cap, detail, ..Settings::starting(Kind::Cornea) };
+            let (pos, tris) = raw(&s);
+            assert_eq!(s.triangles(), tris.len(), "cap {cap} detail {detail}");
+            let mut used = vec![false; pos.len()];
+            tris.iter().flatten().for_each(|&i| used[i as usize] = true);
+            assert!(used.iter().all(|u| *u), "cap {cap}: a point nobody uses");
+            if cap > 179.0 {
+                assert_closed(&pos, &tris, "a cornea reaching all the way round");
+                continue;
+            }
+            let reach = pos.iter().map(|&p| from_front(p)).fold(0.0, f32::max).to_degrees();
+            assert!((reach - cap).abs() < 0.05, "asked to reach {cap}, reaches {reach}");
+            assert!(pos.iter().all(|p| (p.length() - s.radius).abs() < 1e-4));
+            // Its edge is one ring of points, all at that angle, and every other edge has two triangles (running opposite ways).
+            let lone: Vec<(u32, u32)> = edges(&tris).into_iter().filter(|(_, n)| n.0 + n.1 == 1).map(|(e, _)| e).collect();
+            assert!(!lone.is_empty());
+            for (e, n) in edges(&tris) {
+                assert!(n == (1, 1) || n.0 + n.1 == 1, "edge {e:?} has {n:?}");
+            }
+            assert!(lone.iter().all(|&(a, b)| (from_front(pos[a as usize]).to_degrees() - cap).abs() < 0.05 && (from_front(pos[b as usize]).to_degrees() - cap).abs() < 0.05));
+            let mut degree: HashMap<u32, u32> = HashMap::new();
+            for (a, b) in &lone {
+                *degree.entry(*a).or_default() += 1;
+                *degree.entry(*b).or_default() += 1;
+            }
+            assert!(degree.values().all(|&d| d == 2), "the edge of the cap isn't a simple loop");
+            // It faces out: the winding is the ball's.
+            assert!(tris.iter().all(|t| (pos[t[1] as usize] - pos[t[0] as usize]).cross(pos[t[2] as usize] - pos[t[0] as usize]).dot(pos[t[0] as usize]) > 0.0));
+        }
+    }
+
+    #[test]
+    fn eye_settings_stay_inside_what_an_eye_can_be() {
+        let s = Settings { iris: 200.0, pupil: 500.0, dish: 9.0, cap: 3.0, ..Settings::starting(Kind::Eye) }.fitted();
+        assert!(s.iris == 80.0 && s.pupil < s.iris && s.dish == 2.0 && s.cap == 15.0);
+        let s = Settings { iris: 1.0, pupil: 0.0, ..Settings::starting(Kind::Eye) }.fitted();
+        assert!(s.iris == 5.0 && s.pupil >= 2.0 && s.pupil < s.iris);
+        // A hollow iris on a wide one doesn't go through the middle: the dish is held to a share of the radius.
+        let (pos, tris) = raw(&Settings { iris: 80.0, pupil: 20.0, dish: 2.0, ..Settings::starting(Kind::Eye) });
+        assert!(pos.iter().all(|p| p.length() > 0.55));
+        assert_closed(&pos, &tris, "wide hollow iris");
     }
 
     #[test]

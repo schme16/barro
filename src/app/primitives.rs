@@ -78,7 +78,7 @@ pub struct Menu {
 
 pub struct Prims {
     /// Each shape's own settings, kept for the next time.
-    all: [Settings; 16],
+    all: [Settings; Kind::EVERY.len()],
     live: Option<Live>,
     job: Option<Job>,
     /// The settings moved while a build was under way: one more is wanted when it's done.
@@ -497,6 +497,24 @@ fn settings_ui(ui: &mut egui::Ui, s: &mut Settings) {
         Kind::Plane => {
             row(ui, "Width", &mut s.size.x, lo..=hi * 2.0, true, "Left to right");
             row(ui, "Depth", &mut s.size.z, lo..=hi * 2.0, true, "Front to back");
+        }
+        Kind::Eye => {
+            row(ui, "Radius", &mut s.radius, lo..=hi, true, "How big the eyeball is, from its middle to its surface");
+            row(ui, "Iris", &mut s.iris, 5.0..=80.0, false, "How wide the iris is, as the angle in degrees from the front to its edge: 30 is a real eye's, more is a stylised one's");
+            // The pupil is always inside the iris: what is shown is the pupil as the iris leaves room for it, and what was asked for is kept until the slider is touched.
+            let top = (s.iris * 0.9).max(2.0);
+            let mut shown = s.pupil.clamp(2.0, top);
+            let was = shown;
+            row(ui, "Pupil", &mut shown, 2.0..=top, false, "How wide the pupil is, as the angle in degrees from the front to its edge. It is always inside the iris");
+            if shown != was {
+                s.pupil = shown;
+            }
+            row(ui, "Iris dish", &mut s.dish, 0.0..=2.0, false, "How far the iris sinks: 0 follows the ball, 1 is flat across, more is hollow (a gentle dish is just over 1)");
+            ui.label(RichText::new("Face sets: 1 sclera, 2 iris, 3 pupil. Mirror it across X for the other eye.").size(11.5).color(pal().text_3));
+        }
+        Kind::Cornea => {
+            row(ui, "Radius", &mut s.radius, lo..=hi * 1.1, true, "The shell's radius: a few per cent more than the eye's, so it stands clear of the iris");
+            row(ui, "Reach", &mut s.cap, 15.0..=180.0, false, "How far round from the front it goes, as the angle in degrees to its edge: 180 is a whole ball");
         }
         _ => {
             ui.label(RichText::new("Made of parts, so there is nothing to slide. Isolate one in the Face sets panel, and remesh or subdivide it to change how fine it is.").size(11.5).color(pal().text_3));
