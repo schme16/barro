@@ -343,7 +343,12 @@ impl Curve {
 
     /// The tube a worker would build now, if there are points enough.
     pub fn tube_spec(&self, copies: Vec<Affine3A>, up: Vec3) -> Option<Spec> {
-        (self.tube.pts.len() >= 2).then(|| Spec::Tube { pts: self.tube.pts.clone(), params: tube::Params { profile: self.tube.look.profile, detail: self.tube.look.detail, start: self.tube.look.start, end: self.tube.look.end, up, closed: self.tube.closed() }, copies })
+        // A lens lies on the clay it was drawn on: its thin way is along the way the clay faced where the stroke began.
+        let up = match (self.tube.look.profile, self.tube.lay, self.tube.pts.as_slice()) {
+            (Profile::Lens, Some(n), [a, b, ..]) => tube::laid_up(a.p, b.p, n, up),
+            _ => up,
+        };
+        (self.tube.pts.len() >= 2).then(|| Spec::Tube { pts: self.tube.pts.clone(), params: tube::Params { profile: self.tube.look.profile, detail: self.tube.look.detail, start: self.tube.look.start, end: self.tube.look.end, up, closed: self.tube.closed(), taper: self.tube.look.taper }, copies })
     }
 
     /// The lathe a worker would build now, if there are points enough.
@@ -895,6 +900,10 @@ impl BarroApp {
                     ui.add(egui::Slider::new(&mut cv.lift, 0.0..=1.5).show_value(false)).on_hover_text("How far a point put on the clay sits above it, in radii: 0 half buries the tube, 1 lays it on top");
                     ui.label(RichText::new(format!("{:.2}", cv.lift)).font(theme::mono(12.0)).color(p.text));
                     ui.end_row();
+                    ui.label(RichText::new("Taper").color(p.text_2));
+                    ui.add(egui::Slider::new(&mut cv.tube.look.taper, 0.0..=1.0).show_value(false)).on_hover_text("How much the tube narrows along its length: 0 keeps it as thick as you drew it, 1 comes to a point at the end (a tuft of hair, a thorn, a tail)");
+                    ui.label(RichText::new(format!("{:.0}%", cv.tube.look.taper * 100.0)).font(theme::mono(12.0)).color(p.text));
+                    ui.end_row();
                 } else if kind == Kind::Trace {
                     let saw = cv.bandsaw();
                     let look = &mut cv.trace.look;
@@ -939,6 +948,11 @@ impl BarroApp {
                         ui.selectable_value(&mut cv.tube.look.profile, pr, pr.name()).on_hover_text(pr.tip());
                     }
                 });
+                if ui.button("Clump of hair").on_hover_text("Sets up one stroke to be one clump of hair or fur: a lens profile that comes to a point at its end, lying on the clay you draw on, and joined to the model when you make it clay").clicked() {
+                    cv.tube.look.profile = Profile::Lens;
+                    cv.tube.look.taper = 1.0;
+                    cv.with = With::Join;
+                }
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Start").color(p.text_2));
                     for e in End::ALL {

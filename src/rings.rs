@@ -122,10 +122,12 @@ pub enum Profile {
     /// A strap: wide and thin.
     Flat,
     Star,
+    /// A leaf: wide, thin and pointed at both edges, so a tube laid on a surface runs out to nothing at its sides.
+    Lens,
 }
 
 impl Profile {
-    pub const ALL: [Profile; 4] = [Profile::Round, Profile::Square, Profile::Flat, Profile::Star];
+    pub const ALL: [Profile; 5] = [Profile::Round, Profile::Square, Profile::Flat, Profile::Star, Profile::Lens];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -133,6 +135,7 @@ impl Profile {
             Profile::Square => "Square",
             Profile::Flat => "Flat",
             Profile::Star => "Star",
+            Profile::Lens => "Lens",
         }
     }
 
@@ -142,6 +145,7 @@ impl Profile {
             Profile::Square => "A square bar, turning with the twist",
             Profile::Flat => "A flat strap, wide and thin: ribbons, belts, straps, trim. The twist turns it about the curve",
             Profile::Star => "A five pointed star, for cables, piping and ornament",
+            Profile::Lens => "A leaf: wide, thin and pointed at both edges, so a tube laid on the model blends into it. With Taper, one stroke is one clump of hair or fur",
         }
     }
 
@@ -151,6 +155,16 @@ impl Profile {
             Profile::Round => None,
             Profile::Square => Some(vec![Vec2::new(1.0, -1.0), Vec2::new(1.0, 1.0), Vec2::new(-1.0, 1.0), Vec2::new(-1.0, -1.0)]),
             Profile::Flat => Some(vec![Vec2::new(1.0, -0.22), Vec2::new(1.0, 0.22), Vec2::new(-1.0, 0.22), Vec2::new(-1.0, -0.22)]),
+            Profile::Lens => Some(vec![
+                Vec2::new(1.0, 0.0),
+                Vec2::new(0.62, 0.17),
+                Vec2::new(0.0, 0.27),
+                Vec2::new(-0.62, 0.17),
+                Vec2::new(-1.0, 0.0),
+                Vec2::new(-0.62, -0.17),
+                Vec2::new(0.0, -0.27),
+                Vec2::new(0.62, -0.17),
+            ]),
             Profile::Star => Some(
                 (0..10)
                     .map(|k| {

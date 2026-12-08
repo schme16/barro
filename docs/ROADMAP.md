@@ -202,7 +202,7 @@ stack, its look and its lessons (`docs/LESSONS.md`).
   pressure, hardest press, lean, readings a second, the last four seconds as a line)
 - `src/stabiliser.rs`: the lazy string the brush trails the pen on
 - `src/vdm.rs`: vector displacement stamps (`Vdm`: a square of 3D offsets in the tip's frame, in half sides; read from an EXR or Barro's `.bvdm`, written as either; four made in code; `from_surface` cuts one from the model)
-- `src/tips.rs`: the tip library (36 tips made in code with their groups and search words, the groups, favourites and your own files in the config folder's `tips/` and `stamps/`, kept in `tips.json`); `src/tipspanel.rs` draws it (the Tips and stamps panel in the stack); `src/app/tipwork.rs` is its window side and the Stamp brush's stroke (drag out, cut from the model)
+- `src/tips.rs`: the tip library (42 tips made in code with their groups and search words, the groups, favourites and your own files in the config folder's `tips/` and `stamps/`, kept in `tips.json`); `src/tipspanel.rs` draws it (the Tips and stamps panel in the stack); `src/app/tipwork.rs` is its window side and the Stamp brush's stroke (drag out, cut from the model)
 - `src/sizemode.rs`: the brush size on the screen or in the world (the ranges, converting between them, how it's written)
 - `src/units.rs`: what one unit in the scene is (mm, cm, m, in), how lengths are written, the maths behind **Set size** (the scale that gives a typed side, scaling about a pivot) and parsing "2.8 cm"
 - `src/figures.rs`: the scale figures (28 mm and 32 mm miniatures, a coin, a hand): flat silhouettes with thickness, built in millimetres by ear clipping and an extrusion, and where each stands beside the model
@@ -1006,6 +1006,10 @@ fixed once the first point is down, a trace's in a plane square to the view thro
   thickest ring's perimeter over the Detail or Segments setting), the rings are 0.87 of an edge apart, and a ring too small for three points
   is a pole, closed by a fan. That is what keeps the triangles even as a tube tapers, down to a point, and at the poles of a lathe, where a
   plain fan from 64 points makes slivers. A flat cap is the same rings, shrinking to a point; a dome is the rings of a quarter sphere.
+- **Clumps of hair.** The **Lens** profile (a leaf: wide, thin, pointed at both edges) and the tube's **Taper** (`Params.taper`: each ring's radius times `tapered`, by how far along the
+  curve's length it is, to nothing at the end, a little fuller than a cone) make one stroke one pointed clump. A lens lies on the clay it was drawn on: the editor keeps the way the clay faced
+  where the first stroke went down (`Edit.lay`) and `laid_up` turns it into the tube's up, so the thin way is along the surface's normal. **Clump of hair** in the panel sets lens, full taper and Join to the model.
+  A taper is ignored on a ring, which has no end.
 - **In the window** (`BARRO_BENCH=8 BARRO_BENCH_CURVE=tube200,lathe64`, a 1.3 million triangle sphere in the scene): the first preview of a
   200 point tube is on screen 65 ms after it is drawn (5.3 ms of it the build on the worker), then dragging a point for 240 frames builds a
   preview a frame (3.2 ms median, worst 6.7 on the worker) and the window's own thread takes a median of 2.6 ms and a worst of 4.5 ms a
@@ -1350,6 +1354,9 @@ middle goes with the hook and what's round it is drawn after, so the pull is a t
 needs are made where it's stretched. With it off (no points to make) the hook stops `HOOK_LIMIT`, three radii, from where it began, so a long drag
 can't stretch a few triangles into slivers. A frame lays no more dabs than the dab budget allows (`strokepath::dabs_in`), and a long move in few dabs
 takes longer steps instead. Strength is how much of the step the middle takes (1 by default, so the middle goes exactly with the hook).
+The hook's **Taper** (`Shape.taper`, kept per brush in `brush-shapes.json` with the falloff, set in the falloff and tip panel) narrows the dabs as the hook goes: `hook_radius` takes the radius
+straight down to `HOOK_TIP_LEAST` (0.12) of itself at `HOOK_LIMIT` radii from where it began, and the dabs' spacing follows the smallest radius of a frame's span, so a pulled tuft or horn comes to a point
+(`a_hook_with_taper_draws_out_a_tendril_that_is_narrower_at_its_point_than_at_its_root`).
 
 **Elastic grab** (`E`). Grab's hold, with the regularised Kelvinlet of de Goes and James (2017) in place of the falloff: the
 bi-scale form, the answer to a point load on an elastic solid at Poisson ratio a half (it can't change volume), with the slow 1/distance
@@ -1413,12 +1420,12 @@ spread): Draw 1.9 and 9.6 before, 1.9 and 6.0 after (no cost for the falloff or 
 ## The tip library and vector displacement stamps (`tips.rs`, `tipspanel.rs`, `vdm.rs`, `app/tipwork.rs`)
 
 **The library.** The **Tips and stamps** panel (the stack beside the brushes, folded to its title; in compact its own **Tips** icon on the rail) shows every tip as a thumbnail: click one to put it
-on the brush in hand (Shift+click, or any brush that takes none, puts it on every brush that does), **Round (no tip)** takes it off. Groups: Shapes (the first seven), Skin, Stone, Fabric, Scales, Wood,
+on the brush in hand (Shift+click, or any brush that takes none, puts it on every brush that does), **Round (no tip)** takes it off. Groups: Shapes (the first seven), Skin, Stone, Fabric, Scales, Fur, Wood,
 Ornament and Mine (yours). The search box finds by name, group and words a person would use (`lizard`, `denim`, `timber`, `rivets` finding Rivet). Hover a tile and click its star to favourite it; a right click on
 one of yours moves it to another group, renames it or deletes it. **Bring in a picture...** reads a greyscale PNG (8 or 16 bit), EXR or TIFF (8, 16 bit or float; a colour one by its brightness) on a worker and keeps it
-in Mine as a 16-bit PNG no bigger than 256 across (`tips/` in the config folder), so a huge picture is read once. The falloff and tip panel's tip list has **Browse the library...**. Thirty-six tips are made in code
+in Mine as a 16-bit PNG no bigger than 256 across (`tips/` in the config folder), so a huge picture is read once. The falloff and tip panel's tip list has **Browse the library...**. Forty-two tips are made in code
 (`tips::GENERATED`, each a function of x and y that is nothing at its edge; `cargo test --release tips` checks that each has something in it and is nothing at the rim, and
-`BARRO_SHEET=<png> cargo test --release contact_sheet -- --ignored` draws them all on one sheet to look at), so nothing needs a licence. A tip's weight is how much the brush does: Pores, Cracks and Craters are dots and lines that Draw raises and Alt digs in.
+`BARRO_SHEET=<png> cargo test --release contact_sheet -- --ignored` draws them all on one sheet to look at), so nothing needs a licence. The Fur group (Clump, Tuft, Fur swirl, Fringe, Locks, Pelt) is lobes that narrow from a full root to a point, built from one `lobe` function, with the Fur tuft stamp in `vdm.rs` for a tuft that leans over. A tip's weight is how much the brush does: Pores, Cracks and Craters are dots and lines that Draw raises and Alt digs in.
 
 **Stamps.** A stamp (`Vdm`) is `side` by `side` offsets (three f32 a texel, the biggest side 256) in the tip's tangent frame: along the stroke, across it, and out of the surface, in units of half the stamp's side, so it
 is as big as the brush. The picture's top is the stroke's left, as a tip's is. The **Stamp** brush (Carve group; no key until you give it one in the key editor) lays one whole through the shared dab path

@@ -22,6 +22,7 @@ struct Saved {
     falloff: Vec<[f32; 2]>,
     tip: Option<String>,
     spin: Spin,
+    taper: f32,
 }
 
 /// Every brush's shape, and the panel's own state.
@@ -94,6 +95,7 @@ impl Shapes {
                 shape.falloff = Falloff::new(Curve { points: v.falloff.clone() });
             }
             shape.spin = v.spin;
+            shape.taper = if t == Tool::SnakeHook && v.taper.is_finite() { v.taper.clamp(0.0, 1.0) } else { 0.0 };
             if t.takes_tip()
                 && let Some(id) = v.tip.as_deref().and_then(TipId::parse)
             {
@@ -114,7 +116,7 @@ impl Shapes {
             .filter_map(|t| {
                 let shape = &self.per[t as usize];
                 let tip = shape.tip.as_ref().map(|t| t.id.text());
-                (shape.falloff != plain.falloff || tip.is_some() || shape.spin != plain.spin).then(|| (t.name().to_string(), Saved { falloff: shape.falloff.curve.points.clone(), tip, spin: shape.spin }))
+                (shape.falloff != plain.falloff || tip.is_some() || shape.spin != plain.spin || shape.taper != plain.taper).then(|| (t.name().to_string(), Saved { falloff: shape.falloff.curve.points.clone(), tip, spin: shape.spin, taper: shape.taper }))
             })
             .collect()
     }
@@ -292,6 +294,17 @@ impl BarroApp {
                         ui.label(RichText::new(note).font(theme::medium(11.0)).color(pal().warn));
                     }
                 }
+                if tool == Tool::SnakeHook {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("Taper").font(theme::medium(12.0)).color(pal().text_2));
+                    let mut taper = shape.taper;
+                    ui.spacing_mut().slider_width = WIDTH - 60.0;
+                    ui.add(egui::Slider::new(&mut taper, 0.0..=1.0).custom_formatter(|v, _| format!("{:.0}%", v * 100.0))).on_hover_text("How much the hook narrows as you pull, so a tuft of hair, a horn or a thorn comes to a point. 0 keeps it as wide as it began; 100% narrows it to a tenth by three radii out");
+                    if taper != shape.taper {
+                        shape.taper = taper;
+                        changed = true;
+                    }
+                }
             });
         });
         self.shapes.over = ctx.input(|i| i.pointer.hover_pos()).is_some_and(|p| resp.response.rect.contains(p));
@@ -310,6 +323,7 @@ pub(super) fn shape_summary(shape: &Shape, tool: Tool) -> String {
     let fall = if !tool.takes_falloff() { "Own shape".to_string() } else { shape.falloff.profile().map_or("Custom falloff", Profile::name).to_string() };
     match (&shape.tip, tool.takes_tip()) {
         (Some(t), true) => format!("{fall}, {}", t.id.name()),
+        _ if tool == Tool::SnakeHook && shape.taper > 0.0 => format!("{fall}, taper {:.0}%", shape.taper * 100.0),
         _ => fall,
     }
 }
@@ -328,6 +342,7 @@ mod tests {
         s.per[Tool::Clay as usize].falloff = Falloff::new(curve.clone());
         s.per[Tool::Clay as usize].tip = Some(Tip::made(Made::Star));
         s.per[Tool::Clay as usize].spin = Spin::View;
+        s.per[Tool::SnakeHook as usize].taper = 0.6;
         let text = serde_json::to_string(&s.encode()).unwrap();
         let back = Shapes::decode(&serde_json::from_str(&text).unwrap());
         assert_eq!(back.of(Tool::Draw).falloff.profile(), Some(Profile::Sharp));
@@ -335,7 +350,13 @@ mod tests {
         assert_eq!(back.of(Tool::Clay).tip.as_ref().map(|t| t.id.clone()), Some(TipId::Made(Made::Star)));
         assert_eq!(back.of(Tool::Clay).spin, Spin::View);
         assert_eq!(back.of(Tool::Smooth).falloff.profile(), Some(Profile::Smooth));
-        assert_eq!(text.matches("falloff").count(), 2, "{text}");
+        assert_eq!(back.of(Tool::SnakeHook).taper, 0.6);
+        assert_eq!(back.of(Tool::Draw).taper, 0.0);
+        // A taper written against another brush, or out of range, is not believed.
+        let odd: BTreeMap<String, Saved> = serde_json::from_str(r#"{"Draw": {"taper": 0.5}, "Snake hook": {"taper": 7.0}}"#).unwrap();
+        let odd = Shapes::decode(&odd);
+        assert_eq!((odd.of(Tool::Draw).taper, odd.of(Tool::SnakeHook).taper), (0.0, 1.0));
+        assert_eq!(text.matches("falloff").count(), 3, "{text}");
     }
 
     #[test]

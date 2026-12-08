@@ -560,6 +560,18 @@ struct Hook {
     /// Where the pointer last asked it to go (within the limit), and how hard: a hook that fell behind is laid the rest of the way when the pen lifts.
     goal: Vec3,
     strength: f32,
+    /// How much the hook narrows as it is pulled, 0 (not at all) to 1 (to its least, `HOOK_TIP_LEAST` of its size, by `HOOK_LIMIT` radii out).
+    taper: f32,
+}
+
+/// How big a tapering hook gets at its least, as a share of its size: the point of the tendril, not nothing, so the dabs there still find clay.
+pub const HOOK_TIP_LEAST: f32 = 0.12;
+
+/// The radius a hook of `radius` has once it has been pulled `pulled` (in the same units): all of it with no taper, and with taper 1 it narrows in a straight line
+/// to `HOOK_TIP_LEAST` of itself `HOOK_LIMIT` radii out, so a long pull draws a cone.
+pub fn hook_radius(radius: f32, taper: f32, pulled: f32) -> f32 {
+    let along = (pulled / (radius.max(1e-9) * HOOK_LIMIT)).max(0.0);
+    radius * (1.0 - taper.clamp(0.0, 1.0) * along).clamp(HOOK_TIP_LEAST, 1.0)
 }
 
 /// How far, in brush radii, a hook may be taken with no new points being made for it: past that the clay is only stretched thin.
@@ -1084,7 +1096,7 @@ impl Stroke {
     /// makes the points a long pull needs, so it may go as far as the pointer does; without, it stops short of `HOOK_LIMIT` radii.
     pub fn hook_begin(&mut self, at: Vec3, radius: f32) {
         let limit = self.topo.is_none().then_some(radius * HOOK_LIMIT);
-        self.hook = Some(Hook { at, origin: at, radius, limit, step: Vec3::ZERO, goal: at, strength: 0.0 });
+        self.hook = Some(Hook { at, origin: at, radius, limit, step: Vec3::ZERO, goal: at, strength: 0.0, taper: self.shape.taper });
     }
 
     /// Snake hook: carries the hook to `target` in dabs a quarter of its radius apart (or, to keep to `dabs`, further apart, up to `HOOK_STEP`
@@ -1102,19 +1114,21 @@ impl Stroke {
         h.goal = goal;
         h.strength = strength;
         let way = goal - h.at;
-        let radius = h.radius;
+        let (radius, taper, origin) = (h.radius, h.taper, h.origin);
         if way.length() < radius * 0.02 {
             return 0;
         }
-        let n = ((way.length() / (radius * 0.25)).ceil() as usize).clamp(1, dabs.max(1));
-        let step = (way / n as f32).clamp_length_max(radius * HOOK_STEP);
+        // The dabs of a tapering hook get smaller as it goes out, so their spacing is kept to the smallest of them.
+        let finest = hook_radius(radius, taper, goal.distance(origin));
+        let n = ((way.length() / (finest * 0.25)).ceil() as usize).clamp(1, dabs.max(1));
+        let step = (way / n as f32).clamp_length_max(finest * HOOK_STEP);
         dirty.settling(true);
         for _ in 0..n {
             let at = self.hook.as_ref().map_or(Vec3::ZERO, |h| h.at);
             if let Some(h) = &mut self.hook {
                 h.step = step;
             }
-            self.dab_with(mesh, Dab { centre: at, radius, strength, invert: false }, dirty, Vec::new());
+            self.dab_with(mesh, Dab { centre: at, radius: hook_radius(radius, taper, at.distance(origin)), strength, invert: false }, dirty, Vec::new());
             // The next dab searches where this one carried the clay to.
             dirty.settle(mesh);
             if let Some(h) = &mut self.hook {
