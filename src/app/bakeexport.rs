@@ -1,0 +1,216 @@
+//! **Export > For baking** (the window's side of `baking.rs`): the dialog that asks which parts, where the low comes from and whether to move the parts apart,
+//! then the file dialog, then a worker (`start_bake` in `files.rs`) writes `name_low.glb` and `name_high.glb`.
+
+use egui::{Context, RichText};
+
+use super::BarroApp;
+use crate::baking::{self, HighFrom, LowFrom, Parts};
+use crate::decimate::Target;
+use crate::io::group_digits;
+use crate::theme::{self, pal};
+use crate::units::Unit;
+
+/// Where the low comes from, as the dialog has it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LowChoice {
+    Thin,
+    Level,
+}
+
+/// The dialog, while it is open.
+pub(super) struct Ask {
+    parts: Parts,
+    high: HighFrom,
+    low: LowChoice,
+    /// A level of the levels, counted from 0, for `LowChoice::Level`.
+    level: usize,
+    /// How many triangles the lows come to in all, for `LowChoice::Thin`.
+    tris: usize,
+    sets_as_seams: bool,
+    visible_only: bool,
+    explode: bool,
+    side: u32,
+    /// What the scene has, taken when the dialog opened.
+    facts: Facts,
+    /// The file dialog is open for this.
+    picking: bool,
+}
+
+/// What the objects that would be exported have.
+#[derive(Clone, Default)]
+struct Facts {
+    objects: usize,
+    sets: bool,
+    hidden: bool,
+    /// The most levels any object has (0 when none has any).
+    levels: usize,
+    /// Whether any object stands below its top level.
+    below_top: bool,
+    /// Triangles as sculpted, and with every object at its top level.
+    sculpt_tris: usize,
+    top_tris: usize,
+    /// Triangles with every object at each of its levels (an object with fewer levels counts its own top).
+    level_tris: Vec<usize>,
+}
+
+impl Ask {
+    /// What the dialog came to, for the worker. `from` is the scene's unit; a glTF is in metres.
+    pub(super) fn options(&self, from: Unit) -> baking::Options {
+        let low = match self.low {
+            LowChoice::Level if self.facts.levels > 1 => LowFrom::Level(self.level),
+            _ => LowFrom::Decimate(Target::Tris(self.tris)),
+        };
+        baking::Options {
+            parts: if self.facts.sets { self.parts } else { Parts::Objects },
+            high: self.high,
+            low,
+            explode: self.explode.then_some(0.1),
+            side: self.side,
+            sets_as_seams: self.sets_as_seams,
+            visible_only: self.visible_only,
+            from,
+            to: Unit::M,
+        }
+    }
+}
+
+impl BarroApp {
+    /// Opens the dialog for the objects that would be exported.
+    pub(super) fn bake_open(&mut self) {
+        let mut f = Facts::default();
+        let objects: Vec<usize> = (0..self.objs.len()).filter(|&i| self.objs.exported(i)).collect();
+        let objects = if objects.is_empty() { vec![self.objs.active] } else { objects };
+        f.objects = objects.len();
+        let mut per_level: Vec<Vec<usize>> = Vec::new();
+        for &i in &objects {
+            let m = self.mesh_of_object(i);
+            // The slots dynamic topology left empty count here (the counts are about, and counting them would walk every triangle in the frame).
+            let tris = m.tris.len();
+            f.sets |= m.sets.any();
+            f.hidden |= m.hide.any();
+            f.sculpt_tris += tris;
+            match &m.multi {
+                Some(multi) => {
+                    let (now, top) = (multi.current, multi.top());
+                    f.below_top |= now < top;
+                    f.levels = f.levels.max(multi.levels.len());
+                    f.top_tris += tris * 4usize.pow((top - now) as u32);
+                    per_level.push((0..multi.levels.len()).map(|l| if l >= now { tris * 4usize.pow((l - now) as u32) } else { tris / 4usize.pow((now - l) as u32) }).collect());
+                }
+                None => {
+                    f.top_tris += tris;
+                    per_level.push(vec![tris]);
+                }
+            }
+        }
+        f.level_tris = (0..f.levels).map(|l| per_level.iter().map(|p| p[l.min(p.len() - 1)]).sum()).collect();
+        let high_tris = if f.below_top { f.top_tris } else { f.sculpt_tris };
+        let ask = Ask {
+            parts: if f.sets { Parts::FaceSets } else { Parts::Objects },
+            high: HighFrom::TopLevel,
+            low: if f.levels > 1 { LowChoice::Level } else { LowChoice::Thin },
+            level: 0,
+            tris: (high_tris / 50).clamp(500, 20_000).min(high_tris.max(1)),
+            sets_as_seams: true,
+            visible_only: f.hidden,
+            explode: false,
+            side: 2048,
+            facts: f,
+            picking: false,
+        };
+        self.print.bake = Some(ask);
+    }
+
+    /// Once a frame, from `print_frame`: the dialog, if it is open.
+    pub(super) fn bake_dialog(&mut self, ctx: &Context) {
+        let Some(mut ask) = self.print.bake.take() else { return };
+        let picking = self.picking_a_file();
+        if ask.picking && !picking {
+            // The file dialog was backed out of: the choices are still here.
+            ask.picking = false;
+        }
+        if ask.picking {
+            self.print.bake = Some(ask);
+            return;
+        }
+        let (mut open, mut go) = (true, false);
+        crate::modal::Modal::new("Export for baking").open(&mut open).show(ctx, |ui| {
+            ui.set_min_width(380.0);
+            let note = |ui: &mut egui::Ui, text: &str| {
+                ui.label(RichText::new(text).font(theme::medium(11.5)).color(pal().text_3));
+            };
+            note(ui, "Writes name_low.glb and name_high.glb. Each part is called the same in both (the high with _high after it), so Umber's bake matches them by name.");
+            ui.add_space(6.0);
+            ui.label("A part is");
+            ui.radio_value(&mut ask.parts, Parts::Objects, "an object").on_hover_text("Each object in the scene is one low and one high");
+            ui.add_enabled_ui(ask.facts.sets, |ui| {
+                ui.radio_value(&mut ask.parts, Parts::FaceSets, "a face set of an object").on_hover_text("Each face set of each object is a part of its own, with what is in no set as the object's rest");
+            });
+            ui.add_space(6.0);
+            ui.label("The high is");
+            let top = format!("the top level (about {} triangles)", group_digits(ask.facts.top_tris));
+            ui.add_enabled_ui(ask.facts.below_top, |ui| {
+                ui.radio_value(&mut ask.high, HighFrom::TopLevel, top).on_hover_text("An object standing below its top level is stepped up to it on the copy that is written");
+            });
+            if !ask.facts.below_top {
+                ask.high = HighFrom::Sculpt;
+            }
+            ui.radio_value(&mut ask.high, HighFrom::Sculpt, format!("the sculpt as it is ({} triangles)", group_digits(ask.facts.sculpt_tris)));
+            ui.add_space(6.0);
+            ui.label("The low is");
+            if ask.facts.levels > 1 {
+                ui.radio_value(&mut ask.low, LowChoice::Level, "a level of the levels").on_hover_text("The same level of every object, always below the high; one with no level there is thinned to a quarter instead");
+                if ask.low == LowChoice::Level {
+                    ui.horizontal(|ui| {
+                        ui.add_space(20.0);
+                        egui::ComboBox::from_id_salt("bake level").selected_text(format!("Level {} ({} triangles)", ask.level + 1, group_digits(ask.facts.level_tris.get(ask.level).copied().unwrap_or(0)))).show_ui(ui, |ui| {
+                            for l in 0..ask.facts.levels - 1 {
+                                ui.selectable_value(&mut ask.level, l, format!("Level {} ({} triangles)", l + 1, group_digits(ask.facts.level_tris[l])));
+                            }
+                        });
+                    });
+                }
+            } else {
+                ask.low = LowChoice::Thin;
+            }
+            ui.radio_value(&mut ask.low, LowChoice::Thin, "the high thinned").on_hover_text("Fewer triangles on a copy, with the borders of face sets and sharp corners kept");
+            if ask.low == LowChoice::Thin {
+                ui.horizontal(|ui| {
+                    ui.add_space(20.0);
+                    let most = ask.facts.sculpt_tris.max(ask.facts.top_tris).max(64);
+                    ui.add(egui::DragValue::new(&mut ask.tris).range(24..=most).speed(50.0).suffix(" triangles"));
+                    ui.label(RichText::new("in all, shared out by size").font(theme::medium(11.5)).color(pal().text_3));
+                });
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label("UVs for maps of");
+                egui::ComboBox::from_id_salt("bake side").selected_text(format!("{0} \u{d7} {0}", ask.side)).show_ui(ui, |ui| {
+                    for s in [512u32, 1024, 2048, 4096] {
+                        ui.selectable_value(&mut ask.side, s, format!("{s} \u{d7} {s}"));
+                    }
+                });
+            });
+            if ask.facts.sets {
+                ui.checkbox(&mut ask.sets_as_seams, "Cut the UVs along face set borders").on_hover_text("A chart of the UVs stops where one face set meets another, so each set can be painted and bent on its own");
+            }
+            if ask.facts.hidden {
+                ui.checkbox(&mut ask.visible_only, "Leave out what's hidden");
+            }
+            ui.checkbox(&mut ask.explode, "Move the parts apart").on_hover_text("Each low and its high move together until no part's box touches another's, so a baker that ignores names can't pick up a neighbour. Off, the parts stay where they are and the names do the matching");
+            ui.add_space(6.0);
+            note(ui, "In metres, y up, like any glTF.");
+            ui.add_space(6.0);
+            if ui.add_enabled(!picking, egui::Button::new("Export\u{2026}")).on_hover_text("Choose where it goes").clicked() {
+                go = true;
+            }
+        });
+        if go {
+            ask.picking = true;
+            self.print.bake = Some(ask);
+            self.pick_bake(ctx);
+        } else if open {
+            self.print.bake = Some(ask);
+        }
+    }
+}

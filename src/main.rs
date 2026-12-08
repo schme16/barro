@@ -89,6 +89,9 @@ mod rigik;
 mod rigpose;
 mod skeleton;
 mod rebake;
+mod baking;
+#[cfg(test)]
+mod baking_tests;
 mod smooth;
 mod remesh;
 mod rings;

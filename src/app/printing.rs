@@ -79,12 +79,14 @@ pub struct Printing {
     pub figures: Vec<Figure>,
     set: Option<SetAsk>,
     pub(super) export: Option<ExportAsk>,
+    /// The dialog for the pair for baking, while it is open (`bakeexport.rs`).
+    pub(super) bake: Option<super::bakeexport::Ask>,
     memory: Memory,
 }
 
 impl Default for Printing {
     fn default() -> Printing {
-        Printing { unit: Unit::Mm, readout: true, figures: Vec::new(), set: None, export: None, memory: Memory { thin: false, percent: 50.0, z_up: true } }
+        Printing { unit: Unit::Mm, readout: true, figures: Vec::new(), set: None, export: None, bake: None, memory: Memory { thin: false, percent: 50.0, z_up: true } }
     }
 }
 
@@ -235,6 +237,7 @@ impl BarroApp {
     pub(super) fn print_frame(&mut self, ctx: &Context) {
         self.set_size_dialog(ctx);
         self.export_dialog(ctx);
+        self.bake_dialog(ctx);
     }
 
     fn hold_point(&self, hold: Hold, lo: Vec3, hi: Vec3) -> Vec3 {

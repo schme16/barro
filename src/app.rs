@@ -40,6 +40,7 @@ mod brushshape;
 mod cameraview;
 mod dyntopo;
 mod files;
+mod bakeexport;
 mod transform;
 mod levels;
 mod layerwork;
