@@ -999,6 +999,9 @@ impl Renderer {
         self.cur.wire_bind = Some(s.wire_bind);
         self.cur.index_count = s.index_count;
         self.cur.slot_order = s.slot_order;
+        // The colour goes with it, as with `set_mesh`: without this a project opened, a level stepped to or a remesh undone drew no paint.
+        self.cur.colour = None;
+        self.sync_colour(device, queue, mesh, &[]);
         true
     }
 

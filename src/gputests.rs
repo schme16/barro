@@ -144,6 +144,29 @@ fn gpu_painted_colour_shows_in_its_colour_and_goes_with_it() {
     assert_eq!(draw_sphere(&rs, &cam, &mut r), clay);
 }
 
+/// A painted model that replaces the one on screen comes over a slice a frame (a project opened, a level stepped to, a remesh undone), and
+/// draws in its colour once it is whole: the stream once swapped the new buffers in and left the colour behind, so an opened project showed no paint.
+#[test]
+fn gpu_a_streamed_painted_model_draws_in_its_colour() {
+    let _one_at_a_time = GPU.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(rs) = card() else { return };
+    let plain = SculptMesh::icosphere(5, 1.0);
+    let mut r = Renderer::new(&rs.device, &rs.queue);
+    r.set_mesh(&rs.device, &rs.queue, &plain);
+    let cam = framed(&plain);
+    let mid = (SIZE[0] / 2, SIZE[1] / 2);
+    let mut painted = SculptMesh::icosphere(5, 1.0);
+    painted.colour.install(vec![crate::colour::pack([20, 60, 230, 255]); painted.pos.len()]);
+    r.begin_stream(&rs.device, &painted);
+    let mut slices = 0;
+    while !r.pump_stream(&rs.device, &rs.queue, &painted, 64 * 1024) {
+        slices += 1;
+        assert!(slices < 10_000, "the stream never finished");
+    }
+    let b = pixel(&draw_sphere(&rs, &cam, &mut r), mid.0, mid.1);
+    assert!(b[2] > b[0] + 40, "streamed in, drawn blue: {b:?}");
+}
+
 #[test]
 fn gpu_a_dab_changes_the_pixels_it_touched_and_only_those() {
     let _one_at_a_time = GPU.lock().unwrap_or_else(|e| e.into_inner());
