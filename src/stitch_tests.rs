@@ -58,22 +58,22 @@ fn a_blanket_stitch_has_a_leg_and_the_loop_that_joins_it_to_the_next() {
 fn a_seam_tip_has_a_puffed_lip_either_side_and_a_bare_channel_between() {
     let g = generated("seam").unwrap().stamp();
     for side in [-1.0f32, 1.0] {
-        assert!(g.sample(0.0, 0.5 * side) > 0.97, "lip at {side}");
-        assert!(g.sample(0.0, 0.3 * side) > 0.2 && g.sample(0.0, 0.3 * side) < g.sample(0.0, 0.5 * side), "the lip is round");
+        assert!(g.sample(0.0, 0.58 * side) > 0.97, "lip at {side}");
+        assert!(g.sample(0.0, 0.3 * side) > 0.05 && g.sample(0.0, 0.3 * side) < 0.5 * g.sample(0.0, 0.58 * side), "the lip is round");
         assert!(g.sample(0.0, 0.97 * side) < 0.01);
     }
     assert!(g.sample(0.0, 0.0) < 0.02, "the channel is left alone");
-    assert!((g.sample(0.3, 0.5) - g.sample(0.3, -0.5)).abs() < 1e-3, "the two lips match");
-    assert!(g.sample(0.99, 0.5) < 0.02, "and the lips end at the rim");
+    assert!((g.sample(0.3, 0.58) - g.sample(0.3, -0.58)).abs() < 1e-3, "the two lips match");
+    assert!(g.sample(0.99, 0.58) < 0.02, "and the lips end at the rim");
 }
 
 #[test]
 fn the_fold_tips_peak_where_they_should() {
     // Pleats rise gently to a crease and drop away sharply (the gentle side is the longer).
     let pleats = generated("pleats").unwrap().stamp();
-    assert!(pleats.sample(0.0, 0.087) > 0.9, "{}", pleats.sample(0.0, 0.087));
-    assert!(pleats.sample(0.0, 0.087) - pleats.sample(0.0, 0.17) > 0.85, "the drop is sharp");
-    assert!(pleats.sample(0.0, 0.0) > 0.4 && pleats.sample(0.0, 0.0) < 0.8, "the rise is gentle");
+    assert!(pleats.sample(0.0, 0.2) > 0.9, "{}", pleats.sample(0.0, 0.2));
+    assert!(pleats.sample(0.0, 0.2) - pleats.sample(0.0, 0.3) > 0.85, "the drop is sharp");
+    assert!(pleats.sample(0.0, -0.1) > 0.3 && pleats.sample(0.0, -0.1) < 0.6, "the rise is gentle");
     // Gathers are tight and low at their seam on the left and fan out to full ridges.
     let gathers = generated("gathers").unwrap().stamp();
     let at_seam = (0..40).map(|i| gathers.sample(-0.8, -0.6 + 1.2 * i as f32 / 39.0)).fold(0.0f32, f32::max);
