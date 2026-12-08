@@ -1041,6 +1041,8 @@ The pipeline is Instant Meshes' (Jakob et al. 2015) with a simpler extraction; n
   round the iris and pupil before and after; made clay by Remesh at 14800 triangles it gave **90 and 24 edges** (1.59 and 1.32 times the circle's length) before and **47 and 17
   edges** (1.00 and 1.02) after, the points on the model's own border to within 0.16 of an edge (they were on it, on its steps), 97 per cent quads either way, 0.06 s. A pupil of 5
   degrees (6.7 steps round) was 6 edges and is 8; one of 3 degrees is 10.
+  In the window the borders still looked toothed until a point's drawn set (`faceset::dominant`) was made the biggest number among its triangles rather than the one most
+  of them are in: on quads the count flips from point to point along a border as the diagonals turn, so the tint's fade did too. Test: `a_border_point_is_drawn_in_the_bigger_set_whatever_the_count`.
 - **For the game export.** `retopo::quad_copy(pos, tris, target, ctl)` works on slices and gives points, triangles and the pairing; `retopo::QuadLow` is a
   `baking::LowMaker`, and the **For baking** dialog has **a quad retopology** (quads for each object) among the low's sources. The export's `Piece` carries the pairing (`pair`,
   empty for none; `Piece::tidy` renumbers it, and a pair a face-set split cuts apart is two triangles on their own), and the glTF writer puts each pair's two triangles next to each

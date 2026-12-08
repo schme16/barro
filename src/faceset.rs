@@ -69,21 +69,12 @@ impl Change {
     }
 }
 
-/// The set most of a point's triangles are in (ties go to the bigger number, so a set wins over plain clay).
+/// The set a point is drawn in: the biggest number among its triangles', so every point of a border between two sets takes the same side and the tint
+/// fades across the triangles of the other side in an even band. (The set most of its triangles are in, which this was, flips from point to point
+/// along a border of quads as their diagonals turn, and drew a quad retopology's borders toothed.) A set wins over plain clay.
 #[inline]
 fn dominant(round: &[u32], ids: &[u16]) -> u16 {
-    let mut seen: [(u16, u8); 12] = [(0, 0); 12];
-    let mut n = 0;
-    for &t in round {
-        let id = ids[t as usize];
-        if let Some(s) = seen[..n].iter_mut().find(|s| s.0 == id) {
-            s.1 = s.1.saturating_add(1);
-        } else if n < 12 {
-            seen[n] = (id, 1);
-            n += 1;
-        }
-    }
-    seen[..n].iter().max_by_key(|s| (s.1, s.0)).map_or(0, |s| s.0)
+    round.iter().map(|&t| ids[t as usize]).max().unwrap_or(0)
 }
 
 #[derive(Default, Clone)]
@@ -555,6 +546,17 @@ impl Split {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_border_point_is_drawn_in_the_bigger_set_whatever_the_count() {
+        // Three of its triangles in set 1 and one in set 2: drawn in 2, as is a point with one of each, so a border's points all take one side.
+        let ids = [1u16, 1, 1, 2, 0];
+        assert_eq!(super::dominant(&[0, 1, 2, 3], &ids), 2);
+        assert_eq!(super::dominant(&[2, 3], &ids), 2);
+        assert_eq!(super::dominant(&[0, 4], &ids), 1);
+        assert_eq!(super::dominant(&[4], &ids), 0);
+        assert_eq!(super::dominant(&[], &ids), 0);
+    }
+
     use super::*;
     use glam::Vec3;
 
