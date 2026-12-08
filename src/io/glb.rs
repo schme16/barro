@@ -16,6 +16,7 @@ use base64::Engine;
 use glam::{Mat4, Vec3};
 use gltf::mesh::Mode;
 
+use super::morph::{self, Target};
 use super::{Progress, Scene};
 use crate::skin::{MAX_MATERIALS, MaterialSpec, Painting, Source};
 
@@ -34,6 +35,10 @@ pub struct Parsed {
     pub numbered: bool,
     /// Each point's painted colour (`colour.rs`) from the file's `COLOR_0`, in the order of `pos`; empty when it has none.
     pub colour: Vec<u32>,
+    /// The file's morph targets (blend shapes) with the weight each has by default, a delta for each of `pos`'s points (`morph.rs`); empty when it has none.
+    pub morphs: Vec<(Target, f32)>,
+    /// How many targets were left out for the most layers a model holds.
+    pub morphs_left: usize,
 }
 
 /// An sRGB value (0 to 1) in linear light, which is what glTF's `COLOR_0` holds.
@@ -164,6 +169,9 @@ pub fn parse_painted(bytes: &[u8], folder: Option<&Path>) -> Result<Parsed> {
     // Each point's colour, as the file has it (linear, over white); `any_colour` once a primitive has some.
     let mut point_colour: Vec<[f32; 4]> = Vec::new();
     let mut any_colour = false;
+    // The morph targets by name, each with its weight and a delta for each point so far; the names left out for want of room.
+    let mut morphs: Vec<(Target, f32)> = Vec::new();
+    let mut morphs_left: Vec<String> = Vec::new();
     let mut gather = Gather { buffers: &buffers, folder, slots: Vec::new(), materials: Vec::new(), names: Vec::new(), images: Vec::new(), from: Vec::new() };
     let mut stack: Vec<(gltf::Node, Mat4)> = scene.nodes().map(|n| (n, Mat4::IDENTITY)).collect();
     while let Some((node, parent)) = stack.pop() {
@@ -188,6 +196,32 @@ pub fn parse_painted(bytes: &[u8], folder: Option<&Path>) -> Result<Parsed> {
                     point_colour.extend(c.into_rgba_f32().chain(std::iter::repeat([1.0; 4])).take(count as usize));
                 }
                 None => point_colour.resize(pos.len(), [1.0, 1.0, 1.0, 0.0]),
+            }
+            let weights = node.weights().or(mesh.weights());
+            let names = [morph::names_in(mesh.extras()), morph::names_in(prim.extras())].concat();
+            for (ti, (found, _, _)) in reader.read_morph_targets().enumerate() {
+                let name = names.get(ti).filter(|n| !n.is_empty()).cloned().unwrap_or_else(|| format!("Morph {}", ti + 1));
+                let at = match morphs.iter().position(|m| m.0.name == name) {
+                    Some(at) => at,
+                    None if morphs.len() >= crate::sculptlayers::MAX_LAYERS => {
+                        if !morphs_left.contains(&name) {
+                            morphs_left.push(name);
+                        }
+                        continue;
+                    }
+                    None => {
+                        morphs.push((Target { name, delta: Vec::new() }, weights.and_then(|w| w.get(ti)).copied().unwrap_or(0.0)));
+                        morphs.len() - 1
+                    }
+                };
+                let d = &mut morphs[at].0.delta;
+                d.resize(before, Vec3::ZERO);
+                // A target that has no data (or no POSITION) moves nothing; a short one moves what it has.
+                d.extend(found.into_iter().flatten().take(count as usize).map(|p| {
+                    let p = Vec3::from_array(p);
+                    if p.is_finite() { world.transform_vector3(p) } else { Vec3::ZERO }
+                }));
+                d.resize(before + count as usize, Vec3::ZERO);
             }
             match reader.read_tex_coords(0) {
                 Some(uv) => {
@@ -249,7 +283,20 @@ pub fn parse_painted(bytes: &[u8], folder: Option<&Path>) -> Result<Parsed> {
         for t in &mut tris {
             *t = t.map(|i| at[i as usize]);
         }
+        for (t, _) in &mut morphs {
+            let mut by_number_delta = vec![Vec3::ZERO; size];
+            let mut seen = vec![false; size];
+            for (&n, &d) in at.iter().zip(&t.delta) {
+                if !std::mem::replace(&mut seen[n as usize], true) {
+                    by_number_delta[n as usize] = d;
+                }
+            }
+            t.delta = by_number_delta;
+        }
         pos = by_number;
+    }
+    for (t, _) in &mut morphs {
+        t.delta.resize(pos.len(), Vec3::ZERO);
     }
     // A model with no pictures on its materials has nothing to show but the clay.
     let painted = gather.materials.iter().any(|m| m.base.is_some() || m.rough_metal.is_some() || m.occlusion.is_some() || m.normal.is_some());
@@ -261,7 +308,7 @@ pub fn parse_painted(bytes: &[u8], folder: Option<&Path>) -> Result<Parsed> {
     let painting = (painted && few).then(|| Painting { uv: Arc::new(corner_uv), mat: Arc::new(if one { Vec::new() } else { tri_mat }), source: Arc::new(Source { materials: gather.materials, images: gather.images }) });
     let colour: Vec<u32> = if any_colour { point_colour.iter().map(|c| crate::colour::from_glb([to_srgb(c[0]), to_srgb(c[1]), to_srgb(c[2]), c[3]])).collect() } else { Vec::new() };
     let colour = if colour.iter().any(|&c| crate::colour::amount(c) > 0) { colour } else { Vec::new() };
-    Ok(Parsed { pos, tris, painting, layout, material_names: names, numbered, colour })
+    Ok(Parsed { pos, tris, painting, layout, material_names: names, numbered, colour, morphs, morphs_left: morphs_left.len() })
 }
 
 fn load_uri(uri: &str, folder: Option<&Path>) -> Result<Vec<u8>> {
@@ -299,10 +346,20 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// Writes the scene, with its sculpt layers as morph targets when it has any (`morph.rs`).
 pub fn write(w: &mut impl Write, scene: &Scene, progress: &Progress) -> Result<()> {
-    let nrm = super::vertex_normals(&scene.pos, &scene.tris);
-    let bounds = crate::mesh::Bounds::of(scene.pos.iter().copied());
-    let (pn, tn) = (scene.pos.len() * 12, scene.tris.len() * 12);
+    let morphs = morph::Source::of_scene(scene).map(|s| s.morphs());
+    write_with(w, scene, morphs.as_ref(), progress)
+}
+
+/// Writes the scene with `morphs` as its morph targets: the points of `morphs.base` (the clay under the layers) are the mesh's own and each layer a target on it.
+/// A scene made by `joined` has lost the layers of its objects, so the caller takes them from `morph::joined` first.
+pub fn write_with(w: &mut impl Write, scene: &Scene, morphs: Option<&morph::Morphs>, progress: &Progress) -> Result<()> {
+    let morphs = morphs.filter(|m| m.base.len() == scene.pos.len() && !m.targets.is_empty());
+    let pos: &[Vec3] = morphs.map_or(&scene.pos[..], |m| &m.base[..]);
+    let nrm = super::vertex_normals(pos, &scene.tris);
+    let bounds = crate::mesh::Bounds::of(pos.iter().copied());
+    let (pn, tn) = (pos.len() * 12, scene.tris.len() * 12);
     // The painted colour as `COLOR_0`: the paint over white, in linear light as glTF has it, with how much paint in the fourth byte.
     let colour: Vec<[u8; 4]> = if scene.colour.len() == scene.pos.len() {
         scene.colour.iter().map(|&c| {
@@ -338,11 +395,20 @@ pub fn write(w: &mut impl Write, scene: &Scene, progress: &Progress) -> Result<(
         json["accessors"].as_array_mut().unwrap().push(serde_json::json!({ "bufferView": 3, "componentType": 5121, "normalized": true, "count": colour.len(), "type": "VEC4" }));
         json["buffers"][0]["byteLength"] = serde_json::json!(pn * 2 + tn + cn);
     }
+    // The layers as morph targets, after everything else in the buffer.
+    let mut targets = morph::Encoded { views: Vec::new(), accessors: Vec::new(), bytes: Vec::new(), accessor_of: Vec::new() };
+    if let Some(m) = morphs {
+        targets = morph::encode(&m.targets, None, pos.len(), json["bufferViews"].as_array().map_or(0, Vec::len), json["accessors"].as_array().map_or(0, Vec::len), pn * 2 + tn + cn);
+        json["bufferViews"].as_array_mut().unwrap().extend(targets.views.iter().cloned());
+        json["accessors"].as_array_mut().unwrap().extend(targets.accessors.iter().cloned());
+        json["buffers"][0]["byteLength"] = serde_json::json!(pn * 2 + tn + cn + targets.bytes.len());
+        morph::attach(&mut json["meshes"][0], &targets, &m.targets.iter().map(|t| t.name.clone()).collect::<Vec<_>>());
+    }
     let mut json = serde_json::to_vec(&json)?;
     while json.len() % 4 != 0 {
         json.push(b' ');
     }
-    let bin_len = pn * 2 + tn + cn;
+    let bin_len = pn * 2 + tn + cn + targets.bytes.len();
     let total = 12 + 8 + json.len() + 8 + bin_len;
     if total > u32::MAX as usize {
         bail!("this mesh is too big for one glTF file (4 GB); export it as OBJ or STL instead");
@@ -356,12 +422,13 @@ pub fn write(w: &mut impl Write, scene: &Scene, progress: &Progress) -> Result<(
     w.write_all(&(bin_len as u32).to_le_bytes())?;
     w.write_all(b"BIN\0")?;
     progress.set(0.2);
-    w.write_all(bytemuck::cast_slice(&scene.pos))?;
+    w.write_all(bytemuck::cast_slice(pos))?;
     progress.set(0.5);
     w.write_all(bytemuck::cast_slice(&nrm))?;
     progress.set(0.7);
     w.write_all(bytemuck::cast_slice(&scene.tris))?;
     w.write_all(bytemuck::cast_slice(&colour))?;
+    w.write_all(&targets.bytes)?;
     Ok(())
 }
 

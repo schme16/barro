@@ -11,6 +11,7 @@ use std::io::Write;
 use anyhow::{Result, bail};
 use glam::Vec3;
 
+use super::morph;
 use super::Progress;
 use crate::rig::Role;
 use crate::skeleton::Skeleton;
@@ -59,8 +60,9 @@ fn pad(v: &mut Vec<u8>, with: u8) {
 }
 
 /// Writes a `.glb` of the model at rest, skinned to `bones`. `pos` are the points at rest, `words` two a point (`pose::Skin`), `scale` turns the
-/// model's units into metres.
-pub fn write(w: &mut impl Write, name: &str, pos: &[Vec3], tris: &[[u32; 3]], words: &[u32], bones: &[Bone], scale: f32, progress: &Progress) -> Result<()> {
+/// model's units into metres. `morphs` are the sculpt layers as morph targets (`morph.rs`), a delta for each of `pos`'s points in the model's units, which the
+/// skin carries along with the points (`pos` is then the clay under the layers); none for none.
+pub fn write(w: &mut impl Write, name: &str, pos: &[Vec3], tris: &[[u32; 3]], words: &[u32], bones: &[Bone], scale: f32, morphs: &[super::morph::Target], progress: &Progress) -> Result<()> {
     if words.len() != pos.len() * 2 {
         bail!("the skin doesn't fit this model any more: make it again with Rig it");
     }
@@ -141,7 +143,12 @@ pub fn write(w: &mut impl Write, name: &str, pos: &[Vec3], tris: &[[u32; 3]], wo
     let v_idx = put(bytemuck::cast_slice(&indices), Some(34963), &mut bin);
     let v_ibm = put(bytemuck::cast_slice(&inverse), None, &mut bin);
     pad(&mut bin, 0);
-    let json = serde_json::json!({
+    // The layers as morph targets, after everything else: only the points the triangles use, in their own order.
+    let scaled: Vec<super::morph::Target> = morphs.iter().map(|t| super::morph::Target { name: t.name.clone(), delta: t.delta.iter().map(|d| *d * scale).collect() }).collect();
+    let enc = super::morph::encode(&scaled, Some(&used), points.len(), views.len(), 6, bin.len());
+    views.extend(enc.views.iter().cloned());
+    bin.extend_from_slice(&enc.bytes);
+    let mut json = serde_json::json!({
         "asset": { "version": "2.0", "generator": "Barro" },
         "scene": 0,
         "scenes": [{ "nodes": roots }],
@@ -159,6 +166,8 @@ pub fn write(w: &mut impl Write, name: &str, pos: &[Vec3], tris: &[[u32; 3]], wo
             { "bufferView": v_ibm, "componentType": 5126, "count": bones.len(), "type": "MAT4" },
         ],
     });
+    json["accessors"].as_array_mut().unwrap().extend(enc.accessors.iter().cloned());
+    morph::attach(&mut json["meshes"][0], &enc, &scaled.iter().map(|t| t.name.clone()).collect::<Vec<_>>());
     let mut json = serde_json::to_vec(&json)?;
     while json.len() % 4 != 0 {
         json.push(b' ');
@@ -211,7 +220,7 @@ mod tests {
         assert_eq!(names.len(), bones.len(), "every bone has its own name");
         assert!(names.contains(&"Forearm.L") && names.contains(&"Shin.R") && names.contains(&"Head"));
         let mut out = Vec::new();
-        write(&mut out, "Child", &m.pos, &m.tris, &skin.words, &bones, 1.0, &Progress::default()).unwrap();
+        write(&mut out, "Child", &m.pos, &m.tris, &skin.words, &bones, 1.0, &[], &Progress::default()).unwrap();
         assert_eq!(out.len() % 4, 0);
         let (json, bin) = chunks(&out);
         let count = json["accessors"][0]["count"].as_u64().unwrap() as usize;
@@ -259,7 +268,7 @@ mod files {
             let s = place(&m, &probe, classify(&probe, &m)).unwrap();
             let skin = compute_skin(&SkinJob::of(&m, s.segments()));
             let mut out = Vec::new();
-            write(&mut out, f.name(), &m.pos, &m.tris, &skin.words, &bones_of(&s), 1.0, &Progress::default()).unwrap();
+            write(&mut out, f.name(), &m.pos, &m.tris, &skin.words, &bones_of(&s), 1.0, &[], &Progress::default()).unwrap();
             std::fs::write(format!("target/rigs/{name}.glb"), out).unwrap();
         }
     }

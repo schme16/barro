@@ -79,7 +79,7 @@ impl Panel {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 ui.set_width(WIDTH);
                 let (head, r) = ui.allocate_exact_size(Vec2::new(WIDTH, 26.0), Sense::click_and_drag());
-                let r = r.on_hover_text(format!("{}{}", if folded { "Sculpt layers: displacement you can turn up, down or off. Open the list" } else { "Fold the panel down" }, crate::layout::move_hint(ui.ctx()))).on_hover_cursor(egui::CursorIcon::PointingHand);
+                let r = r.on_hover_text(format!("{}{}", if folded { "Sculpt layers: displacement you can turn up, down or off, and each goes out in a .glb as a morph target. Open the list" } else { "Fold the panel down" }, crate::layout::move_hint(ui.ctx()))).on_hover_cursor(egui::CursorIcon::PointingHand);
                 crate::layout::card_drag(ui.ctx(), crate::layout::Card::Layers, &r);
                 let p = ui.painter();
                 if folded {
@@ -210,7 +210,7 @@ impl Panel {
             }
         } else {
             let (nrect, r) = cell.allocate_exact_size(Vec2::new(name_w, ROW), Sense::click());
-            let r = r.on_hover_text(format!("{}\nClick to sculpt on it. Double click or right click to rename", l.name)).on_hover_cursor(egui::CursorIcon::PointingHand);
+            let r = r.on_hover_text(format!("{}\nClick to sculpt on it. Double click or right click to rename. A .glb export has it as a morph target (blend shape) of this name", l.name)).on_hover_cursor(egui::CursorIcon::PointingHand);
             if r.hovered() && !on {
                 ui.painter().rect_filled(nrect, 6.0, pal().hover);
             }
