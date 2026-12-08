@@ -138,7 +138,7 @@ impl Panel {
                 let query = self.search.trim().to_lowercase();
                 let mut any = false;
                 for g in GROUPS {
-                    let rows: Vec<&Def> = crate::keymap::defs().iter().filter(|d| d.group == g && matches(d, &query, keys)).collect();
+                    let rows: Vec<&Def> = crate::keymap::defs().iter().filter(|d| d.group == g && !matches!(d.action, crate::keymap::Action::Tool(t) if !t.in_window()) && matches(d, &query, keys)).collect();
                     if rows.is_empty() {
                         continue;
                     }

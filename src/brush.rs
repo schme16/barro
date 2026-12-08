@@ -78,6 +78,12 @@ impl Tool {
         matches!(self, Tool::Clay | Tool::ClayBuildup)
     }
 
+    /// Whether the window offers it: the brush panel, the quick menu and the key editor. Paint is left out for now (colour belongs to Umber; the user asked to keep
+    /// it for scripts and agents only), so it is reached by `BARRO_TOOL=paint` or a saved setting, and the rest of it (its bar, fills, saving, export) works as before.
+    pub fn in_window(self) -> bool {
+        self != Tool::Paint
+    }
+
     pub const ALL: [Tool; 26] = [Tool::Draw, Tool::Clay, Tool::ClayBuildup, Tool::Inflate, Tool::Smooth, Tool::Flatten, Tool::Scrape, Tool::Polish, Tool::Pinch, Tool::DamStandard, Tool::Crease, Tool::Seam, Tool::Stamp, Tool::Grab, Tool::ElasticGrab, Tool::SnakeHook, Tool::Mask, Tool::Paint, Tool::FaceSet, Tool::History, Tool::Cut, Tool::Tube, Tool::Lathe, Tool::Trace, Tool::Rig, Tool::Lines];
 
     pub fn name(self) -> &'static str {
@@ -132,7 +138,7 @@ impl Tool {
             Tool::Grab => Num8,
             Tool::DamStandard => Num9,
             Tool::Mask => Num0,
-            // Every letter is taken (V, P and the rest): it is in the brush panel, and a key can be given it in the key editor.
+            // Not in the window for now (see `in_window`), so no key.
             Tool::Paint => return None,
             Tool::Crease => C,
             // Letters that say its name are taken (S is Silhouette's), so it has none until you give it one in the key editor.

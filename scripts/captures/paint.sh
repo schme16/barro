@@ -10,7 +10,7 @@ drag 600 560 1000 600 40
 pause 0.6
 shot paint_1_painted
 xdotool keydown alt
-drag 800 340 800 660 40
+drag 790 380 790 640 40
 xdotool keyup alt
 pause 0.6
 shot paint_2_rubbed

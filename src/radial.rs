@@ -46,7 +46,7 @@ pub enum Action {
 impl Action {
     /// Every one a place can be given: the brushes, then the rest.
     pub fn all() -> Vec<Action> {
-        let mut v: Vec<Action> = Tool::ALL.into_iter().map(Action::Brush).collect();
+        let mut v: Vec<Action> = Tool::ALL.into_iter().filter(|t| t.in_window()).map(Action::Brush).collect();
         v.extend([Action::Bigger, Action::Smaller, Action::Stronger, Action::Softer, Action::Undo, Action::Redo, Action::MaskInvert, Action::Symmetry, Action::Library]);
         v
     }

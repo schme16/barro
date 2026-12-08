@@ -400,6 +400,8 @@ can't be painted. Hiding parts of the model is in `hide.rs` (see the code map).
 
 ## Painting colour (`colour.rs`)
 
+- **Out of the window for now** (the user's choice on task 152: colour belongs to Umber, keep Paint for scripts and agents). `Tool::in_window` is false for it, so the brush panel, the quick menu and the key editor leave it out; `BARRO_TOOL=paint` (or a saved setting) picks it, and its bar, fills, saving and the `COLOR_0` export work as before.
+
 The **Paint** brush paints colour on the points under it, for blocking out a model's colours before Umber bakes them; the bar over the view has
 the colour, **Fill** (all of the clay the mask leaves free) and **Clear**, each one undo step, and Alt rubs paint off. A colour is a `u32` a point:
 red, green and blue as sRGB bytes and how much paint there is, so a soft brush leaves a soft edge and rubbing off thins the paint without

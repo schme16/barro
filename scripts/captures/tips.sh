@@ -8,8 +8,10 @@
 xdotool windowfocus --sync "$WIN" 2>/dev/null || true
 PFX=${PFX:-tip}
 key 1
-for i in $(seq 1 3); do key bracketright; done
-for pass in 1 2 3; do
+# UP is how many steps bigger the brush goes (3; 0 keeps the starting size, a negative number goes smaller), PASSES how many times it goes along (3; one for stitches, which stack).
+UP=${UP:-3}
+if [ "$UP" -ge 0 ]; then for i in $(seq 1 "$UP"); do key bracketright; done; else for i in $(seq 1 $(( -UP ))); do key bracketleft; done; fi
+for pass in $(seq 1 "${PASSES:-3}"); do
     move 680 560
     xdotool mousedown 1
     for i in $(seq 1 60); do

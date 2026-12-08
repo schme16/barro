@@ -160,7 +160,7 @@ impl Panel {
                     ui.spacing_mut().interact_size.y = short;
                     let mut line: Vec<Tool> = Vec::new();
                     for group in Group::ALL {
-                        for t in Tool::ALL.into_iter().filter(|t| t.group() == group) {
+                        for t in Tool::ALL.into_iter().filter(|t| t.group() == group && t.in_window()) {
                             line.push(t);
                         }
                     }
@@ -184,7 +184,7 @@ impl Panel {
                     } else {
                         ui.add_space(4.0);
                     }
-                    for t in Tool::ALL.into_iter().filter(|t| t.group() == group) {
+                    for t in Tool::ALL.into_iter().filter(|t| t.group() == group && t.in_window()) {
                         if row(ui, t, *tool == t, row_h, w) {
                             *tool = t;
                         }
@@ -226,6 +226,7 @@ mod tests {
     fn the_panel_lists_every_brush_once() {
         let listed: usize = Group::ALL.iter().map(|g| Tool::ALL.iter().filter(|t| t.group() == *g).count()).sum();
         assert_eq!(listed, Tool::ALL.len());
+        assert!(!Tool::Paint.in_window(), "Paint is for scripts and agents only for now");
         for g in Group::ALL {
             assert!(Tool::ALL.iter().any(|t| t.group() == g), "{} is empty", g.name());
         }
