@@ -17,6 +17,7 @@ mod bench;
 mod bridge;
 mod boolcdt;
 mod blend;
+mod blobs;
 mod boolean;
 mod combine;
 mod brush;

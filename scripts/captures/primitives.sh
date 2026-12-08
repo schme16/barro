@@ -1,4 +1,4 @@
-# A shape made live: open with BARRO_SHAPE=<name> (sphere, "rounded cube", capsule, cylinder, torus, plane), shoot the popover and the shape,
+# A shape made live: open with BARRO_SHAPE=<name> (sphere, "rounded cube", capsule, cylinder, torus, plane, blobs), shoot the popover and the shape,
 # change its first slider and shoot again, then sculpt a stroke (which makes it clay and closes the popover):
 #   BARRO_SHAPE=torus BIN=target/release/barro scripts/capture.sh scripts/captures/primitives.sh
 # Positions are for a 1600 x 1000 screen: the popover hangs at the top left beside the brushes, its first slider at y 121.
