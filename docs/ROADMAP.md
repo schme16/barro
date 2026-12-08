@@ -236,8 +236,8 @@ stack, its look and its lessons (`docs/LESSONS.md`).
 - `src/app/levels.rs`: the **Levels** menu, D, Shift+D, Ctrl+D and Ctrl+Shift+D, the worker, the swap into the window;
   `levels_bench.rs` is its bench (`BARRO_BENCH_LEVELS`); `open_bench.rs` benches opening a file and a new sphere
   (`BARRO_BENCH_OPEN`, `BARRO_BENCH_NEW`)
-- `src/primitives.rs`: the shapes (sphere, rounded cube, capsule, cylinder, torus, plane) made from [`Settings`]: quad grids cut into
-  triangles along the shorter diagonal, GPU-free and tested; `src/app/primitives.rs`: starting one (File > New, the Objects panel's Add,
+- `src/primitives.rs`: the shapes (sphere, rounded cube, capsule, cylinder, torus, plane, eye and cornea) made from [`Settings`]: quad grids cut into
+  triangles along the shorter diagonal, GPU-free and tested (the eye and cornea are in **Eyes** under Objects below); `src/app/primitives.rs`: starting one (File > New, the Objects panel's Add,
   Shift+A at the pointer), the worker that builds it again while a slider moves, the popover, and **Make it clay**
 - `src/starters.rs`: the starter figures: the man, the woman, the stylised man and woman, the child, the head and the hand are Blender's CC0
   Human Base Meshes (1.4.1) cleaned up and packed into `assets/starters/*.bstr` (`src/starterfile.rs` reads them: 24-bit points on a 2^-19 m grid,
@@ -538,6 +538,15 @@ untouched and one object costs what it always did. Switching waits for a stroke,
   made active or an undo ends it (so does **Make it clay**); a replacement is put on the undo stack as one step then, so undo brings the old object back.
   Quads are all about one size (the detail is quads along the longest side), each cut along its shorter diagonal, which keeps six neighbours on every
   inside point for Loop subdivision, remesh and the brushes.
+- **Eyes.** **Eye** and **Cornea** are in the same lists (File > New, Add, Shift+A, Replace) and stay live the same way. The eye is a ball looking along +Z
+  with three face sets, **1 sclera, 2 iris, 3 pupil**, for a stylised character; its sliders are the radius, the **Iris** and **Pupil** as angles from the front
+  to their edges (35 and 14 degrees to start; the pupil is held inside the iris), the **Iris dish** (0 follows the ball, 1 is flat across, a little over 1, the
+  starting 1.15, is a gentle hollow) and the detail. It is the cylinder's box grid bent into a ball: a square grid of quads drawn out to a disc at the front and
+  the back, so no point is a pole, and rings of points between at chosen angles from the front, two of which are the pupil's edge and the iris's, so each face
+  set's border is a true circle of points whatever the detail (`eye_sets` gives each triangle its set from how far its corners are from the front). The
+  cornea is the same ball with a plain surface, 4% bigger than the eye's starting radius (`CORNEA_OVER`), whole (reach 180) or a cap over the front down to
+  the angle **Reach** says, an open bowl with one edge ring. It is a second object to add beside the eye, its radius set a few per cent over the eye's. A pair of
+  eyes is one eye, moved to one side and mirrored with **Mirror** (Ctrl+Shift+X across the scene's X), which keeps the face sets.
 - Not yet: mirror, merge and folders.
 
 ### Mirror, merge and folders (`combine.rs`, `app/compose.rs`, `objpanel.rs`)
