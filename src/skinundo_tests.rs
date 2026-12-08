@@ -111,7 +111,7 @@ fn undoing_a_remesh_brings_the_painting_back() {
     let old = painted(4);
     let (say, cancel) = quiet();
     let out = crate::remesh::remesh_with(&old.pos, &old.tris, &old.adj, 0.12, crate::remesh::Sign::Local, &Ctl { say: &say, cancel: &cancel }).unwrap_or_else(|_| panic!("the remesh stopped"));
-    let new = MeshData { pos: out.pos, tris: Arc::new(out.tris), mask: Vec::new(), hidden: Arc::default(), sets: Arc::default(), multi: None, layers: None, skin: None }.into_mesh();
+    let new = MeshData { pos: out.pos, tris: Arc::new(out.tris), mask: Vec::new(), colour: Default::default(), hidden: Arc::default(), sets: Arc::default(), multi: None, layers: None, skin: None }.into_mesh();
     undo_brings_the_painting_back(old, new);
 }
 
@@ -130,7 +130,7 @@ fn undoing_a_decimate_brings_the_painting_back() {
 fn undoing_a_level_step_brings_the_painting_back() {
     let old = painted(3);
     let (say, _) = quiet();
-    let src = crate::multires::Source { pos: &old.pos, tris: &old.tris, adj: &old.adj, mask: &[], hidden: old.hide.bits(), sets: old.sets.ids(), multi: old.multi.as_ref() };
+    let src = crate::multires::Source { pos: &old.pos, tris: &old.tris, adj: &old.adj, mask: &[], colour: &[], hidden: old.hide.bits(), sets: old.sets.ids(), multi: old.multi.as_ref() };
     let new = crate::multires::subdivide(&src, &say).unwrap();
     assert!(new.tris.len() > old.tris.len());
     undo_brings_the_painting_back(old, new);
@@ -172,7 +172,7 @@ fn undoing_dynamic_topology_and_its_stroke_brings_the_painting_back() {
 fn a_level_step_that_carries_the_painting_undoes_and_redoes_with_it() {
     let old = painted(3);
     let (say, _) = quiet();
-    let src = crate::multires::Source { pos: &old.pos, tris: &old.tris, adj: &old.adj, mask: &[], hidden: old.hide.bits(), sets: old.sets.ids(), multi: old.multi.as_ref() };
+    let src = crate::multires::Source { pos: &old.pos, tris: &old.tris, adj: &old.adj, mask: &[], colour: &[], hidden: old.hide.bits(), sets: old.sets.ids(), multi: old.multi.as_ref() };
     let mut new = crate::multires::subdivide(&src, &say).unwrap();
     let made = new.multi.as_ref().and_then(|m| m.levels[m.current].made.clone());
     new.skin = crate::skincarry::up(old.skin().unwrap(), made.as_deref().map(|v| v.as_slice()), &new.tris).map(Arc::new);

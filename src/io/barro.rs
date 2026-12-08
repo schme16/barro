@@ -19,7 +19,8 @@
 //!   the lowest). Then, each with a `u32` level number first: `MPAR` the parents of a level's
 //!   points (four `u32` each, from the level below), `MTRI` the triangles of every level but the
 //!   current, and for the levels above the current `MDET` the detail (three `f32` a point) and
-//!   `MMSK` what the mask adds to the level below's, and `MLYR` (one for each sculpt layer that has finer offsets there: its `u32` id, then three
+//!   `MMSK` what the mask adds to the level below's, `MCOL` what the colour adds to the level below's (four `i16` a point, red, green, blue and
+//!   how much, a byte's worth each; version 13), and `MLYR` (one for each sculpt layer that has finer offsets there: its `u32` id, then three
 //!   `f32` a point) what a sculpt layer's offsets add to the level below's. `simple` in the JSON lists, per level, whether it was
 //!   made by the shape-keeping split instead of Loop (absent: all Loop).
 //! - `HIDE` (something is hidden, see `hide.rs`): one bit per triangle, 64 to a `u64`, set when the
@@ -58,7 +59,7 @@
 //! mesh in it would open in version 1, but the levels would be lost on the next save, so the version
 //! says so); a file with hidden triangles is version 3 (an older Barro would show them all and lose
 //! what was hidden on the next save); one with a level made the simple way is version 4 (an older Barro would step
-//! through it with Loop and bend the model); a file with face sets is version 5 (an older Barro would drop them); a file with sculpt layers is version 7; a file with a skeleton to pose by is version 9 (an older Barro would drop its joints on the next save); a file with folders in the Objects panel is version 8 (an older Barro would show the objects and drop the folders on the next save), and one with a folder inside another or a ghosted folder is version 11 (an older Barro would lay them out flat and lose the nesting and the ghost on the next save); a file with reference pictures is version 10 (an older Barro would open it and lose the pictures on the next save); a file with more than one object is version 6 (an older Barro would show the first and lose the rest on the next save); a file with none of these is still written as version 1. New kinds of data arrive as new chunks. A tag that starts with a capital letter is one the work
+//! through it with Loop and bend the model); a file with face sets is version 5 (an older Barro would drop them); a file with sculpt layers is version 7; a file with colour painted on it is version 13 (its `VCOL` chunk is a word a point, red, green, blue and how much, as `colour.rs` keeps them); a file with a skeleton to pose by is version 9 (an older Barro would drop its joints on the next save); a file with folders in the Objects panel is version 8 (an older Barro would show the objects and drop the folders on the next save), and one with a folder inside another or a ghosted folder is version 11 (an older Barro would lay them out flat and lose the nesting and the ghost on the next save); a file with reference pictures is version 10 (an older Barro would open it and lose the pictures on the next save); a file with more than one object is version 6 (an older Barro would show the first and lose the rest on the next save); a file with none of these is still written as version 1. New kinds of data arrive as new chunks. A tag that starts with a capital letter is one the work
 //! depends on, so a Barro that doesn't know it refuses the file rather than quietly lose it; a
 //! tag that starts with a small letter (a thumbnail, say) is skipped. New fields in `HEAD` are
 //! ignored by older Barros.
@@ -81,7 +82,7 @@ const _: () = assert!(cfg!(target_endian = "little"), "the .barro format is litt
 pub const EXTENSION: &str = "barro";
 pub const MAGIC: [u8; 8] = *b"\x89BARRO\r\n";
 /// The newest version this Barro writes and the newest it reads.
-pub const VERSION: u32 = 12;
+pub const VERSION: u32 = 13;
 
 const RAW: u8 = 0;
 const LZ4: u8 = 1;
@@ -171,7 +172,7 @@ fn needed_version(scene: &Scene) -> u32 {
     let simple = scene.multires.as_ref().is_some_and(|m| m.levels.iter().any(|l| l.rule == Rule::Simple));
     let sets = scene.sets.iter().any(|&i| i != 0);
     let sculpt = scene.layers.iter().any(|l| crate::sculptlayers::is_saved(&l.name));
-    if scene.painting.is_some() { 12 } else if sculpt { 7 } else if sets { 5 } else if simple { 4 } else if hidden { 3 } else if scene.multires.is_some() { 2 } else { 1 }
+    if !scene.colour.is_empty() || scene.multires.as_ref().is_some_and(|m| m.levels.iter().any(|l| l.colour.is_some())) { 13 } else if scene.painting.is_some() { 12 } else if sculpt { 7 } else if sets { 5 } else if simple { 4 } else if hidden { 3 } else if scene.multires.is_some() { 2 } else { 1 }
 }
 
 /// Whether the project keeps reference pictures (`refpics.rs`): their settings are in `settings["refs"]`, and the ones saved inside have `rpic` chunks.
@@ -298,6 +299,11 @@ fn write_object(w: &mut impl Write, scene: &Scene, step: &mut impl FnMut(usize))
         put(w, b"FSET", bytemuck::cast_slice(&scene.sets), true)?;
         step(scene.sets.len() * 2);
     }
+    if !scene.colour.is_empty() {
+        ensure!(scene.colour.len() == scene.pos.len(), "the colour doesn't match the mesh");
+        put(w, b"VCOL", bytemuck::cast_slice(&scene.colour), true)?;
+        step(scene.colour.len() * 4);
+    }
     if let Some(m) = &scene.multires {
         write_levels(w, m, step)?;
     }
@@ -362,6 +368,10 @@ fn write_levels(w: &mut impl Write, m: &Multires, step: &mut impl FnMut(usize)) 
             put_level(w, b"MMSK", j, bytemuck::cast_slice(k))?;
             step(k.len() * 4);
         }
+        if let Some(c) = &l.colour {
+            put_level(w, b"MCOL", j, bytemuck::cast_slice(c))?;
+            step(c.len() * 8);
+        }
         for d in &l.layers {
             // A sculpt layer's finer offsets: the level, the layer's id, then three numbers a point.
             let mut raw = Vec::with_capacity(4 + d.values.len() * 4);
@@ -394,6 +404,7 @@ struct LevelsRead {
     tris: Vec<Option<Vec<[u32; 3]>>>,
     detail: Vec<Option<Vec<[f32; 3]>>>,
     mask: Vec<Option<Vec<f32>>>,
+    colour: Vec<Option<Vec<[i16; 4]>>>,
     hide: Vec<Option<Vec<u64>>>,
     sets: Vec<Option<Vec<u16>>>,
     made: Vec<Option<Vec<u32>>>,
@@ -409,6 +420,7 @@ impl LevelsRead {
         self.tris = (0..n).map(|_| None).collect();
         self.detail = (0..n).map(|_| None).collect();
         self.mask = (0..n).map(|_| None).collect();
+        self.colour = (0..n).map(|_| None).collect();
         self.hide = (0..n).map(|_| None).collect();
         self.sets = (0..n).map(|_| None).collect();
         self.made = (0..n).map(|_| None).collect();
@@ -444,6 +456,7 @@ impl LevelsRead {
         let head = self.head.context("the subdivision levels are damaged")?;
         let mut levels = Vec::new();
         let mut layer_details = self.layers.into_iter();
+        let mut colours = self.colour.into_iter();
         for (j, (((((parent, t), (d, k)), h), sets), made)) in self.parent.into_iter().zip(self.tris).zip(self.detail.into_iter().zip(self.mask)).zip(self.hide).zip(self.sets).zip(self.made).enumerate() {
             levels.push(Level {
                 verts: head.verts[j],
@@ -452,6 +465,7 @@ impl LevelsRead {
                 tris: if j == head.current { None } else { t.map(Arc::new) },
                 detail: d.map(Arc::new),
                 mask: k.map(Arc::new),
+                colour: colours.next().flatten().map(Arc::new),
                 hide: h.map(Arc::new),
                 sets: sets.map(Arc::new),
                 layers: layer_details.next().unwrap_or_default(),
@@ -537,6 +551,7 @@ struct ObjectRead {
     pos: Option<Vec<Vec3>>,
     tris: Option<Vec<[u32; 3]>>,
     layers: Vec<Layer>,
+    colour: Vec<u32>,
     hidden: Vec<u64>,
     sets: Vec<u16>,
     levels: LevelsRead,
@@ -550,7 +565,7 @@ struct ObjectRead {
 impl ObjectRead {
     fn new(name: String, props: Props, verts: u64, tris: u64) -> Result<ObjectRead> {
         ensure!(verts <= u32::MAX as u64 && tris <= u32::MAX as u64, "the project is larger than Barro can hold");
-        Ok(ObjectRead { name, props, n: verts as usize, tn: tris as usize, pos: None, tris: None, layers: Vec::new(), hidden: Vec::new(), sets: Vec::new(), levels: LevelsRead::default(), skin: None, uvs: Vec::new(), mats: Vec::new(), images: Vec::new() })
+        Ok(ObjectRead { name, props, n: verts as usize, tn: tris as usize, pos: None, tris: None, layers: Vec::new(), colour: Vec::new(), hidden: Vec::new(), sets: Vec::new(), levels: LevelsRead::default(), skin: None, uvs: Vec::new(), mats: Vec::new(), images: Vec::new() })
     }
 
     /// Takes the chunk if it's one of an object's. `false` when it isn't (the caller decides what it is).
@@ -578,6 +593,7 @@ impl ObjectRead {
             b"MTRI" => self.levels.level(c, |_| None, |l| &mut l.tris)?,
             b"MDET" => self.levels.level(c, |v| Some(v), |l| &mut l.detail)?,
             b"MMSK" => self.levels.level(c, |v| Some(v), |l| &mut l.mask)?,
+            b"MCOL" => self.levels.level(c, |v| Some(v), |l| &mut l.colour)?,
             b"MLYR" => self.levels.layer_detail(c)?,
             b"MHID" => self.levels.level(c, |_| None, |l| &mut l.hide)?,
             b"MSET" => self.levels.level(c, |_| None, |l| &mut l.sets)?,
@@ -585,6 +601,10 @@ impl ObjectRead {
             b"FSET" => {
                 ensure!(c.data.len() == tn * 2, "the face sets don't match the project's description");
                 self.sets = vec_from_bytes::<u16>(&c.data);
+            }
+            b"VCOL" => {
+                ensure!(c.data.len() == n * 4, "the colour doesn't match the project's description");
+                self.colour = vec_from_bytes::<u32>(&c.data);
             }
             b"skin" => self.skin = Some(serde_json::from_slice(&c.data).context("the painting's description is damaged")?),
             b"suvs" => {
@@ -624,7 +644,7 @@ impl ObjectRead {
             let images: Vec<Arc<Vec<u8>>> = images.into_iter().collect::<Option<_>>()?;
             Some(crate::skin::Painting { uv: Arc::new(self.uvs), mat: Arc::new(self.mats), source: Arc::new(crate::skin::Source { materials: h.materials, images }) })
         });
-        Ok(Scene { name: self.name, pos, tris, layers: self.layers, multires, hidden: Arc::new(self.hidden), sets: Arc::new(self.sets), props: self.props, painting, ..Scene::default() })
+        Ok(Scene { name: self.name, pos, tris, layers: self.layers, colour: Arc::new(self.colour), multires, hidden: Arc::new(self.hidden), sets: Arc::new(self.sets), props: self.props, painting, ..Scene::default() })
     }
 }
 
@@ -1021,7 +1041,7 @@ mod tests {
         let m = crate::mesh::SculptMesh::icosphere(2, 1.0);
         let mask: Vec<f32> = m.pos.iter().map(|p| if p.x > 0.0 { 0.75 } else { 0.0 }).collect();
         fn src<'a>(m: &'a crate::mesh::SculptMesh, mask: &'a [f32]) -> Source<'a> {
-            Source { pos: &m.pos, tris: &m.tris, adj: &m.adj, mask, hidden: m.hide.bits(), sets: m.sets.ids(), multi: m.multi.as_ref() }
+            Source { pos: &m.pos, tris: &m.tris, adj: &m.adj, mask, colour: &[], hidden: m.hide.bits(), sets: m.sets.ids(), multi: m.multi.as_ref() }
         }
         let one = subdivide(&src(&m, &mask), &say).unwrap();
         let mut two = subdivide(&src(&one, one.mask.values()), &say).unwrap();
@@ -1037,6 +1057,42 @@ mod tests {
             ..Scene::default()
         };
         (scene, mid)
+    }
+
+    /// Paint on the screen level and finer paint above it come back with the file, as version 13, and the level above steps up to the same colours.
+    #[test]
+    fn painted_colour_comes_back_with_the_file_across_levels_and_says_version_thirteen() {
+        use crate::multires::{Source, lower, raise, subdivide};
+        let say = |_: f32| {};
+        fn src<'a>(m: &'a crate::mesh::SculptMesh) -> Source<'a> {
+            Source { pos: &m.pos, tris: &m.tris, adj: &m.adj, mask: m.mask.values(), colour: m.colour.values(), hidden: m.hide.bits(), sets: m.sets.ids(), multi: m.multi.as_ref() }
+        }
+        let mut m = crate::mesh::SculptMesh::icosphere(2, 1.0);
+        let base: Vec<u32> = m.pos.iter().map(|p| if p.x > 0.0 { crate::colour::pack([200, 60, 50, 255]) } else { crate::colour::BARE }).collect();
+        m.colour.install(base);
+        let mut two = subdivide(&src(&m), &say).unwrap();
+        assert!(!two.colour.is_empty(), "subdividing carries the paint up");
+        // Finer paint up top: a stripe the level below can't hold.
+        for (v, p) in two.pos.clone().iter().enumerate() {
+            if (p.y * 12.0).sin() > 0.5 {
+                two.colour.set(v, crate::colour::pack([20, 90, 220, 180]));
+            }
+        }
+        let top = two.colour.values().to_vec();
+        let mid = lower(&src(&two), &say).unwrap();
+        assert!(mid.multi.as_ref().unwrap().levels[1].colour.is_some());
+        let scene = Scene { name: "paint".into(), pos: mid.pos.clone(), tris: mid.tris.clone(), colour: mid.colour.shared().clone(), multires: mid.multi.clone(), ..Scene::default() };
+        let mut bytes = Vec::new();
+        write(&mut bytes, &scene, &Progress::default()).unwrap();
+        assert_eq!(&bytes[8..12], &13u32.to_le_bytes());
+        let back = round_trip(&scene);
+        assert_eq!(back.colour, scene.colour);
+        let mut opened = crate::mesh::SculptMesh::from_paged(back.pos, (*back.tris).clone());
+        opened.multi = back.multires;
+        opened.colour.install_shared(back.colour);
+        assert_eq!(raise(&src(&opened), &say).unwrap().colour.values(), &top[..], "stepping up gives the fine paint back exactly");
+        // Bare clay saves no colour at all.
+        assert!(round_trip(&sample()).colour.is_empty());
     }
 
     /// A sculpt layer's finer offsets above the level on screen are written with the levels and read back by the layer's id.
@@ -1082,7 +1138,7 @@ mod tests {
         let mut opened = crate::mesh::SculptMesh::from_paged(back.pos, (*back.tris).clone());
         opened.multi = back.multires;
         opened.mask = crate::mask::Mask::from_layers(back.layers, opened.pos.len());
-        let up = |m: &crate::mesh::SculptMesh| crate::multires::raise(&crate::multires::Source { pos: &m.pos, tris: &m.tris, adj: &m.adj, mask: m.mask.values(), hidden: m.hide.bits(), sets: m.sets.ids(), multi: m.multi.as_ref() }, &|_| {}).unwrap();
+        let up = |m: &crate::mesh::SculptMesh| crate::multires::raise(&crate::multires::Source { pos: &m.pos, tris: &m.tris, adj: &m.adj, mask: m.mask.values(), colour: &[], hidden: m.hide.bits(), sets: m.sets.ids(), multi: m.multi.as_ref() }, &|_| {}).unwrap();
         let (x, y) = (up(&opened), up(&mid));
         assert_eq!(x.pos, y.pos);
         assert_eq!(x.mask.values(), y.mask.values());
@@ -1098,7 +1154,7 @@ mod tests {
         use crate::multires::{Source, lower, raise, subdivide};
         let say = |_: f32| {};
         fn src(m: &crate::mesh::SculptMesh) -> Source<'_> {
-            Source { pos: &m.pos, tris: &m.tris, adj: &m.adj, mask: m.mask.values(), hidden: m.hide.bits(), sets: m.sets.ids(), multi: m.multi.as_ref() }
+            Source { pos: &m.pos, tris: &m.tris, adj: &m.adj, mask: m.mask.values(), colour: &[], hidden: m.hide.bits(), sets: m.sets.ids(), multi: m.multi.as_ref() }
         }
         let base = crate::mesh::SculptMesh::icosphere(2, 1.0);
         let one = subdivide(&src(&base), &say).unwrap();
@@ -1143,7 +1199,7 @@ mod tests {
     fn a_simple_level_is_remembered_as_simple_in_a_version_four_file() {
         use crate::multires::{Source, subdivide, subdivide_with};
         fn src(m: &crate::mesh::SculptMesh) -> Source<'_> {
-            Source { pos: &m.pos, tris: &m.tris, adj: &m.adj, mask: m.mask.values(), hidden: m.hide.bits(), sets: m.sets.ids(), multi: m.multi.as_ref() }
+            Source { pos: &m.pos, tris: &m.tris, adj: &m.adj, mask: m.mask.values(), colour: &[], hidden: m.hide.bits(), sets: m.sets.ids(), multi: m.multi.as_ref() }
         }
         let base = crate::mesh::SculptMesh::icosphere(2, 1.0);
         let one = subdivide_with(&src(&base), Rule::Simple, &|_| {}).unwrap();
@@ -1169,7 +1225,7 @@ mod tests {
         use crate::multires::{Source, lower, raise, subdivide};
         let say = |_: f32| {};
         fn src(m: &crate::mesh::SculptMesh) -> Source<'_> {
-            Source { pos: &m.pos, tris: &m.tris, adj: &m.adj, mask: m.mask.values(), hidden: m.hide.bits(), sets: m.sets.ids(), multi: m.multi.as_ref() }
+            Source { pos: &m.pos, tris: &m.tris, adj: &m.adj, mask: m.mask.values(), colour: &[], hidden: m.hide.bits(), sets: m.sets.ids(), multi: m.multi.as_ref() }
         }
         let base = crate::mesh::SculptMesh::icosphere(2, 1.0);
         let one = subdivide(&src(&base), &say).unwrap();

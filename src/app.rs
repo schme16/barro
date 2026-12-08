@@ -291,6 +291,8 @@ pub struct BarroApp {
     rest: prewalk::Rest,
     /// Scrape: hold the plane from where the stroke began.
     lock_plane: bool,
+    /// The Paint brush's colour, sRGB.
+    paint: [u8; 3],
     /// What a stroke protects for itself (backface, cavity, peaks), apart from the painted mask.
     auto: Auto,
     /// Which look, silhouette and wireframe are on.
@@ -518,6 +520,8 @@ impl BarroApp {
             tool: std::env::var("BARRO_TOOL").ok().and_then(|n| Tool::parse(&n)).unwrap_or(Tool::Draw),
             // BARRO_LOCK_PLANE=1 opens with Scrape's plane locked.
             lock_plane: std::env::var("BARRO_LOCK_PLANE").is_ok(),
+            // BARRO_PAINT=r,g,b opens with that colour on the Paint brush (the captures use it).
+            paint: std::env::var("BARRO_PAINT").ok().and_then(|s| { let v: Vec<u8> = s.split(',').filter_map(|x| x.trim().parse().ok()).collect(); (v.len() == 3).then(|| [v[0], v[1], v[2]]) }).unwrap_or([200, 60, 50]),
             // BARRO_WORLD_SIZE=1 opens with the size kept in the world, at a tenth of the model's reach (the captures use it).
             world_size: std::env::var_os("BARRO_WORLD_SIZE").is_some(),
             dyntopo: dyntopo::DynTopo::from_env(),
@@ -986,6 +990,7 @@ impl BarroApp {
         stroke.auto_mask(self.auto, &self.mesh);
         stroke.symmetry(self.sym.copies_in(self.object));
         stroke.lock_plane = self.lock_plane;
+        stroke.paint = self.paint;
         stroke.shaped(self.shapes.of(tool).clone(), self.ocam().view().row(0).truncate());
         if let Some(pin) = pin {
             stroke.pinned(pin);
@@ -1270,6 +1275,16 @@ impl BarroApp {
             }
         } else {
             self.mask_tools.begin(&self.mesh, ask);
+        }
+    }
+
+    /// Paints the whole model the brush's colour (`Some`), or rubs all the paint off (`None`), where the mask leaves it free: one undo step.
+    pub(super) fn paint_fill(&mut self, rgb: Option<[u8; 3]>) {
+        if self.history.busy() || self.swapping() || !self.editable() || self.mask_tools.busy() {
+            return;
+        }
+        if let Some(step) = crate::colour::fill(&mut self.mesh, &mut self.dirty, rgb) {
+            self.keep_step(step);
         }
     }
 
@@ -1942,6 +1957,7 @@ impl BarroApp {
                 let sending = Instant::now();
                 r.upload_pages(&rs.queue, &self.mesh, &self.dirty.pages);
                 r.upload_tris(&rs.queue, &self.mesh, &mut self.dirty.tri_slots);
+                r.sync_colour(&rs.device, &rs.queue, &self.mesh, &self.dirty.pages);
                 self.stats.upload_ms = sending.elapsed().as_secs_f32() * 1000.0;
                 self.stats.upload_bytes = r.last_upload;
                 self.drawn = None;

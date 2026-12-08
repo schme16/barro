@@ -720,7 +720,7 @@ mod tests {
             let out = go(&m, lasso(&BLOB), opts(What::Trim, fill)).unwrap();
             let part = out.main;
             let t = SculptMesh::from_paged(part.pos, part.tris);
-            let source = crate::multires::Source { pos: &t.pos, tris: &t.tris, adj: &t.adj, mask: &[], hidden: &[], sets: &part.sets, multi: None };
+            let source = crate::multires::Source { pos: &t.pos, tris: &t.tris, adj: &t.adj, mask: &[], colour: &[], hidden: &[], sets: &part.sets, multi: None };
             let up = crate::multires::subdivide(&source, &|_| {}).unwrap_or_else(|e| panic!("{fill:?} doesn't subdivide: {e}"));
             assert!(up.tris.len() >= t.tris.len() * 4);
             let cancel = AtomicBool::new(false);

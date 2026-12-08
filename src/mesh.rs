@@ -292,6 +292,8 @@ pub struct SculptMesh {
     pub tri_pages: Vec<Bounds>,
     /// What's protected from the brushes (see `mask.rs`).
     pub mask: crate::mask::Mask,
+    /// The colour painted on each point (see `colour.rs`), nothing until the first paint.
+    pub colour: crate::colour::Colour,
     /// Which triangles are hidden: out of the view, picking and the brushes' reach (see `hide.rs`).
     pub hide: crate::hide::Hidden,
     /// Whether dynamic topology has been at this mesh: its triangle slots then include blank ones a stroke can fill, so the card keeps its
@@ -412,6 +414,7 @@ impl SculptMesh {
             pages: Vec::new(),
             tri_pages: Vec::new(),
             mask: Default::default(),
+            colour: Default::default(),
             hide: Default::default(),
             slack: false,
             layers: Default::default(),
@@ -525,6 +528,7 @@ impl SculptMesh {
             self.pos.resize(n, Vec3::ZERO);
             self.nrm.resize(n, Vec3::Y);
             self.mask.grow(n);
+            self.colour.grow(n);
             self.layers.grow(n);
             Arc::make_mut(&mut self.adj).grow(n);
         }
@@ -545,6 +549,7 @@ impl SculptMesh {
             t.reserve(n * TRI_PAGE);
         }
         self.mask.reserve(n * PAGE);
+        self.colour.reserve(n * PAGE);
         self.sets.reserve(n * TRI_PAGE, n * PAGE);
     }
 
@@ -554,6 +559,7 @@ impl SculptMesh {
         self.pos.resize(n, Vec3::ZERO);
         self.nrm.resize(n, Vec3::Y);
         self.mask.grow(n);
+        self.colour.grow(n);
         self.layers.grow(n);
         self.sets.grow(self.tris.len(), n);
         Arc::make_mut(&mut self.adj).grow(n);

@@ -143,7 +143,7 @@ pub fn compact(pos: &[Vec3], tris: &[[u32; 3]], hidden: &[u64], sets: &[u16]) ->
 }
 
 /// A per-vertex layer carried through a [`Compact`].
-pub fn compact_layer(values: &[f32], from: &[u32]) -> Vec<f32> {
+pub fn compact_layer<T: Copy>(values: &[T], from: &[u32]) -> Vec<T> {
     if values.is_empty() { Vec::new() } else { from.iter().map(|&v| values[v as usize]).collect() }
 }
 
@@ -152,6 +152,8 @@ pub fn compact_layer(values: &[f32], from: &[u32]) -> Vec<f32> {
 pub struct Journal {
     tris: HashMap<u32, [u32; 3]>,
     mask: HashMap<u32, f32>,
+    /// What each point's colour (`colour.rs`) was before the stroke wrote it.
+    colour: HashMap<u32, u32>,
     /// What each point's layers (`layers.rs`) held, as a row, before the stroke wrote them.
     layers: HashMap<u32, Vec<f32>>,
     /// The face set each triangle slot was in before the stroke wrote it.
@@ -187,6 +189,11 @@ impl Journal {
     /// What vertex `v`'s mask was before the stroke touched it, if the stroke touched it.
     pub fn mask_before(&self, v: u32) -> Option<f32> {
         self.mask.get(&v).copied()
+    }
+
+    /// What vertex `v`'s colour was before the stroke touched it, if the stroke touched it.
+    pub fn colour_before(&self, v: u32) -> Option<u32> {
+        self.colour.get(&v).copied()
     }
 }
 
@@ -545,6 +552,9 @@ impl Work<'_> {
         if !self.mesh.mask.is_empty() {
             self.topo.journal.mask.entry(v).or_insert(self.mesh.mask.get(v as usize));
         }
+        if !self.mesh.colour.is_empty() {
+            self.topo.journal.colour.entry(v).or_insert(self.mesh.colour.get(v as usize));
+        }
         if !self.mesh.layers.is_empty() {
             let mesh = &*self.mesh;
             self.topo.journal.layers.entry(v).or_insert_with(|| {
@@ -677,6 +687,10 @@ impl Work<'_> {
         if !self.mesh.mask.is_empty() {
             let v = (self.mesh.mask.get(a as usize) + self.mesh.mask.get(b as usize)) * 0.5;
             self.mesh.mask.set(mi, v);
+            self.dirty.note_mask(m);
+        }
+        if !self.mesh.colour.is_empty() {
+            self.mesh.colour.mix(mi, a as usize, b as usize);
             self.dirty.note_mask(m);
         }
         if !self.mesh.layers.is_empty() {
@@ -1468,7 +1482,7 @@ mod tests {
         assert_eq!(c.tris.len(), alive_tris(&m));
         let mask = compact_layer(m.mask.values(), &c.from);
         assert_eq!(mask.len(), c.pos.len());
-        let src = crate::multires::Source { pos: &c.pos, tris: &c.tris, adj: &c.adj, mask: &mask, hidden: &[], sets: &[], multi: None };
+        let src = crate::multires::Source { pos: &c.pos, tris: &c.tris, adj: &c.adj, mask: &mask, colour: &[], hidden: &[], sets: &[], multi: None };
         let up = crate::multires::subdivide(&src, &|_| {}).unwrap();
         check(&up);
         assert_eq!(up.tris.len(), alive_tris(&m) * 4);

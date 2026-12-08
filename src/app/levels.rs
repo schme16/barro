@@ -274,24 +274,25 @@ impl BarroApp {
                     let mask: Vec<f32> = scene.layers.iter().find(|l| l.name == crate::mask::LAYER).map(|l| l.values.clone()).unwrap_or_default();
                     // The sculpt layers come across as the save has them (the window copied none of them).
                     let layers = crate::sculptlayers::layers_from_files(&scene.layers, scene.pos.len()).map(Arc::new);
-                    let before = MeshData { pos: scene.pos.clone(), tris: scene.tris.clone(), mask: mask.clone(), hidden: scene.hidden.clone(), sets: scene.sets.clone(), multi: multi.clone(), layers: layers.clone(), skin: None };
+                    let before = MeshData { pos: scene.pos.clone(), tris: scene.tris.clone(), mask: mask.clone(), colour: scene.colour.clone(), hidden: scene.hidden.clone(), sets: scene.sets.clone(), multi: multi.clone(), layers: layers.clone(), skin: None };
                     if op.deletes() {
                         // Not a point moves: the same mesh, with the levels it remembers cut down.
                         let m = multi.as_ref().ok_or("this model has no levels")?;
                         let cut = if op == Op::DeleteAbove { m.without_above() } else { m.without_below() }.map(Arc::new);
-                        let after = MeshData { pos: scene.pos, tris: scene.tris.clone(), mask, hidden: scene.hidden.clone(), sets: scene.sets.clone(), multi: cut.clone(), layers: layers.clone(), skin: None };
+                        let after = MeshData { pos: scene.pos, tris: scene.tris.clone(), mask, colour: scene.colour.clone(), hidden: scene.hidden.clone(), sets: scene.sets.clone(), multi: cut.clone(), layers: layers.clone(), skin: None };
                         return Ok(Done { made: Made::Levels(cut), before, after, worker_ms: t.elapsed().as_secs_f32() * 1000.0 });
                     }
                     // Empty slots dynamic topology left are closed up first: a subdivision can't take a triangle with a corner twice.
                     // The layers don't go through that (they are baked into the clay for this one step, and undo has them).
                     let tidy = if multi.is_none() && op.subdivides() { crate::topo::compact(&scene.pos, &scene.tris, &scene.hidden, &scene.sets) } else { None };
                     let tidy_mask = tidy.as_ref().map(|c| crate::topo::compact_layer(&mask, &c.from)).unwrap_or_default();
+                    let tidy_colour = tidy.as_ref().map(|c| crate::topo::compact_layer(&scene.colour, &c.from)).unwrap_or_default();
                     // The levels are worked out on the base (the clay under the layers), which for a model without layers is its points.
                     let carried = if tidy.is_some() { None } else { layers.clone() };
                     let base: Option<&[Vec3]> = carried.as_ref().map(|l| bytemuck::cast_slice(&l.channel(0).values));
                     let src = match &tidy {
-                        Some(c) => Source { pos: &c.pos, tris: &c.tris, adj: &c.adj, mask: &tidy_mask, hidden: &c.hidden, sets: &c.sets, multi: None },
-                        None => Source { pos: base.unwrap_or(&scene.pos), tris: &scene.tris, adj: &adj, mask: &mask, hidden: &scene.hidden, sets: &scene.sets, multi: multi.as_ref() },
+                        Some(c) => Source { pos: &c.pos, tris: &c.tris, adj: &c.adj, mask: &tidy_mask, colour: &tidy_colour, hidden: &c.hidden, sets: &c.sets, multi: None },
+                        None => Source { pos: base.unwrap_or(&scene.pos), tris: &scene.tris, adj: &adj, mask: &mask, colour: &scene.colour, hidden: &scene.hidden, sets: &scene.sets, multi: multi.as_ref() },
                     };
                     let say = |f: f32| {
                         p.set(f);

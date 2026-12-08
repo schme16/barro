@@ -991,6 +991,24 @@ mod tests {
         remesh(&m.pos, &m.tris, &m.adj, size, &Ctl { say: &say, cancel: &cancel }).unwrap()
     }
 
+    /// Paint on one half of a ball stays on that half through a remesh, and the other half stays bare.
+    #[test]
+    fn painted_colour_comes_through_a_remesh_on_the_same_side() {
+        let m = SculptMesh::icosphere(5, 1.0);
+        let red = crate::colour::pack([200, 30, 30, 255]);
+        let old: Vec<u32> = m.pos.iter().map(|p| if p.x > 0.0 { red } else { crate::colour::BARE }).collect();
+        let out = run(&m, 0.06);
+        let new = crate::colour::carry_remesh(&old, &m.tris, &out.source);
+        assert_eq!(new.len(), out.pos.len());
+        for (p, &c) in out.pos.iter().zip(&new) {
+            if p.x > 0.1 {
+                assert_eq!(c, red);
+            } else if p.x < -0.1 {
+                assert_eq!(c, crate::colour::BARE);
+            }
+        }
+    }
+
     /// Every edge shared by exactly two triangles, once each way: a closed, consistently turned surface.
     fn edge_problems(tris: &[[u32; 3]]) -> (usize, usize) {
         let mut e: HashMap<(u32, u32), i32> = HashMap::new();

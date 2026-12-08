@@ -392,6 +392,15 @@ struct Buffers {
     /// A whole new mesh on its way, and a new list of visible triangles on its way.
     stream: Option<Stream>,
     index_stream: Option<IndexStream>,
+    /// The painted colour (`colour.rs`), four bytes a point, only for a model that has some; drawn by the coloured pipeline.
+    colour: Option<ColourBuf>,
+}
+
+/// A model's colour on the card: the buffer, which of the mesh's colours it holds (`Colour::epoch`), and how many points it has room for.
+struct ColourBuf {
+    buf: wgpu::Buffer,
+    epoch: u32,
+    cap: usize,
 }
 
 pub struct Renderer {
@@ -400,6 +409,8 @@ pub struct Renderer {
     /// The reference pictures laid on the axis planes (`refquad.rs`), drawn inside the view's pass: those behind the model first, those in front last.
     pub pictures: crate::refquad::RefQuads,
     pipeline: wgpu::RenderPipeline,
+    /// The same with each point's painted colour from a second buffer (`Buffers::colour`), for a model that has some.
+    colour_pipeline: wgpu::RenderPipeline,
     /// The same look blended over what's behind, for ghosted objects (they don't write depth, so ghosts show through each other).
     ghost_pipeline: wgpu::RenderPipeline,
     /// The extract's preview: a parked mesh (by id), placed like the object it was taken from, drawn last, tinted and see-through and
@@ -594,6 +605,39 @@ impl Renderer {
             multiview_mask: None,
             cache: None,
         });
+        // The same again with the painted colour as a second buffer, four bytes a point.
+        let colour_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("clay coloured"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_colour"),
+                compilation_options: Default::default(),
+                buffers: &[
+                    Some(wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<GpuVertex>() as u64,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &[
+                            wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x3, offset: 0, shader_location: 0 },
+                            wgpu::VertexAttribute { format: wgpu::VertexFormat::Snorm16x4, offset: 12, shader_location: 1 },
+                            wgpu::VertexAttribute { format: wgpu::VertexFormat::Uint16x2, offset: 16, shader_location: 2 },
+                        ],
+                    }),
+                    Some(wgpu::VertexBufferLayout { array_stride: 4, step_mode: wgpu::VertexStepMode::Vertex, attributes: &[wgpu::VertexAttribute { format: wgpu::VertexFormat::Unorm8x4, offset: 0, shader_location: 3 }] }),
+                ],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState { format: COLOR_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+            }),
+            primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, cull_mode: None, ..Default::default() },
+            depth_stencil: Some(wgpu::DepthStencilState { format: DEPTH_FORMAT, depth_write_enabled: Some(true), depth_compare: Some(wgpu::CompareFunction::Less), stencil: Default::default(), bias: Default::default() }),
+            multisample: wgpu::MultisampleState { count: SAMPLES, ..Default::default() },
+            multiview_mask: None,
+            cache: None,
+        });
         // The same shader, blended, and not writing depth: a ghost is seen through, and what's behind it is still drawn. The preview is the
         // same again but tested against nothing, so a shell pushed in under the clay shows through it.
         let make_ghost = |label: &'static str, compare: wgpu::CompareFunction| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -650,7 +694,7 @@ impl Renderer {
             multiview_mask: None,
             cache: None,
         });
-        Renderer { painted: painted::State::new(device, &shader, &layout, &wire_layout), pictures: crate::refquad::RefQuads::new(device, SAMPLES), pipeline, ghost_pipeline, preview_pipeline, preview: None, wire_pipeline, wire_layout, globals, bind_group, layout, matcaps, sampler, no_weights, pose_weights: None, layer_offsets: None, cur: Buffers::default(), parked: Vec::new(), targets: None, scratch: Vec::new(), uploads: Uploads::new(device), gathered: Vec::new(), last_upload: 0, last_index_upload: 0, time_draws: false, last_draw_ms: 0.0, last_gpu_ms: None, timer: device.features().contains(wgpu::Features::TIMESTAMP_QUERY).then(|| GpuTimer::new(device, queue)), corner: None, corner_globals, corner_bind, corner_timer: device.features().contains(wgpu::Features::TIMESTAMP_QUERY).then(|| GpuTimer::new(device, queue)), last_corner_ms: None, thumb: None }
+        Renderer { painted: painted::State::new(device, &shader, &layout, &wire_layout), pictures: crate::refquad::RefQuads::new(device, SAMPLES), pipeline, colour_pipeline, ghost_pipeline, preview_pipeline, preview: None, wire_pipeline, wire_layout, globals, bind_group, layout, matcaps, sampler, no_weights, pose_weights: None, layer_offsets: None, cur: Buffers::default(), parked: Vec::new(), targets: None, scratch: Vec::new(), uploads: Uploads::new(device), gathered: Vec::new(), last_upload: 0, last_index_upload: 0, time_draws: false, last_draw_ms: 0.0, last_gpu_ms: None, timer: device.features().contains(wgpu::Features::TIMESTAMP_QUERY).then(|| GpuTimer::new(device, queue)), corner: None, corner_globals, corner_bind, corner_timer: device.features().contains(wgpu::Features::TIMESTAMP_QUERY).then(|| GpuTimer::new(device, queue)), last_corner_ms: None, thumb: None }
     }
 
     /// Fresh buffers for a mesh, and the bind group the wireframe reads them through. Nothing is sent yet.
@@ -691,6 +735,46 @@ impl Renderer {
         self.cur.index_stream = None;
         let all: Vec<usize> = (0..mesh.pages.len()).collect();
         self.upload_pages(queue, mesh, &all);
+        self.cur.colour = None;
+        self.sync_colour(device, queue, mesh, &[]);
+    }
+
+    /// Brings the painted colour on the card up to the mesh's: dropped when there is none, sent whole when it is a new colour (or the card's has
+    /// no room), and otherwise only these pages (sorted). Nothing while a new mesh is on its way, since the buffers drawn are still the old one's
+    /// (it is sent when that is whole).
+    pub fn sync_colour(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, mesh: &SculptMesh, pages: &[usize]) {
+        if self.cur.stream.is_some() {
+            return;
+        }
+        if mesh.colour.is_empty() {
+            self.cur.colour = None;
+            return;
+        }
+        let words = mesh.colour.values();
+        // Room for every point the vertex buffer has room for, so the index list can never reach past the colour's end.
+        let room = self.cur.vbuf.as_ref().map_or(0, |v| v.size() as usize / std::mem::size_of::<GpuVertex>()).max(words.len());
+        let whole = self.cur.colour.as_ref().is_none_or(|c| c.epoch != mesh.colour.epoch() || c.cap < room);
+        if whole {
+            let buf = device.create_buffer(&wgpu::BufferDescriptor { label: Some("colour"), size: (room.max(4) * 4) as u64, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+            queue.write_buffer(&buf, 0, bytemuck::cast_slice(words));
+            self.last_upload += words.len() * 4;
+            self.cur.colour = Some(ColourBuf { buf, epoch: mesh.colour.epoch(), cap: room });
+            return;
+        }
+        let c = self.cur.colour.as_ref().unwrap();
+        let mut i = 0;
+        while i < pages.len() {
+            let mut j = i + 1;
+            while j < pages.len() && pages[j] == pages[j - 1] + 1 {
+                j += 1;
+            }
+            let (start, end) = (pages[i] * PAGE, ((pages[j - 1] + 1) * PAGE).min(words.len()));
+            if start < end {
+                queue.write_buffer(&c.buf, (start * 4) as u64, bytemuck::cast_slice(&words[start..end]));
+                self.last_upload += (end - start) * 4;
+            }
+            i = j;
+        }
     }
 
     fn buffers(&self, id: Option<u64>) -> Option<&Buffers> {
@@ -836,6 +920,8 @@ impl Renderer {
         self.cur.wire_bind = Some(s.wire_bind);
         self.cur.index_count = s.index_count;
         self.cur.slot_order = s.slot_order;
+        self.cur.colour = None;
+        self.sync_colour(device, queue, mesh, &[]);
         true
     }
 
@@ -1219,7 +1305,13 @@ impl Renderer {
                     pass.set_bind_group(1, mesh, &[]);
                     pass.draw(0..b.index_count, 0..1);
                 } else {
-                    pass.set_pipeline(&self.pipeline);
+                    match &b.colour {
+                        Some(c) => {
+                            pass.set_pipeline(&self.colour_pipeline);
+                            pass.set_vertex_buffer(1, c.buf.slice(..));
+                        }
+                        None => pass.set_pipeline(&self.pipeline),
+                    }
                     pass.set_vertex_buffer(0, v.slice(..));
                     pass.set_index_buffer(i.slice(..), wgpu::IndexFormat::Uint32);
                     pass.draw_indexed(0..b.index_count, 0, 0..1);
@@ -1329,6 +1421,13 @@ impl Renderer {
             for (k, d) in solid.iter().take(MAX_DRAWS).enumerate() {
                 let Some(b) = self.buffers(d.id) else { continue };
                 let (Some(v), Some(i)) = (&b.vbuf, &b.ibuf) else { continue };
+                match &b.colour {
+                    Some(c) => {
+                        pass.set_pipeline(&self.colour_pipeline);
+                        pass.set_vertex_buffer(1, c.buf.slice(..));
+                    }
+                    None => pass.set_pipeline(&self.pipeline),
+                }
                 pass.set_bind_group(0, &self.corner_bind, &[(k as u64 * SLOT) as u32]);
                 pass.set_vertex_buffer(0, v.slice(..));
                 pass.set_index_buffer(i.slice(..), wgpu::IndexFormat::Uint32);

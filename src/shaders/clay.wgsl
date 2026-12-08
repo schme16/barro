@@ -55,6 +55,8 @@ struct VsOut {
     @location(3) p_world: vec3<f32>,
     // The face set's tint times how much of it there is here, then that amount: a patch fades out across the triangles at its edge.
     @location(4) tinted: vec4<f32>,
+    // The painted colour (`colour.rs`), in linear light, and how much paint there is: 0 is bare clay.
+    @location(5) paint: vec4<f32>,
 };
 
 // A face set's palette slot (1 to 255) as a colour: golden-angle hues, so sets close in number are far apart in colour.
@@ -286,6 +288,11 @@ fn heat(w: f32) -> vec3<f32> {
 
 @vertex
 fn vs_main(@builtin(vertex_index) vid: u32, @location(0) pos_in: vec3<f32>, @location(1) nrm: vec4<f32>, @location(2) extra: vec2<u32>) -> VsOut {
+    return vertex(vid, pos_in, nrm, extra);
+}
+
+// What both vertex stages do (an entry point can't be called from another).
+fn vertex(vid: u32, pos_in: vec3<f32>, nrm: vec4<f32>, extra: vec2<u32>) -> VsOut {
     var o: VsOut;
     let at = posed(pos_in, nrm.xyz, vid);
     let pos = at.p;
@@ -300,6 +307,15 @@ fn vs_main(@builtin(vertex_index) vid: u32, @location(0) pos_in: vec3<f32>, @loc
         tint = vec4<f32>(heat(pose_w[vid]), 1.0);
     }
     o.tinted = vec4<f32>(tint.rgb * tint.a, tint.a);
+    o.paint = vec4<f32>(0.0);
+    return o;
+}
+
+// The same, for a model with painted colour: a second buffer has each point's colour, sRGB bytes and the amount of paint.
+@vertex
+fn vs_colour(@builtin(vertex_index) vid: u32, @location(0) pos_in: vec3<f32>, @location(1) nrm: vec4<f32>, @location(2) extra: vec2<u32>, @location(3) paint: vec4<f32>) -> VsOut {
+    var o = vertex(vid, pos_in, nrm, extra);
+    o.paint = vec4<f32>(pow(paint.rgb, vec3<f32>(2.2)), paint.a);
     return o;
 }
 
@@ -309,7 +325,7 @@ fn mask_colour() -> vec3<f32> {
 }
 
 // The colour of the surface at a pixel, for whichever look is on.
-fn shade(n_in: vec3<f32>, p_view: vec3<f32>, mask: f32, tinted: vec4<f32>, front: bool) -> vec3<f32> {
+fn shade(n_in: vec3<f32>, p_view: vec3<f32>, mask: f32, tinted: vec4<f32>, paint: vec4<f32>, front: bool) -> vec3<f32> {
     var n = normalize(n_in);
     if !front { n = -n; }
     let mode = g.show.x;
@@ -352,6 +368,9 @@ fn shade(n_in: vec3<f32>, p_view: vec3<f32>, mask: f32, tinted: vec4<f32>, front
         let uv = vec2<f32>(n.x * 0.5 + 0.5, 0.5 - n.y * 0.5);
         let c = textureSampleLevel(matcaps, matcap_sampler, uv, i32(g.show.y + 0.5), 0.0).rgb;
         var lit = c * mix(1.0, cavity, 0.6);
+        // Paint takes the matcap's light and shade in its own colour (the matcaps are near grey), so it reads as the colour under that light.
+        let lum = dot(lit, vec3<f32>(0.3, 0.59, 0.11));
+        lit = mix(lit, paint.rgb * (0.15 + 1.25 * lum) + (lit - vec3<f32>(lum)) * 0.3, clamp(paint.a, 0.0, 1.0));
         // A face set tints the matcap's own light, so it keeps the look's shading and shine.
         lit = mix(lit, lit * (0.35 + 1.1 * set_rgb), set_a * (0.7 + 0.25 * g.sets.y));
         // A masked patch goes towards the mask's colour and keeps the matcap's shading.
@@ -372,7 +391,7 @@ fn shade(n_in: vec3<f32>, p_view: vec3<f32>, mask: f32, tinted: vec4<f32>, front
 
     // Masked clay: the colour moves towards the mask's own and loses its shine, while the shading
     // stays, so a masked shape still reads as a shape.
-    var base = g.clay.rgb;
+    var base = mix(g.clay.rgb, paint.rgb, clamp(paint.a, 0.0, 1.0));
     base = mix(base, set_rgb * 0.9, set_a * (0.55 + 0.4 * g.sets.y));
     let m = mask;
     base = mix(base, mask_colour(), m * 0.92);
@@ -422,7 +441,7 @@ fn fs_main(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f
         if dot(nf, -in.p_view) < 0.0 { nf = -nf; }
         n_view = nf;
     }
-    let rgb = voxel_grid(shade(n_view, in.p_view, in.mask, in.tinted, front), in.p_world);
+    let rgb = voxel_grid(shade(n_view, in.p_view, in.mask, in.tinted, in.paint, front), in.p_world);
     if g.ghost.x > 1.5 {
         // The extract's preview: the shading with a cool tint over it, see-through (the inside of it a little more so).
         let ink = vec3<f32>(0.20, 0.85, 0.80);
@@ -473,7 +492,7 @@ fn vs_wire(@builtin(vertex_index) vi: u32) -> WireOut {
 
 @fragment
 fn fs_wire(in: WireOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
-    let lit = shade(autosmooth(in.n_view, in.p_view), in.p_view, in.mask, in.tinted, front);
+    let lit = shade(autosmooth(in.n_view, in.p_view), in.p_view, in.mask, in.tinted, vec4<f32>(0.0), front);
     // How many pixels across the triangle is at its narrowest. Edges are one pixel wide, so as
     // triangles shrink towards that the lines would cover the model: they fade out instead.
     let d = fwidth(in.bary);

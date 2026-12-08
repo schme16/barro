@@ -118,6 +118,9 @@ pub struct Level {
     /// Above the one on screen: the mask's offset from the level below's, point by point. `None` is
     /// zero (nothing was masked up here).
     pub mask: Option<Arc<Vec<f32>>>,
+    /// Above the one on screen: each point's colour (`colour.rs`) less what the level below's gives it, byte by byte. `None` is nothing
+    /// (the same as the level below's).
+    pub colour: Option<Arc<Vec<[i16; 4]>>>,
     /// Above the one on screen: which triangles differ in hiding from the level below's, split in four (`hide.rs`).
     /// `None` is none (the same as the level below's).
     pub hide: Option<Arc<Vec<u64>>>,
@@ -187,6 +190,9 @@ impl Multires {
             if let Some(m) = &l.mask {
                 out.push((Arc::as_ptr(m) as usize, m.len() * 4));
             }
+            if let Some(c) = &l.colour {
+                out.push((Arc::as_ptr(c) as usize, c.len() * 8));
+            }
             if let Some(h) = &l.hide {
                 out.push((Arc::as_ptr(h) as usize, h.len() * 8));
             }
@@ -224,7 +230,7 @@ impl Multires {
             }
             if j == self.current {
                 ensure!(l.made.as_ref().is_none_or(|m| m.len() == tris && m.iter().all(|&i| (i as usize) < tris)), "the levels are damaged");
-                ensure!(l.tris.is_none() && l.detail.is_none() && l.mask.is_none() && l.hide.is_none() && l.sets.is_none() && l.layers.is_empty(), "the levels are damaged");
+                ensure!(l.tris.is_none() && l.detail.is_none() && l.mask.is_none() && l.colour.is_none() && l.hide.is_none() && l.sets.is_none() && l.layers.is_empty(), "the levels are damaged");
                 continue;
             }
             let t = l.tris.as_ref();
@@ -236,11 +242,12 @@ impl Multires {
             if j > self.current {
                 ensure!(l.detail.as_ref().is_some_and(|d| d.len() == l.verts), "the levels are damaged");
                 ensure!(l.mask.as_ref().is_none_or(|m| m.len() == l.verts), "the levels are damaged");
+                ensure!(l.colour.as_ref().is_none_or(|c| c.len() == l.verts), "the levels are damaged");
                 ensure!(l.hide.as_ref().is_none_or(|h| h.len() == crate::hide::words_for(t.len())), "the levels are damaged");
                 ensure!(l.sets.as_ref().is_none_or(|s| s.len() == t.len()), "the levels are damaged");
                 ensure!(l.layers.iter().all(|d| d.values.len() == l.verts * 3), "the levels are damaged");
             } else {
-                ensure!(l.detail.is_none() && l.mask.is_none() && l.hide.is_none() && l.sets.is_none() && l.layers.is_empty(), "the levels are damaged");
+                ensure!(l.detail.is_none() && l.mask.is_none() && l.colour.is_none() && l.hide.is_none() && l.sets.is_none() && l.layers.is_empty(), "the levels are damaged");
             }
         }
         for j in 1..self.levels.len() {
@@ -257,6 +264,8 @@ pub struct Source<'a> {
     pub adj: &'a Adjacency,
     /// One value a point, or empty when nothing is masked.
     pub mask: &'a [f32],
+    /// The colour of each point (`colour.rs`), or empty when nothing is painted.
+    pub colour: &'a [u32],
     /// The hidden triangles' bits, or empty when none are.
     pub hidden: &'a [u64],
     /// The face sets' numbers, a triangle each, or empty when nothing is in a set.
@@ -330,6 +339,14 @@ pub fn frame(base: &[Vec3], tris: &[[u32; 3]], adj: &Adjacency, v: u32) -> [Vec3
     }
     let t = if best.0 > 0.0 { best.1 } else { n.any_orthonormal_vector() };
     [t, n.cross(t), n]
+}
+
+/// The colour (`colour.rs`) of the upper level when the level below is all you know: kept points copy, new points take their edge's ends' mean.
+pub fn prolong_colour(values: &[u32], parents: &[Parent]) -> Vec<u32> {
+    if values.is_empty() {
+        return Vec::new();
+    }
+    parents.par_iter().map(|p| if p.is_kept() { values[p.a as usize] } else { crate::colour::mean(values[p.a as usize], values[p.b as usize]) }).collect()
 }
 
 /// What a mask value (or any per-point value) of the upper level is when the level below is all you know: kept points copy, new points average their edge's ends.
@@ -440,6 +457,8 @@ pub fn merge_levels(parts: &[Joining]) -> Option<Multires> {
         let (mut parent, mut tris, mut detail): (Vec<Parent>, Vec<[u32; 3]>, Vec<[f32; 3]>) = (Vec::new(), Vec::new(), Vec::new());
         let any = |f: &dyn Fn(&Level) -> bool| parts.iter().any(|p| f(&p.multi.levels[j]));
         let (mut mask, mut hide, mut made): (Vec<f32>, Vec<u64>, Vec<u32>) = (Vec::new(), Vec::new(), Vec::new());
+        let mut colour: Vec<[i16; 4]> = Vec::new();
+        let any_colour = any(&|l| l.colour.is_some());
         let (any_mask, any_hide, any_made) = (any(&|l| l.mask.is_some()), any(&|l| l.hide.is_some()), any(&|l| l.made.is_some()));
         for p in parts {
             let l = &p.multi.levels[j];
@@ -460,6 +479,12 @@ pub fn merge_levels(parts: &[Joining]) -> Option<Multires> {
                 match &l.mask {
                     Some(m) => mask.extend_from_slice(m),
                     None => mask.resize(mask.len() + l.verts, 0.0),
+                }
+            }
+            if any_colour {
+                match &l.colour {
+                    Some(c) => colour.extend_from_slice(c),
+                    None => colour.resize(colour.len() + l.verts, [0; 4]),
                 }
             }
             if any_hide {
@@ -483,6 +508,7 @@ pub fn merge_levels(parts: &[Joining]) -> Option<Multires> {
             tris: (!current).then(|| Arc::new(tris)),
             detail: above.then(|| Arc::new(detail)),
             mask: (above && any_mask).then(|| Arc::new(mask)),
+            colour: (above && any_colour).then(|| Arc::new(colour)),
             hide: (above && any_hide).then(|| Arc::new(hide)),
             sets: None,
             layers: Vec::new(),
@@ -583,7 +609,7 @@ pub fn subdivide_with(src: &Source, rule: Rule, say: Say) -> Result<SculptMesh> 
             ensure!(!m.can_raise(), "step up to the top level before subdividing again");
             (**m).clone()
         }
-        None => Multires { current: 0, levels: vec![Level { verts: n, rule: Rule::Loop, parent: Arc::new(Vec::new()), tris: None, detail: None, mask: None, hide: None, sets: None, layers: Vec::new(), made: None }] },
+        None => Multires { current: 0, levels: vec![Level { verts: n, rule: Rule::Loop, parent: Arc::new(Vec::new()), tris: None, detail: None, mask: None, colour: None, hide: None, sets: None, layers: Vec::new(), made: None }] },
     };
     ensure!(src.tris.len() * 4 <= MAX_TRIS, "that would be over {} million triangles, more than Barro holds", MAX_TRIS / 1_000_000);
     let nat = split_topology(src.tris, n)?;
@@ -614,6 +640,7 @@ pub fn subdivide_with(src: &Source, rule: Rule, say: Say) -> Result<SculptMesh> 
     let mut mesh = SculptMesh::from_shared(pos, tris);
     say(0.95);
     mesh.mask.install(mask);
+    mesh.colour.install(prolong_colour(src.colour, &parents));
     if !src.hidden.is_empty() {
         let bits = crate::hide::gather_bits(&crate::hide::raise_bits(src.hidden, None, mesh.tris.len()), &made);
         mesh.hide.install(bits, &mesh.tris, &mesh.adj, mesh.pos.len());
@@ -624,7 +651,7 @@ pub fn subdivide_with(src: &Source, rule: Rule, say: Say) -> Result<SculptMesh> 
     }
     let current = multi.current;
     multi.levels[current].tris = Some(src.tris.clone());
-    multi.levels.push(Level { verts: mesh.pos.len(), rule, parent: Arc::new(parents), tris: None, detail: None, mask: None, hide: None, sets: None, layers: Vec::new(), made: Some(Arc::new(made)) });
+    multi.levels.push(Level { verts: mesh.pos.len(), rule, parent: Arc::new(parents), tris: None, detail: None, mask: None, colour: None, hide: None, sets: None, layers: Vec::new(), made: Some(Arc::new(made)) });
     multi.current += 1;
     mesh.multi = Some(Arc::new(multi));
     Ok(mesh)
@@ -658,6 +685,18 @@ pub fn raise(src: &Source, say: Say) -> Result<SculptMesh> {
         mask.par_iter_mut().zip(m.par_iter()).for_each(|(a, b)| *a = (*a + b).clamp(0.0, 1.0));
     }
     mesh.mask.install(mask);
+    // The colour: the level below's carried up, and what this level held beyond it put back.
+    let mut colour = prolong_colour(src.colour, &up.parent);
+    if let Some(off) = &up.colour {
+        if colour.is_empty() {
+            colour = vec![crate::colour::BARE; off.len()];
+        }
+        colour.par_iter_mut().zip(off.par_iter()).for_each(|(c, o)| {
+            let b = crate::colour::unpack(*c);
+            *c = crate::colour::pack(std::array::from_fn(|k| (b[k] as i16 + o[k]).clamp(0, 255) as u8));
+        });
+    }
+    mesh.colour.install(colour);
     // The kept detail is in the order the triangles were made; the mesh's are sorted (`made`).
     let bits = crate::hide::raise_bits(src.hidden, up.hide.as_deref().map(|h| h.as_slice()), mesh.tris.len());
     let bits = match &up.made {
@@ -674,7 +713,7 @@ pub fn raise(src: &Source, say: Say) -> Result<SculptMesh> {
     let mut m = (**multi).clone();
     m.levels[m.current].tris = Some(src.tris.clone());
     let up = &mut m.levels[m.current + 1];
-    (up.tris, up.detail, up.mask, up.hide, up.sets) = (None, None, None, None, None);
+    (up.tris, up.detail, up.mask, up.colour, up.hide, up.sets) = (None, None, None, None, None, None);
     up.layers = Vec::new();
     m.current += 1;
     mesh.multi = Some(Arc::new(m));
@@ -740,12 +779,27 @@ pub fn lower(src: &Source, say: Say) -> Result<SculptMesh> {
         mask_detail = Some(Arc::new(src.mask.par_iter().zip(was.par_iter()).map(|(m, w)| m - w).collect::<Vec<f32>>()));
         below.mask.install(low);
     }
+    // The colour comes down as the kept points have it, and what this level holds beyond that is kept to put back.
+    let mut colour_detail = None;
+    if !src.colour.is_empty() {
+        let low: Vec<u32> = kept.par_iter().map(|&v| src.colour[v as usize]).collect();
+        let was = prolong_colour(&low, parents);
+        let off: Vec<[i16; 4]> = src.colour.par_iter().zip(was.par_iter()).map(|(&c, &w)| {
+            let (c, w) = (crate::colour::unpack(c), crate::colour::unpack(w));
+            std::array::from_fn(|k| c[k] as i16 - w[k] as i16)
+        }).collect();
+        if off.iter().any(|o| *o != [0; 4]) {
+            colour_detail = Some(Arc::new(off));
+        }
+        below.colour.install(low);
+    }
     below.set_positions(q);
     say(0.95);
     let mut m = (**multi).clone();
     m.levels[c].tris = Some(src.tris.clone());
     m.levels[c].detail = Some(Arc::new(detail));
     m.levels[c].mask = mask_detail;
+    m.levels[c].colour = colour_detail;
     // What's hidden comes down as the triangles whose four children all are; the rest is kept to put back. Both go by the order
     // the triangles were made in, so the children of a triangle are together (`made`).
     let made = multi.levels[c].made.clone();
@@ -775,7 +829,7 @@ mod tests {
     use super::*;
 
     fn source<'a>(m: &'a SculptMesh, mask: &'a [f32]) -> Source<'a> {
-        Source { pos: &m.pos, tris: &m.tris, adj: &m.adj, mask, hidden: m.hide.bits(), sets: m.sets.ids(), multi: m.multi.as_ref() }
+        Source { pos: &m.pos, tris: &m.tris, adj: &m.adj, mask, colour: &[], hidden: m.hide.bits(), sets: m.sets.ids(), multi: m.multi.as_ref() }
     }
 
     fn quiet() -> impl Fn(f32) + Sync {

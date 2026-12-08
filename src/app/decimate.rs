@@ -151,7 +151,7 @@ impl BarroApp {
                     let t = Instant::now();
                     let scene = snap.into_scene();
                     let mask: Vec<f32> = scene.layers.iter().find(|l| l.name == crate::mask::LAYER).map(|l| l.values.clone()).unwrap_or_default();
-                    let before = MeshData { pos: scene.pos.clone(), tris: scene.tris.clone(), mask: mask.clone(), hidden: scene.hidden.clone(), sets: scene.sets.clone(), multi, layers: None, skin: None };
+                    let before = MeshData { pos: scene.pos.clone(), tris: scene.tris.clone(), mask: mask.clone(), colour: scene.colour.clone(), hidden: scene.hidden.clone(), sets: scene.sets.clone(), multi, layers: None, skin: None };
                     let say = |f: f32| {
                         p.set(f * share);
                         ctx2.request_repaint();
@@ -160,12 +160,13 @@ impl BarroApp {
                     // The mask goes across by where each new point stands on the old surface; face sets and hidden bits by the old
                     // triangle each new one is (a collapse only takes triangles away, so those are exact).
                     let mask_after = if mask.is_empty() { Vec::new() } else { crate::remesh::carry(&mask, &scene.tris, &out.source) };
+                    let colour_after = Arc::new(crate::colour::carry_remesh(&scene.colour, &scene.tris, &out.source));
                     let sets_after = crate::faceset::gather_ids(&scene.sets, &out.tri_from);
                     let sets_after = if sets_after.iter().all(|&s| s == 0) { Vec::new() } else { sets_after };
                     let hidden_after = crate::hide::gather_bits(&scene.hidden, &out.tri_from);
                     let hidden_after = if hidden_after.iter().all(|&w| w == 0) { Vec::new() } else { hidden_after };
                     let from = out.from_tris;
-                    let mut mesh = MeshData { pos: out.pos, tris: Arc::new(out.tris), mask: mask_after, hidden: Arc::new(hidden_after), sets: Arc::new(sets_after), multi: None, layers: None, skin: None }.into_mesh();
+                    let mut mesh = MeshData { pos: out.pos, tris: Arc::new(out.tris), mask: mask_after, colour: colour_after, hidden: Arc::new(hidden_after), sets: Arc::new(sets_after), multi: None, layers: None, skin: None }.into_mesh();
                     // A painted model keeps its painting: the old maps are baked onto the new triangles.
                     if let Some(old) = &keep {
                         crate::rebake::keep(old, &scene.pos, &scene.tris, &mut mesh, &c, &|f| {

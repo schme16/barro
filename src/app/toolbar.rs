@@ -59,6 +59,18 @@ impl BarroApp {
                     ui.toggle_value(&mut self.lock_plane, "Lock plane").on_hover_text("Hold the plane from where the stroke began, so a drag cuts one flat facet; off, the plane follows the surface under the brush");
                     divider(ui);
                 }
+                Tool::Paint => {
+                    let mut c = self.paint;
+                    ui.color_edit_button_srgb(&mut c).on_hover_text("The colour the brush paints");
+                    self.paint = c;
+                    if ui.button("Fill").on_hover_text("Paint all of the model this colour, except where it is masked (mask a patch first, or invert the mask, to fill only that)").clicked() {
+                        self.paint_fill(Some(self.paint));
+                    }
+                    if ui.add_enabled(!self.mesh.colour.is_empty(), egui::Button::new("Clear")).on_hover_text("Rub all the paint off, except where it is masked").clicked() {
+                        self.paint_fill(None);
+                    }
+                    divider(ui);
+                }
                 Tool::FaceSet => {
                     super::swatch(ui, self.sets.current, 18.0);
                     let name = if self.sets.current == 0 { "No set yet".to_string() } else { format!("Set {}", self.sets.current) };

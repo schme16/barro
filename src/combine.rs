@@ -15,7 +15,7 @@ pub fn mirror(data: &MeshData, axis: usize) -> MeshData {
     let pos = data.pos.iter().map(|p| reflect(*p, axis)).collect();
     let tris = data.tris.iter().map(|t| [t[0], t[2], t[1]]).collect();
     let multi = data.multi.as_ref().and_then(|m| crate::multires::mirror_levels(m, &data.pos, &data.tris, axis)).map(Arc::new);
-    MeshData { pos, tris: Arc::new(tris), mask: data.mask.clone(), hidden: data.hidden.clone(), sets: data.sets.clone(), multi, layers: None, skin: None }
+    MeshData { pos, tris: Arc::new(tris), mask: data.mask.clone(), colour: data.colour.clone(), hidden: data.hidden.clone(), sets: data.sets.clone(), multi, layers: None, skin: None }
 }
 
 fn reflect(mut p: Vec3, axis: usize) -> Vec3 {
@@ -56,6 +56,8 @@ pub fn merge(pieces: Vec<Piece>) -> MeshData {
     let (n, tn) = pieces.iter().fold((0usize, 0usize), |(n, tn), p| (n + p.data.pos.len(), tn + p.data.tris.len()));
     let any_mask = pieces.iter().any(|p| !p.data.mask.is_empty());
     let any_hidden = pieces.iter().any(|p| !p.data.hidden.is_empty());
+    let any_colour = pieces.iter().any(|p| !p.data.colour.is_empty());
+    let mut colour: Vec<u32> = if any_colour { Vec::with_capacity(n) } else { Vec::new() };
     let (mut pos, mut tris) = (Vec::with_capacity(n), Vec::with_capacity(tn));
     let mut mask = if any_mask { Vec::with_capacity(n) } else { Vec::new() };
     let mut hidden = if any_hidden { vec![0u64; tn.div_ceil(64)] } else { Vec::new() };
@@ -71,6 +73,13 @@ pub fn merge(pieces: Vec<Piece>) -> MeshData {
                 mask.resize(pos.len(), 0.0);
             } else {
                 mask.extend_from_slice(&piece.data.mask);
+            }
+        }
+        if any_colour {
+            if piece.data.colour.is_empty() {
+                colour.resize(pos.len(), crate::colour::BARE);
+            } else {
+                colour.extend_from_slice(&piece.data.colour);
             }
         }
         if any_hidden && !piece.data.hidden.is_empty() {
@@ -94,7 +103,7 @@ pub fn merge(pieces: Vec<Piece>) -> MeshData {
         }
     }
     let multi = merged_levels(&pieces).map(Arc::new);
-    MeshData { pos, tris: Arc::new(tris), mask, hidden: Arc::new(hidden), sets: Arc::new(sets), multi, layers: None, skin: None }
+    MeshData { pos, tris: Arc::new(tris), mask, colour: Arc::new(colour), hidden: Arc::new(hidden), sets: Arc::new(sets), multi, layers: None, skin: None }
 }
 
 /// The one scale a move brings a piece in at, if it is a turn, a shift and one scale and doesn't mirror.
@@ -216,7 +225,7 @@ mod tests {
     use crate::multires::{Source, lower, raise, subdivide};
 
     fn source(m: &SculptMesh) -> Source<'_> {
-        Source { pos: &m.pos, tris: &m.tris, adj: &m.adj, mask: m.mask.values(), hidden: m.hide.bits(), sets: m.sets.ids(), multi: m.multi.as_ref() }
+        Source { pos: &m.pos, tris: &m.tris, adj: &m.adj, mask: m.mask.values(), colour: &[], hidden: m.hide.bits(), sets: m.sets.ids(), multi: m.multi.as_ref() }
     }
 
     /// A lumpy model with two levels, stepped down to the lower one, so its upper level is kept as detail (with some of it masked and hidden).

@@ -176,6 +176,8 @@ pub struct Delta {
     /// The three coordinates' bits, as floats only for the look of the type.
     pub pos: Vec<Vec3>,
     pub mask: Vec<f32>,
+    /// The points' colours (`colour.rs`), old xor new, a point of `verts` each.
+    pub colour: Vec<u32>,
     /// Triangles hidden or shown: the words that changed and their xor (`hide.rs`).
     pub hide: Change,
     /// Triangles put in a set (or out of one): the triangles that changed and the xor of their numbers (`faceset.rs`).
@@ -214,7 +216,7 @@ fn flip(a: f32, b: f32) -> f32 {
 impl Delta {
     /// The step a stroke or mask operation made (old values), against the mesh as it is now (new ones).
     pub fn from_step(step: Step, mesh: &SculptMesh) -> Delta {
-        let Step { verts, mut pos, mut mask, sets_tris, sets_old, tris, mut tri, mut layers } = step;
+        let Step { verts, mut pos, mut mask, mut colour, sets_tris, sets_old, tris, mut tri, mut layers } = step;
         // A pose lets go of a million points at once, and walking them one by one on the window's thread took 5 ms or more of its last frame.
         let against = |(v, p): (&u32, &mut Vec3)| {
             let now = mesh.pos[*v as usize];
@@ -228,6 +230,9 @@ impl Delta {
         }
         for (v, m) in verts.iter().zip(&mut mask) {
             *m = flip(*m, mesh.mask.get(*v as usize));
+        }
+        for (v, c) in verts.iter().zip(&mut colour) {
+            *c ^= mesh.colour.get(*v as usize);
         }
         if !layers.is_empty() {
             let (width, mut now) = (mesh.layers.width(), Vec::new());
@@ -245,7 +250,7 @@ impl Delta {
             let now = mesh.tris[*s as usize];
             *t = [t[0] ^ now[0], t[1] ^ now[1], t[2] ^ now[2]];
         }
-        Delta { verts, pos, mask, hide: Change::default(), sets: crate::faceset::Change { tris: sets_tris, xor }, tris, tri, layers, place: None, edit: None, skel: None, weights: None, rig: None }
+        Delta { verts, pos, mask, colour, hide: Change::default(), sets: crate::faceset::Change { tris: sets_tris, xor }, tris, tri, layers, place: None, edit: None, skel: None, weights: None, rig: None }
     }
 
     /// Takes the mesh to the other side of the step, whole. The changes join this frame's `dirty`.
@@ -261,6 +266,9 @@ impl Delta {
     pub fn apply_until(&self, mesh: &mut SculptMesh, dirty: &mut Dirty, at: &mut Cursor, until: Option<std::time::Instant>, cap: usize) -> bool {
         if !self.mask.is_empty() {
             mesh.mask.ensure(mesh.pos.len());
+        }
+        if !self.colour.is_empty() {
+            mesh.colour.ensure(mesh.pos.len());
         }
         // The points go in alongside the triangles, in the same share of each, so every frame's normals and bounds are about as much work.
         loop {
@@ -279,6 +287,10 @@ impl Delta {
                 }
                 if let Some(m) = self.mask.get(i) {
                     mesh.mask.set(v as usize, flip(mesh.mask.get(v as usize), *m));
+                    dirty.note_mask(v);
+                }
+                if let Some(c) = self.colour.get(i) {
+                    mesh.colour.set(v as usize, mesh.colour.get(v as usize) ^ c);
                     dirty.note_mask(v);
                 }
                 self.flip_layers(mesh, i, v);
@@ -350,6 +362,9 @@ impl Delta {
         if !self.mask.is_empty() {
             mesh.mask.ensure(mesh.pos.len());
         }
+        if !self.colour.is_empty() {
+            mesh.colour.ensure(mesh.pos.len());
+        }
         for i in verts {
             let v = self.verts[i];
             if let Some(d) = self.pos.get(i) {
@@ -361,6 +376,10 @@ impl Delta {
                 mesh.mask.set(v as usize, flip(mesh.mask.get(v as usize), *m));
                 dirty.note_mask(v);
             }
+            if let Some(c) = self.colour.get(i) {
+                mesh.colour.set(v as usize, mesh.colour.get(v as usize) ^ c);
+                dirty.note_mask(v);
+            }
             self.flip_layers(mesh, i, v);
             dirty.note_layers(u64::MAX);
         }
@@ -370,7 +389,7 @@ impl Delta {
     }
 
     pub fn bytes(&self) -> usize {
-        self.verts.len() * 4 + self.pos.len() * 12 + self.mask.len() * 4 + self.layers.len() * 4 + self.edit.as_ref().map_or(0, |e| e.bytes()) + self.hide.bytes() + self.sets.bytes() + self.tris.len() * 16 + self.weights.as_ref().map_or(0, |w| w.words.len() * 12 + w.swap.as_ref().map_or(0, |s| s.a.bytes() + s.b.bytes())) + self.rig.as_ref().map_or(0, |r| r.bytes())
+        self.verts.len() * 4 + self.pos.len() * 12 + self.mask.len() * 4 + self.colour.len() * 4 + self.layers.len() * 4 + self.edit.as_ref().map_or(0, |e| e.bytes()) + self.hide.bytes() + self.sets.bytes() + self.tris.len() * 16 + self.weights.as_ref().map_or(0, |w| w.words.len() * 12 + w.swap.as_ref().map_or(0, |s| s.a.bytes() + s.b.bytes())) + self.rig.as_ref().map_or(0, |r| r.bytes())
     }
 }
 
@@ -380,6 +399,7 @@ pub struct PackedStep {
     verts: Blob,
     pos: Option<Blob>,
     mask: Option<Blob>,
+    colour: Option<Blob>,
     /// The words of hidden triangles that changed (as gaps), and what they changed by.
     hide: Option<(Blob, Blob)>,
     /// The triangles whose face set changed (as gaps), and the xor of their numbers.
@@ -403,7 +423,7 @@ pub struct PackedStep {
 impl PackedStep {
     pub fn pack(step: Delta) -> PackedStep {
         let n = step.verts.len();
-        let Delta { mut verts, mut pos, mut mask, hide, sets, mut tris, mut tri, mut layers, place, edit, skel, weights, rig } = step;
+        let Delta { mut verts, mut pos, mut mask, mut colour, hide, sets, mut tris, mut tri, mut layers, place, edit, skel, weights, rig } = step;
         if !tris.windows(2).all(|w| w[0] < w[1]) {
             let mut order: Vec<u32> = (0..tris.len() as u32).collect();
             order.sort_unstable_by_key(|&i| tris[i as usize]);
@@ -420,6 +440,9 @@ impl PackedStep {
             if !mask.is_empty() {
                 mask = order.iter().map(|&i| mask[i as usize]).collect();
             }
+            if !colour.is_empty() {
+                colour = order.iter().map(|&i| colour[i as usize]).collect();
+            }
             if !layers.is_empty() {
                 let w = layers.len() / n;
                 layers = order.iter().flat_map(|&i| layers[i as usize * w..(i as usize + 1) * w].iter().copied()).collect();
@@ -432,6 +455,7 @@ impl PackedStep {
             verts: Blob::pack(&gaps),
             pos: (!pos.is_empty()).then(|| Blob::pack(&vec3_words(&pos))),
             mask: (!mask.is_empty()).then(|| Blob::pack(&floats(&mask))),
+            colour: (!colour.is_empty()).then(|| Blob::pack(&colour)),
             hide: (!hide.is_empty()).then(|| {
                 let mut prev = 0;
                 let gaps: Vec<u32> = hide.words.iter().map(|&w| w - std::mem::replace(&mut prev, w)).collect();
@@ -472,6 +496,10 @@ impl PackedStep {
         };
         let mask = match &self.mask {
             Some(b) => unfloats(b.unpack()?),
+            None => Vec::new(),
+        };
+        let colour = match &self.colour {
+            Some(b) => b.unpack()?,
             None => Vec::new(),
         };
         let hide = match &self.hide {
@@ -531,11 +559,11 @@ impl PackedStep {
             }
             None => Vec::new(),
         };
-        (verts.len() == self.n).then_some(Delta { verts, pos, mask, hide, sets, tris, tri, layers, place: self.place, edit: self.edit.clone(), skel: self.skel.clone(), weights: self.weights.clone(), rig: self.rig.clone() })
+        (verts.len() == self.n && (colour.is_empty() || colour.len() == self.n)).then_some(Delta { verts, pos, mask, colour, hide, sets, tris, tri, layers, place: self.place, edit: self.edit.clone(), skel: self.skel.clone(), weights: self.weights.clone(), rig: self.rig.clone() })
     }
 
     pub fn bytes(&self) -> usize {
-        self.verts.bytes() + self.pos.as_ref().map_or(0, Blob::bytes) + self.mask.as_ref().map_or(0, Blob::bytes) + self.hide.as_ref().map_or(0, |(a, b)| a.bytes() + b.bytes()) + self.sets.as_ref().map_or(0, |(a, b)| a.bytes() + b.bytes()) + self.tris.as_ref().map_or(0, |(a, b)| a.bytes() + b.bytes()) + self.layers.as_ref().map_or(0, |(_, b)| b.bytes()) + 32
+        self.verts.bytes() + self.pos.as_ref().map_or(0, Blob::bytes) + self.mask.as_ref().map_or(0, Blob::bytes) + self.colour.as_ref().map_or(0, Blob::bytes) + self.hide.as_ref().map_or(0, |(a, b)| a.bytes() + b.bytes()) + self.sets.as_ref().map_or(0, |(a, b)| a.bytes() + b.bytes()) + self.tris.as_ref().map_or(0, |(a, b)| a.bytes() + b.bytes()) + self.layers.as_ref().map_or(0, |(_, b)| b.bytes()) + 32
     }
 }
 
@@ -550,6 +578,8 @@ pub struct MeshData {
     pub tris: Arc<Vec<[u32; 3]>>,
     /// One value a point, or empty when nothing was masked.
     pub mask: Vec<f32>,
+    /// The colour of each point (`colour.rs`), or empty when nothing is painted; shared with the mesh it came from.
+    pub colour: Arc<Vec<u32>>,
     /// The hidden triangles' bits, or empty when none are.
     pub hidden: Arc<Vec<u64>>,
     /// The face sets' numbers, a triangle each, or empty when nothing is in a set.
@@ -567,12 +597,12 @@ pub struct MeshData {
 impl MeshData {
     /// A copy of a mesh's data (the points and mask are copied; the triangles and levels are shared).
     pub fn of(mesh: &SculptMesh) -> MeshData {
-        MeshData { pos: mesh.pos.clone(), tris: mesh.tris.clone(), mask: mesh.mask.values().to_vec(), hidden: mesh.hide.bits().clone(), sets: mesh.sets.ids().clone(), multi: mesh.multi.clone(), layers: (!mesh.layers.is_empty()).then(|| Arc::new(mesh.layers.clone())), skin: mesh.skin().cloned() }
+        MeshData { pos: mesh.pos.clone(), tris: mesh.tris.clone(), mask: mesh.mask.values().to_vec(), colour: mesh.colour.shared().clone(), hidden: mesh.hide.bits().clone(), sets: mesh.sets.ids().clone(), multi: mesh.multi.clone(), layers: (!mesh.layers.is_empty()).then(|| Arc::new(mesh.layers.clone())), skin: mesh.skin().cloned() }
     }
 
     /// A copy of the data (the points and mask are copied; the triangles, hidden bits, sets and levels are shared).
     pub fn clone_data(&self) -> MeshData {
-        MeshData { pos: self.pos.clone(), tris: self.tris.clone(), mask: self.mask.clone(), hidden: self.hidden.clone(), sets: self.sets.clone(), multi: self.multi.clone(), layers: self.layers.clone(), skin: self.skin.clone() }
+        MeshData { pos: self.pos.clone(), tris: self.tris.clone(), mask: self.mask.clone(), colour: self.colour.clone(), hidden: self.hidden.clone(), sets: self.sets.clone(), multi: self.multi.clone(), layers: self.layers.clone(), skin: self.skin.clone() }
     }
 
     /// The mesh itself, with its adjacency and bounds built (slow on a dense one: a worker's job).
@@ -580,6 +610,9 @@ impl MeshData {
         let mut mesh = SculptMesh::from_shared(self.pos, self.tris);
         if !self.mask.is_empty() {
             mesh.mask.install(self.mask);
+        }
+        if self.colour.len() == mesh.pos.len() {
+            mesh.colour.install_shared(self.colour);
         }
         if !self.hidden.is_empty() {
             let bits = (*self.hidden).clone();
@@ -599,7 +632,7 @@ impl MeshData {
     }
 
     fn raw_bytes(&self) -> usize {
-        self.layers.as_ref().map_or(0, |l| l.bytes()) + self.skin.as_ref().map_or(0, |s| skin_bytes(s)) + self.pos.len() * 12 + self.tris.len() * 12 + self.mask.len() * 4 + self.hidden.len() * 8 + self.sets.len() * 2 + self.multi.as_ref().map_or(0, |m| m.bytes())
+        self.layers.as_ref().map_or(0, |l| l.bytes()) + self.skin.as_ref().map_or(0, |s| skin_bytes(s)) + self.pos.len() * 12 + self.tris.len() * 12 + self.mask.len() * 4 + self.colour.len() * 4 + self.hidden.len() * 8 + self.sets.len() * 2 + self.multi.as_ref().map_or(0, |m| m.bytes())
     }
 }
 
@@ -619,6 +652,8 @@ pub struct PackedMesh {
     pos: Vec<Arc<Blob>>,
     tri: Vec<Arc<Blob>>,
     mask: Vec<Arc<Blob>>,
+    /// The colours, in chunks of the same size as the others (none when nothing is painted).
+    colour: Vec<Arc<Blob>>,
     /// The hidden triangles, in chunks of the same size as the others (none when nothing is hidden).
     hide: Vec<Arc<Blob>>,
     /// The face sets' numbers, in chunks of the same size as the others (none when nothing is in a set).
@@ -639,9 +674,10 @@ impl PackedMesh {
         let pos = data.pos.chunks(CHUNK).enumerate().map(|(i, c)| share(Blob::pack(&vec3_words(c)), like.and_then(|l| l.pos.get(i)))).collect();
         let tri = data.tris.chunks(CHUNK).enumerate().map(|(i, c)| share(Blob::pack(&tri_words(c)), like.and_then(|l| l.tri.get(i)))).collect();
         let mask = data.mask.chunks(CHUNK).enumerate().map(|(i, c)| share(Blob::pack(&floats(c)), like.and_then(|l| l.mask.get(i)))).collect();
+        let colour = data.colour.chunks(CHUNK).enumerate().map(|(i, c)| share(Blob::pack(c), like.and_then(|l| l.colour.get(i)))).collect();
         let hide = data.hidden.chunks(CHUNK / 2).enumerate().map(|(i, c)| share(Blob::pack(&u64_words(c)), like.and_then(|l| l.hide.get(i)))).collect();
         let sets = data.sets.chunks(CHUNK).enumerate().map(|(i, c)| share(Blob::pack(&c.iter().map(|&x| x as u32).collect::<Vec<u32>>()), like.and_then(|l| l.sets.get(i)))).collect();
-        PackedMesh { verts: data.pos.len(), tris: data.tris.len(), masked: !data.mask.is_empty(), multi: data.multi.clone(), layers: data.layers.clone(), skin: data.skin.clone(), pos, tri, mask, hide, sets }
+        PackedMesh { verts: data.pos.len(), tris: data.tris.len(), masked: !data.mask.is_empty(), multi: data.multi.clone(), layers: data.layers.clone(), skin: data.skin.clone(), pos, tri, mask, colour, hide, sets }
     }
 
     pub fn unpack(&self) -> Option<MeshData> {
@@ -657,6 +693,10 @@ impl PackedMesh {
         for b in &self.mask {
             mask.extend(unfloats(b.unpack()?));
         }
+        let mut colour = Vec::new();
+        for b in &self.colour {
+            colour.extend(b.unpack()?);
+        }
         let mut hidden = Vec::new();
         for b in &self.hide {
             hidden.extend(words_u64(&b.unpack()?));
@@ -665,11 +705,11 @@ impl PackedMesh {
         for b in &self.sets {
             sets.extend(b.unpack()?.into_iter().map(|x| x as u16));
         }
-        (pos.len() == self.verts && tris.len() == self.tris && (mask.len() == self.verts || !self.masked)).then(|| MeshData { pos, tris: Arc::new(tris), mask, hidden: Arc::new(hidden), sets: Arc::new(sets), multi: self.multi.clone(), layers: self.layers.clone(), skin: self.skin.clone() })
+        (pos.len() == self.verts && tris.len() == self.tris && (mask.len() == self.verts || !self.masked) && (colour.is_empty() || colour.len() == self.verts)).then(|| MeshData { pos, tris: Arc::new(tris), mask, colour: Arc::new(colour), hidden: Arc::new(hidden), sets: Arc::new(sets), multi: self.multi.clone(), layers: self.layers.clone(), skin: self.skin.clone() })
     }
 
     fn chunks(&self) -> impl Iterator<Item = &Arc<Blob>> {
-        self.pos.iter().chain(&self.tri).chain(&self.mask).chain(&self.hide).chain(&self.sets)
+        self.pos.iter().chain(&self.tri).chain(&self.mask).chain(&self.colour).chain(&self.hide).chain(&self.sets)
     }
 
     fn bytes(&self) -> usize {
@@ -2244,7 +2284,7 @@ mod tests {
         let s1 = nudge(&mut mesh, &mut dirty, Tool::Draw, Vec3::Z, 0.5);
         h.push(s1, &mesh);
         let after_stroke = MeshData::of(&mesh);
-        h.push_topology(MeshData::of(&mesh), MeshData { pos: data_b.pos.clone(), tris: data_b.tris.clone(), mask: data_b.mask.clone(), hidden: Default::default(), sets: Default::default(), multi: None, layers: None, skin: None });
+        h.push_topology(MeshData::of(&mesh), MeshData { pos: data_b.pos.clone(), tris: data_b.tris.clone(), mask: data_b.mask.clone(), colour: Default::default(), hidden: Default::default(), sets: Default::default(), multi: None, layers: None, skin: None });
         mesh = data_b.into_mesh();
         dirty.begin(mesh.pos.len());
         let s2 = nudge(&mut mesh, &mut dirty, Tool::Draw, Vec3::X * 0.7, 0.3);
@@ -2336,7 +2376,7 @@ mod tests {
     fn undoing_a_level_step_brings_back_the_levels_with_the_mesh() {
         use crate::multires::{Source, lower, subdivide};
         fn src(m: &SculptMesh) -> Source<'_> {
-            Source { pos: &m.pos, tris: &m.tris, adj: &m.adj, mask: m.mask.values(), hidden: m.hide.bits(), sets: m.sets.ids(), multi: m.multi.as_ref() }
+            Source { pos: &m.pos, tris: &m.tris, adj: &m.adj, mask: m.mask.values(), colour: &[], hidden: m.hide.bits(), sets: m.sets.ids(), multi: m.multi.as_ref() }
         }
         let say = |_: f32| {};
         let base = SculptMesh::icosphere(3, 1.0);
@@ -2361,7 +2401,7 @@ mod tests {
     fn undoing_a_delete_of_levels_brings_the_levels_back_on_the_same_points() {
         use crate::multires::{Source, lower, subdivide};
         fn src(m: &SculptMesh) -> Source<'_> {
-            Source { pos: &m.pos, tris: &m.tris, adj: &m.adj, mask: m.mask.values(), hidden: m.hide.bits(), sets: m.sets.ids(), multi: m.multi.as_ref() }
+            Source { pos: &m.pos, tris: &m.tris, adj: &m.adj, mask: m.mask.values(), colour: &[], hidden: m.hide.bits(), sets: m.sets.ids(), multi: m.multi.as_ref() }
         }
         fn after_multi(m: &SculptMesh) -> Option<Arc<Multires>> {
             m.multi.as_ref().unwrap().without_above().map(Arc::new)
@@ -2374,7 +2414,7 @@ mod tests {
         let cut = mid.multi.as_ref().unwrap().without_above().map(Arc::new);
         assert!(cut.is_some());
         let before = MeshData::of(&mid);
-        let after = MeshData { pos: mid.pos.clone(), tris: mid.tris.clone(), mask: Vec::new(), hidden: mid.hide.bits().clone(), sets: Default::default(), multi: cut, layers: None, skin: None };
+        let after = MeshData { pos: mid.pos.clone(), tris: mid.tris.clone(), mask: Vec::new(), colour: Default::default(), hidden: mid.hide.bits().clone(), sets: Default::default(), multi: cut, layers: None, skin: None };
         let mut h = history(1 << 30);
         h.push_topology(before, after);
         let mut mesh = SculptMesh::from_shared(mid.pos.clone(), mid.tris.clone());

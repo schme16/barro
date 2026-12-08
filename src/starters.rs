@@ -330,7 +330,7 @@ mod tests {
     fn a_starter_takes_a_level_and_a_remesh_and_keeps_its_face_sets() {
         use std::collections::HashMap;
         let m = build_scaled(Figure::Child, 1000.0);
-        let src = crate::multires::Source { pos: &m.pos, tris: &m.tris, adj: &m.adj, mask: &[], hidden: m.hide.bits(), sets: m.sets.ids(), multi: m.multi.as_ref() };
+        let src = crate::multires::Source { pos: &m.pos, tris: &m.tris, adj: &m.adj, mask: &[], colour: &[], hidden: m.hide.bits(), sets: m.sets.ids(), multi: m.multi.as_ref() };
         let up = crate::multires::subdivide(&src, &|_| {}).expect("a level up");
         assert_eq!(up.tris.len(), m.tris.len() * 4);
         assert_eq!(crate::faceset::tally(up.sets.ids()).len(), Figure::Child.parts().len(), "every face set comes up a level with it");

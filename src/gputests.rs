@@ -105,6 +105,45 @@ fn gpu_a_level_5_sphere_draws_something_and_leaves_the_ground_alone() {
     assert_ne!(pixel(&img, SIZE[0] / 2, SIZE[1] / 2), pixel(&img, SIZE[0] / 2, SIZE[1] / 2 - SIZE[1] * 3 / 8), "the sphere is one flat colour");
 }
 
+/// A painted model draws in its colour, the paint dabbed on later shows where it went, and taking the paint away gives the clay back.
+#[test]
+fn gpu_painted_colour_shows_in_its_colour_and_goes_with_it() {
+    let _one_at_a_time = GPU.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(rs) = card() else { return };
+    let mut mesh = SculptMesh::icosphere(5, 1.0);
+    let mut r = Renderer::new(&rs.device, &rs.queue);
+    r.set_mesh(&rs.device, &rs.queue, &mesh);
+    let cam = framed(&mesh);
+    let mid = (SIZE[0] / 2, SIZE[1] / 2);
+    let clay = draw_sphere(&rs, &cam, &mut r);
+    // All of it blue: drawn blue, where the clay was warm.
+    mesh.colour.install(vec![crate::colour::pack([20, 60, 230, 255]); mesh.pos.len()]);
+    r.sync_colour(&rs.device, &rs.queue, &mesh, &[]);
+    let blue = draw_sphere(&rs, &cam, &mut r);
+    let (c, b) = (pixel(&clay, mid.0, mid.1), pixel(&blue, mid.0, mid.1));
+    assert!(c[0] > c[2], "the clay is warm: {c:?}");
+    assert!(b[2] > b[0] + 40, "painted blue: {b:?}");
+    assert_eq!(not_ground(&clay), not_ground(&blue), "paint changes the colour, not the outline");
+    // A red dab in the middle, sent as its pages, shows red there and leaves the rim blue.
+    let mut stroke = Stroke::begin(Tool::Paint, &mesh, Before::default());
+    stroke.paint = [230, 20, 20];
+    let mut dirty = Dirty::default();
+    dirty.begin(mesh.pos.len());
+    for _ in 0..8 {
+        stroke.dab(&mut mesh, Dab { centre: (cam.eye() - cam.target).normalize(), radius: 0.3, strength: 1.0, invert: false }, &mut dirty);
+    }
+    dirty.finish(&mut mesh);
+    r.sync_colour(&rs.device, &rs.queue, &mesh, &dirty.pages);
+    let dabbed = draw_sphere(&rs, &cam, &mut r);
+    let (d, rim) = (pixel(&dabbed, mid.0, mid.1), pixel(&dabbed, mid.0, mid.1 - SIZE[1] * 3 / 8));
+    assert!(d[0] > d[2] + 40, "red under the dab: {d:?}");
+    assert!(rim[2] > rim[0], "still blue at the rim: {rim:?}");
+    // Paint taken away: the clay's own colour again.
+    mesh.colour.clear();
+    r.sync_colour(&rs.device, &rs.queue, &mesh, &[]);
+    assert_eq!(draw_sphere(&rs, &cam, &mut r), clay);
+}
+
 #[test]
 fn gpu_a_dab_changes_the_pixels_it_touched_and_only_those() {
     let _one_at_a_time = GPU.lock().unwrap_or_else(|e| e.into_inner());

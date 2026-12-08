@@ -80,7 +80,7 @@ impl Fixes {
 }
 
 pub(super) fn into_mesh(p: Part) -> SculptMesh {
-    MeshData { pos: p.pos, tris: Arc::new(p.tris), mask: p.mask, hidden: Arc::new(p.hidden), sets: Arc::new(p.sets), multi: None, layers: None, skin: None }.into_mesh()
+    MeshData { pos: p.pos, tris: Arc::new(p.tris), mask: p.mask, colour: Default::default(), hidden: Arc::new(p.hidden), sets: Arc::new(p.sets), multi: None, layers: None, skin: None }.into_mesh()
 }
 
 impl BarroApp {
@@ -124,7 +124,7 @@ impl BarroApp {
                     let t = Instant::now();
                     let scene = snap.into_scene();
                     let mask: Vec<f32> = scene.layers.iter().find(|l| l.name == crate::mask::LAYER).map(|l| l.values.clone()).unwrap_or_default();
-                    let before = MeshData { pos: scene.pos.clone(), tris: scene.tris.clone(), mask: mask.clone(), hidden: scene.hidden.clone(), sets: scene.sets.clone(), multi, layers: None, skin: None };
+                    let before = MeshData { pos: scene.pos.clone(), tris: scene.tris.clone(), mask: mask.clone(), colour: scene.colour.clone(), hidden: scene.hidden.clone(), sets: scene.sets.clone(), multi, layers: None, skin: None };
                     // The work has the first half of the bar when the parts are to be painted after it, and all but a sliver when not.
                     let share = if keep.is_some() { 0.5 } else { 0.95 };
                     let say = |f: f32| {
@@ -135,6 +135,13 @@ impl BarroApp {
                     let mut mesh = into_mesh(out.main);
                     let mut piece = out.piece.map(into_mesh);
                     let mut extras: Vec<(String, SculptMesh)> = out.extras.into_iter().map(|(name, p)| (name, into_mesh(p))).collect();
+                    // The colour goes across by the nearest place on the model as it was.
+                    for m in std::iter::once(&mut mesh).chain(extras.iter_mut().map(|e| &mut e.1)) {
+                        let colour = crate::colour::carry_nearest(&[(&scene.pos, &scene.tris, &scene.colour)], &m.pos);
+                        if !colour.is_empty() {
+                            m.colour.install(colour);
+                        }
+                    }
                     if let Some(old) = &keep {
                         let baker = crate::rebake::Rebaker::new(old, &scene.pos, &scene.tris)?;
                         let mut painted: Vec<&mut SculptMesh> = std::iter::once(&mut mesh).chain(piece.as_mut()).chain(extras.iter_mut().filter(|(n, _)| n.starts_with("part")).map(|(_, m)| m)).collect();

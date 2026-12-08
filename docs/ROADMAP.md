@@ -78,6 +78,9 @@ stack, its look and its lessons (`docs/LESSONS.md`).
   and removing points, snapping, its own undo, and the drawing of it over the view
 - `src/mask.rs`: the per-vertex mask (0 free, 1 protected), allocated on the first mask stroke; brushes
   skip masked clay, and the vertex's fourth normal slot carries it to the shader
+- `src/colour.rs`: painted colour (polypaint), a `u32` a point (sRGB bytes and how much paint, 0 for bare clay), only once something is painted;
+  the Paint brush's step towards the colour, rubbing off, Fill and Clear, mixing by amount (an edge split, a level, a remesh), the carry across
+  operations that build a new mesh (`carry_nearest`), and `COLOR_0` for a .glb (over white, linear light on the way out)
 - `src/hide.rs`: hidden triangles (a bit each, and a bit a point when all its triangles are), the hide operations as chunked
   jobs, the xor change undo keeps, and how the bits cross subdivision levels; `SculptMesh::free` is what brushes ask
 - `src/faceset.rs`: face sets (a `u16` a triangle, 0 for none), the point each patch is drawn by, the brush's reach, hide, isolate,
@@ -380,6 +383,24 @@ Every operation is one undo step. Each runs as a job (`maskops::Job`) on its own
 a pass or a ring at a time within about 6 ms a frame, and the mask on screen changes once, when
 it's done; only the vertices that changed go to the GPU and into undo. While one runs, the mask
 can't be painted. Hiding parts of the model is in `hide.rs` (see the code map).
+
+## Painting colour (`colour.rs`)
+
+The **Paint** brush paints colour on the points under it, for blocking out a model's colours before Umber bakes them; the bar over the view has
+the colour, **Fill** (all of the clay the mask leaves free) and **Clear**, each one undo step, and Alt rubs paint off. A colour is a `u32` a point:
+red, green and blue as sRGB bytes and how much paint there is, so a soft brush leaves a soft edge and rubbing off thins the paint without
+changing its colour. Nothing is kept until something is painted, and a colour with no paint left anywhere is dropped.
+
+It goes wherever the points go: a stroke's undo keeps the colours it painted over, dynamic topology mixes the two ends of an edge it splits,
+levels carry it up (a new point the mix of its edge's ends) and keep what a finer level painted beyond that as offsets to put back
+(`Level.colour`, `MCOL` chunks), remesh and decimate carry it by where each new point sits on the old surface, and booleans, cuts and print
+repairs take the colour of the nearest place on the old surfaces, on the worker. Mixing goes by how much paint each point has, so bare
+clay's white never washes into paint. A project with paint is version 13 (`VCOL`).
+
+On the card a model with paint has a second vertex buffer, four bytes a point, drawn by its own pipeline (`vs_colour`), sent whole when the
+colour is new and a page at a time after that; a model with none costs nothing. The studio look puts the paint in place of the clay's colour,
+the matcaps shade it with their own light. In a .glb it is `COLOR_0`: the paint over white (so bare clay changes nothing when it multiplies a
+material), in linear light as glTF has it, with how much paint in the fourth byte so it comes back into Barro as it went.
 
 ## Face sets
 

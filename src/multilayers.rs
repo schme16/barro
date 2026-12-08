@@ -114,7 +114,7 @@ mod tests {
     use crate::multires::{Rule, Source, lower, raise, subdivide_with};
 
     fn source<'a>(pos: &'a [glam::Vec3], m: &'a SculptMesh) -> Source<'a> {
-        Source { pos, tris: &m.tris, adj: &m.adj, mask: &[], hidden: &[], sets: &[], multi: m.multi.as_ref() }
+        Source { pos, tris: &m.tris, adj: &m.adj, mask: &[], colour: &[], hidden: &[], sets: &[], multi: m.multi.as_ref() }
     }
 
     fn quiet() -> impl Fn(f32) + Sync {

@@ -44,6 +44,8 @@ pub enum Tool {
     Grab,
     /// Paints the mask (inverted, rubs it out); masked clay doesn't move.
     Mask,
+    /// Paints colour on the clay (inverted, rubs it off); nothing moves, and masked clay isn't painted (see `colour.rs`).
+    Paint,
     /// Puts the triangles under the brush in the current face set (inverted, takes them out of any); nothing moves.
     FaceSet,
     /// Paints the points pinned earlier back, with the brush's falloff and strength; masked clay resists (see `history.rs`).
@@ -72,7 +74,7 @@ impl Tool {
         matches!(self, Tool::Clay | Tool::ClayBuildup)
     }
 
-    pub const ALL: [Tool; 23] = [Tool::Draw, Tool::Clay, Tool::ClayBuildup, Tool::Inflate, Tool::Smooth, Tool::Flatten, Tool::Scrape, Tool::Polish, Tool::Pinch, Tool::DamStandard, Tool::Crease, Tool::Stamp, Tool::Grab, Tool::ElasticGrab, Tool::SnakeHook, Tool::Mask, Tool::FaceSet, Tool::History, Tool::Cut, Tool::Tube, Tool::Lathe, Tool::Trace, Tool::Rig];
+    pub const ALL: [Tool; 24] = [Tool::Draw, Tool::Clay, Tool::ClayBuildup, Tool::Inflate, Tool::Smooth, Tool::Flatten, Tool::Scrape, Tool::Polish, Tool::Pinch, Tool::DamStandard, Tool::Crease, Tool::Stamp, Tool::Grab, Tool::ElasticGrab, Tool::SnakeHook, Tool::Mask, Tool::Paint, Tool::FaceSet, Tool::History, Tool::Cut, Tool::Tube, Tool::Lathe, Tool::Trace, Tool::Rig];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -89,6 +91,7 @@ impl Tool {
             Tool::Crease => "Crease",
             Tool::Grab => "Grab",
             Tool::Mask => "Mask",
+            Tool::Paint => "Paint",
             Tool::FaceSet => "Face set",
             Tool::History => "History",
             Tool::Stamp => "Stamp",
@@ -123,6 +126,8 @@ impl Tool {
             Tool::Grab => Num8,
             Tool::DamStandard => Num9,
             Tool::Mask => Num0,
+            // Every letter is taken (V, P and the rest): it is in the brush panel, and a key can be given it in the key editor.
+            Tool::Paint => return None,
             Tool::Crease => C,
             Tool::Scrape => R,
             Tool::Polish => P,
@@ -158,7 +163,7 @@ impl Tool {
 
     /// Whether it can stamp a tip: the brushes that lay or take away a dab's worth, the mask and the history brush, and Grab (the tip is the shape of what it takes hold of); not the ones that follow a line, hook or spring, or paint a set.
     pub fn takes_tip(self) -> bool {
-        matches!(self, Tool::Draw | Tool::Clay | Tool::Inflate | Tool::Smooth | Tool::Flatten | Tool::Scrape | Tool::Polish | Tool::Pinch | Tool::Mask | Tool::History | Tool::Grab)
+        matches!(self, Tool::Draw | Tool::Clay | Tool::Inflate | Tool::Smooth | Tool::Flatten | Tool::Scrape | Tool::Polish | Tool::Pinch | Tool::Mask | Tool::Paint | Tool::History | Tool::Grab)
     }
 
     /// Whether the brush follows the stroke's heading, and so waits for the first bit of travel.
@@ -378,6 +383,8 @@ pub struct Before {
     /// A mask stroke keeps the old mask values here instead of positions (a stroke is one or the
     /// other, so the two share `seen`).
     pub mask: Vec<f32>,
+    /// A paint stroke keeps the old colours here, as a mask stroke does its values.
+    pub colour: Vec<u32>,
     /// A face set stroke keeps the triangles it changed and the numbers they had (a stroke is one kind or another, so
     /// the vertices' lists above stay empty).
     pub sets_tris: Vec<u32>,
@@ -411,6 +418,7 @@ impl Before {
         self.nrm.clear();
         self.rows.clear();
         self.mask.clear();
+        self.colour.clear();
         self.sets_tris.clear();
         self.sets_old.clear();
     }
@@ -470,6 +478,14 @@ impl Before {
             self.mask.push(m);
         }
     }
+
+    pub(crate) fn keep_colour(&mut self, v: u32, c: u32) {
+        if self.seen[v as usize] != self.stamp {
+            self.seen[v as usize] = self.stamp;
+            self.verts.push(v);
+            self.colour.push(c);
+        }
+    }
 }
 
 /// A stroke in progress.
@@ -495,6 +511,8 @@ pub struct Stroke {
     pub lock_plane: bool,
     /// Face set: the set the stroke paints.
     pub set_id: u16,
+    /// Paint: the colour it lays, red, green and blue (sRGB).
+    pub paint: [u8; 3],
     locked: Option<(Vec3, Vec3)>,
     /// What this stroke protects for itself, and the model's size the curvature is measured against.
     auto: Auto,
@@ -862,7 +880,7 @@ impl Stroke {
     pub fn begin(tool: Tool, mesh: &SculptMesh, before: Before) -> Stroke {
         let mut before = before;
         before.begin(mesh.pos.len(), matches!(tool, Tool::Clay | Tool::ClayBuildup | Tool::Scrape | Tool::Stamp));
-        Stroke { tool, merged: 1.0, before, grabbed: Vec::new(), grab_origin: Vec3::ZERO, heading: Vec3::ZERO, last_centre: None, lean: None, lock_plane: false, set_id: 0, locked: None, auto: Auto::default(), held: Vec::new(), size: 1.0, copies: vec![Affine3A::IDENTITY], pin: None, topo: None, shape: Shape::default(), view_way: None, hook: None, vdm: None, turn: None, sweep: None, laid: Vec::new(), sliced: false, refined: Vec::new(), stamp_normals: Vec::new() }
+        Stroke { tool, merged: 1.0, before, grabbed: Vec::new(), grab_origin: Vec3::ZERO, heading: Vec3::ZERO, last_centre: None, lean: None, lock_plane: false, set_id: 0, paint: [200, 60, 50], locked: None, auto: Auto::default(), held: Vec::new(), size: 1.0, copies: vec![Affine3A::IDENTITY], pin: None, topo: None, shape: Shape::default(), view_way: None, hook: None, vdm: None, turn: None, sweep: None, laid: Vec::new(), sliced: false, refined: Vec::new(), stamp_normals: Vec::new() }
     }
 
     /// Turns on dynamic topology for the stroke: under each dab (and each symmetry copy of it) edges are split or collapsed to the settings' detail. Set once, as the stroke begins.
@@ -1283,10 +1301,13 @@ impl Stroke {
         if self.tool == Tool::Mask {
             mesh.mask.ensure(mesh.pos.len());
         }
+        if self.tool == Tool::Paint {
+            mesh.colour.ensure(mesh.pos.len());
+        }
         let landings = self.landings(dab.centre, dab.radius);
         // Detail first, so the brush works the finer clay it just made.
         if let Some((settings, topo)) = &mut self.topo
-            && !matches!(self.tool, Tool::Mask | Tool::Grab | Tool::ElasticGrab | Tool::FaceSet | Tool::Stamp)
+            && !matches!(self.tool, Tool::Mask | Tool::Paint | Tool::Grab | Tool::ElasticGrab | Tool::FaceSet | Tool::Stamp)
         {
             let target = settings.target(dab.radius);
             self.before.grow(mesh.pos.len());
@@ -1351,6 +1372,15 @@ impl Stroke {
                 self.before.keep_mask(m.v, old);
                 mesh.mask.set(v, (old + d.x).clamp(0.0, 1.0));
                 dirty.note_mask(m.v);
+            } else if self.tool == Tool::Paint {
+                // `d.x` is how far towards the colour (or, inverted, back to bare clay) this dab takes the point.
+                let old = mesh.colour.get(v);
+                let new = if d.x < 0.0 { crate::colour::rub(old, -d.x) } else { crate::colour::paint(old, self.paint, d.x) };
+                if new != old {
+                    self.before.keep_colour(m.v, old);
+                    mesh.colour.set(v, new);
+                    dirty.note_mask(m.v);
+                }
             } else {
                 self.before.keep(m.v, mesh.pos[v], mesh.nrm[v], &mesh.layers);
                 mesh.pos[v] += d;
@@ -1378,7 +1408,7 @@ impl Stroke {
         // measures by it, so a vertex the surface doesn't reach within the radius is left alone.
         let walk = walked.or_else(|| (self.auto.topological && self.tool != Tool::Grab).then(|| Reach::walk(mesh, &pages, dab.centre, search)));
         let walk = walk.as_ref();
-        if matches!(self.tool, Tool::Mask | Tool::History) {
+        if matches!(self.tool, Tool::Mask | Tool::Paint | Tool::History) {
             // A tip lays its picture on the clay as it does for the brushes that move it, and reaches past the ring at its corners.
             let aim = match self.shape.stamp() {
                 Some(stamp) => match self.surface(mesh, &pages, dab, walk) {
@@ -1387,6 +1417,9 @@ impl Stroke {
                 },
                 None => None,
             };
+            if self.tool == Tool::Paint {
+                return self.paint_moves(mesh, &pages, dab, walk, aim.as_ref());
+            }
             return if self.tool == Tool::Mask { self.mask_moves(mesh, &pages, dab, walk, aim.as_ref()) } else { self.history_moves(mesh, &pages, dab, walk, aim.as_ref()) };
         }
 
@@ -1519,7 +1552,7 @@ impl Stroke {
                     Tool::Smooth => smooth_target(mesh, v as u32, pos, w * dab.strength.max(0.05)),
                     // The hook carries what's under it along the step this dab makes, the middle all of it and the rim none.
                     Tool::SnakeHook => pos + heading * (w * dab.strength),
-                    Tool::Grab | Tool::ElasticGrab | Tool::Mask | Tool::FaceSet | Tool::History | Tool::Stamp | Tool::Cut | Tool::Tube | Tool::Lathe | Tool::Trace | Tool::Rig => continue,
+                    Tool::Grab | Tool::ElasticGrab | Tool::Mask | Tool::Paint | Tool::FaceSet | Tool::History | Tool::Stamp | Tool::Cut | Tool::Tube | Tool::Lathe | Tool::Trace | Tool::Rig => continue,
                 };
                 out.push(Move { v: v as u32, d: new - pos, w_sum: w, w_max: w, fresh });
             }
@@ -1773,6 +1806,44 @@ impl Stroke {
     }
 }
 
+impl Stroke {
+    /// How far each point under the brush goes towards the colour (inverted, back to bare clay), in `d.x` (negative to rub off), worked out a
+    /// page per core like the other brushes. Masked clay takes none, and a point already there is left out.
+    fn paint_moves(&self, mesh: &SculptMesh, pages: &[usize], dab: Dab, reach: Option<&Reach>, aim: Option<&(&Stamp, Tip)>) -> Vec<Move> {
+        let sign = if dab.invert { -1.0 } else { 1.0 };
+        let search = if aim.is_some() { dab.radius * TIP_REACH } else { dab.radius };
+        let want = crate::colour::pack([self.paint[0], self.paint[1], self.paint[2], 255]);
+        joined(par_collect(pages, DAB_PAR, |&p| {
+            let mut out = Vec::new();
+            for v in mesh.page_range(p) {
+                let d = mesh.pos[v].distance(dab.centre);
+                if d >= search || !mesh.alive(v) || mesh.hide.vert(v) {
+                    continue;
+                }
+                let Some(d) = reach.map_or(Some(d), |reach| reach.reach_of(v, d)) else { continue };
+                if d >= search {
+                    continue;
+                }
+                let old = mesh.colour.get(v);
+                if (sign > 0.0 && old == want) || (sign < 0.0 && crate::colour::amount(old) == 0) {
+                    continue;
+                }
+                let w = match aim {
+                    Some((stamp, tip)) => {
+                        let off = mesh.pos[v] - dab.centre;
+                        stamp.sample(off.dot(tip.along) / dab.radius, -off.dot(tip.across) / dab.radius)
+                    }
+                    None => self.shape.falloff.at(d / dab.radius),
+                } * dab.strength * crate::colour::RATE * mesh.mask.free(v);
+                if w > 0.0 {
+                    out.push(Move { v: v as u32, d: Vec3::new(w * sign, 0.0, 0.0), w_sum: w, w_max: w, fresh: f32::NAN });
+                }
+            }
+            out
+        }))
+    }
+}
+
 /// Where Smooth moves a vertex: towards its neighbours' average, keeping off the normal a
 /// little so a smoothed sphere doesn't shrink as fast.
 fn smooth_target(mesh: &SculptMesh, v: u32, pos: Vec3, amount: f32) -> Vec3 {
@@ -1790,6 +1861,8 @@ pub struct Step {
     pub verts: Vec<u32>,
     pub pos: Vec<Vec3>,
     pub mask: Vec<f32>,
+    /// A paint stroke: the colours the points had, a point of `verts` each.
+    pub colour: Vec<u32>,
     /// A face set stroke: the triangles it changed and the numbers they had.
     pub sets_tris: Vec<u32>,
     pub sets_old: Vec<u16>,
@@ -1805,7 +1878,7 @@ impl Step {
     pub fn of(before: &mut Before, topo: Option<&crate::topo::Topo>, mesh: &SculptMesh) -> Step {
         before.nrm = Vec::new();
         // A Face set stroke's triangles and what each held: without them the stroke leaves no step at all and can't be undone.
-        let mut step = Step { verts: std::mem::take(&mut before.verts), pos: std::mem::take(&mut before.pos), mask: std::mem::take(&mut before.mask), layers: std::mem::take(&mut before.rows), sets_tris: std::mem::take(&mut before.sets_tris), sets_old: std::mem::take(&mut before.sets_old), ..Step::default() };
+        let mut step = Step { verts: std::mem::take(&mut before.verts), pos: std::mem::take(&mut before.pos), mask: std::mem::take(&mut before.mask), colour: std::mem::take(&mut before.colour), layers: std::mem::take(&mut before.rows), sets_tris: std::mem::take(&mut before.sets_tris), sets_old: std::mem::take(&mut before.sets_old), ..Step::default() };
         if let Some(t) = topo.filter(|t| !t.journal.is_empty()) {
             (step.tris, step.tri) = t.journal.tris();
             let (slots, old) = t.journal.sets();
@@ -1813,6 +1886,9 @@ impl Step {
             step.sets_old.extend(old);
             if !mesh.mask.is_empty() && step.mask.is_empty() {
                 step.mask = step.verts.iter().map(|&v| t.journal.mask_before(v).unwrap_or(mesh.mask.get(v as usize))).collect();
+            }
+            if !mesh.colour.is_empty() && step.colour.is_empty() {
+                step.colour = step.verts.iter().map(|&v| t.journal.colour_before(v).unwrap_or(mesh.colour.get(v as usize))).collect();
             }
             if !mesh.layers.is_empty() && step.layers.is_empty() {
                 for &v in &step.verts {
@@ -1844,6 +1920,15 @@ impl Step {
                 dirty.note_mask(*v);
             }
         }
+        if !self.colour.is_empty() {
+            mesh.colour.ensure(mesh.pos.len());
+            for (v, c) in self.verts.iter().zip(&mut self.colour) {
+                let was = mesh.colour.get(*v as usize);
+                mesh.colour.set(*v as usize, *c);
+                *c = was;
+                dirty.note_mask(*v);
+            }
+        }
     }
 
     #[allow(dead_code)]
@@ -1862,7 +1947,7 @@ mod tests {
         dirty.begin(mesh.pos.len());
         s.dab(mesh, Dab { centre: Vec3::new(0.0, 0.0, 1.0), radius: 0.3, strength: 1.0, invert }, &mut dirty);
         dirty.finish(mesh);
-        (Step { verts: s.before.verts, pos: s.before.pos, mask: s.before.mask, ..Step::default() }, dirty)
+        (Step { verts: s.before.verts, pos: s.before.pos, mask: s.before.mask, colour: s.before.colour, ..Step::default() }, dirty)
     }
 
     #[test]
@@ -1932,6 +2017,45 @@ mod tests {
         assert!(!d.pages.is_empty(), "undo sends the pages again");
         step.swap(&mut m, &mut d);
         assert!(m.mask.get(near as usize) > 0.5, "redo paints it back");
+    }
+
+    #[test]
+    fn paint_colours_under_the_brush_rubs_off_inverted_and_undo_takes_it_back() {
+        let mut m = SculptMesh::icosphere(6, 1.0);
+        assert!(m.colour.is_empty());
+        let (mut step, dirty) = stroke(Tool::Paint, &mut m, false);
+        assert!(!dirty.pages.is_empty() && dirty.pages.len() < m.pages.len() / 2);
+        assert!(m.pos.iter().zip(&SculptMesh::icosphere(6, 1.0).pos).all(|(a, b)| a == b), "paint never moves the clay");
+        let near = m.raycast(Vec3::new(0.0, 0.0, 5.0), -Vec3::Z).map(|(_, t)| m.tris[t as usize][0]).unwrap() as usize;
+        let c = crate::colour::unpack(m.colour.get(near));
+        assert!(c[3] > 100 && c[0] == 200 && c[1] == 60, "{c:?}");
+        let far = (0..m.pos.len()).find(|&v| m.pos[v].z < -0.9).unwrap();
+        assert_eq!(m.colour.get(far), crate::colour::BARE);
+        let painted = m.colour.values().to_vec();
+        // Inverted, it thins the paint back towards bare clay.
+        let (mut rub, _) = stroke(Tool::Paint, &mut m, true);
+        assert!(crate::colour::amount(m.colour.get(near)) < c[3]);
+        let mut d = Dirty::default();
+        d.begin(m.pos.len());
+        rub.swap(&mut m, &mut d);
+        assert_eq!(m.colour.values(), &painted[..]);
+        step.swap(&mut m, &mut d);
+        assert!(m.colour.values().iter().all(|&x| x == crate::colour::BARE));
+        step.swap(&mut m, &mut d);
+        assert_eq!(m.colour.values(), &painted[..], "redo paints it back");
+        // A mask keeps its clay from the paint, and Fill paints the rest at once; Clear takes it all off, as one step each.
+        let mut m = SculptMesh::icosphere(4, 1.0);
+        m.mask.install(m.pos.iter().map(|p| if p.x > 0.0 { 1.0 } else { 0.0 }).collect());
+        let mut d = Dirty::default();
+        d.begin(m.pos.len());
+        let mut fill = crate::colour::fill(&mut m, &mut d, Some([10, 20, 30])).unwrap();
+        for (v, p) in m.pos.iter().enumerate() {
+            assert_eq!(m.colour.get(v), if p.x > 0.0 { crate::colour::BARE } else { crate::colour::pack([10, 20, 30, 255]) });
+        }
+        let mut clear = crate::colour::fill(&mut m, &mut d, None).unwrap();
+        clear.swap(&mut m, &mut d);
+        fill.swap(&mut m, &mut d);
+        assert!(m.colour.values().iter().all(|&x| x == crate::colour::BARE));
     }
 
     #[test]

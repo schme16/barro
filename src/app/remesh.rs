@@ -171,20 +171,20 @@ impl BarroApp {
                     let t = Instant::now();
                     let scene = snap.into_scene();
                     let mask: Vec<f32> = scene.layers.iter().find(|l| l.name == crate::mask::LAYER).map(|l| l.values.clone()).unwrap_or_default();
-                    let before = MeshData { pos: scene.pos.clone(), tris: scene.tris.clone(), mask: mask.clone(), hidden: scene.hidden.clone(), sets: scene.sets.clone(), multi, layers: None, skin: None };
+                    let before = MeshData { pos: scene.pos.clone(), tris: scene.tris.clone(), mask: mask.clone(), colour: scene.colour.clone(), hidden: scene.hidden.clone(), sets: scene.sets.clone(), multi, layers: None, skin: None };
                     let say = |f: f32| {
                         p.set(f * share);
                         ctx2.request_repaint();
                     };
                     let out = remesh::remesh_with(&scene.pos, &scene.tris, &adj, size, remesh::Sign::from_env(), &Ctl { say: &say, cancel: &c })?;
-                    // What goes across by where each new point sits on the old surface: the mask now; colour and face sets
-                    // are further layers of the same shape (`remesh::carry`, `Carry::nearest_vertex`); the face sets go by `faceset::carry_remesh`.
+                    // What goes across by where each new point sits on the old surface: the mask and the colour (`remesh::carry`); the face sets go by `faceset::carry_remesh`.
                     let mask_after = if mask.is_empty() { Vec::new() } else { remesh::carry(&mask, &scene.tris, &out.source) };
+                    let colour_after = Arc::new(crate::colour::carry_remesh(&scene.colour, &scene.tris, &out.source));
                     // The face sets by the old triangle most of each new one's corners sit nearest.
                     let sets_after = crate::faceset::carry_remesh(&scene.sets, &out.tris, &out.source);
                     // What was hidden stays hidden, by the same old triangles (`hide::carry_remesh`).
                     let hidden_after = crate::hide::carry_remesh(&scene.hidden, &out.tris, &out.source);
-                    let mut mesh = MeshData { pos: out.pos, tris: Arc::new(out.tris), mask: mask_after, hidden: Arc::new(hidden_after), sets: Arc::new(sets_after), multi: None, layers: None, skin: None }.into_mesh();
+                    let mut mesh = MeshData { pos: out.pos, tris: Arc::new(out.tris), mask: mask_after, colour: colour_after, hidden: Arc::new(hidden_after), sets: Arc::new(sets_after), multi: None, layers: None, skin: None }.into_mesh();
                     // A painted model keeps its painting: the old maps are baked onto the new triangles.
                     if let Some(old) = &keep {
                         crate::rebake::keep(old, &scene.pos, &scene.tris, &mut mesh, &c, &|f| {

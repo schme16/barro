@@ -44,6 +44,8 @@ pub struct Scene {
     pub tris: Arc<Vec<[u32; 3]>>,
     /// Per-vertex layers (a mask, later paint): a name and one `f32` per vertex.
     pub layers: Vec<Layer>,
+    /// The colour painted on each point (`colour.rs`), a word a point, or empty when nothing is painted.
+    pub colour: Arc<Vec<u32>>,
     pub view: Option<View>,
     /// Brush and tool settings, as loose JSON so a new setting never breaks an old file.
     pub settings: serde_json::Value,
@@ -138,12 +140,20 @@ impl Scene {
         }
         let mut pos = self.pos.clone();
         let mut tris: Vec<[u32; 3]> = (*self.tris).clone();
+        // The colour, when any object has some: those with none are bare clay.
+        let any_colour = !self.colour.is_empty() || self.more.iter().any(|s| !s.colour.is_empty());
+        let mut colour: Vec<u32> = Vec::new();
+        let mut add_colour = |s: &Scene, colour: &mut Vec<u32>| if any_colour {
+            if s.colour.len() == s.pos.len() { colour.extend_from_slice(&s.colour) } else { colour.resize(colour.len() + s.pos.len(), crate::colour::BARE) }
+        };
+        add_colour(self, &mut colour);
         for s in &self.more {
             let base = pos.len() as u32;
             pos.extend_from_slice(&s.pos);
             tris.extend(s.tris.iter().map(|t| t.map(|v| v + base)));
+            add_colour(s, &mut colour);
         }
-        std::borrow::Cow::Owned(Scene { name: self.name.clone(), pos, tris: Arc::new(tris), ..Scene::default() })
+        std::borrow::Cow::Owned(Scene { name: self.name.clone(), pos, tris: Arc::new(tris), colour: Arc::new(colour), ..Scene::default() })
     }
 }
 
@@ -228,6 +238,7 @@ pub fn open(path: &Path, progress: &Progress) -> Result<Opened> {
     let mut numbers = None;
     let mut layout = None;
     let mut material_names = Vec::new();
+    let mut colour: Vec<u32> = Vec::new();
     let scene = match format {
         Format::Barro => barro::read(path, progress).with_context(|| format!("couldn't open {}", path.display()))?,
         Format::Obj | Format::Stl | Format::Gltf | Format::Threemf => {
@@ -235,9 +246,11 @@ pub fn open(path: &Path, progress: &Progress) -> Result<Opened> {
                 Format::Obj => obj::read(path, progress).map(|(p, t)| (p, t, None, false, (None, Vec::new())))?,
                 Format::Stl => stl::read(path, progress).map(|(p, t)| (p, t, None, false, (None, Vec::new())))?,
                 Format::Threemf => unreachable!(),
-                _ => glb::read(path, progress).map(|g| (g.pos, g.tris, g.painting, g.numbered, (g.layout, g.material_names)))?,
+                _ => glb::read(path, progress).map(|g| { colour = g.colour; (g.pos, g.tris, g.painting, g.numbered, (g.layout, g.material_names)) })?,
             };
             progress.set(0.7);
+            // The colour goes by the triangles' corners, which the weld keeps in order, so it follows the points it merges.
+            let corner_colour: Vec<u32> = if colour.is_empty() { Vec::new() } else { tris.iter().flat_map(|t: &[u32; 3]| t.map(|i| colour[i as usize])).collect() };
             let (pos, tris, report, from) = if numbered {
                 let (pos, tris, report, from, was) = weld::clean_numbered(pos, tris)?;
                 numbers = Some(was);
@@ -257,7 +270,16 @@ pub fn open(path: &Path, progress: &Progress) -> Result<Opened> {
             if let Some(p) = &painting {
                 notes.push(format!("painted with {} {}, shown in the Painted look", p.source.materials.len(), if p.source.materials.len() == 1 { "material" } else { "materials" }));
             }
-            Scene { name, pos, tris: Arc::new(tris), painting, ..Scene::default() }
+            let mut point_colour = Vec::new();
+            if !corner_colour.is_empty() {
+                point_colour = vec![crate::colour::BARE; pos.len()];
+                for (t, &old) in tris.iter().zip(&from) {
+                    for k in 0..3 {
+                        point_colour[t[k] as usize] = corner_colour[old as usize * 3 + k];
+                    }
+                }
+            }
+            Scene { name, pos, tris: Arc::new(tris), painting, colour: Arc::new(point_colour), ..Scene::default() }
         }
     };
     progress.set(1.0);
@@ -287,6 +309,7 @@ pub fn export(path: &Path, scene: &Scene, progress: &Progress) -> Result<()> {
         layers: scene.layers.iter().map(|l| Layer { name: l.name.clone(), values: crate::topo::compact_layer(&l.values, &c.from) }).collect(),
         hidden: Arc::new(c.hidden),
         sets: Arc::new(c.sets),
+        colour: Arc::new(crate::topo::compact_layer(&scene.colour, &c.from)),
         ..scene.clone()
     });
     let scene = tidy.as_ref().unwrap_or(scene);

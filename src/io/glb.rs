@@ -32,6 +32,18 @@ pub struct Parsed {
     /// The points carry the numbers Blender's add-on gave them (`_BARRO_VID`), and `pos` is in that numbering: point `k` here is Blender's point `k`
     /// (a number nothing used is a point at the origin, which the tidying drops).
     pub numbered: bool,
+    /// Each point's painted colour (`colour.rs`) from the file's `COLOR_0`, in the order of `pos`; empty when it has none.
+    pub colour: Vec<u32>,
+}
+
+/// An sRGB value (0 to 1) in linear light, which is what glTF's `COLOR_0` holds.
+fn to_linear(x: f32) -> f32 {
+    if x <= 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).powf(2.4) }
+}
+
+fn to_srgb(x: f32) -> f32 {
+    let x = x.clamp(0.0, 1.0);
+    if x <= 0.0031308 { x * 12.92 } else { 1.055 * x.powf(1.0 / 2.4) - 0.055 }
 }
 
 /// The name of the point attribute Blender's add-on puts its own point numbers in.
@@ -149,6 +161,9 @@ pub fn parse_painted(bytes: &[u8], folder: Option<&Path>) -> Result<Parsed> {
     // Blender's own number for each point, when every mesh in the file has them.
     let mut numbers: Vec<f32> = Vec::new();
     let mut all_numbered = true;
+    // Each point's colour, as the file has it (linear, over white); `any_colour` once a primitive has some.
+    let mut point_colour: Vec<[f32; 4]> = Vec::new();
+    let mut any_colour = false;
     let mut gather = Gather { buffers: &buffers, folder, slots: Vec::new(), materials: Vec::new(), names: Vec::new(), images: Vec::new(), from: Vec::new() };
     let mut stack: Vec<(gltf::Node, Mat4)> = scene.nodes().map(|n| (n, Mat4::IDENTITY)).collect();
     while let Some((node, parent)) = stack.pop() {
@@ -166,6 +181,13 @@ pub fn parse_painted(bytes: &[u8], folder: Option<&Path>) -> Result<Parsed> {
             match prim.get(&gltf::Semantic::Extras(NUMBER_ATTRIBUTE.into())).and_then(|a| gltf::accessor::util::Iter::<f32>::new(a, |b| buffers.get(b.index()).map(|v| v.as_slice()))) {
                 Some(it) => numbers.extend(it.chain(std::iter::repeat(f32::NAN)).take(count as usize)),
                 None => all_numbered = false,
+            }
+            match reader.read_colors(0) {
+                Some(c) => {
+                    any_colour = true;
+                    point_colour.extend(c.into_rgba_f32().chain(std::iter::repeat([1.0; 4])).take(count as usize));
+                }
+                None => point_colour.resize(pos.len(), [1.0, 1.0, 1.0, 0.0]),
             }
             match reader.read_tex_coords(0) {
                 Some(uv) => {
@@ -217,6 +239,13 @@ pub fn parse_painted(bytes: &[u8], folder: Option<&Path>) -> Result<Parsed> {
                 by_number[n as usize] = p;
             }
         }
+        if any_colour {
+            let mut by_number_colour = vec![[1.0, 1.0, 1.0, 0.0]; size];
+            for (&n, &c) in at.iter().zip(&point_colour) {
+                by_number_colour[n as usize] = c;
+            }
+            point_colour = by_number_colour;
+        }
         for t in &mut tris {
             *t = t.map(|i| at[i as usize]);
         }
@@ -230,7 +259,9 @@ pub fn parse_painted(bytes: &[u8], folder: Option<&Path>) -> Result<Parsed> {
     // With no pictures the UVs and materials are still kept, for a program that wants them back (`transfer.rs`).
     let layout = (!painted && (any_uv || !one) && few).then(|| Painting { uv: Arc::new(corner_uv.clone()), mat: Arc::new(if one { Vec::new() } else { tri_mat.clone() }), source: Arc::default() });
     let painting = (painted && few).then(|| Painting { uv: Arc::new(corner_uv), mat: Arc::new(if one { Vec::new() } else { tri_mat }), source: Arc::new(Source { materials: gather.materials, images: gather.images }) });
-    Ok(Parsed { pos, tris, painting, layout, material_names: names, numbered })
+    let colour: Vec<u32> = if any_colour { point_colour.iter().map(|c| crate::colour::from_glb([to_srgb(c[0]), to_srgb(c[1]), to_srgb(c[2]), c[3]])).collect() } else { Vec::new() };
+    let colour = if colour.iter().any(|&c| crate::colour::amount(c) > 0) { colour } else { Vec::new() };
+    Ok(Parsed { pos, tris, painting, layout, material_names: names, numbered, colour })
 }
 
 fn load_uri(uri: &str, folder: Option<&Path>) -> Result<Vec<u8>> {
@@ -272,7 +303,18 @@ pub fn write(w: &mut impl Write, scene: &Scene, progress: &Progress) -> Result<(
     let nrm = super::vertex_normals(&scene.pos, &scene.tris);
     let bounds = crate::mesh::Bounds::of(scene.pos.iter().copied());
     let (pn, tn) = (scene.pos.len() * 12, scene.tris.len() * 12);
-    let json = serde_json::json!({
+    // The painted colour as `COLOR_0`: the paint over white, in linear light as glTF has it, with how much paint in the fourth byte.
+    let colour: Vec<[u8; 4]> = if scene.colour.len() == scene.pos.len() {
+        scene.colour.iter().map(|&c| {
+            let g = crate::colour::to_glb(c);
+            let lin = |x: u8| (to_linear(x as f32 / 255.0) * 255.0).round() as u8;
+            [lin(g[0]), lin(g[1]), lin(g[2]), g[3]]
+        }).collect()
+    } else {
+        Vec::new()
+    };
+    let cn = colour.len() * 4;
+    let mut json = serde_json::json!({
         "asset": { "version": "2.0", "generator": "Barro" },
         "scene": 0,
         "scenes": [{ "nodes": [0] }],
@@ -290,11 +332,17 @@ pub fn write(w: &mut impl Write, scene: &Scene, progress: &Progress) -> Result<(
             { "bufferView": 2, "componentType": 5125, "count": scene.tris.len() * 3, "type": "SCALAR" },
         ],
     });
+    if cn > 0 {
+        json["meshes"][0]["primitives"][0]["attributes"]["COLOR_0"] = serde_json::json!(3);
+        json["bufferViews"].as_array_mut().unwrap().push(serde_json::json!({ "buffer": 0, "byteOffset": pn * 2 + tn, "byteLength": cn, "target": 34962 }));
+        json["accessors"].as_array_mut().unwrap().push(serde_json::json!({ "bufferView": 3, "componentType": 5121, "normalized": true, "count": colour.len(), "type": "VEC4" }));
+        json["buffers"][0]["byteLength"] = serde_json::json!(pn * 2 + tn + cn);
+    }
     let mut json = serde_json::to_vec(&json)?;
     while json.len() % 4 != 0 {
         json.push(b' ');
     }
-    let bin_len = pn * 2 + tn;
+    let bin_len = pn * 2 + tn + cn;
     let total = 12 + 8 + json.len() + 8 + bin_len;
     if total > u32::MAX as usize {
         bail!("this mesh is too big for one glTF file (4 GB); export it as OBJ or STL instead");
@@ -313,6 +361,7 @@ pub fn write(w: &mut impl Write, scene: &Scene, progress: &Progress) -> Result<(
     w.write_all(bytemuck::cast_slice(&nrm))?;
     progress.set(0.7);
     w.write_all(bytemuck::cast_slice(&scene.tris))?;
+    w.write_all(bytemuck::cast_slice(&colour))?;
     Ok(())
 }
 
@@ -320,6 +369,34 @@ pub fn write(w: &mut impl Write, scene: &Scene, progress: &Progress) -> Result<(
 mod tests {
     use super::*;
     use crate::io::tests::sample;
+
+    /// The paint goes out as COLOR_0 (over white, in linear light) and comes back as it was, near enough for a byte through linear light, its amount exactly.
+    #[test]
+    fn painted_colour_goes_out_as_color_0_and_comes_back() {
+        let mut scene = sample();
+        let n = scene.pos.len();
+        let colour: Vec<u32> = (0..n).map(|i| if i % 3 == 0 { crate::colour::BARE } else { crate::colour::pack([(i * 37 % 256) as u8, 200, 30, if i % 3 == 1 { 255 } else { 128 }]) }).collect();
+        scene.colour = Arc::new(colour.clone());
+        let mut bytes = Vec::new();
+        write(&mut bytes, &scene, &Progress::default()).unwrap();
+        assert_eq!(bytes.len() % 4, 0);
+        let gltf = gltf::Gltf::from_slice(&bytes).unwrap();
+        let attr = gltf.meshes().next().unwrap().primitives().next().unwrap().get(&gltf::Semantic::Colors(0)).expect("COLOR_0");
+        assert_eq!((attr.count(), attr.normalized()), (n, true));
+        let back = parse_painted(&bytes, None).unwrap();
+        assert_eq!(back.pos, scene.pos);
+        for (a, b) in colour.iter().zip(&back.colour) {
+            let (a, b) = (crate::colour::unpack(*a), crate::colour::unpack(*b));
+            assert_eq!(a[3], b[3]);
+            if a[3] == 255 {
+                assert!(a.iter().zip(&b).all(|(x, y)| (*x as i32 - *y as i32).abs() <= 6), "{a:?} {b:?}");
+            }
+        }
+        // A model with no paint writes no COLOR_0 and reads back none.
+        let mut plain = Vec::new();
+        write(&mut plain, &sample(), &Progress::default()).unwrap();
+        assert!(parse_painted(&plain, None).unwrap().colour.is_empty());
+    }
 
     #[test]
     fn glb_round_trips_the_mesh() {

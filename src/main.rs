@@ -18,6 +18,7 @@ mod bridge;
 mod boolcdt;
 mod blend;
 mod boolean;
+mod colour;
 mod combine;
 mod brush;
 mod io;

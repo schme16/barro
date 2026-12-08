@@ -172,7 +172,7 @@ fn verb(op: Op, smooth: bool) -> &'static str {
 }
 
 fn into_mesh(p: Part) -> SculptMesh {
-    MeshData { pos: p.pos, tris: Arc::new(p.tris), mask: p.mask, hidden: Arc::new(p.hidden), sets: Arc::new(p.sets), multi: None, layers: None, skin: None }.into_mesh()
+    MeshData { pos: p.pos, tris: Arc::new(p.tris), mask: p.mask, colour: Default::default(), hidden: Arc::new(p.hidden), sets: Arc::new(p.sets), multi: None, layers: None, skin: None }.into_mesh()
 }
 
 /// A size said the way the remesh menu says it: "0.0123".
@@ -351,7 +351,7 @@ impl BarroApp {
                     let t = Instant::now();
                     let scene = snap.into_scene();
                     let mask: Vec<f32> = scene.layers.iter().find(|l| l.name == crate::mask::LAYER).map(|l| l.values.clone()).unwrap_or_default();
-                    let before = MeshData { pos: scene.pos.clone(), tris: scene.tris.clone(), mask: mask.clone(), hidden: scene.hidden.clone(), sets: scene.sets.clone(), multi: a_multi, layers: None, skin: None };
+                    let before = MeshData { pos: scene.pos.clone(), tris: scene.tris.clone(), mask: mask.clone(), colour: scene.colour.clone(), hidden: scene.hidden.clone(), sets: scene.sets.clone(), multi: a_multi, layers: None, skin: None };
                     let say = |f: f32| {
                         p.set(f * 0.95);
                         ctx2.request_repaint();
@@ -412,7 +412,7 @@ impl BarroApp {
                             }
                         }
                         let hidden_after = crate::hide::carry_remesh(&hidden_all, &out.tris, &out.source);
-                        (MeshData { pos: out.pos, tris: Arc::new(out.tris), mask: mask_after, hidden: Arc::new(hidden_after), sets: Arc::new(sets_after), multi: None, layers: None, skin: None }.into_mesh(), None)
+                        (MeshData { pos: out.pos, tris: Arc::new(out.tris), mask: mask_after, colour: Default::default(), hidden: Arc::new(hidden_after), sets: Arc::new(sets_after), multi: None, layers: None, skin: None }.into_mesh(), None)
                     } else {
                         let a_in = Input { pos: &scene.pos, tris: &scene.tris, mask: &mask, hidden: &scene.hidden, sets: &scene.sets };
                         let b_in = Input { pos: &b_pos, tris: &b_tris, mask: &b_data.mask, hidden: &b_data.hidden, sets: &b_data.sets };
@@ -420,6 +420,12 @@ impl BarroApp {
                         let out = boolean::run(&a_in, &b_in, &Options { op, seam_set }, &ctl)?;
                         (into_mesh(out.part), Some(out.report))
                     };
+                    // The colour of each new point is that of the nearest place on either model (the second's moved into the first's space).
+                    let mut mesh = mesh;
+                    let colour = crate::colour::carry_nearest(&[(&scene.pos, &scene.tris, &scene.colour), (&b_pos, &b_tris, &b_data.colour)], &mesh.pos);
+                    if !colour.is_empty() {
+                        mesh.colour.install(colour);
+                    }
                     let after = MeshData::of(&mesh);
                     let pos_cache = PageCache::build(&mesh.pos);
                     p.set(1.0);

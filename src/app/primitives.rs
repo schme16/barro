@@ -145,7 +145,7 @@ impl BarroApp {
                     let before = replacing.map(|(snap, multi, skin)| {
                         let scene = snap.into_scene();
                         let mask: Vec<f32> = scene.layers.iter().find(|l| l.name == crate::mask::LAYER).map(|l| l.values.clone()).unwrap_or_default();
-                        MeshData { pos: scene.pos, tris: scene.tris, mask, hidden: scene.hidden, sets: scene.sets, multi, layers: None, skin }
+                        MeshData { pos: scene.pos, tris: scene.tris, mask, colour: scene.colour, hidden: scene.hidden, sets: scene.sets, multi, layers: None, skin }
                     });
                     Ok(Made { mesh, pos_cache, after, before })
                 })
@@ -171,7 +171,7 @@ impl BarroApp {
                 pool().install(|| {
                     let scene = snap.into_scene();
                     let mask: Vec<f32> = scene.layers.iter().find(|l| l.name == crate::mask::LAYER).map(|l| l.values.clone()).unwrap_or_default();
-                    let mesh = MeshData { pos: scene.pos, tris: scene.tris, mask, hidden: scene.hidden, sets: scene.sets, multi, layers: None, skin: None }.into_mesh();
+                    let mesh = MeshData { pos: scene.pos, tris: scene.tris, mask, colour: scene.colour, hidden: scene.hidden, sets: scene.sets, multi, layers: None, skin: None }.into_mesh();
                     let pos_cache = PageCache::build(&mesh.pos);
                     Ok(Made { mesh, pos_cache, after: None, before: None })
                 })

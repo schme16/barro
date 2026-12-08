@@ -103,6 +103,8 @@ fn object_snapshot(mesh: &SculptMesh, pos_cache: &mut PageCache<Vec3>, mask_cach
         multires: mesh.multi.clone(),
         hidden: mesh.hide.bits().clone(),
         sets: mesh.sets.ids().clone(),
+        // The colour is shared, not copied: the next paint after this copies it once (`colour.rs`).
+        colour: mesh.colour.shared().clone(),
         // The painting of a model that came painted: shared, never copied (it doesn't change while you sculpt).
         painting: mesh.skin().map(|s| s.painting()),
         ..Scene::default()
@@ -324,7 +326,9 @@ fn short(path: &Path) -> String {
 }
 
 /// A mesh from a scene's parts, as the sculpt mesh wants it (a project's points are already in page order).
-fn mesh_of(format: Format, pos: Vec<Vec3>, tris: Arc<Vec<[u32; 3]>>, multires: Option<Arc<crate::multires::Multires>>, hidden: &Arc<Vec<u64>>, sets: &Arc<Vec<u16>>, layers: Vec<Layer>, painting: Option<crate::skin::Painting>) -> (SculptMesh, Option<crate::skin::Painting>) {
+fn mesh_of(format: Format, pos: Vec<Vec3>, tris: Arc<Vec<[u32; 3]>>, multires: Option<Arc<crate::multires::Multires>>, hidden: &Arc<Vec<u64>>, sets: &Arc<Vec<u16>>, layers: Vec<Layer>, colour: &Arc<Vec<u32>>, painting: Option<crate::skin::Painting>) -> (SculptMesh, Option<crate::skin::Painting>) {
+    // A file other than a project has its points sorted into pages below, so its colours (a `.glb`'s) go through the same sort.
+    let colour: Arc<Vec<u32>> = if colour.len() != pos.len() || format == Format::Barro { colour.clone() } else { Arc::new(crate::mesh::paged_order(&pos).iter().map(|&old| colour[old as usize]).collect()) };
     // Read fresh, so nothing else holds the triangles yet.
     let tris = Arc::try_unwrap(tris).unwrap_or_else(|shared| (*shared).clone());
     // A painting's UVs go by triangle, so they are put in the order the mesh sorts its triangles into.
@@ -345,6 +349,9 @@ fn mesh_of(format: Format, pos: Vec<Vec3>, tris: Arc<Vec<[u32; 3]>>, multires: O
     }
     crate::sculptlayers::import(&mut mesh, &layers);
     mesh.mask = crate::mask::Mask::from_layers(layers, mesh.pos.len());
+    if colour.len() == mesh.pos.len() {
+        mesh.colour.install_shared(colour);
+    }
     (mesh, painting)
 }
 
@@ -365,13 +372,13 @@ fn load(path: &Path, progress: &Progress) -> anyhow::Result<Loaded> {
         crate::tidy::tidy_scene(&mut scene);
     }
     let refs = crate::refpics::open(&scene.settings, &scene.pictures, path.parent());
-    let Scene { name, pos, tris, layers, view, settings, origin, multires, hidden, sets, props, more, active, folders, skeleton, thumb: _, pictures: _, painting } = scene;
+    let Scene { name, pos, tris, layers, colour, view, settings, origin, multires, hidden, sets, props, more, active, folders, skeleton, thumb: _, pictures: _, painting } = scene;
     let first_name = if props.name.is_empty() { name.clone() } else { props.name.clone() };
     // The mesh sorts its points into pages; Blender's numbers are carried through the same sort.
     let numbers = numbers.filter(|n| n.len() == pos.len() && more.is_empty()).map(|n| super::blender::numbers_in_mesh_order(&pos, &n));
     // Every object's mask is applied here, on the worker, in its mesh's vertex order: the window only swaps meshes in.
     // A layout goes through the mesh's sort of its triangles as a painting does, so it is carried as one for that.
-    let (mut mesh, painting) = mesh_of(format, pos, tris, multires, &hidden, &sets, layers, painting.or(layout));
+    let (mut mesh, painting) = mesh_of(format, pos, tris, multires, &hidden, &sets, layers, &colour, painting.or(layout));
     let layout = match painting {
         Some(p) if p.source.materials.is_empty() => Some(p),
         p => {
@@ -381,7 +388,7 @@ fn load(path: &Path, progress: &Progress) -> anyhow::Result<Loaded> {
     };
     let mut parts = vec![(first_name, props, mesh)];
     for s in more {
-        let (mut mesh, painting) = mesh_of(format, s.pos, s.tris, s.multires, &s.hidden, &s.sets, s.layers, s.painting);
+        let (mut mesh, painting) = mesh_of(format, s.pos, s.tris, s.multires, &s.hidden, &s.sets, s.layers, &s.colour, s.painting);
         paint_mesh(&mut mesh, painting, &s.name, &mut notes);
         parts.push((s.name, s.props, mesh));
     }

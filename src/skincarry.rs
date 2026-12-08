@@ -174,7 +174,7 @@ mod tests {
     use crate::skinundo_tests::painted;
 
     fn level_above(m: &SculptMesh) -> SculptMesh {
-        let src = Source { pos: &m.pos, tris: &m.tris, adj: &m.adj, mask: &[], hidden: &[], sets: &[], multi: None };
+        let src = Source { pos: &m.pos, tris: &m.tris, adj: &m.adj, mask: &[], colour: &[], hidden: &[], sets: &[], multi: None };
         multires::subdivide_with(&src, Rule::Simple, &|_| {}).unwrap()
     }
 
