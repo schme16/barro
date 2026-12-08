@@ -21,12 +21,13 @@
 //!    (`repair_field`): at a cell with two sheets one corner is turned inside so they join, and where the nearest-normal sign flips between
 //!    two neighbours far from any surface (a scan that crosses itself) the corners the field never reached are filled in so the quads there have their cells.
 //!    Left alone that mean rounds every edge and corner off to about a voxel (a cube's corner comes out up to 0.9 voxel in). With
-//!    `sharp` set each point is instead the one nearest all the planes of the old surface at the cell's crossings (a plane is the
-//!    old triangle the lattice edge goes through, with the crossing found on it, `qef_point`): the least
+//!    `sharp` set each point is instead the one nearest all the planes of the old surface at the cell (a plane is the old triangles that reach
+//!    the cell's box, the ones facing alike counted as one, `cell_bins`, `cell_planes`, `qef_point`): the least
 //!    squares point of dual contouring, solved by an eigen decomposition that drops any direction with under a tenth of the biggest
 //!    eigenvalue, so a flat or gently bent patch has one direction of planes and keeps the mean while a crease (two directions) or a
-//!    corner (three) is found. It is held inside the cell, so the cells keep their order and the mesh stays manifold, and a cell that
-//!    is the cap of a hole (no old triangle within a voxel and a half) keeps the mean.
+//!    corner (three) is found. It may go up to half a voxel outside the cell (a crease that runs just beside a cell is the point of that
+//!    cell, or the next one's is a face's and the triangle between them cuts across the crease; quads join cells, not places, so the
+//!    mesh stays closed and manifold), and a cell that is the cap of a hole (no old triangle within a voxel and a half) keeps the mean.
 //!
 //! Each new point also remembers the old triangle it sits nearest and where on it (`Carry`), which is how
 //! the mask goes across, and how colour and face sets will.
@@ -53,8 +54,15 @@ pub(crate) const SNAP: f32 = 0.5;
 /// Sharp points: an eigenvalue of the planes' quadric under this fraction of the biggest is dropped (dual contouring's 0.1), so a
 /// surface bent by less than about 40 degrees across a cell keeps its mean and only a real crease or corner moves the point.
 const SHARP_CUT: f32 = 0.1;
-/// Sharp points: how far (in voxels) outside its cell a point may go. None: the quads' order depends on the points staying in their cells.
-const SHARP_REACH: f32 = 0.0;
+/// Sharp points: the most planes (one for each direction the old surface faces in a cell) a cell's point is fitted to.
+const SHARP_PLANES: usize = 8;
+/// Sharp points: two triangles whose normals are within this cosine (15 degrees) of each other are one plane in a cell's fit.
+const SHARP_SAME: f32 = 0.966;
+/// Sharp points: how far (in voxels) outside its cell a point may go. Half a voxel: a crease that runs beside a cell, not through it, is up to
+/// that far from the cell's box, and a point held inside the box (as it was, at none) is a face's, so the triangle to the next cell's crease
+/// point cuts a dent across the edge (0.3 to 0.45 of a voxel on a cube turned off the lattice; at a quarter voxel still 0.05 to 0.2). The
+/// quads join cells, not places, so the mesh is as closed and manifold as ever.
+const SHARP_REACH: f32 = 0.5;
 /// The most blocks the dense table may hold (4 bytes each).
 pub(crate) const MAX_TABLE: u64 = 24_000_000;
 /// Triangles made for each square of surface one voxel across, measured on spheres and bumpy blobs (see the tests).
@@ -610,6 +618,112 @@ pub(crate) fn qef_point(planes: &[(Vec3, Vec3)], mean: Vec3) -> Vec3 {
     x
 }
 
+/// For a sharp remesh: of one block's old triangles (`keys` low 32 bits, as the block's list is kept; `at` gives a triangle's corners in lattice
+/// units) the ones whose bounding box reaches each of its cells (the cell and its lattice edges: the box from the cell's corner to a voxel on from it), laid
+/// out cell after cell. Returns the triangles and, for cell `i`, where its run starts (`[i]`) and ends (`[i + 1]`).
+fn cell_bins(keys: &[u64], at: &dyn Fn(u32) -> [Vec3; 3], origin: Vec3) -> (Vec<u32>, Vec<u32>) {
+    let range = |lo: f32, hi: f32| -> Option<(usize, usize)> {
+        let (a, b) = ((lo - 1.0).ceil().max(0.0), hi.floor().min(B as f32 - 1.0));
+        (a <= b).then(|| (a as usize, b as usize))
+    };
+    let mut pairs: Vec<(u16, u32)> = Vec::with_capacity(keys.len() * 8);
+    for &key in keys {
+        let ti = (key & 0xffff_ffff) as u32;
+        let [a, b, c] = at(ti).map(|p| p - origin);
+        let (mn, mx) = (a.min(b).min(c), a.max(b).max(c));
+        let (Some(x), Some(y), Some(z)) = (range(mn.x, mx.x), range(mn.y, mx.y), range(mn.z, mx.z)) else { continue };
+        for cz in z.0..=z.1 {
+            for cy in y.0..=y.1 {
+                for cx in x.0..=x.1 {
+                    pairs.push((((cz * B + cy) * B + cx) as u16, ti));
+                }
+            }
+        }
+    }
+    pairs.sort_unstable();
+    let mut start = vec![0u32; B3 + 1];
+    for &(c, _) in &pairs {
+        start[c as usize + 1] += 1;
+    }
+    for i in 0..B3 {
+        start[i + 1] += start[i];
+    }
+    (pairs.into_iter().map(|(_, t)| t).collect(), start)
+}
+
+/// The middle of what is left of triangle `t` inside the unit box at `cell` (the mean of the clipped polygon's corners), or none if it never
+/// reaches it (a hair of slack, so a triangle lying in the box's wall counts for both cells).
+fn clipped_middle(t: [Vec3; 3], cell: Vec3) -> Option<Vec3> {
+    const SLACK: f32 = 1e-4;
+    let mut poly = [Vec3::ZERO; 12];
+    let mut n = 3;
+    for k in 0..3 {
+        poly[k] = t[k] - cell;
+    }
+    for axis in 0..3 {
+        for high in [false, true] {
+            let mut out = [Vec3::ZERO; 12];
+            let mut m = 0;
+            let depth = |p: Vec3| if high { 1.0 + SLACK - p[axis] } else { p[axis] + SLACK };
+            for i in 0..n {
+                let (p, q) = (poly[i], poly[(i + 1) % n]);
+                let (dp, dq) = (depth(p), depth(q));
+                if dp >= 0.0 {
+                    out[m] = p;
+                    m += 1;
+                }
+                if (dp >= 0.0) != (dq >= 0.0) {
+                    out[m] = p + (q - p) * (dp / (dp - dq));
+                    m += 1;
+                }
+            }
+            if m == 0 {
+                return None;
+            }
+            poly = out;
+            n = m;
+        }
+    }
+    Some(poly[..n].iter().sum::<Vec3>() / n as f32 + cell)
+}
+
+/// A sharp remesh's planes at a cell: of the old triangles that reach the cell's box (`near`, from `cell_bins`) each puts a plane down (its middle
+/// inside the box and its unit normal), and the ones facing alike (within `SHARP_SAME`) are one, at the mean of their middles, so the many
+/// small triangles of a finely sculpted side weigh no more than the one big triangle of the side across the edge (the fit counts each direction
+/// once). Meeting the edge of the box is enough: a cell the edge of a cube only clips the corner of still hears the face it clips, and so
+/// puts its point on the edge, where the crossings of its own lattice edges would have said one face only and left a dent at the next cell.
+/// Returns how many planes are in `planes`.
+fn cell_planes(near: &[u32], at: &dyn Fn(u32) -> [Vec3; 3], cell: Vec3, planes: &mut [(Vec3, Vec3); SHARP_PLANES]) -> usize {
+    // Each plane so far: the sum of normals, the sum of middles and how many went in.
+    let mut sums = [(Vec3::ZERO, Vec3::ZERO, 0f32); SHARP_PLANES];
+    let mut np = 0;
+    for &ti in near {
+        let t = at(ti);
+        let nn = (t[1] - t[0]).cross(t[2] - t[0]);
+        if nn.length_squared() < 1e-12 {
+            continue;
+        }
+        let nn = nn.normalize();
+        let Some(mid) = clipped_middle(t, cell) else { continue };
+        let slot = (0..np).find(|&k| sums[k].0.normalize().dot(nn) > SHARP_SAME).or_else(|| (np < SHARP_PLANES).then(|| np));
+        let Some(k) = slot else { continue };
+        if k == np {
+            np += 1;
+        }
+        sums[k].0 += nn;
+        sums[k].1 += mid;
+        sums[k].2 += 1.0;
+    }
+    let mut out = 0;
+    for &(n, m, c) in &sums[..np] {
+        if n.length_squared() > 1e-12 {
+            planes[out] = (m / c, n.normalize());
+            out += 1;
+        }
+    }
+    out
+}
+
 /// Which triangles touch a hole: the ones with a point that has an edge only one triangle uses (the rim of a hole, or a
 /// loose flap) or more than two do. A point of a watertight surface has as many neighbours as triangles.
 pub fn rim_triangles(adj: &Adjacency, tris: &[[u32; 3]], n: usize) -> Vec<bool> {
@@ -631,9 +745,9 @@ pub fn remesh_with(pos: &[Vec3], tris: &[[u32; 3]], adj: &Adjacency, size: f32, 
     remesh_opts(pos, tris, adj, size, sign, false, ctl)
 }
 
-/// The same, with `sharp` to keep the old surface's edges and corners (each point at the least squares fit to the old surface's planes
-/// at the cell's crossings, see `qef_point`) instead of rounding them to the voxel size. Costs a little more per cell on the surface and
-/// nothing off it.
+/// The same, with `sharp` to keep the old surface's edges and corners (each point at the least squares fit to the planes of the old
+/// triangles at the cell, see `cell_planes` and `qef_point`) instead of rounding them to the voxel size. Costs a little more per cell on the
+/// surface and nothing off it.
 pub fn remesh_opts(pos: &[Vec3], tris: &[[u32; 3]], adj: &Adjacency, size: f32, sign: Sign, sharp: bool, ctl: &Ctl) -> Result<Remeshed, Stop> {
     let fail = |s: &str| Err(Stop::Failed(s.to_string()));
     if !(size > 0.0) || !size.is_finite() {
@@ -864,6 +978,8 @@ pub fn remesh_opts(pos: &[Vec3], tris: &[[u32; 3]], adj: &Adjacency, size: f32, 
         }
         let (v, tid) = gather(bi, dist, which);
         let o = grid.block_coords(groups[bi].0 as usize) * B as i32;
+        // For a sharp remesh, the old triangles whose box reaches each cell of the block, so a cell can look at the surface the points of its box lie on.
+        let (bins, bin_at) = if sharp { cell_bins(&keys[groups[bi].1..groups[bi].2], &|ti| tris[ti as usize].map(lat), o.as_vec3()) } else { (Vec::new(), Vec::new()) };
         for cz in 0..B {
             for cy in 0..B {
                 for cx in 0..B {
@@ -894,72 +1010,11 @@ pub fn remesh_opts(pos: &[Vec3], tris: &[[u32; 3]], adj: &Adjacency, size: f32, 
                     let cell = (o + IVec3::new(cx as i32, cy as i32, cz as i32)).as_vec3();
                     let mut sum = Vec3::ZERO;
                     let mut n = 0.0;
-                    // The planes of the old surface at the crossings, for a sharp remesh: a point and a unit normal each.
-                    let mut planes = [(Vec3::ZERO, Vec3::ZERO); 12];
-                    let mut np = 0;
-                    // The old triangles nearest the cell's corners (up to eight different ones), the ones a crossing can be on.
-                    let mut near = [0u32; 8];
-                    let mut nnear = 0;
-                    if sharp {
-                        for k in 0..8 {
-                            let ti = tid[corner(k)];
-                            if ti != u32::MAX && !near[..nnear].contains(&ti) {
-                                near[nnear] = ti;
-                                nnear += 1;
-                            }
-                        }
-                    }
                     for (a, b) in EDGES {
                         if (vals[a] < 0.0) != (vals[b] < 0.0) {
                             let t = vals[a] / (vals[a] - vals[b]);
                             let pa = Vec3::new((a & 1) as f32, ((a >> 1) & 1) as f32, (a >> 2) as f32);
                             let pb = Vec3::new((b & 1) as f32, ((b >> 1) & 1) as f32, (b >> 2) as f32);
-                            if sharp {
-                                // Where the edge really meets the old surface, and the plane there: the old triangle that the edge
-                                // (a segment of the lattice) passes through, of the ones nearest the cell's corners, the hit nearest the
-                                // linear guess (which is off near a crease, where the field is the distance to the edge, not to a face).
-                                let mut hit: Option<(f32, f32, Vec3)> = None;
-                                for &ti in &near[..nnear] {
-                                    let [ta, tb, tc] = tris[ti as usize].map(|v| lat(v) - cell);
-                                    let (e1, e2, dir) = (tb - ta, tc - ta, pb - pa);
-                                    let h = dir.cross(e2);
-                                    let det = e1.dot(h);
-                                    if det.abs() < 1e-9 {
-                                        continue;
-                                    }
-                                    let (s, f) = (pa - ta, 1.0 / det);
-                                    let u = f * s.dot(h);
-                                    let q = s.cross(e1);
-                                    let (v, tt) = (f * dir.dot(q), f * e2.dot(q));
-                                    let tol = 1e-3;
-                                    if u < -tol || v < -tol || u + v > 1.0 + tol || tt < -tol || tt > 1.0 + tol {
-                                        continue;
-                                    }
-                                    let nn = e1.cross(e2);
-                                    if nn.length_squared() < 1e-12 {
-                                        continue;
-                                    }
-                                    let miss = (tt - t).abs();
-                                    if hit.map_or(true, |(m, _, _)| miss < m) {
-                                        hit = Some((miss, tt.clamp(0.0, 1.0), nn.normalize()));
-                                    }
-                                }
-                                // With no triangle through the edge (a thin or open place), the one nearest the end that is nearer the surface.
-                                if hit.is_none() {
-                                    let ti = tid[corner(if vals[a].abs() <= vals[b].abs() { a } else { b })];
-                                    if ti != u32::MAX {
-                                        let [ta, tb, tc] = tris[ti as usize].map(lat);
-                                        let nn = (tb - ta).cross(tc - ta);
-                                        if nn.length_squared() > 1e-12 {
-                                            hit = Some((0.0, t, nn.normalize()));
-                                        }
-                                    }
-                                }
-                                if let Some((_, tt, nn)) = hit {
-                                    planes[np] = (pa + (pb - pa) * tt, nn);
-                                    np += 1;
-                                }
-                            }
                             sum += pa + (pb - pa) * t;
                             n += 1.0;
                         }
@@ -988,13 +1043,15 @@ pub fn remesh_opts(pos: &[Vec3], tris: &[[u32; 3]], adj: &Adjacency, size: f32, 
                     let mut lat_p = lat_p;
                     let mut best = nearest(lat_p);
                     // A point more than a voxel and a half from any old triangle is the cap of a hole: it stays where the field put it.
-                    if sharp && np > 0 && best.0 <= 2.25 {
-                        for pl in planes[..np].iter_mut() {
-                            pl.0 += cell;
-                        }
-                        let x = qef_point(&planes[..np], lat_p);
-                        let lo = cell - Vec3::splat(SHARP_REACH);
-                        lat_p = x.clamp(lo, cell + Vec3::splat(1.0 + SHARP_REACH));
+                    let mut planes = [(Vec3::ZERO, Vec3::ZERO); SHARP_PLANES];
+                    let np = if sharp && best.0 <= 2.25 {
+                        let ci = (cz * B + cy) * B + cx;
+                        cell_planes(&bins[bin_at[ci] as usize..bin_at[ci + 1] as usize], &|ti| tris[ti as usize].map(lat), cell, &mut planes)
+                    } else {
+                        0
+                    };
+                    if np > 0 {
+                        lat_p = qef_point(&planes[..np], lat_p).clamp(cell - Vec3::splat(SHARP_REACH), cell + Vec3::splat(1.0 + SHARP_REACH));
                         best = nearest(lat_p);
                     }
                     let (d2, ti, q, w) = best;
@@ -1406,6 +1463,159 @@ mod tests {
         let r = run_sharp(&holed, 0.103);
         assert_eq!(edge_problems(&r.tris), (0, 0), "a box with holes");
         assert_eq!(euler(&r), 2, "a box with holes");
+    }
+
+    /// A prism with the polygon `poly` (counter-clockwise, in x and y) from `-h` to `h` in z, as a mesh, and its true edges: a segment up each
+    /// corner and one along each rim of each cap.
+    fn prism(poly: &[(f32, f32)], h: f32) -> (SculptMesh, Vec<(Vec3, Vec3)>) {
+        let n = poly.len() as u32;
+        let mut pos = Vec::new();
+        for z in [-h, h] {
+            pos.extend(poly.iter().map(|&(x, y)| Vec3::new(x, y, z)));
+        }
+        let mut tris = Vec::new();
+        for i in 1..n - 1 {
+            tris.push([n, n + i, n + i + 1]);
+            tris.push([0, i + 1, i]);
+        }
+        let mut segs = Vec::new();
+        for i in 0..n {
+            let j = (i + 1) % n;
+            tris.push([i, j, n + j]);
+            tris.push([i, n + j, n + i]);
+            segs.push((pos[i as usize], pos[(i + n) as usize]));
+            segs.push((pos[i as usize], pos[j as usize]));
+            segs.push((pos[(i + n) as usize], pos[(j + n) as usize]));
+        }
+        (SculptMesh::new(pos, tris), segs)
+    }
+
+    /// How far a point is from a segment.
+    fn off_segment(p: Vec3, (a, b): (Vec3, Vec3)) -> f32 {
+        let ab = b - a;
+        let t = ((p - a).dot(ab) / ab.length_squared()).clamp(0.0, 1.0);
+        (p - (a + ab * t)).length()
+    }
+
+    /// What a remesh of a turned shape gets wrong along its true edges, in voxels: `edge` the worst and `mean` the mean distance of points along
+    /// the edges (the ends left out) from the new surface (a ragged edge has dents and bulges of a few tenths, a straight one none), `corner` the
+    /// worst of the corners, `faces` the worst distance of any new point from the old surface, `on` how many new points lie on a true edge (within
+    /// a fiftieth of a voxel) for each voxel of edge, and `volume` the new volume over the old.
+    struct EdgeReport {
+        edge: f32,
+        mean: f32,
+        corner: f32,
+        faces: f32,
+        on: f32,
+        volume: f32,
+    }
+
+    fn edge_report(old: &SculptMesh, segs: &[(Vec3, Vec3)], r: &Remeshed, size: f32) -> EdgeReport {
+        let off_old = |p: Vec3| old.tris.iter().map(|t| closest(p, old.pos[t[0] as usize], old.pos[t[1] as usize], old.pos[t[2] as usize]).2).fold(f32::MAX, f32::min).sqrt();
+        let (mut edge, mut sum, mut count, mut corner, mut length) = (0f32, 0f32, 0usize, 0f32, 0f32);
+        for &(a, b) in segs {
+            corner = corner.max(off_result(r, a)).max(off_result(r, b));
+            length += (b - a).length() / size;
+            let samples = ((b - a).length() / size * 3.0).ceil().max(4.0) as usize;
+            for k in 1..samples {
+                let d = off_result(r, a + (b - a) * (k as f32 / samples as f32));
+                edge = edge.max(d);
+                sum += d;
+                count += 1;
+            }
+        }
+        let faces = r.pos.iter().map(|&p| off_old(p)).fold(0.0, f32::max);
+        let on = r.pos.iter().filter(|&&p| segs.iter().any(|&s| off_segment(p, s) < 0.02 * size)).count();
+        EdgeReport { edge: edge / size, mean: sum / count as f32 / size, corner: corner / size, faces: faces / size, on: on as f32 / length, volume: (signed_volume(&r.pos, &r.tris) / signed_volume(&old.pos, &old.tris)) as f32 }
+    }
+
+    /// The cube turned 35 degrees about the vertical and 25 about the horizontal, and a box of 2 by 1 by 0.6 with a 45 degree bevel on one
+    /// edge turned the same way, each at a few places against the lattice: the worst of the lot is what `sharp_keeps_the_edges_of_turned_shapes_straight` holds.
+    fn turned_shapes() -> Vec<(&'static str, SculptMesh, Vec<(Vec3, Vec3)>)> {
+        let q = glam::Quat::from_euler(glam::EulerRot::YXZ, 35f32.to_radians(), 25f32.to_radians(), 0.0);
+        let cube_segs: Vec<(Vec3, Vec3)> = {
+            let c = |i: usize| Vec3::new(if i & 1 == 0 { -1.0 } else { 1.0 }, if i & 2 == 0 { -1.0 } else { 1.0 }, if i & 4 == 0 { -1.0 } else { 1.0 });
+            (0..8usize).flat_map(|i| (0..3).filter(move |k| i & (1 << k) == 0).map(move |k| (c(i), c(i | (1 << k))))).collect()
+        };
+        let (bevelled, bevel_segs) = prism(&[(-1.0, -0.5), (1.0, -0.5), (1.0, 0.25), (0.75, 0.5), (-1.0, 0.5)], 0.3);
+        let mut out = Vec::new();
+        for (name, m, segs) in [("cube", cube(), cube_segs), ("bevelled box", bevelled, bevel_segs)] {
+            for shift in [Vec3::new(0.013, 0.021, 0.007), Vec3::new(0.041, -0.017, 0.033), Vec3::new(-0.022, 0.038, -0.029)] {
+                let turn = |p: Vec3| q * p + shift;
+                out.push((name, SculptMesh::new(m.pos.iter().map(|&p| turn(p)).collect(), m.tris.to_vec()), segs.iter().map(|&(a, b)| (turn(a), turn(b))).collect()));
+            }
+        }
+        out
+    }
+
+    /// The shapes in `turned_shapes` (task 165) at about 22 and 40 voxels across, default and sharp, at three places against the lattice each:
+    /// prints what `edge_report` says (`--nocapture`). With Keep sharp edges the true edges come out straight to a hundredth of a voxel (they
+    /// rippled by 0.3 to 0.45 before: the planes a cell was fitted to came from the lattice edges it had crossings on, so a cell the crease
+    /// only clipped heard one face, and the point of a cell the crease passed beside was held inside the cell), corners within a fifth, faces
+    /// flat, the volume true to a few thousandths and the mesh closed; the default rounds them by a third to nine tenths of a voxel.
+    #[test]
+    fn sharp_keeps_the_edges_of_turned_shapes_straight() {
+        for (name, m, segs) in turned_shapes() {
+            for cells in [22.0f32, 40.0] {
+                let size = 2.0 / cells;
+                let (round, sharp) = (run(&m, size), run_sharp(&m, size));
+                let (d, e) = (edge_report(&m, &segs, &round, size), edge_report(&m, &segs, &sharp, size));
+                println!("{name} at {cells} across, default: edge worst {:.3} mean {:.3}, corner {:.3}, faces {:.3}, {:.2} points on an edge per voxel of it, volume {:.4}", d.edge, d.mean, d.corner, d.faces, d.on, d.volume);
+                println!("{name} at {cells} across, sharp:   edge worst {:.3} mean {:.3}, corner {:.3}, faces {:.3}, {:.2} points on an edge per voxel of it, volume {:.4}", e.edge, e.mean, e.corner, e.faces, e.on, e.volume);
+                assert!(e.edge < 0.1, "{name} at {cells}: an edge {:.3} voxels from the surface", e.edge);
+                assert!(e.mean < 0.01, "{name} at {cells}: edges {:.3} voxels from the surface on average", e.mean);
+                assert!(e.corner < 0.2, "{name} at {cells}: a corner {:.3} voxels from the surface", e.corner);
+                assert!(e.faces < 0.05, "{name} at {cells}: a point {:.3} voxels off the old surface", e.faces);
+                assert!((1.0 - e.volume).abs() < 0.003, "{name} at {cells}: volume {:.4}", e.volume);
+                assert!(e.on > 0.5, "{name} at {cells}: {:.2} points on an edge per voxel of it", e.on);
+                assert!(e.edge < d.edge * 0.25 && d.edge > 0.3, "{name} at {cells}: the default's edge {:.3}, sharp {:.3}", d.edge, e.edge);
+                assert_eq!(edge_problems(&sharp.tris), (0, 0), "{name} at {cells}");
+                assert_eq!(euler(&sharp), 2, "{name} at {cells}");
+            }
+        }
+    }
+
+    /// How many of a remesh's edges are folded over (the two triangles that share it turned more than a right angle from each other: a point
+    /// that crossed its neighbours leaves a pleat like that), and how far the new points are, the worst, from the old surface in voxels.
+    fn folds(old: &SculptMesh, r: &Remeshed, size: f32) -> (usize, f32) {
+        let normal = |t: [u32; 3]| (r.pos[t[1] as usize] - r.pos[t[0] as usize]).cross(r.pos[t[2] as usize] - r.pos[t[0] as usize]).normalize_or_zero();
+        let mut seen: HashMap<(u32, u32), Vec3> = HashMap::new();
+        let mut turned = 0;
+        for &t in r.tris.iter() {
+            let n = normal(t);
+            for k in 0..3 {
+                let (a, b) = (t[k], t[(k + 1) % 3]);
+                if let Some(m) = seen.get(&(b, a)) {
+                    turned += (n.dot(*m) < 0.0) as usize;
+                }
+                seen.insert((a, b), n);
+            }
+        }
+        let off = r.pos.iter().zip(&r.source).map(|(&p, c)| {
+            let t = old.tris[c.tri as usize];
+            closest(p, old.pos[t[0] as usize], old.pos[t[1] as usize], old.pos[t[2] as usize]).2.sqrt()
+        }).fold(0.0, f32::max);
+        (turned, off / size)
+    }
+
+    /// The sharp points may sit up to half a voxel outside their cell (so a crease that runs just outside a cell is found by it), which lets
+    /// two neighbours cross; on the shipped figures, the hard case, about as many edges come out folded over as with the default.
+    #[test]
+    fn sharp_points_outside_their_cells_do_not_fold_the_figures() {
+        use crate::starters::{Figure, build};
+        for f in [Figure::Male, Figure::FemaleStylised, Figure::Child, Figure::Head, Figure::Hand] {
+            let m = build(f);
+            let (lo, hi) = m.pos.iter().fold((Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)), |(a, b), &p| (a.min(p), b.max(p)));
+            let longest = (hi - lo).max_element();
+            for cells in [48.0, 83.0, 140.0] {
+                let size = longest / cells;
+                let (round, sharp) = (run(&m, size), run_sharp(&m, size));
+                let ((rt, ro), (st, so)) = (folds(&m, &round, size), folds(&m, &sharp, size));
+                println!("{} at {cells} voxels along: default {rt} of {} edges folded, worst {ro:.2} voxels off the old surface; sharp {st} of {}, worst {so:.2}", f.name(), round.tris.len(), sharp.tris.len());
+                assert!(st as f32 <= rt as f32 * 3.0 + 10.0, "{} at {cells}: {st} turned against {rt}", f.name());
+                assert!(so < ro + 0.5, "{} at {cells}: a point {so} voxels off the surface against {ro}", f.name());
+            }
+        }
     }
 
     #[test]
