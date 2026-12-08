@@ -46,6 +46,8 @@ mod cutparts;
 mod cutspecks;
 mod cuttool;
 mod decimate;
+mod retopo;
+mod retopofield;
 mod history;
 #[cfg(test)]
 mod skinundo_tests;
