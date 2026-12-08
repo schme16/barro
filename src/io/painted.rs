@@ -20,6 +20,8 @@ pub struct Part<'a> {
     pub pos: &'a [Vec3],
     pub tris: &'a [[u32; 3]],
     pub paint: Option<&'a Painting>,
+    /// The sculpt layers as morph targets (`morph.rs`), a delta for each of `pos`'s points; `pos` is the clay under them.
+    pub morphs: &'a [super::morph::Target],
 }
 
 /// What a picture's bytes are, for the glTF's `mimeType`.
@@ -74,6 +76,8 @@ pub fn write(w: &mut impl Write, parts: &[Part], progress: &Progress) -> Result<
         let mut nrm: Vec<Vec3> = Vec::new();
         let mut uv: Vec<[f32; 2]> = Vec::new();
         let mut lists: Vec<Vec<u32>> = vec![Vec::new()];
+        // Which of the part's points each written point is (a seam writes one twice), for the morph targets.
+        let mut origin: Vec<u32> = Vec::new();
         if let Some(p) = part.paint {
             // A point and a UV make one written point; the first time they come up it is made.
             let mut made: HashMap<(u32, [u32; 2]), u32> = HashMap::with_capacity(part.pos.len() * 2);
@@ -88,6 +92,7 @@ pub fn write(w: &mut impl Write, parts: &[Part], progress: &Progress) -> Result<
                         pos.push(part.pos[v as usize]);
                         nrm.push(normals[v as usize]);
                         uv.push(at);
+                        origin.push(v);
                         pos.len() as u32 - 1
                     });
                     lists[slot].push(id);
@@ -102,6 +107,7 @@ pub fn write(w: &mut impl Write, parts: &[Part], progress: &Progress) -> Result<
                         made[v as usize] = pos.len() as u32;
                         pos.push(part.pos[v as usize]);
                         nrm.push(normals[v as usize]);
+                        origin.push(v);
                     }
                     lists[0].push(made[v as usize]);
                 }
@@ -117,6 +123,16 @@ pub fn write(w: &mut impl Write, parts: &[Part], progress: &Progress) -> Result<
         if part.paint.is_some() {
             attributes.insert("TEXCOORD_0".into(), add(&mut bin, &mut accessors, bytemuck::cast_slice(&uv), 34962, serde_json::json!({ "componentType": 5126, "count": uv.len(), "type": "VEC2" })).into());
         }
+        // The layers as morph targets, the same accessors on every primitive.
+        let targets = if part.morphs.is_empty() {
+            None
+        } else {
+            let enc = super::morph::encode(part.morphs, Some(&origin), pos.len(), bin.views.len(), accessors.len(), bin.bytes.len());
+            bin.views.extend(enc.views.iter().cloned());
+            bin.bytes.extend_from_slice(&enc.bytes);
+            accessors.extend(enc.accessors.iter().cloned());
+            Some(enc)
+        };
         // The materials and their pictures, for a painted part: each picture once, as a texture of its own.
         let first_material = materials.len();
         if let Some(p) = part.paint {
@@ -155,7 +171,11 @@ pub fn write(w: &mut impl Write, parts: &[Part], progress: &Progress) -> Result<
             }
             primitives.push(prim);
         }
-        meshes.push(serde_json::json!({ "name": part.name, "primitives": primitives }));
+        let mut mesh = serde_json::json!({ "name": part.name, "primitives": primitives });
+        if let Some(enc) = &targets {
+            super::morph::attach(&mut mesh, enc, &part.morphs.iter().map(|t| t.name.clone()).collect::<Vec<_>>());
+        }
+        meshes.push(mesh);
         nodes.push(serde_json::json!({ "mesh": meshes.len() - 1, "name": part.name }));
     }
     let mut doc = serde_json::json!({
@@ -222,7 +242,7 @@ mod tests {
     fn a_painted_model_reads_back_with_its_uvs_materials_and_pictures() {
         let (pos, tris, paint) = quad();
         let mut bytes = Vec::new();
-        write(&mut bytes, &[Part { name: "Hero", pos: &pos, tris: &tris, paint: Some(&paint) }], &Progress::default()).unwrap();
+        write(&mut bytes, &[Part { name: "Hero", pos: &pos, tris: &tris, paint: Some(&paint), morphs: &[] }], &Progress::default()).unwrap();
         assert_eq!(bytes.len() % 4, 0);
         let got = crate::io::glb::parse_painted(&bytes, None).unwrap();
         // A seam makes a point twice: the file's points are more than the model's, and welding by place joins them again.
@@ -258,19 +278,19 @@ mod tests {
         paint.uv = Arc::new(uv);
         paint.mat = Arc::new(vec![0, 1, 0]);
         let mut bytes = Vec::new();
-        write(&mut bytes, &[Part { name: "Hero", pos: &pos, tris: &tris, paint: Some(&paint) }], &Progress::default()).unwrap();
+        write(&mut bytes, &[Part { name: "Hero", pos: &pos, tris: &tris, paint: Some(&paint), morphs: &[] }], &Progress::default()).unwrap();
         let got = crate::io::glb::parse_painted(&bytes, None).unwrap();
         assert_eq!(*got.painting.unwrap().mat, vec![0, 0, 1]);
         assert_eq!(got.tris.len(), 3);
         let wrong = Painting { uv: Arc::new(vec![[0.0; 2]; 3]), ..paint };
-        assert!(write(&mut Vec::new(), &[Part { name: "Hero", pos: &pos, tris: &tris, paint: Some(&wrong) }], &Progress::default()).is_err());
+        assert!(write(&mut Vec::new(), &[Part { name: "Hero", pos: &pos, tris: &tris, paint: Some(&wrong), morphs: &[] }], &Progress::default()).is_err());
     }
 
     #[test]
     fn clay_and_painted_objects_go_in_one_file_and_a_clay_one_has_no_maps() {
         let (pos, tris, paint) = quad();
         let mut bytes = Vec::new();
-        write(&mut bytes, &[Part { name: "A", pos: &pos, tris: &tris, paint: Some(&paint) }, Part { name: "B", pos: &pos, tris: &tris, paint: None }], &Progress::default()).unwrap();
+        write(&mut bytes, &[Part { name: "A", pos: &pos, tris: &tris, paint: Some(&paint), morphs: &[] }, Part { name: "B", pos: &pos, tris: &tris, paint: None, morphs: &[] }], &Progress::default()).unwrap();
         let g = gltf::Gltf::from_slice(&bytes).unwrap();
         assert_eq!(g.meshes().count(), 2);
         assert_eq!(g.nodes().map(|n| n.name().unwrap_or("").to_string()).collect::<Vec<_>>(), ["A", "B"]);
@@ -278,7 +298,7 @@ mod tests {
         let prims: Vec<_> = g.meshes().map(|m| m.primitives().filter(|p| p.material().index().is_some()).count()).collect();
         assert_eq!(prims, [2, 0]);
         let mut clay = Vec::new();
-        write(&mut clay, &[Part { name: "B", pos: &pos, tris: &tris, paint: None }], &Progress::default()).unwrap();
+        write(&mut clay, &[Part { name: "B", pos: &pos, tris: &tris, paint: None, morphs: &[] }], &Progress::default()).unwrap();
         assert!(crate::io::glb::parse_painted(&clay, None).unwrap().painting.is_none());
     }
 
@@ -291,7 +311,7 @@ mod tests {
         paint.uv = Arc::new(uv);
         paint.mat = Arc::new(vec![0, 1, 0]);
         let mut bytes = Vec::new();
-        write(&mut bytes, &[Part { name: "Hero", pos: &pos, tris: &tris, paint: Some(&paint) }], &Progress::default()).unwrap();
+        write(&mut bytes, &[Part { name: "Hero", pos: &pos, tris: &tris, paint: Some(&paint), morphs: &[] }], &Progress::default()).unwrap();
         assert_eq!(crate::io::glb::parse_painted(&bytes, None).unwrap().tris.len(), 2);
     }
 }

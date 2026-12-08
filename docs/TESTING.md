@@ -9,7 +9,7 @@ cargo test --release
 The remesh and the blend of every shipped starter at three voxel sizes (closed, no doubled edge, no pinched point by the print check's own counters),
 the mesh (closed, paged, tight pages, picking, normals), the brushes (Draw builds out and undo
 puts it back, inverted Draw digs, Smooth takes out a spike), the camera and the pen curve, the file formats (a `.barro` round trip, a cut-short or flipped
-file refused, a newer version named, OBJ, STL and glTF in and out, welding, atomic writes,
+file refused, a newer version named, OBJ, STL and glTF in and out (sculpt layers as morph targets: exact deltas and names, a lower level's, sparse and empty ones, a file from outside, the Export dialog's, painted and rigged files; `cargo test morph`), welding, atomic writes,
 the autosave timing and the recovery list). `cargo test --release timing -- --ignored
 --nocapture` times saving and opening at 330 thousand, 1.3 and 5.2 million triangles. the undo history (a packed step comes back bit for bit, only the top step stays unpacked, the budget lets the oldest go and keeps the newest, several objects' histories sharing one budget (the oldest step of any goes, each keeps its newest, pins count), undoing a split taking its new object away and redoing it bringing it back, mask steps, and a swapped-in different mesh undone and redone with strokes either side; `cargo test --release history_timing -- --ignored --nocapture` times packing a million-point step), the updater (versions, picking the file for each system, checksums, unpacking and swapping a
 tarball, a zip and a Mac app, and a whole check, download and install against a server on this

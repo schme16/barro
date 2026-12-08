@@ -560,7 +560,7 @@ fn write_for_umber(h: &Handoff, pos: &[Vec3], tris: &[[u32; 3]], paint: Option<&
     let painted = paint.as_ref().is_some_and(|p| !p.source.materials.is_empty());
     let name = h.sent.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     std::fs::create_dir_all(h.sent.parent().unwrap_or(Path::new("."))).map_err(|e| failed(e.into()))?;
-    let part = crate::io::painted::Part { name: &name, pos: &pos, tris: &tris, paint: paint.as_ref() };
+    let part = crate::io::painted::Part { name: &name, pos: &pos, tris: &tris, paint: paint.as_ref(), morphs: &[] };
     crate::io::atomic::write(&h.sent, false, |w| crate::io::painted::write(w, &[part], &Progress::default())).map_err(failed)?;
     progress.set(1.0);
     // The time of the file itself, so what comes after it in the folder is compared with when it was really written.
@@ -615,7 +615,7 @@ mod tests {
         let png = |c: [u8; 4]| Arc::new(crate::skin::tests::flat_png(8, 8, c));
         let source = Source { materials: vec![MaterialSpec { base: Some(0), normal: Some(1), rough_metal: Some(2), occlusion: Some(2), ..MaterialSpec::default() }], images: vec![png([180, 40, 30, 255]), png([128, 128, 255, 255]), png([255, 140, 0, 255])] };
         let paint = Painting { uv: Arc::new(uvs), mat: Arc::new(Vec::new()), source: Arc::new(source) };
-        crate::io::atomic::write(out, false, |w| crate::io::painted::write(w, &[crate::io::painted::Part { name: "Hero", pos: &g.pos, tris: &tris, paint: Some(&paint) }], &Progress::default())).unwrap();
+        crate::io::atomic::write(out, false, |w| crate::io::painted::write(w, &[crate::io::painted::Part { name: "Hero", pos: &g.pos, tris: &tris, paint: Some(&paint), morphs: &[] }], &Progress::default())).unwrap();
         tris.len()
     }
 

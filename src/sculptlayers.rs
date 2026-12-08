@@ -105,12 +105,12 @@ fn local_sum(mesh: &SculptMesh, effs: &[f32], v: usize) -> Vec3 {
 }
 
 #[inline]
-fn to_world(f: &[Vec3; 3], l: Vec3) -> Vec3 {
+pub fn to_world(f: &[Vec3; 3], l: Vec3) -> Vec3 {
     f[0] * l.x + f[1] * l.y + f[2] * l.z
 }
 
 #[inline]
-fn to_local(f: &[Vec3; 3], d: Vec3) -> Vec3 {
+pub fn to_local(f: &[Vec3; 3], d: Vec3) -> Vec3 {
     Vec3::new(f[0].dot(d), f[1].dot(d), f[2].dot(d))
 }
 
@@ -567,12 +567,16 @@ pub fn export(mesh: &SculptMesh) -> Vec<crate::io::Layer> {
 
 /// What the file says about the layers (their names, strengths and which is on), or `None` with no layers.
 pub fn meta(mesh: &SculptMesh) -> Option<serde_json::Value> {
-    let s = stack(mesh).filter(|s| !s.list.is_empty())?;
-    Some(serde_json::json!({
+    stack(mesh).filter(|s| !s.list.is_empty()).map(meta_of)
+}
+
+/// What the file says about a stack of layers (see [`meta`]).
+pub fn meta_of(s: &Stack) -> serde_json::Value {
+    serde_json::json!({
         "next": s.next_id,
         "active": s.active,
         "list": s.list.iter().map(|l| serde_json::json!({ "id": l.id, "name": l.name, "strength": l.strength, "visible": l.visible })).collect::<Vec<_>>(),
-    }))
+    })
 }
 
 /// The file's per-point layers for these channels (three numbers a point each, base first), a number a point apiece, as `export` makes them.
