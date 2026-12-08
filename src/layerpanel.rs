@@ -127,7 +127,7 @@ impl Panel {
                 ui.horizontal(|ui| {
                     ui.add_space(2.0);
                     let full = n >= MAX_LAYERS;
-                    let why_add = if full { Some("A model holds up to 16 layers") } else { busy };
+                    let why_add = if full { Some("A model holds up to 64 layers") } else { busy };
                     if ui.add_enabled(why_add.is_none(), egui::Button::new("Add").small()).on_hover_text("A new layer on top: the strokes land on it").on_disabled_hover_text(why_add.unwrap_or("")).clicked() {
                         out.push(Action::Add);
                     }

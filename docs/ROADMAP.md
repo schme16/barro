@@ -1297,7 +1297,7 @@ An expression made as a sculpt layer (smile, blink, brow up) leaves in a `.glb` 
   up, shared by a mesh's face-set primitives, merged by name when objects are merged; **thinning leaves them out**, the new points having no layers), `painted::write` (a seam's copies of a point
   all take its delta) and `glbskin::write` (the rigged export, beside the skin: `rigit.rs` takes the layers off the points at rest, which are shown, to get the clay). Send to Umber writes none.
 - **What comes in.** `glb::parse_painted` reads the targets (sparse and empty ones too) by `targetNames` (mesh or primitive extras, else "Morph 1"), the mesh's or node's `weights` as the
-  strengths, through each node's transform, joined by name across primitives; at most 16 (`MAX_LAYERS`) and the rest are counted. They go through the weld like `COLOR_0` (the file's triangles
+  strengths, through each node's transform, joined by name across primitives; at most 64 (`MAX_LAYERS`, raised from 16 so a 52-shape ARKit face comes in whole; each layer is 12 bytes a point) and the rest are counted. They go through the weld like `COLOR_0` (the file's triangles
   kept to follow the corners), then `morph::open` puts each delta in the point's frame and makes the scene's `sl.*` layers, with the model shown at the weights. Points at one place are joined by the weld, so a
   target that tears a seam apart closes it. Notes on landing say how many came in and how many were left out.
 - Tests (GPU free, in `io/morph.rs` and `multilayers.rs`): exact deltas and names out and back as layers, two layers, no layers writes no targets, a lower level's targets are the layer carried down, a file from

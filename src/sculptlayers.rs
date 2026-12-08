@@ -36,7 +36,7 @@ use crate::multires::frame;
 /// The most a layer can be turned up: twice what it holds.
 pub const MAX_STRENGTH: f32 = 2.0;
 /// The most layers a model holds (each is 12 bytes a point).
-pub const MAX_LAYERS: usize = 16;
+pub const MAX_LAYERS: usize = 64;
 
 /// What the window shows of one layer, and how far it is turned up.
 #[derive(Clone, Debug, PartialEq)]

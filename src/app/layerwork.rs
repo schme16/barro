@@ -203,7 +203,7 @@ impl BarroApp {
                 let edit = sl::add_layer(&mut self.mesh);
                 self.layers.panel.folded = false;
                 if edit.is_none() {
-                    self.files.say("A model holds up to 16 layers");
+                    self.files.say("A model holds up to 64 layers");
                 }
                 self.layers_push(edit, "Add layer");
             }

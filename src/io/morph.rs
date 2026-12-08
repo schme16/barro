@@ -655,13 +655,13 @@ mod tests {
     #[test]
     fn unnamed_targets_are_numbered_and_too_many_are_left_out() {
         let path = temp("many.gltf");
-        std::fs::write(&path, octahedron_with_targets(None, None, 15)).unwrap();
+        std::fs::write(&path, octahedron_with_targets(None, None, sl::MAX_LAYERS - 1)).unwrap();
         let opened = crate::io::open(&path, &crate::io::Progress::default()).unwrap();
-        // The 18 targets share three names between them ("Morph 1" to "Morph 18" are all different), 16 stay.
+        // Two more targets than a model holds, all unnamed ("Morph 1" on), and the first MAX_LAYERS stay.
         let layers = sl::layers_from_files(&opened.scene.layers, opened.scene.pos.len()).unwrap();
         let st = layers.stack.unwrap();
         assert_eq!(st.list.len(), sl::MAX_LAYERS);
-        assert_eq!((st.list[0].name.as_str(), st.list[15].name.as_str()), ("Morph 1", "Morph 16"));
+        assert_eq!((st.list[0].name.as_str(), st.list[sl::MAX_LAYERS - 1].name.as_str()), ("Morph 1", format!("Morph {}", sl::MAX_LAYERS).as_str()));
         assert!(st.list.iter().all(|l| l.strength == 0.0));
         assert!(opened.notes.iter().any(|n| n.contains("2 more morph targets were left out")), "{:?}", opened.notes);
     }
