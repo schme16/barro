@@ -26,7 +26,7 @@ impl BarroApp {
 
     /// Every model's normals worked out again at the new angle, and the card sent them: the one in hand through the usual dirty points, the parked
     /// ones by being sent again.
-    fn smooth_changed(&mut self) {
+    pub(super) fn smooth_changed(&mut self) {
         for v in 0..self.mesh.pos.len() as u32 {
             self.dirty.note(v);
         }

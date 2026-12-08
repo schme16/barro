@@ -41,7 +41,13 @@ struct Job {
     cancel: Arc<AtomicBool>,
     rx: Receiver<Result<Done, Stop>>,
     started: Instant,
+    /// Made with Keep sharp edges: when it lands the shading is split at the edges too, if it wasn't already (`sharp_shading`).
+    sharp: bool,
 }
+
+/// The smooth angle a remesh with Keep sharp edges turns on when it is Off. The edges are put back, but shaded from points averaged across them over
+/// uneven triangles they came out as wavy bands along each edge, which read as ripples in the clay (task 165). 40 degrees is what a printed part uses.
+const SHARP_SHADING: f32 = 40.0;
 
 #[derive(Default)]
 pub struct Remesh {
@@ -210,7 +216,7 @@ impl BarroApp {
             let _ = tx.send(done);
             ctx2.request_repaint();
         });
-        self.remesh.job = Some(Job { size, progress, cancel, rx, started: Instant::now() });
+        self.remesh.job = Some(Job { size, progress, cancel, rx, started: Instant::now(), sharp });
         true
     }
 
@@ -232,6 +238,9 @@ impl BarroApp {
                             let Done { mesh, pos_cache, before, after, worker_ms } = done;
                             self.adopt_mesh(mesh, pos_cache, before, after);
                             self.history.label("Remesh");
+                            if job.sharp {
+                                self.sharp_shading();
+                            }
                             self.remesh.last = Some(Timing { size: job.size, worker_ms, wall_ms: job.started.elapsed().as_secs_f32() * 1000.0, swap_ms: swap.elapsed().as_secs_f32() * 1000.0, tris: self.mesh.tris.len() });
                         }
                     }
@@ -239,6 +248,17 @@ impl BarroApp {
             }
         }
         self.remesh_ui(ctx);
+    }
+
+    /// After a remesh with Keep sharp edges: turns the smooth angle on if it is Off, so the edges are shaded sharp as well as shaped sharp, and says so
+    /// (it is one setting for every model, in View).
+    fn sharp_shading(&mut self) {
+        if crate::smooth::angle() < crate::smooth::OFF || !crate::smooth::set_angle(SHARP_SHADING) {
+            return;
+        }
+        self.smooth_changed();
+        crate::smooth::save();
+        self.files.say(format!("Smooth angle set to {SHARP_SHADING:.0} degrees so the sharp edges are shaded sharp too (View > Smooth angle)"));
     }
 
     /// V held shows the grid; dragging on the model with it held sets the size (right is bigger, as the voxels are on the clay).

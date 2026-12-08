@@ -983,6 +983,8 @@ It is for after heavy pulling has stretched the triangles, or to make the mesh e
   is 0.6 to 0.8: the mean of the crossings, then the half voxel snap to the nearest old triangle, which near an edge picks face A in one cell
   and face B in the next, so rounding with a zigzag; there is no cheap cause to take out (less snap rounds the corner more), so it is as it
   was, and Keep sharp edges is the answer.
+  Shaded from points averaged across the edge, those straight edges still showed as wavy bands along them, so a remesh with Keep sharp edges
+  turns the smooth angle (View > Smooth angle) on at 40 degrees when it is Off, and says so; one set already is left as it is.
   It runs on the same worker with the same pool; on a 1.3 million triangle model (level 8 sphere with bumps) the sharp remesh costs
   a little more than it did (the bins and the clipping), on a busy machine (load 6 to 12 on 24 cores): at 0.02 (99 thousand triangles) 209 and 215 ms
   against 184 and 176 default (178 and 187 sharp against 183 and 175 before), at 0.01 (396 thousand) 419 and 440 against 347 and 387 (361 and 356
