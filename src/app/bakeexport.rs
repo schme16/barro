@@ -148,7 +148,7 @@ impl BarroApp {
 
     /// A recipe's export for baking: the dialog's own starting choices, with the low as the recipe says (the high thinned to `triangles`, or a quad
     /// retopology of `quads` for each object) and the map's size, written beside `path`. Says why when it can't start.
-    pub(super) fn bake_recipe(&mut self, ctx: &Context, path: std::path::PathBuf, triangles: Option<usize>, quads: Option<usize>, side: Option<u32>, explode: bool) -> Result<(), String> {
+    pub(super) fn bake_recipe(&mut self, ctx: &Context, path: std::path::PathBuf, triangles: Option<usize>, quads: Option<usize>, side: Option<u32>, explode: bool, objects_only: bool) -> Result<(), String> {
         self.bake_open();
         let Some(ask) = &mut self.print.bake else { return Err("the export for baking wouldn't open".to_string()) };
         // (The dialog turns the high to the sculpt when no object stands below its top level, as it is drawn.)
@@ -168,6 +168,9 @@ impl BarroApp {
             ask.side = s;
         }
         ask.explode = explode;
+        if objects_only {
+            ask.parts = Parts::Objects;
+        }
         self.start_bake(ctx, path);
         if self.files.working() { Ok(()) } else { Err("Barro wouldn't start the export for baking (an undo is still going in)".to_string()) }
     }
