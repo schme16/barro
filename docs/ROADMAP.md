@@ -950,22 +950,43 @@ It is for after heavy pulling has stretched the triangles, or to make the mesh e
   corners come out up to 0.88 of a voxel in and the edges up to 0.5, depending on where they fall in their cells (the
   half voxel snap back to the old surface hides it when the mean happens to land close, 0.1 at some sizes). The **Keep sharp
   edges** box in the **Remesh** menu (`Remesh::sharp`, off by default, `remesh_opts`) puts each point at the least squares
-  fit to the old surface's planes at the cell's crossings instead, the way dual contouring does (`qef_point`). Each
-  crossing is found exactly: the cell's old triangles (the nearest ones of its eight corners) are tested against the
-  lattice edge, the hit nearest the linear guess giving the point and its triangle's normal (the field is the distance to the
-  edge near a crease, so the linear guess is off there); an edge no triangle crosses (a thin or open place) uses the nearer
-  corner's triangle and the linear point. The three by three system `sum(n n^T) x = sum(n n^T p)`, taken about the mean, is
+  fit to the old surface's planes at the cell instead, the way dual contouring does (`qef_point`). The planes (task 165; task
+  159 took them from the cell's lattice edges) are the old triangles that reach the cell's box: each block bins its triangles by the cells
+  their bounding boxes touch (`cell_bins`), and a cell clips each (`clipped_middle`) to its box, keeping the middle of what is inside and
+  the triangle's unit normal. Triangles facing within 15 degrees of each other are one plane (`cell_planes`, at most eight), so the
+  hundreds of small triangles of a finely sculpted face weigh what one big triangle of the face across the edge does. The three by three
+  system `sum(n n^T) x = sum(n n^T p)`, taken about the mean of the cell's crossings, is
   split into eigenvectors by Jacobi turns, and any whose eigenvalue is under a tenth of the biggest is dropped (`SHARP_CUT`):
   a flat or gently bent patch has one direction of normals so keeps the mean, a crease has two and goes to the line,
-  a corner has three and goes to the corner. The point is held inside its cell (`SHARP_REACH` is 0: the quads' order, and so
-  the manifold, rests on it), a cell more than a voxel and a half from any old triangle (the cap of a hole) keeps the mean,
-  and the half voxel snap runs after as before. Measured on a cube at five voxel sizes the corners and edges come out
+  a corner has three and goes to the corner. The point may go half a voxel outside its cell (`SHARP_REACH`; the quads join cells,
+  not places, so the mesh stays closed and manifold), a cell more than a voxel and a half from any old triangle (the cap of a hole)
+  keeps the mean, and the half voxel snap runs after as before. Measured on a cube at five voxel sizes the corners and edges come out
   within 0.000 of a voxel (the default 0.085 to 0.88), on a box turned off the lattice the volume is 0.9988 of true against
   0.9891, and on a sphere nothing moves (same points to the last digit at 0.14, 0.07 and 0.035). Closed, manifold and the
   same Euler number as the default on every starter figure at 48 to 260 voxels along, on balls that cross and on a
-  box with holes. It runs on the same worker with the same pool; on a 1.3 million triangle model (level 8 sphere with bumps)
-  a remesh at 0.005 (1.58 million triangles) took 1.7 and 1.9 s sharp against 1.5 and 2.3 s default, on a busy machine,
-  so inside the noise (`cargo test --release remesh_timing -- --ignored --nocapture` runs them back to back).
+  box with holes.
+  **Ripples on a turned cube (task 165).** The first version still rippled on a cube turned 35 degrees about the vertical and 25 about
+  the horizontal (22 voxels across, 3 places against the lattice): a point on the edge in most cells and a dent of 0.25 to 0.43 of a voxel
+  between, the mean off the surface 0.02 to 0.03 but the worst 0.3 to 0.43, corners 0.3 to 0.48. Two causes, each needed (alone they leave
+  0.25 to 0.43): the planes came from the crossings of a cell's own lattice edges, so a cell the crease only clipped the corner of heard
+  one face and put its point on it, and the next cell's was on the other, and the triangle between them cut across the crease (the old
+  crossings were also looked up among the eight triangles nearest the cell's corners, which near a crease are not always the ones the edge
+  goes through); and a crease that ran beside a cell instead of through it had its point clamped to the cell's box, up to half a voxel from
+  the line, in a different direction in each cell. Taking the planes from the triangles that reach the box and letting the point reach half a
+  voxel out make the edges straight to under a fiftieth of a voxel (worst 0.000 to 0.021 at 22 and 40 across, for the cube and for a box of
+  2 by 1 by 0.6 with a 45 degree bevel on one edge, three places each), corners within 0.03, volume 1.0000, a point on the true edge in
+  1.4 to 1.6 of every voxel of it, and faces flat (every point on the old surface, 0.000); a ball is the same to the digit as before.
+  The folded edges (a pair of triangles turned more than a right angle from each other) on the shipped figures are 1.0 to 2.6 times the
+  default's at 48, 83 and 140 voxels along (a few hundred of 20 to 170 thousand edges; the first version, 1.0 to 1.9 times): the thin parts
+  (ears, fingers, lips) put a second plane in a cell. The default path (sharp off) rounds an edge by 0.33 of a voxel on average and its worst
+  is 0.6 to 0.8: the mean of the crossings, then the half voxel snap to the nearest old triangle, which near an edge picks face A in one cell
+  and face B in the next, so rounding with a zigzag; there is no cheap cause to take out (less snap rounds the corner more), so it is as it
+  was, and Keep sharp edges is the answer.
+  It runs on the same worker with the same pool; on a 1.3 million triangle model (level 8 sphere with bumps) the sharp remesh costs
+  a little more than it did (the bins and the clipping), on a busy machine (load 6 to 12 on 24 cores): at 0.02 (99 thousand triangles) 209 and 215 ms
+  against 184 and 176 default (178 and 187 sharp against 183 and 175 before), at 0.01 (396 thousand) 419 and 440 against 347 and 387 (361 and 356
+  against 329 and 334 before), at 0.005 (1.58 million) 1.64 and 1.52 s against 1.58 and 1.49 (1.17 and 1.30 against 1.14 and 1.35 before), so
+  0 to 20 percent over the default, the most at the smallest models (`cargo test --release remesh_timing -- --ignored --nocapture` runs them back to back).
 - **Where it runs.** `app/remesh.rs` takes the model the way a save does, runs `remesh::remesh_opts` on the levels pool (half the
   cores), reports progress and watches a cancel flag between blocks, builds the finished `SculptMesh` there, and hands it
   and both sides to `adopt_mesh` (shared with a level step), which swaps it in, pushes the topology step and starts the

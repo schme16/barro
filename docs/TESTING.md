@@ -15,7 +15,7 @@ the autosave timing and the recovery list). `cargo test --release timing -- --ig
 tarball, a zip and a Mac app, and a whole check, download and install against a server on this
 machine, including a wrong checksum, a wrong size and a cancel). Painted colour: a Paint stroke colours only under the brush, never moves the clay, rubs off inverted and undoes and redoes exactly; Fill and Clear
 keep off masked clay; a soft brush gets all the way to the colour and never past; two points mix by how much paint each has; paint on one half of a
-ball stays on that half through a remesh; paint and a finer level's paint come back with a `.barro` (version 13) and stepping up gives the fine
+ball stays on that half through a remesh; Keep sharp edges on a cube and on a box with a 45 degree bevel, each turned 35 degrees about the vertical and 25 about the horizontal and put three places against the lattice, at 22 and 40 voxels across (`sharp_keeps_the_edges_of_turned_shapes_straight`: the worst distance of points along the true edges from the new surface under a tenth of a voxel, corners under 0.2, every point on the old surface, volume within 0.3 percent, closed; `--nocapture` prints the same for the default beside it), and no more folded edges on the shipped figures than a few times the default's; paint and a finer level's paint come back with a `.barro` (version 13) and stepping up gives the fine
 paint back exactly; `COLOR_0` goes out and comes back with its amount exact and its colour within a few steps. None
 of these need a GPU, so they run anywhere.
 
