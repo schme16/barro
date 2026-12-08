@@ -340,8 +340,10 @@ impl BarroApp {
                 Purpose::Guide => "Lines that Quad retopology (in the Remesh menu) runs a loop of edges along, so the quads follow a mouth, an eye or a crease you choose",
                 Purpose::Seam => "Lines that the unwrap for the bake export (File > Export for baking) cuts along, so no UV chart crosses them: where you want a texture seam",
             };
-            let text = RichText::new(format!("{} lines", p.name())).color(if on { colour(p) } else { pal().text_2 });
-            if ui.selectable_label(on, text).on_hover_text(tip).clicked() {
+            // The line's colour goes in a dot before the button: on the picked button's amber fill a coloured word can't be read.
+            ui.label(RichText::new("\u{25CF}").color(colour(p)));
+            let text = RichText::new(format!("{} lines", p.name()));
+            if ui.selectable_label(on, if on { text } else { text.color(pal().text_2) }).on_hover_text(tip).clicked() {
                 self.lines.purpose = p;
             }
         }
