@@ -16,6 +16,7 @@ use crate::view::{Look, MATCAP_SIZE, View, matcap_pixels};
 
 pub mod painted;
 pub mod piece;
+pub mod quadwire;
 
 const SAMPLES: u32 = 4;
 const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
@@ -394,6 +395,8 @@ struct Buffers {
     index_stream: Option<IndexStream>,
     /// The painted colour (`colour.rs`), four bytes a point, only for a model that has some; drawn by the coloured pipeline.
     colour: Option<ColourBuf>,
+    /// The quads of a model that came from a quad retopology, for the wireframe to leave their diagonals out (`quadwire.rs`).
+    quad: Option<quadwire::Flags>,
 }
 
 /// A model's colour on the card: the buffer, which of the mesh's colours it holds (`Colour::epoch`), and how many points it has room for.
@@ -420,6 +423,8 @@ pub struct Renderer {
     /// The wireframe's pipeline: the same look, drawn from the mesh in storage (see `clay.wgsl`).
     wire_pipeline: wgpu::RenderPipeline,
     wire_layout: wgpu::BindGroupLayout,
+    /// The wireframe's third group: which edges are a quad's diagonal (`quadwire.rs`).
+    quad: quadwire::State,
     globals: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
     /// What `bind_group` is made of, to make it again with a pose's weights in it.
@@ -568,7 +573,8 @@ impl Renderer {
         let corner_globals = device.create_buffer(&wgpu::BufferDescriptor { label: Some("corner globals"), size: SLOT * MAX_DRAWS as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         let corner_bind = globals_group(device, &layout, &corner_globals, &matcaps, &sampler, &no_weights);
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("clay layout"), bind_group_layouts: &[Some(&layout)], ..Default::default() });
-        let wire_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("wire layout"), bind_group_layouts: &[Some(&layout), Some(&wire_layout)], ..Default::default() });
+        let quad = quadwire::State::new(device);
+        let wire_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("wire layout"), bind_group_layouts: &[Some(&layout), Some(&wire_layout), Some(&quad.layout)], ..Default::default() });
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("clay"),
             layout: Some(&pipeline_layout),
@@ -694,7 +700,7 @@ impl Renderer {
             multiview_mask: None,
             cache: None,
         });
-        Renderer { painted: painted::State::new(device, &shader, &layout, &wire_layout), pictures: crate::refquad::RefQuads::new(device, SAMPLES), pipeline, colour_pipeline, ghost_pipeline, preview_pipeline, preview: None, wire_pipeline, wire_layout, globals, bind_group, layout, matcaps, sampler, no_weights, pose_weights: None, layer_offsets: None, cur: Buffers::default(), parked: Vec::new(), targets: None, scratch: Vec::new(), uploads: Uploads::new(device), gathered: Vec::new(), last_upload: 0, last_index_upload: 0, time_draws: false, last_draw_ms: 0.0, last_gpu_ms: None, timer: device.features().contains(wgpu::Features::TIMESTAMP_QUERY).then(|| GpuTimer::new(device, queue)), corner: None, corner_globals, corner_bind, corner_timer: device.features().contains(wgpu::Features::TIMESTAMP_QUERY).then(|| GpuTimer::new(device, queue)), last_corner_ms: None, thumb: None }
+        Renderer { painted: painted::State::new(device, &shader, &layout, &wire_layout), pictures: crate::refquad::RefQuads::new(device, SAMPLES), pipeline, colour_pipeline, ghost_pipeline, preview_pipeline, preview: None, wire_pipeline, wire_layout, quad, globals, bind_group, layout, matcaps, sampler, no_weights, pose_weights: None, layer_offsets: None, cur: Buffers::default(), parked: Vec::new(), targets: None, scratch: Vec::new(), uploads: Uploads::new(device), gathered: Vec::new(), last_upload: 0, last_index_upload: 0, time_draws: false, last_draw_ms: 0.0, last_gpu_ms: None, timer: device.features().contains(wgpu::Features::TIMESTAMP_QUERY).then(|| GpuTimer::new(device, queue)), corner: None, corner_globals, corner_bind, corner_timer: device.features().contains(wgpu::Features::TIMESTAMP_QUERY).then(|| GpuTimer::new(device, queue)), last_corner_ms: None, thumb: None }
     }
 
     /// Fresh buffers for a mesh, and the bind group the wireframe reads them through. Nothing is sent yet.
@@ -1303,6 +1309,7 @@ impl Renderer {
                 if let (true, Some(mesh)) = (wire, &b.wire_bind) {
                     pass.set_pipeline(&self.wire_pipeline);
                     pass.set_bind_group(1, mesh, &[]);
+                    pass.set_bind_group(2, quadwire::Flags::group(&self.quad, &b.quad), &[]);
                     pass.draw(0..b.index_count, 0..1);
                 } else {
                     match &b.colour {
@@ -1575,7 +1582,7 @@ fn matcap_texture(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::TextureVi
 
 /// Whether the card's list of triangles for this mesh is its slots one for one: when nothing is hidden, or when dynamic topology has
 /// given the mesh slots to fill (and a hidden one is blanked instead of left out).
-fn slot_order(mesh: &SculptMesh) -> bool {
+pub(crate) fn slot_order(mesh: &SculptMesh) -> bool {
     mesh.slack || !mesh.hide.any()
 }
 

@@ -549,3 +549,51 @@ fn gpu_the_ray_tracer_lights_a_sphere_and_leaves_the_ground_or_nothing_behind_it
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A ball of quads drawn as a wireframe, the shared diagonals of its pairs left out when the card has the flags for them (task 161): the picture changes only where a
+/// diagonal ran, a model with the flags and no bits set draws as one without, and taking the flags away draws it as it was.
+#[test]
+fn gpu_the_wireframe_of_a_quad_model_leaves_out_the_diagonals() {
+    let _one_at_a_time = GPU.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(rs) = card() else { return };
+    let (pos, tris, pair) = crate::retopo::sample_quads();
+    let mesh = SculptMesh::from_shared(pos, std::sync::Arc::new(tris));
+    let mut r = Renderer::new(&rs.device, &rs.queue);
+    r.set_mesh(&rs.device, &rs.queue, &mesh);
+    let cam = framed(&mesh);
+    let view = cam.view();
+    let shown = View { wire: true, ..View::default() };
+    let globals = Globals::new(cam.projection(SIZE[0] as f32 / SIZE[1] as f32) * view, view, [0.50, 0.40, 0.33], 0.8, &shown);
+    let mut wire = |r: &mut Renderer| {
+        r.render(&rs, SIZE, &globals, GROUND, true, &[Draw { id: None, ghost: false, model: glam::Mat4::IDENTITY }]);
+        r.read_view(&rs)
+    };
+    let plain = wire(&mut r);
+    assert!(not_ground(&plain) > 0);
+    assert_eq!(r.quad_key(None), None);
+    // Flags with no bit set: the same picture (the shader reads them and finds nothing to leave out).
+    let none = crate::retopo::diagonal_flags(&mesh.tris, &vec![crate::retopo::UNPAIRED; mesh.tris.len()], &|_| false, false);
+    assert!(r.set_quad_flags(&rs.device, &rs.queue, None, Some((1, &none))));
+    assert!(!r.set_quad_flags(&rs.device, &rs.queue, None, Some((1, &none))), "the same key is not sent again");
+    assert_eq!(wire(&mut r), plain, "flags with nothing in them changed the picture");
+    // The pairing's flags: lines go, none appear.
+    let flags = crate::retopo::diagonal_flags(&mesh.tris, &pair, &|_| false, false);
+    assert!(r.set_quad_flags(&rs.device, &rs.queue, None, Some((2, &flags))));
+    assert_eq!((r.quad_key(None), r.quad_words(None)), (Some(2), mesh.tris.len() + 1));
+    let quads = wire(&mut r);
+    let (mut lighter, mut darker) = (0usize, 0usize);
+    for (a, b) in plain.chunks_exact(4).zip(quads.chunks_exact(4)) {
+        let (sa, sb) = (a[0] as i32 + a[1] as i32 + a[2] as i32, b[0] as i32 + b[1] as i32 + b[2] as i32);
+        if sb > sa + 6 {
+            lighter += 1;
+        } else if sb + 6 < sa {
+            darker += 1;
+        }
+    }
+    eprintln!("quad wireframe: {lighter} pixels lighter, {darker} darker, of {}", plain.len() / 4);
+    assert!(lighter > 200, "the diagonals are still drawn ({lighter} pixels lighter)");
+    assert_eq!(darker, 0, "a line appeared that the plain wireframe hasn't");
+    // Taking the quads away gives the plain wireframe back.
+    assert!(r.set_quad_flags(&rs.device, &rs.queue, None, None));
+    assert_eq!(wire(&mut r), plain);
+}

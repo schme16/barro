@@ -105,22 +105,32 @@ impl Default for Options {
 }
 
 /// A mesh as the pair works with it: points and triangles that are all live and all used, a face set for each triangle and a colour for each point
-/// (either empty for none).
+/// (either empty for none), and which triangle is the other half of each one's quad (`retopo::Quads`; empty for none), which a quad retopology's low carries
+/// so the export keeps each quad's two triangles together.
 #[derive(Clone, Default, Debug)]
 pub struct Piece {
     pub pos: Vec<Vec3>,
     pub tris: Vec<[u32; 3]>,
     pub sets: Vec<u16>,
     pub colour: Vec<u32>,
+    pub pair: Vec<u32>,
 }
 
 impl Piece {
-    /// The triangles `keep` says yes to (and are not empty slots), the points they use renumbered in order, the sets and colours following.
-    pub fn tidy(pos: &[Vec3], tris: &[[u32; 3]], sets: &[u16], colour: &[u32], keep: impl Fn(usize) -> bool) -> Piece {
+    /// The triangles `keep` says yes to (and are not empty slots), the points they use renumbered in order, the sets and colours following. A pair whose halves
+    /// are both kept stays a pair, at their new numbers; one that lost a half is a triangle on its own.
+    pub fn tidy(pos: &[Vec3], tris: &[[u32; 3]], sets: &[u16], colour: &[u32], pair: &[u32], keep: impl Fn(usize) -> bool) -> Piece {
         let live: Vec<usize> = (0..tris.len()).filter(|&t| !is_blank(tris[t]) && keep(t)).collect();
         let mut remap = vec![u32::MAX; pos.len()];
         let mut out = Piece::default();
         let (with_sets, with_colour) = (sets.len() == tris.len(), colour.len() == pos.len());
+        let new_at: Option<Vec<u32>> = (pair.len() == tris.len()).then(|| {
+            let mut at = vec![u32::MAX; tris.len()];
+            for (n, &t) in live.iter().enumerate() {
+                at[t] = n as u32;
+            }
+            at
+        });
         for &t in &live {
             let mut tri = tris[t];
             for c in &mut tri {
@@ -137,13 +147,16 @@ impl Piece {
             if with_sets {
                 out.sets.push(sets[t]);
             }
+            if let Some(at) = &new_at {
+                out.pair.push(if pair[t] == crate::retopo::UNPAIRED { u32::MAX } else { at[pair[t] as usize] });
+            }
         }
         out
     }
 
     /// The triangles `keep` says yes to, as a piece of their own.
     pub fn select(&self, keep: impl Fn(usize) -> bool) -> Piece {
-        Piece::tidy(&self.pos, &self.tris, &self.sets, &self.colour, keep)
+        Piece::tidy(&self.pos, &self.tris, &self.sets, &self.colour, &self.pair, keep)
     }
 
     #[cfg(test)]
@@ -249,7 +262,7 @@ impl Stepper {
     fn piece(&self, visible_only: bool) -> Piece {
         let m = &self.mesh;
         let hidden = if visible_only { m.hide.bits().clone() } else { Arc::default() };
-        Piece::tidy(&m.pos, &m.tris, m.sets.ids(), m.colour.values(), |t| !hidden.get(t >> 6).is_some_and(|w| w >> (t & 63) & 1 == 1))
+        Piece::tidy(&m.pos, &m.tris, m.sets.ids(), m.colour.values(), &[], |t| !hidden.get(t >> 6).is_some_and(|w| w >> (t & 63) & 1 == 1))
     }
 }
 
@@ -280,7 +293,7 @@ fn decimated(high: &Piece, target: Target, ctl: &Ctl) -> Result<Piece, Stop> {
     let done = decimate::decimate(&input, &decimate::Options { target, crease_deg: CREASE, ..Default::default() }, ctl)?;
     let sets = if high.sets.is_empty() { Vec::new() } else { crate::faceset::gather_ids(&high.sets, &done.tri_from) };
     let colour = crate::colour::carry_remesh(&high.colour, &high.tris, &done.source);
-    Ok(Piece::tidy(&done.pos, &done.tris, &sets, &colour, |_| true))
+    Ok(Piece::tidy(&done.pos, &done.tris, &sets, &colour, &[], |_| true))
 }
 
 /// Gives a low the face sets and colour it lacks from the high.
@@ -550,8 +563,8 @@ pub fn pair_paths(path: &Path) -> (PathBuf, PathBuf) {
 pub fn write(path: &Path, built: &Built, progress: &Progress) -> Result<(PathBuf, PathBuf)> {
     let (low_path, high_path) = pair_paths(path);
     let high_names: Vec<String> = built.parts.iter().map(|p| format!("{}_high", p.name)).collect();
-    let low: Vec<crate::io::baking::Node> = built.parts.iter().map(|p| crate::io::baking::Node { name: &p.name, pos: &p.low.pos, tris: &p.low.tris, uv: Some(&p.uv), colour: &p.low.colour }).collect();
-    let high: Vec<crate::io::baking::Node> = built.parts.iter().zip(&high_names).map(|(p, n)| crate::io::baking::Node { name: n, pos: &p.high.pos, tris: &p.high.tris, uv: None, colour: &p.high.colour }).collect();
+    let low: Vec<crate::io::baking::Node> = built.parts.iter().map(|p| crate::io::baking::Node { name: &p.name, pos: &p.low.pos, tris: &p.low.tris, uv: Some(&p.uv), colour: &p.low.colour, pair: &p.low.pair }).collect();
+    let high: Vec<crate::io::baking::Node> = built.parts.iter().zip(&high_names).map(|(p, n)| crate::io::baking::Node { name: n, pos: &p.high.pos, tris: &p.high.tris, uv: None, colour: &p.high.colour, pair: &[] }).collect();
     let (a, b) = (Progress::default(), Progress::default());
     crate::io::atomic::write(&low_path, false, |w| crate::io::baking::write(w, &low, &a)).with_context(|| format!("couldn't write {}", low_path.display()))?;
     progress.set(0.95);

@@ -46,6 +46,10 @@ struct Globals {
 // corner of a triangle knows which corner it is.
 @group(1) @binding(0) var<storage, read> verts: array<u32>;
 @group(1) @binding(1) var<storage, read> tris: array<u32>;
+// A model that came from a quad retopology has a word a triangle here (three bits: bit c is set when the edge opposite corner c is a quad's diagonal, which the
+// wireframe leaves out), and one more word. Every other model is bound a single word, which says there are no quads. (Group 2's bindings 0 to 2 are the painted
+// look's, below; this one is the wireframe's alone.)
+@group(2) @binding(3) var<storage, read> quad_flags: array<u32>;
 
 struct VsOut {
     @builtin(position) clip: vec4<f32>,
@@ -463,6 +467,8 @@ struct WireOut {
     @location(3) mask: f32,
     @location(4) p_world: vec3<f32>,
     @location(5) tinted: vec4<f32>,
+    // Which of the triangle's edges the wireframe leaves out (bit c: the edge opposite corner c), the same for all three corners.
+    @location(6) @interpolate(flat) hide: u32,
 };
 
 // The same vertex stage as `vs_main`, but reading the mesh from storage: vertex `i` of the draw is
@@ -487,6 +493,10 @@ fn vs_wire(@builtin(vertex_index) vi: u32) -> WireOut {
     o.tinted = vec4<f32>(tint.rgb * tint.a, tint.a);
     o.p_world = pos;
     o.bary = vec3<f32>(f32(corner == 0u), f32(corner == 1u), f32(corner == 2u));
+    o.hide = 0u;
+    if arrayLength(&quad_flags) > 1u {
+        o.hide = quad_flags[vi / 3u];
+    }
     return o;
 }
 
@@ -498,7 +508,9 @@ fn fs_wire(in: WireOut, @builtin(front_facing) front: bool) -> @location(0) vec4
     let d = fwidth(in.bary);
     let narrow = 1.0 / max(max(d.x, d.y), max(d.z, 0.0001));
     let fade = smoothstep(2.5, 5.0, narrow);
-    let e = smoothstep(vec3<f32>(0.0), d * 1.6, in.bary);
+    // An edge a quad's diagonal sits on counts as far from the line wherever it is: the quad shows as a quad.
+    let skip = vec3<f32>(f32(in.hide & 1u), f32((in.hide >> 1u) & 1u), f32((in.hide >> 2u) & 1u));
+    let e = max(smoothstep(vec3<f32>(0.0), d * 1.6, in.bary), skip);
     let edge = 1.0 - min(e.x, min(e.y, e.z));
     // Dark lines on lit surfaces; pale lines on the black ones (the silhouette, dark wax).
     let dark_model = (g.show.x > 1.5 && g.show.x < 2.5) || (g.show.x > 0.5 && g.show.x < 1.5 && g.show.y > 3.5);
