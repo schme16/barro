@@ -2,9 +2,10 @@
 //! the worker (`retopo.rs`), the pill that says how far along it is and lets you stop it, and the swap of the finished mesh into the window (the same one
 //! decimate and a remesh use, so it undoes, and the card gets it a slice a frame).
 //!
-//! The mesh that comes back is triangles, with each quad kept as a pair of them. The pairing is remembered here for as long as the model keeps the
-//! triangles it was made with ([`BarroApp::quad_pairs`]): a sculpt stroke only moves points, so it lasts through sculpting, and any step that changes
-//! the triangles (dynamic topology, a remesh, an undo past it) leaves it behind. A quad export or a wireframe asks for it there.
+//! The mesh that comes back is triangles, with each quad kept as a pair of them. The pairing goes with the mesh (`SculptMesh::quads`) for as long as it
+//! keeps the triangles it was made with: a sculpt stroke only moves points, so it lasts through sculpting, and any step that changes the triangles
+//! (dynamic topology, a remesh, an undo past it) leaves it behind. The project keeps it (`qpar`), the wireframe draws it as quads (`quadwire.rs`) and an
+//! `.obj` is written with it.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -62,8 +63,6 @@ pub struct Retopo {
     /// What the last one did, said for a few seconds after it lands.
     said: Option<(Instant, String)>,
     ids: Option<(egui::Id, egui::Id)>,
-    /// The pairing of the last one's triangles, with the triangles it goes with.
-    pairs: Option<(Arc<Vec<[u32; 3]>>, Arc<Vec<u32>>)>,
     /// The last one's timings, for the bench.
     pub last: Option<Timing>,
 }
@@ -71,7 +70,7 @@ pub struct Retopo {
 impl Default for Retopo {
     fn default() -> Retopo {
         let o = Options::default();
-        Retopo { job: None, quads: 2000, density: Vec::new(), mask_density: 1.0, follow_sets: o.follow_sets, follow_creases: o.follow_creases, crease: o.crease_deg, curvature: o.curvature, confirm: false, said: None, ids: None, pairs: None, last: None }
+        Retopo { job: None, quads: 2000, density: Vec::new(), mask_density: 1.0, follow_sets: o.follow_sets, follow_creases: o.follow_creases, crease: o.crease_deg, curvature: o.curvature, confirm: false, said: None, ids: None, last: None }
     }
 }
 
@@ -97,7 +96,6 @@ impl Retopo {
         }
         self.confirm = false;
         self.said = None;
-        self.pairs = None;
     }
 
     fn factor(&self, set: u16) -> f32 {
@@ -132,12 +130,12 @@ impl BarroApp {
         self.retopo.quads.clamp(24, retopo::most_quads(self.mesh.tris.len()).max(24))
     }
 
-    /// The quads of the last retopology, while the model still has the triangles it made: the pairing of triangles (see `retopo::Quadded::pair`) and the
-    /// quads it reads as, four points each. Nothing once the triangles have changed. For a quad export or a wireframe.
-    #[allow(dead_code)] // a quad export or a wireframe asks for it; tested in `retopo.rs`
+    /// The quads of the model in hand, while it still has the triangles they were made for: the pairing of triangles (see `retopo::Quadded::pair`) and the
+    /// quads it reads as, four points each. Nothing once the triangles have changed.
+    #[allow(dead_code)] // the window reads the pairing off the mesh where it wants it; this is the same, for a caller that wants the quads
     pub(super) fn quad_pairs(&self) -> Option<(Arc<Vec<u32>>, Vec<[u32; 4]>)> {
-        let (tris, pair) = self.retopo.pairs.as_ref()?;
-        (Arc::ptr_eq(tris, &self.mesh.tris) || **tris == *self.mesh.tris).then(|| (pair.clone(), retopo::quads_of(&self.mesh.tris, pair)))
+        let pair = self.mesh.quad_pairing()?;
+        Some((pair.clone(), retopo::quads_of(&self.mesh.tris, pair)))
     }
 
     /// Asks for a retopology: after saying what it drops, if the model has levels.
@@ -224,10 +222,10 @@ impl BarroApp {
                         Ok(done) => {
                             let swap = Instant::now();
                             let Done { mesh, pos_cache, before, after, pair, worker_ms, from, asked, stats } = done;
-                            let tris = mesh.tris.clone();
+                            let mut mesh = mesh;
+                            mesh.quads = retopo::Quads::new(mesh.tris.clone(), pair);
                             self.adopt_mesh(mesh, pos_cache, before, after);
                             self.history.label("Quad retopology");
-                            self.retopo.pairs = Some((tris, pair));
                             let n = self.mesh.tris.len();
                             self.retopo.last = Some(Timing { from, tris: n, worker_ms, wall_ms: job.started.elapsed().as_secs_f32() * 1000.0, swap_ms: swap.elapsed().as_secs_f32() * 1000.0 });
                             let share = stats.quads as f32 / (stats.quads + stats.loose).max(1) as f32 * 100.0;

@@ -78,6 +78,7 @@ mod cut;
 mod cut_bench;
 mod decimate;
 mod retopo;
+mod quadwire;
 mod decimate_bench;
 mod extract;
 mod extract_bench;
@@ -1607,7 +1608,7 @@ impl BarroApp {
             ui.add(egui::Checkbox::new(&mut self.view.silhouette, "Silhouette")).on_hover_text(crate::keymap::with_key("The model pure black against a light ground", Action::Silhouette));
             self.smooth_ui(ui);
             self.gpu_brush_ui(ui);
-            ui.add(egui::Checkbox::new(&mut self.view.wire, "Wireframe")).on_hover_text(crate::keymap::with_key("Triangle edges over the model; they fade out where triangles get tiny", Action::Wire));
+            ui.add(egui::Checkbox::new(&mut self.view.wire, "Wireframe")).on_hover_text(crate::keymap::with_key("Triangle edges over the model (a model made by Quad retopology shows its quads, with their diagonals left out); they fade out where triangles get tiny", Action::Wire));
             let mut tinted = !self.sets.off;
             if ui.add(egui::Checkbox::new(&mut tinted, "Face sets")).on_hover_text("Tint each face set a colour of its own, softly, in every lit look (the Face set brush shows them whatever this says)").changed() {
                 self.sets.off = !tinted;
@@ -1951,6 +1952,7 @@ impl BarroApp {
             self.figure_upkeep(rs);
             self.extract_upkeep(rs, &ctx);
             self.curve_upkeep(rs, &ctx);
+            self.quad_wire_upkeep(rs);
         }
         let draws = self.draws();
         let painted = self.painted_list();

@@ -286,7 +286,13 @@ model, the cube's corners and the twelve chains along its edges, that a face set
 quad of the model's own border, no quad across it), density by face set and by mask (twice as many across is about four times the faces), an open model's rim, the pairing
 reading back as quads and loose triangles, and cancelling (before it starts and half way). Each test prints its numbers with `--nocapture`.
 `cargo test --release retopo::tests::timing -- --ignored --nocapture` times a 200k triangle torus to 2k, 8k and 30k quads, with the progress marks. `cargo test baking` has
-the retopology through the export too (names that pair, UVs in the square).
+the retopology through the export too (names that pair, UVs in the square, the pairing carried through the parts and the low's glTF written with each pair's triangles side by side).
+The quads kept past the window (task 161) are tested without a window: `cargo test retopo::tests` (the wireframe's flags hide exactly the shared diagonals and every quad keeps its four
+sides, a hidden half keeps its diagonal, a packed list, a fan of a quad reads back as its two triangles, a pairing is checked), `cargo test io::barro` (the pairing survives a save and
+is skipped by an older reader's rules, is not written for triangles it isn't of, and is dropped on reading when it doesn't fit), `cargo test io::obj` and `io::glb` (quads in the `.obj`
+read back as the same triangles, a `.glb`'s pairs side by side), and `cargo test app::files` (the window gets its quads back from a file and lets go of them when the triangles change).
+`cargo test --release gpu_the_wireframe -- --test-threads=1` draws a ball of quads as a wireframe with and without the flags (the lines that go are the diagonals, none appear, flags with
+no bit set draw the same picture); like the other `gpu_` tests it passes without a card and fails without one under `BARRO_GPU_TESTS=required`.
 
 The game export pair (`baking.rs`) is tested without a window: `cargo test baking` (names, UVs, seams, the same surface, paint, parts, levels, a retopology stand-in, exploding, the files read back through the importer) and `cargo test rebake`; `cargo test io::baking` is the high's split normals (a cube's corners are three points with the three face normals and the same positions and colour, a ball is unchanged, a fold splits only past the angle, the file welds back to the same cube through the importer); `cargo test --release timing_the_unwrap -- --ignored --nocapture` times the unwrap on 1.3 and 5.2 million triangles and the whole job from a 1.3 million triangle high.
 

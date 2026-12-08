@@ -56,7 +56,8 @@ stack, its look and its lessons (`docs/LESSONS.md`).
   face sets and of what's hidden), optionally holding the mask still or thinning only it; cut into regions for the cores and
   put back together; GPU-free, on a worker, and `decimate_copy` is the call for an exporter that wants a thinned copy
 - `src/retopo.rs`, `src/retopofield.rs`: quad retopology (task 156): the model remade as quads at a target count, kept as pairs of triangles; fields on a hierarchy
-  (`retopofield.rs`), then sites, cells, the dual mended into one surface, quads, settling (`retopo.rs`); GPU-free, on a worker; `quad_copy` and `QuadLow` are for the game export
+  (`retopofield.rs`), then sites, cells, the dual mended into one surface, quads, settling (`retopo.rs`); GPU-free, on a worker; `quad_copy` and `QuadLow` are for the game export;
+  `retopo::Quads` is the pairing kept with a mesh (`SculptMesh::quads`, task 161), saved as the `qpar` chunk, drawn as quads by the wireframe and written as quads to an `.obj`
 - `src/cut.rs`: cutting along an outline drawn on the screen: the outline as a polygon (a line is a half plane cut to a
   polygon; self-crossings made into corners), every triangle it passes through split exactly, each crossing of a mesh edge
   one shared point so the pieces stay watertight, and each piece told inside from outside; GPU-free, a pass per symmetry copy
@@ -290,6 +291,8 @@ stack, its look and its lessons (`docs/LESSONS.md`).
   progress pill with Cancel and the question about dropping levels; `decimate_bench.rs` is its bench (`BARRO_BENCH_DECIMATE`)
 - `src/app/retopo.rs`: the **Quad retopology** section of the **Remesh** menu (how many quads, what the loops follow, the density by face set and mask), the worker, the
   progress pill with Cancel and the question about dropping levels, and `quad_pairs`
+- `src/app/quadwire.rs`, `src/renderer/quadwire.rs`: the quad wireframe (task 161): once a frame, with the wireframe on, each object that still has its pairing tells the card which
+  triangle edges are a quad's diagonal (`retopo::diagonal_flags`, a word a triangle in the card's order); `fs_wire` leaves them out
 - `src/app/boolean.rs`: the **Boolean** menu and panel (the first is the object in hand, the second is picked), the worker, the pill with
   Cancel, the seam and the blend's band drawn on the surface, and the second object's going and coming with the step (`splitlink.rs`);
   `boolean_bench.rs` is its bench (`BARRO_BENCH_BOOL`)
@@ -971,8 +974,9 @@ Remakes the model as a game-ready low-poly mesh of clean quads, automatically. *
 and sharp edges (and how sharp), whether to lean along the curve, how much finer under the mask, and a density multiplier for each face set (an eye or a mouth wants more
 than a cheek). Barro is triangles throughout (pages, picking, Loop levels), so the result is a triangle mesh and **each quad is kept as a pair of triangles**: `Quadded::pair`
 says which triangle is whose other half (`UNPAIRED` for a triangle that stands alone), `Quadded::quads()` reads the quads back as four points each and `loose()` the triangles
-left. The window remembers the last pairing for as long as the model keeps those triangles (`BarroApp::quad_pairs`: a stroke only moves points, so it lasts through sculpting; a
-step that changes the triangles drops it), for a quad export or a wireframe to ask for. One undo step ("Quad retopology"), mask, colour, face sets and hidden carry across.
+left. The pairing goes with the mesh (`SculptMesh::quads`, a `retopo::Quads`: the pairing and the triangles it is of) for as long as the model keeps those triangles (a stroke only
+moves points, so it lasts through sculpting; a step that changes the triangles drops it, which `Quads::holds` says by the list or by comparing them; an undo or redo of the retopology
+step itself rebuilds the mesh from the step and leaves it behind). `BarroApp::quad_pairs` reads it. One undo step ("Quad retopology"), mask, colour, face sets and hidden carry across.
 
 The pipeline is Instant Meshes' (Jakob et al. 2015) with a simpler extraction; nothing here touches the GPU:
 
@@ -999,14 +1003,32 @@ The pipeline is Instant Meshes' (Jakob et al. 2015) with a simpler extraction; n
   of it lies in (one plainly in two, where a line has a gap, goes point by point), so a border is exactly the line of points on it. A quad is never across a border. Hidden
   bits go by the old triangle nearest each new one; the mask and colour by where each new point sits on the old surface (`Carry`).
 - **For the game export.** `retopo::quad_copy(pos, tris, target, ctl)` works on slices and gives points, triangles and the pairing; `retopo::QuadLow` is a
-  `baking::LowMaker`, and the **For baking** dialog has **a quad retopology** (quads for each object) among the low's sources. The export's `Piece` has no pairing, so
-  the file has the triangles only.
+  `baking::LowMaker`, and the **For baking** dialog has **a quad retopology** (quads for each object) among the low's sources. The export's `Piece` carries the pairing (`pair`,
+  empty for none; `Piece::tidy` renumbers it, and a pair a face-set split cuts apart is two triangles on their own), and the glTF writer puts each pair's two triangles next to each
+  other (`retopo::paired_order`), since a glTF has no quads.
+- **Kept past the window (task 161).**
+  - *The file.* A `.barro` chunk `qpar` (per object, after `FSET`): a `u32` a triangle, its other half or `FFFFFFFF`. A small-letter tag, so a Barro from before it skips it, and no
+    version bump (the project's version is what its mesh needs, as with `thmb`); the cost of that is that an older Barro opens it as triangles and loses the pairing on its next save.
+    Written only when `is_pairing(tris, pair)` (right length, mutual, each pair sharing an edge run opposite ways); read the same way, a chunk that doesn't fit leaves the model as
+    triangles instead of refusing the project. `Scene::pairs` carries it, `object_snapshot` takes it from `mesh.quad_pairing()` (a pointer test, or a comparison of the triangles
+    when the list was copied), `files::quads_on` puts it back on the mesh built from the file. Dynamic topology's tidy (`tidy_object`) and the export's compaction clear it.
+  - *The wireframe.* `fs_wire` reads `hide`, a flat per-triangle word from `quad_flags` (group 2, binding 3 of the wire pipeline: the painted look's own bindings are 0 to 2 of that
+    group, so they don't meet): bit `c` is the edge opposite corner `c`, and the edge counts as far from the line wherever it is (`max(e, skip)`). An object with no pairing is bound one
+    shared word, and the shader reads a one-word list as "no quads here" (`arrayLength`), so those models and the other passes pay a length read a corner of the wireframe and
+    nothing else; flags are only made while the wireframe is on (`quad_wire_upkeep`), for models of at most 600 000 triangles, and sent again only when a hash of the pairing, the
+    hidden bits and the card's order (slot for slot or packed to the shown triangles) changes. A pair with a hidden half keeps its diagonal drawn (it is the rim then).
+    While a new mesh or a new list of triangles is on its way to the card the flags wait for it, so a hide on a quad model may show its old diagonals for the frame the list lands.
+  - *Export.* `.obj` writes each pair as one four-point face where its lower triangle stood (`retopo::fan_quads`: the points start at the diagonal, so Barro's own fanning of a
+    quad reads back the same two triangles, the halves side by side), triangles that stand alone as triangles; objects joined for the other formats keep their pairs (`Scene::joined`);
+    `.glb` and the baking pair keep each pair's two triangles one after the other; `.stl` and `.3mf` are triangles.
+  - *Not done.* Reading a quad `.obj` back doesn't recover the pairing (its quads are fanned as before); a model's pairing is not in an undo step, so undoing and redoing the
+    retopology leaves triangles; a pairing is not carried to the lower or higher level of a multires model (it belongs to the level it was made on).
 - **Numbers** (release, the tests' own meshes; "quad share" is quads over quads plus loose triangles): a ball of 20k triangles to about 300 and 800 quads, 94% and 93% (97% and
   96.5% of the triangles are in quads); a cube to 600 (corners kept, all twelve edges chains of edges), 90%; a torus to 800, 92%; a ball with a band and a round patch as face
   sets, 88%, with every border point on the model's own border; 76 to 96% of the points have four neighbours in the quads (the corners and borders bring it down). A 200k
   triangle torus to 2k, 8k and 30k quads takes 0.36, 0.44 and 0.83 s (`timing_on_two_hundred_thousand_triangles`, ignored), 95 to 96% quads.
 - **Not here yet.** Guide curves drawn on the model (to steer the loops by hand; the constraint machinery takes any polyline, so it is the drawing and picking that are
-  missing), and a quad wireframe or a quad export from the model's own file (the pairing is held by the window, not saved in a `.barro`). Edge loops don't yet slide to
+  missing). Edge loops don't yet slide to
   even out along a line, and a line's nodes are spaced from its own length, so a short line between two corners may carry only its corners.
 
 ### Decimate (`decimate.rs`, `app/decimate.rs`)

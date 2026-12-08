@@ -426,7 +426,13 @@ pub fn write_with(w: &mut impl Write, scene: &Scene, morphs: Option<&morph::Morp
     progress.set(0.5);
     w.write_all(bytemuck::cast_slice(&nrm))?;
     progress.set(0.7);
-    w.write_all(bytemuck::cast_slice(&scene.tris))?;
+    // A glTF has no quads, so a model with them keeps each pair's two triangles next to each other, as they are a quad's halves.
+    if scene.pairs.len() == scene.tris.len() && crate::retopo::is_pairing(&scene.tris, &scene.pairs) {
+        let ordered: Vec<[u32; 3]> = crate::retopo::paired_order(&scene.pairs, scene.tris.len()).iter().map(|&t| scene.tris[t as usize]).collect();
+        w.write_all(bytemuck::cast_slice(&ordered))?;
+    } else {
+        w.write_all(bytemuck::cast_slice(&scene.tris))?;
+    }
     w.write_all(bytemuck::cast_slice(&colour))?;
     w.write_all(&targets.bytes)?;
     Ok(())
@@ -463,6 +469,36 @@ mod tests {
         let mut plain = Vec::new();
         write(&mut plain, &sample(), &Progress::default()).unwrap();
         assert!(parse_painted(&plain, None).unwrap().colour.is_empty());
+    }
+
+    #[test]
+    fn a_glb_of_a_model_with_quads_keeps_each_pairs_triangles_next_to_each_other() {
+        let (pos, tris, pair) = crate::retopo::sample_quads();
+        let scene = Scene { name: "ball".into(), pos, tris: std::sync::Arc::new(tris.clone()), pairs: std::sync::Arc::new(pair.clone()), ..Scene::default() };
+        let mut bytes = Vec::new();
+        write(&mut bytes, &scene, &Progress::default()).unwrap();
+        let (back_pos, back) = parse(&bytes, None).unwrap();
+        assert_eq!(back_pos, scene.pos);
+        assert_eq!(back.len(), tris.len());
+        // The same triangles in the order that puts a pair's two together.
+        let order = crate::retopo::paired_order(&pair, tris.len());
+        assert_eq!(back, order.iter().map(|&t| tris[t as usize]).collect::<Vec<_>>());
+        let mut at = vec![0usize; tris.len()];
+        for (k, &t) in order.iter().enumerate() {
+            at[t as usize] = k;
+        }
+        for (t, &u) in pair.iter().enumerate().filter(|(_, u)| **u != crate::retopo::UNPAIRED) {
+            assert_eq!(at[t].abs_diff(at[u as usize]), 1);
+        }
+        // Several objects joined into the one mesh: each keeps its pairs, numbered on from the objects before it.
+        let two = Scene { more: vec![Scene { name: "other".into(), ..scene.clone() }], ..scene.clone() };
+        let joined = two.joined();
+        assert_eq!(joined.pairs.len(), 2 * tris.len());
+        assert!(crate::retopo::is_pairing(&joined.tris, &joined.pairs), "the joined pairing is of the joined triangles");
+        // And a model with no pairing is written as it stands.
+        let mut plain = Vec::new();
+        write(&mut plain, &Scene { pairs: Default::default(), ..scene }, &Progress::default()).unwrap();
+        assert_eq!(parse(&plain, None).unwrap().1, tris);
     }
 
     #[test]

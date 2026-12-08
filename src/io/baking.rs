@@ -28,6 +28,9 @@ pub struct Node<'a> {
     pub uv: Option<&'a [[f32; 2]]>,
     /// The painted colour of each point (`colour.rs`), or empty when nothing is painted.
     pub colour: &'a [u32],
+    /// For each triangle, the one that is the other half of its quad (`retopo::Quads`), or empty for none. A glTF has no quads, so a pair's two triangles are
+    /// written next to each other (a pair where its lower triangle stands, then its other half), and a reader that wants the quads back finds them there.
+    pub pair: &'a [u32],
 }
 
 /// An sRGB value (0 to 1) in linear light, which is what glTF's `COLOR_0` holds.
@@ -171,7 +174,9 @@ pub fn write_with(w: &mut impl Write, nodes: &[Node], crease_deg: Option<f32>, p
         let mut indices: Vec<u32> = Vec::with_capacity(part.tris.len() * 3);
         // A point, a UV and a smoothing group make one written point; the first time they come up it is made.
         let mut made: HashMap<(u32, [u32; 2], u32), u32> = HashMap::with_capacity(part.pos.len() * 2);
-        for (t, tri) in part.tris.iter().enumerate().filter(|(_, t)| !crate::mesh::is_blank(**t)) {
+        // The triangles in the order they are written (a high has no pairing and is written as it stands, with nothing made to say so).
+        let order: Option<Vec<u32>> = (!part.pair.is_empty()).then(|| crate::retopo::paired_order(part.pair, part.tris.len()));
+        for (t, tri) in (0..part.tris.len()).map(|k| order.as_ref().map_or(k, |o| o[k] as usize)).map(|t| (t, &part.tris[t])).filter(|(_, t)| !crate::mesh::is_blank(**t)) {
             for c in 0..3 {
                 let v = tri[c];
                 let at = part.uv.map_or([0.0, 0.0], |uv| uv[t * 3 + c]);
@@ -254,7 +259,7 @@ mod tests {
 
     fn written(pos: &[Vec3], tris: &[[u32; 3]], colour: &[u32], crease: Option<f32>) -> Vec<u8> {
         let mut bytes = Vec::new();
-        write_with(&mut bytes, &[Node { name: "Part_high", pos, tris, uv: None, colour }], crease, &Progress::default()).unwrap();
+        write_with(&mut bytes, &[Node { name: "Part_high", pos, tris, uv: None, colour, pair: &[] }], crease, &Progress::default()).unwrap();
         bytes
     }
 

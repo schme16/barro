@@ -103,6 +103,8 @@ fn tidy_object(scene: &mut Scene) -> bool {
     scene.layers = names.into_iter().zip(t.layers).map(|(name, values)| Layer { name, values }).collect();
     scene.hidden = std::sync::Arc::new(t.hidden);
     scene.sets = std::sync::Arc::new(t.sets);
+    // The triangles are new, so the pairing is of the old ones.
+    scene.pairs = Default::default();
     true
 }
 

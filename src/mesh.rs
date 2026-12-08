@@ -311,9 +311,33 @@ pub struct SculptMesh {
     pub heat: Option<Arc<Vec<u8>>>,
     /// The maps and UVs of a model painted somewhere else, laid on the triangles it was made for (see `skin.rs` and [`SculptMesh::skin`]).
     pub skin: Option<Arc<crate::skin::Skin>>,
+    /// Which triangles are the two halves of a quad (see `retopo::Quads`): a quad retopology's result, kept while the model keeps the triangles it was made
+    /// with. The wireframe draws it as quads, an `.obj` is written with them, and a project keeps it. Nothing for a model that was never retopologised.
+    pub quads: Option<crate::retopo::Quads>,
 }
 
 impl SculptMesh {
+    /// The pairing of the triangles into quads, if there is one and it is still of the triangles the model has (see `retopo::Quads::holds`).
+    pub fn quad_pairing(&self) -> Option<&Arc<Vec<u32>>> {
+        self.quads.as_ref().filter(|q| q.holds(&self.tris)).map(|q| &q.pair)
+    }
+
+    /// Lets go of a pairing the triangles have left behind, or points one that still holds at the model's list (so the next check is a pointer's).
+    /// Returns whether there is one left.
+    pub fn settle_quads(&mut self) -> bool {
+        match self.quads.as_mut() {
+            Some(q) if q.holds(&self.tris) => {
+                q.follow(&self.tris);
+                true
+            }
+            Some(_) => {
+                self.quads = None;
+                false
+            }
+            None => false,
+        }
+    }
+
     /// What the card is told for a point's tint: the check's if one is showing, otherwise the face set's.
     #[inline]
     pub fn tint_slot(&self, v: usize) -> u8 {
@@ -422,6 +446,7 @@ impl SculptMesh {
             multi: None,
             heat: None,
             skin: None,
+            quads: None,
         };
         let (pages, tri_pages) = {
             let m = &mesh;

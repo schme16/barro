@@ -196,6 +196,7 @@ impl Renderer {
                 if let (true, Some(mesh)) = (run.spec.wire, &b.wire_bind) {
                     pass.set_pipeline(&self.wire_pipeline);
                     pass.set_bind_group(1, mesh, &[]);
+                    pass.set_bind_group(2, super::quadwire::Flags::group(&self.quad, &b.quad), &[]);
                     pass.draw(from..from + count, 0..1);
                 } else {
                     pass.set_pipeline(&self.pipeline);

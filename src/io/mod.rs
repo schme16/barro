@@ -59,6 +59,8 @@ pub struct Scene {
     pub hidden: Arc<Vec<u64>>,
     /// Which face set each triangle is in (`faceset.rs`), or empty when none are. Shared with the mesh.
     pub sets: Arc<Vec<u16>>,
+    /// Which triangle is the other half of each one's quad (`retopo::Quads`), or empty when the model has no quads. Only while it is a pairing of `tris`.
+    pub pairs: Arc<Vec<u32>>,
     /// How this object sits in the scene: whether it shows, is locked or ghosted, and where it is.
     pub props: Props,
     /// The objects after this one, each a scene of its own with no `more`; the project's camera, settings and `origin` are this one's.
@@ -155,7 +157,19 @@ impl Scene {
             tris.extend(s.tris.iter().map(|t| t.map(|v| v + base)));
             add_colour(s, &mut colour);
         }
-        std::borrow::Cow::Owned(Scene { name: self.name.clone(), pos, tris: Arc::new(tris), colour: Arc::new(colour), ..Scene::default() })
+        // The quads, when any object has some (each object's triangle numbers move on by those before it; one with none stands alone).
+        let mut pairs: Vec<u32> = Vec::new();
+        if std::iter::once(self).chain(&self.more).any(|s| !s.pairs.is_empty()) {
+            for s in std::iter::once(self).chain(&self.more) {
+                let base = pairs.len() as u32;
+                if s.pairs.len() == s.tris.len() {
+                    pairs.extend(s.pairs.iter().map(|&p| if p == crate::retopo::UNPAIRED { p } else { p + base }));
+                } else {
+                    pairs.resize(pairs.len() + s.tris.len(), crate::retopo::UNPAIRED);
+                }
+            }
+        }
+        std::borrow::Cow::Owned(Scene { name: self.name.clone(), pos, tris: Arc::new(tris), colour: Arc::new(colour), pairs: Arc::new(pairs), ..Scene::default() })
     }
 }
 
@@ -329,6 +343,8 @@ pub fn export(path: &Path, scene: &Scene, progress: &Progress) -> Result<()> {
         layers: scene.layers.iter().map(|l| Layer { name: l.name.clone(), values: crate::topo::compact_layer(&l.values, &c.from) }).collect(),
         hidden: Arc::new(c.hidden),
         sets: Arc::new(c.sets),
+        // The triangles are new, so a pairing is of the old ones.
+        pairs: Arc::default(),
         colour: Arc::new(crate::topo::compact_layer(&scene.colour, &c.from)),
         ..scene.clone()
     });

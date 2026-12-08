@@ -26,6 +26,7 @@
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::sync::Arc;
 
 use glam::Vec3;
 use rayon::prelude::*;
@@ -165,6 +166,114 @@ pub fn quads_of(tris: &[[u32; 3]], pair: &[u32]) -> Vec<[u32; 4]> {
     out
 }
 
+/// The quads of a pairing of triangles, each as a fan of two triangles from its first point: a quad `[a, b, c, d]` read as the triangles `abc` and `acd` is the
+/// pair's own two (the lower numbered one first, wound as it is), so a file's quad reads back as the triangles it came from. [`quads_of`]'s order starts
+/// at the other end of the diagonal.
+pub fn fan_quads(tris: &[[u32; 3]], pair: &[u32]) -> Vec<[u32; 4]> {
+    quads_of(tris, pair).into_iter().map(|q| [q[2], q[3], q[0], q[1]]).collect()
+}
+
+/// The order to write triangles in so that the two halves of each quad are next to each other (a pair stands where its lower triangle did, the rest as they
+/// were), for a file with no quads in it (a `.glb`): a reader that wants them back finds each pair in two neighbouring triangles. A pairing of the wrong length
+/// leaves the order as it is.
+pub fn paired_order(pair: &[u32], tris: usize) -> Vec<u32> {
+    if pair.len() != tris {
+        return (0..tris as u32).collect();
+    }
+    let mut out = Vec::with_capacity(tris);
+    for t in 0..tris {
+        let u = pair[t];
+        if u == UNPAIRED {
+            out.push(t as u32);
+        } else if (u as usize) > t {
+            out.extend([t as u32, u]);
+        }
+    }
+    out
+}
+
+/// Whether `pair` is a pairing of `tris`: one entry for each triangle, each pair mutual, and the two triangles of a pair sharing an edge (run opposite ways, as the
+/// two halves of a quad of a surface do).
+pub fn is_pairing(tris: &[[u32; 3]], pair: &[u32]) -> bool {
+    if pair.len() != tris.len() {
+        return false;
+    }
+    pair.iter().enumerate().all(|(t, &u)| {
+        if u == UNPAIRED {
+            return true;
+        }
+        let u = u as usize;
+        if u >= tris.len() || u == t || pair[u] != t as u32 || is_blank(tris[t]) || is_blank(tris[u]) {
+            return false;
+        }
+        let (a, b) = (tris[t], tris[u]);
+        (0..3).any(|k| (0..3).any(|m| b[m] == a[(k + 1) % 3] && b[(m + 1) % 3] == a[k]))
+    })
+}
+
+/// A pairing of a model's triangles, kept with the model (`SculptMesh::quads`) for as long as it has the triangles the pairing is of: a stroke only moves
+/// points, so it lasts through sculpting; a step that changes the triangles (dynamic topology, a remesh, an undo past it) leaves it behind, which
+/// [`Quads::holds`] says. It is saved in the project (`qpar`, see `io/barro.rs`), drawn as quads by the wireframe and written as quads to an `.obj`.
+#[derive(Clone)]
+pub struct Quads {
+    tris: Arc<Vec<[u32; 3]>>,
+    /// For each triangle, the triangle that is the other half of its quad, or [`UNPAIRED`].
+    pub pair: Arc<Vec<u32>>,
+}
+
+impl Quads {
+    /// A pairing of these triangles, if it is one (see [`is_pairing`]) and has a pair in it.
+    pub fn new(tris: Arc<Vec<[u32; 3]>>, pair: Arc<Vec<u32>>) -> Option<Quads> {
+        (is_pairing(&tris, &pair) && pair.iter().any(|&p| p != UNPAIRED)).then_some(Quads { tris, pair })
+    }
+
+    /// Whether the model's triangles are the ones this is a pairing of (the same list, or the same triangles after a step that copied them).
+    pub fn holds(&self, tris: &Arc<Vec<[u32; 3]>>) -> bool {
+        Arc::ptr_eq(&self.tris, tris) || *self.tris == **tris
+    }
+
+    /// The same pairing, now of this list of triangles (which `holds` said are the same), so the next check is a pointer's.
+    pub fn follow(&mut self, tris: &Arc<Vec<[u32; 3]>>) {
+        self.tris = tris.clone();
+    }
+
+    /// How many quads there are.
+    #[allow(dead_code)] // for the tests, and a readout
+    pub fn count(&self) -> usize {
+        self.pair.iter().filter(|&&p| p != UNPAIRED).count() / 2
+    }
+}
+
+/// What the wireframe's shader reads for each triangle of the card's list: bit `c` is set when the edge opposite corner `c` (the one between the other two) is
+/// the shared diagonal of a quad, which the wireframe leaves out so a quad shows as a quad. A pair shows its diagonal once either half is hidden (the
+/// edge is a rim then). The card's list is either slot for slot (`packed` false: every triangle, a hidden one blank) or packed to the shown ones. One word
+/// more than the triangles at the end, so a list is never one word long (the shader reads a single word as "no quads here").
+pub fn diagonal_flags(tris: &[[u32; 3]], pair: &[u32], hidden: &dyn Fn(usize) -> bool, packed: bool) -> Vec<u32> {
+    let mut out = Vec::with_capacity(tris.len() + 1);
+    for (t, tri) in tris.iter().enumerate() {
+        let gone = hidden(t);
+        if gone && packed {
+            continue;
+        }
+        let mut bits = 0u32;
+        let u = pair.get(t).copied().unwrap_or(UNPAIRED);
+        if !gone && u != UNPAIRED && !hidden(u as usize) {
+            let other = tris[u as usize];
+            // The shared edge runs x to y here and y to x in the other half; it is opposite the corner after y.
+            for k in 0..3 {
+                let (x, y) = (tri[k], tri[(k + 1) % 3]);
+                if (0..3).any(|m| other[m] == y && other[(m + 1) % 3] == x) {
+                    bits = 1 << ((k + 2) % 3);
+                    break;
+                }
+            }
+        }
+        out.push(bits);
+    }
+    out.push(0);
+    out
+}
+
 /// The most quads a model of `tris` triangles can be asked for.
 pub fn most_quads(tris: usize) -> usize {
     (tris / TRIS_PER_QUAD).max(1)
@@ -180,7 +289,7 @@ pub fn quad_copy(pos: &[Vec3], tris: &[[u32; 3]], target: usize, ctl: &Ctl) -> R
 
 /// The game export's low from a quad retopology (`baking::LowMaker`): for each object, a mesh of about `quads` quads, with the face sets it was given
 /// (so the export's parts and seams follow the borders the loops follow). It gives triangles, as the export wants; the quads are the pairs
-/// [`quadrangulate`] and [`quad_copy`] record, which the export doesn't carry (a `baking::Piece` is points, triangles, sets and colour).
+/// [`quadrangulate`] and [`quad_copy`] record, which the low carries (`baking::Piece::pair`) so the export writes each quad's two triangles next to each other.
 pub struct QuadLow {
     pub quads: usize,
     pub options: Options,
@@ -201,7 +310,7 @@ impl crate::baking::LowMaker for QuadLow {
         let sets = if high.sets.len() == high.tris.len() { &high.sets[..] } else { &[] };
         let out = quadrangulate(&Input { pos: &high.pos, tris: &high.tris, mask: &[], hidden: &[], sets }, &Options { target: self.quads, ..self.options.clone() }, ctl)?;
         // No colour: the export takes it from the nearest place on the high.
-        Ok(crate::baking::Piece { pos: out.pos, tris: out.tris, sets: out.sets, colour: Vec::new() })
+        Ok(crate::baking::Piece { pos: out.pos, tris: out.tris, sets: out.sets, colour: Vec::new(), pair: out.pair })
     }
 }
 
@@ -1474,6 +1583,16 @@ fn nearest_site(sites: &Sites, p: Vec3) -> usize {
     (0..sites.pos.len()).min_by(|&a, &b| (sites.pos[a] - p).length_squared().total_cmp(&(sites.pos[b] - p).length_squared())).unwrap_or(0)
 }
 
+/// A ball made of quads (a level-4 sphere to about 150 of them), for the tests of what reads a pairing: the points, the triangles and the pairing.
+#[cfg(test)]
+pub(crate) fn sample_quads() -> (Vec<Vec3>, Vec<[u32; 3]>, Vec<u32>) {
+    let m = crate::mesh::SculptMesh::icosphere(4, 1.0);
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let got = quad_copy(&m.pos, &m.tris, 150, &Ctl { say: &|_| {}, cancel: &cancel }).expect("the ball makes quads");
+    assert!(got.2.iter().filter(|&&p| p != UNPAIRED).count() > 100, "the sample has quads in it");
+    got
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1952,5 +2071,131 @@ mod tests {
             println!("200k to {target}: {ms:.0} ms total; progress marks {}", marks.join(" "));
             assert!(r.closed && r.manifold_points && r.euler == 0);
         }
+    }
+
+    // ---- the pairing kept past the window (task 161) ----
+
+    /// The undirected edges of the triangles that the wireframe would draw: every edge of every triangle but the ones `flags` hides.
+    fn drawn_edges(tris: &[[u32; 3]], flags: &[u32]) -> HashSet<(u32, u32)> {
+        let mut out = HashSet::new();
+        for (t, tri) in tris.iter().enumerate() {
+            for c in 0..3 {
+                // The edge opposite corner `c` runs between the other two.
+                if flags[t] >> c & 1 == 1 {
+                    continue;
+                }
+                let (a, b) = (tri[(c + 1) % 3], tri[(c + 2) % 3]);
+                out.insert((a.min(b), a.max(b)));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn the_wireframe_hides_exactly_the_shared_diagonals() {
+        let (_, tris, pair) = sample_quads();
+        assert!(is_pairing(&tris, &pair));
+        let flags = diagonal_flags(&tris, &pair, &|_| false, false);
+        assert_eq!(flags.len(), tris.len() + 1, "one word a triangle and one more");
+        // Each pair's diagonal, found from the quads: the two points of the pair's shared edge are the quad's first and third.
+        let diagonals: HashSet<(u32, u32)> = fan_quads(&tris, &pair).iter().map(|q| (q[0].min(q[2]), q[0].max(q[2]))).collect();
+        assert_eq!(diagonals.len(), quads_of(&tris, &pair).len(), "each quad has its own diagonal");
+        let everything = drawn_edges(&tris, &vec![0; tris.len() + 1]);
+        let drawn = drawn_edges(&tris, &flags);
+        let hidden: HashSet<(u32, u32)> = everything.difference(&drawn).copied().collect();
+        assert_eq!(hidden, diagonals, "the edges left out are the diagonals and nothing else");
+        // A triangle with no partner has all three edges, and a pair's two halves each lose the one edge they share.
+        for (t, &u) in pair.iter().enumerate() {
+            assert_eq!(flags[t].count_ones(), if u == UNPAIRED { 0 } else { 1 }, "triangle {t}");
+            assert!(flags[t] < 8);
+        }
+        // Every quad still has its four sides drawn.
+        for q in fan_quads(&tris, &pair) {
+            for k in 0..4 {
+                let (a, b) = (q[k], q[(k + 1) % 4]);
+                assert!(drawn.contains(&(a.min(b), a.max(b))), "the side {a}-{b} of a quad is missing");
+            }
+        }
+    }
+
+    #[test]
+    fn a_hidden_half_leaves_its_partner_with_its_diagonal_as_a_rim_and_a_packed_list_leaves_the_hidden_out() {
+        let (_, tris, pair) = sample_quads();
+        let t = pair.iter().position(|&p| p != UNPAIRED).unwrap();
+        let u = pair[t] as usize;
+        let hidden = |x: usize| x == t;
+        let slots = diagonal_flags(&tris, &pair, &hidden, false);
+        assert_eq!((slots[t], slots[u]), (0, 0), "the diagonal of a quad with a hidden half is a rim, so it is drawn");
+        assert_eq!(slots.len(), tris.len() + 1, "slot for slot: a hidden triangle is a blank word");
+        let packed = diagonal_flags(&tris, &pair, &hidden, true);
+        assert_eq!(packed.len(), tris.len(), "packed to the shown ones, and the one more");
+        let whole = diagonal_flags(&tris, &pair, &|_| false, false);
+        let mut expect: Vec<u32> = whole[..tris.len()].iter().enumerate().filter(|(x, _)| *x != t).map(|(x, w)| if x == u { 0 } else { *w }).collect();
+        expect.push(0);
+        assert_eq!(packed, expect);
+    }
+
+    #[test]
+    fn a_quad_written_as_a_fan_reads_back_as_its_two_triangles() {
+        let (_, tris, pair) = sample_quads();
+        let canon = |t: [u32; 3]| { let k = (0..3).min_by_key(|&k| t[k]).unwrap(); [t[k], t[(k + 1) % 3], t[(k + 2) % 3]] };
+        let mut back: Vec<[u32; 3]> = Vec::new();
+        for q in fan_quads(&tris, &pair) {
+            back.extend([[q[0], q[1], q[2]], [q[0], q[2], q[3]]]);
+        }
+        back.extend(tris.iter().zip(&pair).filter(|(_, p)| **p == UNPAIRED).map(|(t, _)| *t));
+        let mut want: Vec<[u32; 3]> = tris.iter().map(|&t| canon(t)).collect();
+        let mut got: Vec<[u32; 3]> = back.into_iter().map(canon).collect();
+        want.sort();
+        got.sort();
+        assert_eq!(got, want, "the same triangles, wound the same way");
+    }
+
+    #[test]
+    fn a_pairing_is_checked_and_follows_the_triangles_only_while_they_are_the_same() {
+        let (_, tris, pair) = sample_quads();
+        let tris = Arc::new(tris);
+        let q = Quads::new(tris.clone(), Arc::new(pair.clone())).expect("a pairing");
+        assert!(q.count() > 50);
+        assert!(q.holds(&tris), "the same list");
+        assert!(q.holds(&Arc::new((*tris).clone())), "a copy of the same triangles");
+        let mut changed = (*tris).clone();
+        changed.swap(0, 1);
+        assert!(!q.holds(&Arc::new(changed)), "other triangles");
+        assert!(!q.holds(&Arc::new(tris[..tris.len() - 1].to_vec())), "fewer triangles");
+        // Not a pairing: too short, a pair that isn't mutual, two triangles that share no edge.
+        assert!(Quads::new(tris.clone(), Arc::new(pair[..10].to_vec())).is_none());
+        let mut broken = pair.clone();
+        let t = broken.iter().position(|&p| p != UNPAIRED).unwrap();
+        let u = broken[t] as usize;
+        broken[u] = UNPAIRED;
+        assert!(!is_pairing(&tris, &broken), "a one-way pair");
+        let far = (0..tris.len()).find(|&x| x != t && x != u && !tris[x].iter().any(|v| tris[t].contains(v))).unwrap();
+        let mut stranger = vec![UNPAIRED; tris.len()];
+        stranger[t] = far as u32;
+        stranger[far] = t as u32;
+        assert!(!is_pairing(&tris, &stranger), "two triangles that touch nowhere");
+        assert!(Quads::new(tris.clone(), Arc::new(vec![UNPAIRED; tris.len()])).is_none(), "no pair in it");
+    }
+
+    #[test]
+    fn written_in_pair_order_each_quads_halves_are_neighbours_and_nothing_is_lost() {
+        let (_, tris, pair) = sample_quads();
+        let order = paired_order(&pair, tris.len());
+        assert_eq!(order.len(), tris.len());
+        let mut sorted = order.clone();
+        sorted.sort_unstable();
+        assert!(sorted.iter().enumerate().all(|(i, &t)| t as usize == i), "a permutation");
+        let mut place = vec![0usize; tris.len()];
+        for (at, &t) in order.iter().enumerate() {
+            place[t as usize] = at;
+        }
+        for (t, &u) in pair.iter().enumerate() {
+            if u != UNPAIRED {
+                assert_eq!(place[t].abs_diff(place[u as usize]), 1, "the halves of the quad of {t} are side by side");
+            }
+        }
+        // A pairing of the wrong length leaves the order as it was.
+        assert_eq!(paired_order(&pair[..5], tris.len()), (0..tris.len() as u32).collect::<Vec<_>>());
     }
 }

@@ -107,6 +107,8 @@ fn object_snapshot(mesh: &SculptMesh, pos_cache: &mut PageCache<Vec3>, mask_cach
         multires: mesh.multi.clone(),
         hidden: mesh.hide.bits().clone(),
         sets: mesh.sets.ids().clone(),
+        // The quads of a retopology, while the model still has the triangles it made them for.
+        pairs: mesh.quad_pairing().cloned().unwrap_or_default(),
         // The colour is shared, not copied: the next paint after this copies it once (`colour.rs`).
         colour: mesh.colour.shared().clone(),
         // The painting of a model that came painted: shared, never copied (it doesn't change while you sculpt).
@@ -359,6 +361,13 @@ fn mesh_of(format: Format, pos: Vec<Vec3>, tris: Arc<Vec<[u32; 3]>>, multires: O
     (mesh, painting)
 }
 
+/// Gives a mesh back its quads (a project's `qpar`): only if they are a pairing of the triangles it ended up with (a file other than a project has none).
+fn quads_on(mesh: &mut SculptMesh, pairs: &Arc<Vec<u32>>) {
+    if !pairs.is_empty() {
+        mesh.quads = crate::retopo::Quads::new(mesh.tris.clone(), pairs.clone());
+    }
+}
+
 /// Lays a painting on a mesh (decoding its pictures, which is slow: this is on the worker). A painting that can't be laid is left off and says why.
 fn paint_mesh(mesh: &mut SculptMesh, painting: Option<crate::skin::Painting>, name: &str, notes: &mut Vec<String>) {
     let Some(p) = painting else { return };
@@ -376,13 +385,14 @@ fn load(path: &Path, progress: &Progress) -> anyhow::Result<Loaded> {
         crate::tidy::tidy_scene(&mut scene);
     }
     let refs = crate::refpics::open(&scene.settings, &scene.pictures, path.parent());
-    let Scene { name, pos, tris, layers, colour, view, settings, origin, multires, hidden, sets, props, more, active, folders, skeleton, thumb: _, pictures: _, painting } = scene;
+    let Scene { name, pos, tris, layers, colour, view, settings, origin, multires, hidden, sets, pairs, props, more, active, folders, skeleton, thumb: _, pictures: _, painting } = scene;
     let first_name = if props.name.is_empty() { name.clone() } else { props.name.clone() };
     // The mesh sorts its points into pages; Blender's numbers are carried through the same sort.
     let numbers = numbers.filter(|n| n.len() == pos.len() && more.is_empty()).map(|n| super::blender::numbers_in_mesh_order(&pos, &n));
     // Every object's mask is applied here, on the worker, in its mesh's vertex order: the window only swaps meshes in.
     // A layout goes through the mesh's sort of its triangles as a painting does, so it is carried as one for that.
     let (mut mesh, painting) = mesh_of(format, pos, tris, multires, &hidden, &sets, layers, &colour, painting.or(layout));
+    quads_on(&mut mesh, &pairs);
     let layout = match painting {
         Some(p) if p.source.materials.is_empty() => Some(p),
         p => {
@@ -393,6 +403,7 @@ fn load(path: &Path, progress: &Progress) -> anyhow::Result<Loaded> {
     let mut parts = vec![(first_name, props, mesh)];
     for s in more {
         let (mut mesh, painting) = mesh_of(format, s.pos, s.tris, s.multires, &s.hidden, &s.sets, s.layers, &s.colour, s.painting);
+        quads_on(&mut mesh, &s.pairs);
         paint_mesh(&mut mesh, painting, &s.name, &mut notes);
         parts.push((s.name, s.props, mesh));
     }
@@ -1222,6 +1233,39 @@ mod tests {
     use super::*;
 
     /// Two objects as the window would hold them (one parked), taken, written, read and built into meshes again: each comes back with its own
+    /// A model's quads go into a save while the model has the triangles they are of, come back with the model built from the file, and are let go of the
+    /// moment the triangles change.
+    #[test]
+    fn a_models_quads_go_into_a_save_and_come_back_while_its_triangles_are_the_same() {
+        let (pos, tris, pair) = crate::retopo::sample_quads();
+        let scene = Scene { name: "quads".into(), pos, tris: Arc::new(tris), pairs: Arc::new(pair), ..Scene::default() };
+        let mut bytes = Vec::new();
+        io::barro::write(&mut bytes, &scene, &Progress::default()).unwrap();
+        let dir = io::tests::temp_dir("barro-quads-window");
+        let path = dir.join("q.barro");
+        std::fs::write(&path, &bytes).unwrap();
+        let loaded = load(&path, &Progress::default()).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let mut mesh = loaded.mesh;
+        assert_eq!(*mesh.tris, *scene.tris, "the mesh keeps the triangles in the order they were saved");
+        assert_eq!(mesh.quad_pairing().map(|p| (**p).clone()), Some((*scene.pairs).clone()), "the window has its quads back");
+        // A save takes them again, and a stroke (points only) doesn't change that.
+        let (mut pos_cache, mut mask_cache, mut epoch, mut layers) = (PageCache::build(&mesh.pos), PageCache::default(), 0, ChannelCaches::default());
+        mesh.pos[3] += Vec3::new(0.01, 0.0, 0.0);
+        let saved = object_snapshot(&mesh, &mut pos_cache, &mut mask_cache, &mut epoch, &mut layers).into_scene();
+        assert_eq!(*saved.pairs, *scene.pairs);
+        // The same triangles in a new list (a step that copied them) still hold it, and then it follows the list.
+        mesh.tris = Arc::new((*mesh.tris).clone());
+        assert!(mesh.quad_pairing().is_some() && mesh.settle_quads());
+        // Other triangles: let go, saved with none.
+        let mut changed = (*mesh.tris).clone();
+        changed[0] = [changed[0][2], changed[0][1], changed[0][0]];
+        mesh.tris = Arc::new(changed);
+        assert!(mesh.quad_pairing().is_none());
+        assert!(object_snapshot(&mesh, &mut pos_cache, &mut mask_cache, &mut epoch, &mut layers).into_scene().pairs.is_empty());
+        assert!(!mesh.settle_quads() && mesh.quads.is_none(), "a pairing the triangles have left is let go of");
+    }
+
     /// A save's copy of the sculpt layers, kept by page, comes out as the layers themselves after strokes, a merge and an undo of it.
     #[test]
     fn sculpt_layers_in_a_snapshot_match_the_mesh() {

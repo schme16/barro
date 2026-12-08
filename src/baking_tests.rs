@@ -354,7 +354,7 @@ impl LowMaker for Fake {
         let input = crate::decimate::Input { pos: &high.pos, tris: &high.tris, mask: &[], hidden: &[], sets: &[] };
         let done = crate::decimate::decimate(&input, &crate::decimate::Options { target: Target::Percent(20.0), ..Default::default() }, ctl)?;
         // No sets and no colour: the export gives them from the high.
-        Ok(Piece::tidy(&done.pos, &done.tris, &[], &[], |_| true))
+        Ok(Piece::tidy(&done.pos, &done.tris, &[], &[], &[], |_| true))
     }
 }
 
@@ -399,6 +399,53 @@ fn the_quad_retopology_makes_a_low_whose_names_pair_up_and_whose_uvs_fit() {
     for p in &built.parts {
         let ring = p.low.pos.iter().filter(|q| q.y.abs() < 0.03).count();
         assert!(ring > 8, "{} has {ring} points on the border", p.name);
+    }
+}
+
+/// Whether a part's low has a pairing of its own triangles in it, and how many quads it makes.
+fn quads_in(p: &Part) -> usize {
+    assert_eq!(p.low.pair.len(), p.low.tris.len(), "{} has a pairing of the wrong length", p.name);
+    assert!(crate::retopo::is_pairing(&p.low.tris, &p.low.pair), "{}'s pairing isn't of its triangles", p.name);
+    crate::retopo::quads_of(&p.low.tris, &p.low.pair).len()
+}
+
+#[test]
+fn the_quad_low_keeps_its_pairing_through_the_parts_and_the_export_writes_a_pair_side_by_side() {
+    let mut m = ball(5);
+    with_sets(&mut m, |c| if c.y > 0.0 { 1 } else { 2 });
+    let maker = Arc::new(crate::retopo::QuadLow::new(300));
+    // Split by face set, the low is cut into two meshes; the pairs inside each stay pairs, and a pair split by the cut is two triangles on their own.
+    let built = run(&scene_of(&m, "Ball"), &Options { low: LowFrom::Made(maker.clone()), parts: Parts::FaceSets, ..options() });
+    let total: usize = built.parts.iter().map(quads_in).sum();
+    assert!(total > 60, "{total} quads in the low");
+    for p in &built.parts {
+        assert!(quads_in(p) > 20, "{} kept {} quads", p.name, quads_in(p));
+    }
+    // Whole, the low's pairing is the maker's (it is the same as the retopology of the ball makes).
+    let whole = run(&scene_of(&m, "Ball"), &Options { low: LowFrom::Made(maker), parts: Parts::Objects, ..options() });
+    assert_eq!(whole.parts.len(), 1);
+    let low = &whole.parts[0].low;
+    let n = quads_in(&whole.parts[0]);
+    assert!(n > 100 && n >= total, "{n} quads in the whole low and {total} in its parts");
+    // The high and a thinned low have none.
+    assert!(whole.parts[0].high.pair.is_empty());
+    let thinned = run(&scene_of(&m, "Ball"), &Options { low: LowFrom::Decimate(Target::Percent(10.0)), ..options() });
+    assert!(thinned.parts[0].low.pair.is_empty());
+    // The glTF of the low has each pair's two triangles one after the other.
+    let dir = crate::io::tests::temp_dir("barro-quad-bake");
+    let (low_path, _) = write(&dir.join("ball.glb"), &whole, &Progress::default()).unwrap();
+    let (pos, tris) = crate::io::glb::parse(&std::fs::read(&low_path).unwrap(), None).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(tris.len(), low.tris.len());
+    let order = crate::retopo::paired_order(&low.pair, low.tris.len());
+    for (k, &t) in order.iter().enumerate() {
+        let wrote = tris[k].map(|v| pos[v as usize]);
+        let had = low.tris[t as usize].map(|v| low.pos[v as usize]);
+        assert!(wrote == had, "written triangle {k} isn't low triangle {t}");
+    }
+    let place: Vec<usize> = { let mut p = vec![0; order.len()]; for (k, &t) in order.iter().enumerate() { p[t as usize] = k; } p };
+    for (t, &u) in low.pair.iter().enumerate().filter(|(_, u)| **u != crate::retopo::UNPAIRED) {
+        assert_eq!(place[t].abs_diff(place[u as usize]), 1);
     }
 }
 

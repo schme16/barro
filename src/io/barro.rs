@@ -51,6 +51,10 @@
 //!   `images` there are), `suvs` (three UVs a triangle, `f32` pairs, in the triangle order of `TRIS`), `smat` (which material each triangle has, a byte each; absent
 //!   for one material) and one `simg` for each picture: a `u32` number, then the PNG or JPEG file as it came. The lower-case tags mean an older Barro skips
 //!   them, but a project with a painting is version 12 all the same: an older Barro would open it as clay and lose the painting on its next save.
+//! - `qpar` (a model that came from a quad retopology, see `retopo.rs`, while it still has the triangles it was made with): one `u32` per triangle, the triangle that
+//!   is the other half of its quad, or `FFFFFFFF` for one that stands alone. A small-letter tag, so a Barro from before it skips it and shows triangles, and the file
+//!   stays at the version its mesh needs. It is written only when the pairing is of the triangles being saved, and read only when it is (the shared edges are
+//!   checked), so a pairing never outlives the triangles it was made for. Each object has its own.
 //! - `FEND`: empty. A file without it was cut short.
 //!
 //! **Compatibility.** The version is 1 and changes only when an old chunk changes meaning or a file
@@ -298,6 +302,11 @@ fn write_object(w: &mut impl Write, scene: &Scene, step: &mut impl FnMut(usize))
         ensure!(scene.sets.len() == scene.tris.len(), "the face sets don't match the mesh");
         put(w, b"FSET", bytemuck::cast_slice(&scene.sets), true)?;
         step(scene.sets.len() * 2);
+    }
+    // The quads (a small-letter tag: a Barro from before them skips it and draws the triangles as it always did). Only a pairing of these triangles goes in.
+    if !scene.pairs.is_empty() && crate::retopo::is_pairing(&scene.tris, &scene.pairs) {
+        put(w, b"qpar", bytemuck::cast_slice(&scene.pairs), true)?;
+        step(scene.pairs.len() * 4);
     }
     if !scene.colour.is_empty() {
         ensure!(scene.colour.len() == scene.pos.len(), "the colour doesn't match the mesh");
@@ -554,6 +563,7 @@ struct ObjectRead {
     colour: Vec<u32>,
     hidden: Vec<u64>,
     sets: Vec<u16>,
+    pairs: Vec<u32>,
     levels: LevelsRead,
     /// A painting's parts as they arrive (`skin`, `suvs`, `smat`, `simg`).
     skin: Option<SkinHead>,
@@ -565,7 +575,7 @@ struct ObjectRead {
 impl ObjectRead {
     fn new(name: String, props: Props, verts: u64, tris: u64) -> Result<ObjectRead> {
         ensure!(verts <= u32::MAX as u64 && tris <= u32::MAX as u64, "the project is larger than Barro can hold");
-        Ok(ObjectRead { name, props, n: verts as usize, tn: tris as usize, pos: None, tris: None, layers: Vec::new(), colour: Vec::new(), hidden: Vec::new(), sets: Vec::new(), levels: LevelsRead::default(), skin: None, uvs: Vec::new(), mats: Vec::new(), images: Vec::new() })
+        Ok(ObjectRead { name, props, n: verts as usize, tn: tris as usize, pos: None, tris: None, layers: Vec::new(), colour: Vec::new(), hidden: Vec::new(), sets: Vec::new(), pairs: Vec::new(), levels: LevelsRead::default(), skin: None, uvs: Vec::new(), mats: Vec::new(), images: Vec::new() })
     }
 
     /// Takes the chunk if it's one of an object's. `false` when it isn't (the caller decides what it is).
@@ -602,6 +612,12 @@ impl ObjectRead {
                 ensure!(c.data.len() == tn * 2, "the face sets don't match the project's description");
                 self.sets = vec_from_bytes::<u16>(&c.data);
             }
+            // A pairing that doesn't fit is left off (the model opens as triangles) rather than refuse the project.
+            b"qpar" => {
+                if c.data.len() == tn * 4 {
+                    self.pairs = vec_from_bytes::<u32>(&c.data);
+                }
+            }
             b"VCOL" => {
                 ensure!(c.data.len() == n * 4, "the colour doesn't match the project's description");
                 self.colour = vec_from_bytes::<u32>(&c.data);
@@ -633,6 +649,7 @@ impl ObjectRead {
         let (Some(pos), Some(tris)) = (self.pos, self.tris) else { bail!("the project has no mesh in it") };
         ensure!(pos.iter().all(|p| p.is_finite()), "the project has points that aren't numbers");
         ensure!(tris.iter().all(|t| t.iter().all(|&i| (i as usize) < n)), "a triangle points outside the mesh");
+        let pairs = if crate::retopo::is_pairing(&tris, &self.pairs) { self.pairs } else { Vec::new() };
         let tris = Arc::new(tris);
         let multires = if self.levels.head.is_some() { Some(Arc::new(self.levels.into_multires(n, tn).context("the project's subdivision levels are damaged")?)) } else { None };
         // A painting that doesn't add up is left off (the model opens as clay) rather than refuse the project.
@@ -644,7 +661,7 @@ impl ObjectRead {
             let images: Vec<Arc<Vec<u8>>> = images.into_iter().collect::<Option<_>>()?;
             Some(crate::skin::Painting { uv: Arc::new(self.uvs), mat: Arc::new(self.mats), source: Arc::new(crate::skin::Source { materials: h.materials, images }) })
         });
-        Ok(Scene { name: self.name, pos, tris, layers: self.layers, colour: Arc::new(self.colour), multires, hidden: Arc::new(self.hidden), sets: Arc::new(self.sets), props: self.props, painting, ..Scene::default() })
+        Ok(Scene { name: self.name, pos, tris, layers: self.layers, colour: Arc::new(self.colour), multires, hidden: Arc::new(self.hidden), sets: Arc::new(self.sets), pairs: Arc::new(pairs), props: self.props, painting, ..Scene::default() })
     }
 }
 
@@ -1276,6 +1293,78 @@ mod tests {
         let err = format!("{:#}", read(&path, &Progress::default()).err().unwrap());
         assert!(err.contains("subdivision levels"), "{err}");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A project of a ball made of quads, with its pairing.
+    fn quadded() -> Scene {
+        let (pos, tris, pair) = crate::retopo::sample_quads();
+        Scene { name: "quads".into(), pos, tris: Arc::new(tris), pairs: Arc::new(pair), ..Scene::default() }
+    }
+
+    /// The same bytes with a `qpar` chunk of this data put in before the end (the last chunk is the empty `FEND`).
+    fn with_pairs_chunk(scene: &Scene, data: &[u8]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        write(&mut bytes, &Scene { pairs: Default::default(), ..scene.clone() }, &Progress::default()).unwrap();
+        let end = bytes.len() - (4 + CHUNK_HEADER);
+        assert_eq!(&bytes[end..end + 4], b"FEND");
+        let mut out = bytes[..end].to_vec();
+        put(&mut out, b"qpar", data, true).unwrap();
+        out.extend_from_slice(&bytes[end..]);
+        out
+    }
+
+    #[test]
+    fn the_quads_of_a_retopology_survive_a_save_and_an_older_barro_would_skip_them() {
+        let scene = quadded();
+        let mut bytes = Vec::new();
+        write(&mut bytes, &scene, &Progress::default()).unwrap();
+        let back = read_bytes(&bytes).unwrap();
+        assert_eq!(*back.pairs, *scene.pairs, "the pairing comes back as it went");
+        assert_eq!(*back.tris, *scene.tris);
+        assert!(back.pairs.iter().any(|&p| p != crate::retopo::UNPAIRED));
+        // A small-letter tag (skipped by a Barro from before it) and no new version: a plain project is still version 1.
+        assert!(b"qpar"[0].is_ascii_lowercase());
+        assert_eq!(u32::from_le_bytes(bytes[8..12].try_into().unwrap()), 1, "the quads don't change the version");
+        assert!(bytes.windows(4).any(|w| w == b"qpar"));
+        // A project with no pairing has no such chunk.
+        let mut plain = Vec::new();
+        write(&mut plain, &Scene { pairs: Default::default(), ..scene.clone() }, &Progress::default()).unwrap();
+        assert!(!plain.windows(4).any(|w| w == b"qpar"));
+        assert!(read_bytes(&plain).unwrap().pairs.is_empty());
+        // And it is the same with the objects of a scene: each keeps its own.
+        let both = Scene { more: vec![Scene { name: "second".into(), ..quadded() }, Scene { name: "plain".into(), pairs: Default::default(), ..quadded() }], ..quadded() };
+        let mut bytes = Vec::new();
+        write(&mut bytes, &both, &Progress::default()).unwrap();
+        let back = read_bytes(&bytes).unwrap();
+        assert_eq!((back.pairs.is_empty(), back.more[0].pairs.is_empty(), back.more[1].pairs.is_empty()), (false, false, true));
+        assert_eq!(*back.more[0].pairs, *scene.pairs);
+    }
+
+    #[test]
+    fn a_pairing_is_dropped_when_the_triangles_are_no_longer_the_ones_it_is_of() {
+        let scene = quadded();
+        // Not written: the triangles have changed since the pairing was made (a triangle is somewhere else), so it isn't a pairing of them.
+        let mut tris = (*scene.tris).clone();
+        let t = scene.pairs.iter().position(|&p| p != crate::retopo::UNPAIRED).unwrap();
+        tris[t] = tris[t].map(|v| (v + 7) % scene.pos.len() as u32);
+        let stale = Scene { tris: Arc::new(tris), ..scene.clone() };
+        let mut bytes = Vec::new();
+        write(&mut bytes, &stale, &Progress::default()).unwrap();
+        assert!(!bytes.windows(4).any(|w| w == b"qpar"), "a stale pairing was written");
+        assert!(read_bytes(&bytes).unwrap().pairs.is_empty());
+        // Not written: fewer triangles than the pairing has entries.
+        let shorter = Scene { tris: Arc::new(scene.tris[..scene.tris.len() - 2].to_vec()), ..scene.clone() };
+        let mut bytes = Vec::new();
+        write(&mut bytes, &shorter, &Progress::default()).unwrap();
+        assert!(!bytes.windows(4).any(|w| w == b"qpar"));
+        // Not read: a file whose pairing doesn't fit its triangles (made by another program, or damaged past what the checksum sees) opens as triangles.
+        let good = with_pairs_chunk(&scene, bytemuck::cast_slice(&scene.pairs));
+        assert_eq!(*read_bytes(&good).unwrap().pairs, *scene.pairs, "the splice itself is right");
+        let mut bent = (*scene.pairs).clone();
+        bent.swap(t, t + 3);
+        assert!(read_bytes(&with_pairs_chunk(&scene, bytemuck::cast_slice(&bent))).unwrap().pairs.is_empty(), "a pairing that isn't mutual");
+        assert!(read_bytes(&with_pairs_chunk(&scene, bytemuck::cast_slice(&scene.pairs[..scene.pairs.len() - 1]))).unwrap().pairs.is_empty(), "a pairing of the wrong length");
+        assert!(read_bytes(&with_pairs_chunk(&scene, &[1, 2, 3])).unwrap().pairs.is_empty(), "a chunk that isn't whole words");
     }
 
     #[test]
