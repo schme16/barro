@@ -40,6 +40,11 @@
 //!    A smooth surface has no such cell and costs what it did, and a cube's edges and corners come out 0.4 of a voxel in, even, where the mean left them up
 //!    to 0.9.
 //!
+//!    The points of a crease (a fit with two directions or three, either mode) lie on one line, so a quad round a lattice edge the crease crosses has
+//!    four points on it and no area, and which way its halves face is the noise in the last digits; the card draws a half facing away as a grey back
+//!    face. Each such point is moved `CREASE_SPREAD` (0.02) of the way to its cell's middle at the last, at most 0.017 of a voxel off the crease, which
+//!    makes the four a parallelogram the way the lattice has them.
+//!
 //!    Each quad is cut in two along its shorter diagonal, unless that leaves a half a sliver or folds the quad (`cut_through`), which a quad with three or
 //!    four points along a crease has all the time with `sharp` set: then the other, or the cut that keeps both halves facing the way the old surface did.
 //!
@@ -84,6 +89,11 @@ const CREASE_SLOPE: f32 = 0.25;
 /// of it in a valley), so the crease comes out as a small fillet the same all the way along it. The mean of the crossings is a fillet too, but of
 /// whatever depth the lattice leaves, and the triangles bridging it read as a sawtooth (up to 0.6 voxel from one cell to the next).
 const CREASE_ROUND: f32 = 0.4;
+/// Points on a crease: the share of the way to the middle of their cell they are moved at the last (see where `make_cells` places a point), 0.017
+/// of a voxel off the crease at most, which gives a quad round a lattice edge the crease crosses some area, facing the right way. 0.03 and over
+/// leaves the cube's edges (0.01 of a voxel off on average, which `sharp_keeps_the_edges_of_turned_shapes_straight` holds under); 0.06 leaves no
+/// face turned away at all, and 0.05 of a voxel is the most the balls' crease may be off.
+const CREASE_SPREAD: f32 = 0.02;
 /// The most blocks the dense table may hold (4 bytes each).
 pub(crate) const MAX_TABLE: u64 = 24_000_000;
 /// Triangles made for each square of surface one voxel across, measured on spheres and bumpy blobs (see the tests).
@@ -1249,8 +1259,10 @@ pub fn remesh_opts(pos: &[Vec3], tris: &[[u32; 3]], adj: &Adjacency, size: f32, 
                     // On a crease the rounded point is the fit held `CREASE_ROUND` off it, and stays there (snapped to the old surface it would land on
                     // one side or the other, which is the sawtooth).
                     let mut held = false;
+                    let mut on_crease = false;
                     if np > 0 {
                         let (x, rank, ratio) = qef_point(&planes[..np], lat_p);
+                        on_crease = rank >= 2;
                         lat_p = x.clamp(cell - Vec3::splat(SHARP_REACH), cell + Vec3::splat(1.0 + SHARP_REACH));
                         if !sharp && rank >= 2 {
                             let off = crease_offset(&planes[..np], cell, &vals, ratio);
@@ -1270,7 +1282,14 @@ pub fn remesh_opts(pos: &[Vec3], tris: &[[u32; 3]], adj: &Adjacency, size: f32, 
                     });
                     let step = if d2 > 2.25 || buried_q || held { Vec3::ZERO } else { (q - lat_p).clamp_length_max(SNAP) };
                     out.at[(cz * B + cy) * B + cx] = out.pos.len() as u16;
-                    out.pos.push((lat_p + step + grid.lo.as_vec3()) * size);
+                    // The points of a crease lie on a line, so a quad round a lattice edge it crosses has all four on it and no area, and which way its halves
+                    // face is the noise in the last digit (a half facing away is drawn as a back face, a grey patch). A step towards the cell's middle, a
+                    // fiftieth of the way, makes the four a parallelogram the way the lattice has them, so every half faces outwards.
+                    let mut at = lat_p + step;
+                    if on_crease {
+                        at += CREASE_SPREAD * (cell + Vec3::splat(0.5) - at);
+                    }
+                    out.pos.push((at + grid.lo.as_vec3()) * size);
                     out.carry.push(Carry { tri: ti, bary: w });
                 }
             }
@@ -1747,6 +1766,22 @@ mod tests {
         seam
     }
 
+    /// In the app the grey patches along the sharp seam were back faces: with the points of a crease all on one line, a quad round a lattice edge it
+    /// crosses has four points on that line and no area, which way its two halves face is the noise in the last digits, and the card draws a half
+    /// facing away in grey (its shader has no cull and shades the back differently). 100 triangles within three voxels of the crease circle faced
+    /// away at 0.04 sharp (37 at 0.07), 28 rounded at 0.04; the points of a crease are now moved a fiftieth of the way to the middle of their cell
+    /// (`CREASE_SPREAD`, at most 0.017 of a voxel off the crease), which makes the four a parallelogram the way the lattice has them: 6 and 4 sharp
+    /// (2 with an area over 0.01 voxel squared at 0.04: a strip whose points cross), none rounded.
+    #[test]
+    fn next_to_no_triangle_at_the_seam_of_two_merged_balls_faces_away() {
+        let m = body_and_head();
+        for (size, sharp, most, most_real) in [(0.04f32, false, 0, 0), (0.07, false, 0, 0), (0.04, true, 8, 2), (0.07, true, 6, 0)] {
+            let (all, real) = faces_away(&run_with(&m, size, sharp), size, 3.0);
+            println!("size {size} sharp {sharp}: {all} faces away, {real} over 0.01 voxel squared");
+            assert!(all <= most && real <= most_real, "{all} faces away, {real} with some area, at {size}, sharp {sharp}");
+        }
+    }
+
     /// Prints the seam's numbers for both modes at both sizes: `cargo test --release seam_numbers -- --ignored --nocapture`.
     #[test]
     #[ignore]
@@ -1828,6 +1863,29 @@ mod tests {
         assert!(cut_through(&[v(0.0, 0.0), v(1.0, 0.0), v(1.0, 1.0), v(0.0, 1.0)], 1e-4, &up));
         // A dart: point 2 is in past the line from 1 to 3, so the diagonal 1 to 3 (the shorter) lies outside and folds; 0 to 2 is inside.
         assert!(cut_through(&[v(0.0, 0.0), v(3.0, -0.9), v(2.5, 0.0), v(3.0, 0.9)], 1e-4, &up));
+    }
+
+    /// The triangles within `reach` voxels of the crease circle that face away (over 78 degrees from the bisector of the two balls' normals there).
+    /// Returns how many, and how many of those have an area over 0.01 voxel squared. The card draws such a face as a back face
+    /// (grey, the clay's colour gone), whatever its point normals say.
+    fn faces_away(r: &Remeshed, size: f32, reach: f32) -> (usize, usize) {
+        let ring = crease_circle(720);
+        let (mut all, mut real) = (0, 0);
+        for t in r.tris.iter() {
+            let [a, b, c] = t.map(|i| r.pos[i as usize]);
+            let mid = (a + b + c) / 3.0;
+            if ring.iter().map(|&q| (mid - q).length()).fold(f32::MAX, f32::min) / size > reach {
+                continue;
+            }
+            let cr = (b - a).cross(c - a);
+            let f = cr.normalize_or_zero();
+            let (n1, n2) = (mid.normalize(), (mid - HEAD).normalize());
+            if f.dot((n1 + n2).normalize()) < 0.2 {
+                all += 1;
+                real += (cr.length() * 0.5 / (size * size) >= 0.01) as usize;
+            }
+        }
+        (all, real)
     }
 
     /// The skin inside the other ball is found (a third of a ball's skin and more, with some that crosses the crease), and a mesh of one shell, or of
