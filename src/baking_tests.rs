@@ -621,3 +621,103 @@ fn a_chart_that_winds_twice_round_a_point_is_cut_where_it_would_cross_itself() {
     assert!(got.charts > 1, "it was laid as one chart");
     assert_eq!(overlapping_texels(&got.uv, 1024), 0);
 }
+
+/// A closed seam line round a ball, laid on it as the Lines tool lays one (a tilted circle drawn on the clay), and the plane's normal it lies in.
+fn seam_round(m: &SculptMesh) -> (crate::lines::Line, Vec<Vec3>, Vec3) {
+    let (u, v) = (Vec3::X, Vec3::new(0.0, 0.8, 0.6));
+    let circle: Vec<Vec3> = (0..=160).map(|i| { let a = i as f32 / 160.0 * std::f32::consts::TAU; (u * a.cos() + v * a.sin()) * 10.0 }).collect();
+    let edge = crate::lines::mean_edge(m);
+    let paths = crate::lines::snap(m, &circle, edge * 0.5, edge * 3.0);
+    assert_eq!(paths.len(), 1, "the circle should lay as one path");
+    (crate::lines::Line::new(crate::lines::Purpose::Seam, paths[0].clone(), m), circle, u.cross(v))
+}
+
+/// Whether two triangles of a part's low are laid as one piece along their shared edge: the same two UVs there.
+fn joined_in_uv(low: &Piece, uv: &[[f32; 2]], x: usize, y: usize, a: u32, b: u32) -> bool {
+    let at = |t: usize, v: u32| { let k = low.tris[t].iter().position(|&c| c == v).unwrap(); Vec2::from(uv[t * 3 + k]) };
+    (at(x, a) - at(y, a)).length() < 1e-6 && (at(x, b) - at(y, b)).length() < 1e-6
+}
+
+#[test]
+fn a_seam_line_cuts_the_charts_of_the_low() {
+    let m = ball(5);
+    let (line, _circle, normal) = seam_round(&m);
+    let mut scene = scene_of(&m, "Ball");
+    scene.lines = Arc::new(vec![line.clone()]);
+    let on = run(&scene, &Options { seam_lines: true, ..options() });
+    let off = run(&scene, &Options { seam_lines: false, ..options() });
+    assert!(on.charts >= 2, "{} charts with the seam, {} without", on.charts, off.charts);
+    let part = &on.parts[0];
+    let (low, uv) = (&part.low, &part.uv);
+    // The seam's edges on this low, laid the way the export lays them.
+    let net = crate::lines::Plain::of(&low.pos, &low.tris);
+    let paths = crate::lines::snap(&net, &line.stood(), net.edge * 0.5, net.edge * crate::lines::REACH_EDGES);
+    let seam = crate::lines::edges_of(paths.iter().map(|p| &p[..]));
+    assert!(seam.len() > 20, "{} seam edges on a low of {} triangles", seam.len(), low.tris.len());
+    // The triangles each side of every edge.
+    let mut across: std::collections::HashMap<(u32, u32), Vec<usize>> = std::collections::HashMap::new();
+    for (t, tri) in low.tris.iter().enumerate() {
+        for k in 0..3 {
+            let (a, b) = (tri[k], tri[(k + 1) % 3]);
+            across.entry((a.min(b), a.max(b))).or_default().push(t);
+        }
+    }
+    // No seam edge has a chart across it, and (as a check on the test) the same edges are mostly joined when the lines are left off.
+    for e in &seam {
+        let ts = &across[e];
+        assert_eq!(ts.len(), 2, "a closed ball has two triangles to an edge");
+        assert!(!joined_in_uv(low, uv, ts[0], ts[1], e.0, e.1), "a chart runs across the seam at edge {e:?}");
+    }
+    let lo = &off.parts[0];
+    let joined_off = if lo.low.tris == low.tris { seam.iter().filter(|e| { let ts = &across[e]; joined_in_uv(&lo.low, &lo.uv, ts[0], ts[1], e.0, e.1) }).count() } else { 0 };
+    println!("{} seam edges cut; {joined_off} of them are joined with the seam lines off; {} charts on, {} off", seam.len(), on.charts, off.charts);
+    assert!(joined_off * 3 > seam.len(), "with the lines off only {joined_off} of {} seam edges are joined, so the test shows nothing", seam.len());
+    // No chart holds clay from both sides of the circle: flood across the edges that are joined in the UVs.
+    let side = |t: usize| { let [a, b, c] = low.tris[t].map(|v| low.pos[v as usize]); ((a + b + c) / 3.0).dot(normal) };
+    let mut chart = vec![usize::MAX; low.tris.len()];
+    let mut charts = 0;
+    for first in 0..low.tris.len() {
+        if chart[first] != usize::MAX {
+            continue;
+        }
+        let mut stack = vec![first];
+        chart[first] = charts;
+        let (mut lo_side, mut hi_side) = (f32::MAX, f32::MIN);
+        while let Some(t) = stack.pop() {
+            lo_side = lo_side.min(side(t));
+            hi_side = hi_side.max(side(t));
+            for k in 0..3 {
+                let (a, b) = (low.tris[t][k], low.tris[t][(k + 1) % 3]);
+                for &u in &across[&(a.min(b), a.max(b))] {
+                    if u != t && chart[u] == usize::MAX && joined_in_uv(low, uv, t, u, a, b) {
+                        chart[u] = charts;
+                        stack.push(u);
+                    }
+                }
+            }
+        }
+        assert!(!(lo_side < -1.0 && hi_side > 1.0), "chart {charts} reaches from {lo_side} to {hi_side} either side of the seam");
+        charts += 1;
+    }
+    assert!(charts >= 2);
+}
+
+#[test]
+fn seam_lines_are_left_to_the_object_they_were_drawn_on() {
+    // Two balls apart; the seam is on the first only, so the second keeps the charts it has without it.
+    let a = ball(4);
+    let (line, ..) = seam_round(&a);
+    let mut first = scene_of(&a, "A");
+    first.lines = Arc::new(vec![line]);
+    let mut second = scene_of(&ball(4), "B");
+    second.props.transform = glam::Affine3A::from_translation(Vec3::new(40.0, 0.0, 0.0)).to_cols_array();
+    first.more = vec![second];
+    let plain = Scene { lines: Arc::default(), ..first.clone() };
+    let with = run(&first, &Options { seam_lines: true, ..options() });
+    let without = run(&plain, &Options { seam_lines: true, ..options() });
+    let solo = |s: &Scene| run(&Scene { more: Vec::new(), ..s.clone() }, &Options { seam_lines: true, ..options() }).charts;
+    assert_eq!(with.parts.len(), 2);
+    assert!(with.charts > without.charts, "the seam added no charts ({} and {})", with.charts, without.charts);
+    // The charts the seam added are all the first ball's: the first ball alone gains the same number.
+    assert_eq!(with.charts - without.charts, solo(&first) - solo(&plain), "the second ball's charts changed");
+}

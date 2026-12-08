@@ -113,6 +113,8 @@ fn object_snapshot(mesh: &SculptMesh, pos_cache: &mut PageCache<Vec3>, mask_cach
         colour: mesh.colour.shared().clone(),
         // The painting of a model that came painted: shared, never copied (it doesn't change while you sculpt).
         painting: mesh.skin().map(|s| s.painting()),
+        // Each line with where its points stand now, so a project and an export have them where they are drawn.
+        lines: if mesh.lines.is_empty() { Arc::default() } else { Arc::new(crate::lines::refreshed(&mesh.lines, mesh)) },
         ..Scene::default()
     };
     // The sculpt layers go the same way as the points: pages that moved are copied, the rest shared, the worker stitches.
@@ -385,7 +387,7 @@ fn load(path: &Path, progress: &Progress) -> anyhow::Result<Loaded> {
         crate::tidy::tidy_scene(&mut scene);
     }
     let refs = crate::refpics::open(&scene.settings, &scene.pictures, path.parent());
-    let Scene { name, pos, tris, layers, colour, view, settings, origin, multires, hidden, sets, pairs, props, more, active, folders, skeleton, thumb: _, pictures: _, painting } = scene;
+    let Scene { name, pos, tris, layers, colour, view, settings, origin, multires, hidden, sets, pairs, props, more, active, folders, skeleton, thumb: _, pictures: _, painting, lines } = scene;
     let first_name = if props.name.is_empty() { name.clone() } else { props.name.clone() };
     // The mesh sorts its points into pages; Blender's numbers are carried through the same sort.
     let numbers = numbers.filter(|n| n.len() == pos.len() && more.is_empty()).map(|n| super::blender::numbers_in_mesh_order(&pos, &n));
@@ -393,6 +395,8 @@ fn load(path: &Path, progress: &Progress) -> anyhow::Result<Loaded> {
     // A layout goes through the mesh's sort of its triangles as a painting does, so it is carried as one for that.
     let (mut mesh, painting) = mesh_of(format, pos, tris, multires, &hidden, &sets, layers, &colour, painting.or(layout));
     quads_on(&mut mesh, &pairs);
+    // A project's points are already in page order, so the lines' numbers hold; a file of another kind has none.
+    mesh.lines = lines;
     let layout = match painting {
         Some(p) if p.source.materials.is_empty() => Some(p),
         p => {
@@ -405,6 +409,7 @@ fn load(path: &Path, progress: &Progress) -> anyhow::Result<Loaded> {
         let (mut mesh, painting) = mesh_of(format, s.pos, s.tris, s.multires, &s.hidden, &s.sets, s.layers, &s.colour, s.painting);
         quads_on(&mut mesh, &s.pairs);
         paint_mesh(&mut mesh, painting, &s.name, &mut notes);
+        mesh.lines = s.lines;
         parts.push((s.name, s.props, mesh));
     }
     let at = active.min(parts.len() - 1);

@@ -314,6 +314,8 @@ pub struct SculptMesh {
     /// Which triangles are the two halves of a quad (see `retopo::Quads`): a quad retopology's result, kept while the model keeps the triangles it was made
     /// with. The wireframe draws it as quads, an `.obj` is written with them, and a project keeps it. Nothing for a model that was never retopologised.
     pub quads: Option<crate::retopo::Quads>,
+    /// Lines drawn on the clay, by point number (see `lines.rs`): guides for the quad retopology and seams for the bake export. Shared, so a save and an undo step hold them without copying.
+    pub lines: Arc<Vec<crate::lines::Line>>,
 }
 
 impl SculptMesh {
@@ -445,6 +447,7 @@ impl SculptMesh {
             sets: Default::default(),
             multi: None,
             heat: None,
+            lines: Arc::default(),
             skin: None,
             quads: None,
         };

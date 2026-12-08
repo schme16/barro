@@ -77,6 +77,8 @@ pub struct Scene {
     pub pictures: Vec<(u32, Arc<Vec<u8>>)>,
     /// The maps and UVs of a model painted somewhere else (`skin.rs`), by this scene's triangles in the order they are in.
     pub painting: Option<crate::skin::Painting>,
+    /// Lines drawn on the clay (`lines.rs`): guides for the quad retopology and seams for the bake export, by point number, each with where its points stood.
+    pub lines: Arc<Vec<crate::lines::Line>>,
 }
 
 /// What an object keeps in the project besides its mesh. Solo is a way of looking, so it isn't kept.

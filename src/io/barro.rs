@@ -55,6 +55,10 @@
 //!   is the other half of its quad, or `FFFFFFFF` for one that stands alone. A small-letter tag, so a Barro from before it skips it and shows triangles, and the file
 //!   stays at the version its mesh needs. It is written only when the pairing is of the triangles being saved, and read only when it is (the shared edges are
 //!   checked), so a pairing never outlives the triangles it was made for. Each object has its own.
+//! - `lins` (lines drawn on the clay with the Lines tool, see `lines.rs`): JSON, a list of lines, each with its `purpose` (`guide` for the quad retopology to follow,
+//!   `seam` for the bake export to cut along), its `pts` (point numbers, each joined to the next by an edge) and `at` (where each stood). One for each
+//!   object that has lines, in that object's chunks. A small-letter tag, so a Barro from before it skips it (and loses the lines on its next save); the file
+//!   stays at the version its mesh needs. Lines that don't fit the object's points are left out on reading.
 //! - `FEND`: empty. A file without it was cut short.
 //!
 //! **Compatibility.** The version is 1 and changes only when an old chunk changes meaning or a file
@@ -316,6 +320,9 @@ fn write_object(w: &mut impl Write, scene: &Scene, step: &mut impl FnMut(usize))
     if let Some(m) = &scene.multires {
         write_levels(w, m, step)?;
     }
+    if !scene.lines.is_empty() {
+        put(w, b"lins", &crate::lines::to_json(&scene.lines), false)?;
+    }
     if let Some(p) = &scene.painting {
         ensure!(p.uv.len() == scene.tris.len() * 3, "the painting's UVs don't match the mesh");
         put(w, b"skin", &serde_json::to_vec(&SkinHead { materials: p.source.materials.clone(), images: p.source.images.len() })?, false)?;
@@ -570,12 +577,14 @@ struct ObjectRead {
     uvs: Vec<[f32; 2]>,
     mats: Vec<u8>,
     images: Vec<(u32, Arc<Vec<u8>>)>,
+    /// The lines' JSON as it came (`lins`).
+    lines: Vec<u8>,
 }
 
 impl ObjectRead {
     fn new(name: String, props: Props, verts: u64, tris: u64) -> Result<ObjectRead> {
         ensure!(verts <= u32::MAX as u64 && tris <= u32::MAX as u64, "the project is larger than Barro can hold");
-        Ok(ObjectRead { name, props, n: verts as usize, tn: tris as usize, pos: None, tris: None, layers: Vec::new(), colour: Vec::new(), hidden: Vec::new(), sets: Vec::new(), pairs: Vec::new(), levels: LevelsRead::default(), skin: None, uvs: Vec::new(), mats: Vec::new(), images: Vec::new() })
+        Ok(ObjectRead { name, props, n: verts as usize, tn: tris as usize, pos: None, tris: None, layers: Vec::new(), colour: Vec::new(), hidden: Vec::new(), sets: Vec::new(), pairs: Vec::new(), levels: LevelsRead::default(), skin: None, uvs: Vec::new(), mats: Vec::new(), images: Vec::new(), lines: Vec::new() })
     }
 
     /// Takes the chunk if it's one of an object's. `false` when it isn't (the caller decides what it is).
@@ -622,6 +631,7 @@ impl ObjectRead {
                 ensure!(c.data.len() == n * 4, "the colour doesn't match the project's description");
                 self.colour = vec_from_bytes::<u32>(&c.data);
             }
+            b"lins" => self.lines = c.data.clone(),
             b"skin" => self.skin = Some(serde_json::from_slice(&c.data).context("the painting's description is damaged")?),
             b"suvs" => {
                 ensure!(c.data.len() == tn * 3 * 8, "the painting's UVs don't match the project's description");
@@ -661,7 +671,7 @@ impl ObjectRead {
             let images: Vec<Arc<Vec<u8>>> = images.into_iter().collect::<Option<_>>()?;
             Some(crate::skin::Painting { uv: Arc::new(self.uvs), mat: Arc::new(self.mats), source: Arc::new(crate::skin::Source { materials: h.materials, images }) })
         });
-        Ok(Scene { name: self.name, pos, tris, layers: self.layers, colour: Arc::new(self.colour), multires, hidden: Arc::new(self.hidden), sets: Arc::new(self.sets), pairs: Arc::new(pairs), props: self.props, painting, ..Scene::default() })
+        Ok(Scene { name: self.name, pos, tris, layers: self.layers, colour: Arc::new(self.colour), multires, hidden: Arc::new(self.hidden), sets: Arc::new(self.sets), pairs: Arc::new(pairs), props: self.props, painting, lines: Arc::new(crate::lines::from_json(&self.lines, n)), ..Scene::default() })
     }
 }
 
@@ -787,6 +797,35 @@ mod tests {
         let back = read(&path, &Progress::default()).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
         back
+    }
+
+    #[test]
+    fn lines_drawn_on_objects_come_back_with_their_objects_and_an_older_reader_would_skip_the_chunk() {
+        use crate::lines::{Line, Purpose, edge_path};
+        let net = crate::mesh::SculptMesh::icosphere(3, 1.5);
+        let first = vec![Line::new(Purpose::Guide, edge_path(&net, 0, 100).unwrap(), &net), Line::new(Purpose::Seam, edge_path(&net, 5, 77).unwrap(), &net)];
+        let second = vec![Line::new(Purpose::Seam, edge_path(&net, 9, 150).unwrap(), &net)];
+        let mut scene = sample();
+        scene.lines = Arc::new(first.clone());
+        scene.more = vec![Scene { name: "second".into(), lines: Arc::new(second.clone()), ..sample() }];
+        let back = round_trip(&scene);
+        assert_eq!(*back.lines, first, "the first object's lines");
+        assert_eq!(*back.more[0].lines, second, "the second object's own lines");
+        // Nothing drawn, nothing written; a drawing is a chunk with a small-letter tag and costs the file no new version.
+        let (dir, path) = (temp_dir("barro-lines"), "l.barro");
+        crate::io::save(&dir.join(path), &scene, false, &Progress::default()).unwrap();
+        let with = std::fs::read(dir.join(path)).unwrap();
+        let bare = Scene { lines: Arc::default(), more: vec![Scene { lines: Arc::default(), ..scene.more[0].clone() }], ..scene.clone() };
+        crate::io::save(&dir.join(path), &bare, false, &Progress::default()).unwrap();
+        let without = std::fs::read(dir.join(path)).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(with.windows(4).any(|w| w == b"lins") && !without.windows(4).any(|w| w == b"lins"));
+        assert_eq!(with[8..12], without[8..12], "the version is the mesh's, not the lines'");
+        assert!(round_trip(&bare).lines.is_empty());
+        // Lines that don't fit the points are left out rather than refusing the project.
+        let mut odd = scene.clone();
+        odd.lines = Arc::new(vec![Line { purpose: Purpose::Seam, pts: vec![0, 1, 99_999], at: vec![[0.0; 3]; 3] }, first[0].clone()]);
+        assert_eq!(*round_trip(&odd).lines, vec![first[0].clone()]);
     }
 
     #[test]

@@ -31,6 +31,10 @@ pub(super) struct Ask {
     /// How many quads each object's low comes to, for `LowChoice::Quads`.
     quads: usize,
     sets_as_seams: bool,
+    /// Cut the UVs along the seam lines drawn with the Lines tool.
+    seam_lines: bool,
+    /// The quad retopology follows the guide lines drawn with the Lines tool.
+    guide_lines: bool,
     visible_only: bool,
     explode: bool,
     side: u32,
@@ -46,6 +50,9 @@ struct Facts {
     objects: usize,
     sets: bool,
     hidden: bool,
+    /// How many seam lines the objects have, and their guide lines as polylines where each object stands.
+    seams: usize,
+    guides: Vec<Vec<glam::Vec3>>,
     /// The most levels any object has (0 when none has any).
     levels: usize,
     /// Whether any object stands below its top level.
@@ -62,7 +69,13 @@ impl Ask {
     pub(super) fn options(&self, from: Unit) -> baking::Options {
         let low = match self.low {
             LowChoice::Level if self.facts.levels > 1 => LowFrom::Level(self.level),
-            LowChoice::Quads => LowFrom::Made(std::sync::Arc::new(crate::retopo::QuadLow::new(self.quads))),
+            LowChoice::Quads => {
+                let mut maker = crate::retopo::QuadLow::new(self.quads);
+                if self.guide_lines {
+                    maker.options.guides = self.facts.guides.clone();
+                }
+                LowFrom::Made(std::sync::Arc::new(maker))
+            }
             _ => LowFrom::Decimate(Target::Tris(self.tris)),
         };
         baking::Options {
@@ -72,6 +85,7 @@ impl Ask {
             explode: self.explode.then_some(0.1),
             side: self.side,
             sets_as_seams: self.sets_as_seams,
+            seam_lines: self.seam_lines && self.facts.seams > 0,
             visible_only: self.visible_only,
             from,
             to: Unit::M,
@@ -93,6 +107,9 @@ impl BarroApp {
             let tris = m.tris.len();
             f.sets |= m.sets.any();
             f.hidden |= m.hide.any();
+            f.seams += m.lines.iter().filter(|l| l.purpose == crate::lines::Purpose::Seam).count();
+            let at = if i == self.objs.active { self.object } else { self.objs.list[i].transform };
+            f.guides.extend(crate::lines::polylines(&m.lines, crate::lines::Purpose::Guide, m).into_iter().map(|g| g.into_iter().map(|p| at.transform_point3(p)).collect::<Vec<_>>()));
             f.sculpt_tris += tris;
             match &m.multi {
                 Some(multi) => {
@@ -118,6 +135,8 @@ impl BarroApp {
             tris: (high_tris / 50).clamp(500, 20_000).min(high_tris.max(1)),
             quads: (high_tris / 200).clamp(200, 5_000).min(crate::retopo::most_quads(high_tris)),
             sets_as_seams: true,
+            seam_lines: true,
+            guide_lines: true,
             visible_only: f.hidden,
             explode: false,
             side: 2048,
@@ -196,6 +215,12 @@ impl BarroApp {
                     ui.add(egui::DragValue::new(&mut ask.quads).range(24..=most.max(24)).speed(20.0).suffix(" quads"));
                     ui.label(RichText::new("for each object").font(theme::medium(11.5)).color(pal().text_3));
                 });
+                if !ask.facts.guides.is_empty() {
+                    ui.horizontal(|ui| {
+                        ui.add_space(20.0);
+                        ui.checkbox(&mut ask.guide_lines, format!("Loops follow guide lines ({})", ask.facts.guides.len())).on_hover_text("An edge loop of the new low runs along each guide line drawn on the model with the Lines tool");
+                    });
+                }
             }
             ui.add_space(6.0);
             ui.horizontal(|ui| {
@@ -209,6 +234,9 @@ impl BarroApp {
             if ask.facts.sets {
                 ui.checkbox(&mut ask.sets_as_seams, "Cut the UVs along face set borders").on_hover_text("A chart of the UVs stops where one face set meets another, so each set can be painted and bent on its own");
             }
+            let seams = ask.facts.seams;
+            ui.add_enabled(seams > 0, egui::Checkbox::new(&mut ask.seam_lines, if seams > 0 { format!("Cut along seam lines ({seams})") } else { "Cut along seam lines".to_string() }))
+                .on_hover_text("A chart of the UVs stops along each seam line drawn on the model with the Lines tool (choose Seam), so no chart crosses it. With none drawn this is off");
             if ask.facts.hidden {
                 ui.checkbox(&mut ask.visible_only, "Leave out what's hidden");
             }

@@ -260,6 +260,7 @@ stack, its look and its lessons (`docs/LESSONS.md`).
   (`multires_reshape` from a copy of the sent mesh moved to the reply's points), leaving the base mesh as it was
 - `src/umber.rs`, `src/app/umber.rs`, `src/io/painted.rs`, `src/transfer.rs`: Umber (task 109; its unwrap is `rebake::unwrap`); `src/skincarry.rs`: a painting through level steps and splits (task 116), see **Painted models**
 - `src/baking.rs`, `src/io/baking.rs`, `src/app/bakeexport.rs`, `src/baking_tests.rs`: the game export pair (task 153), see **Game export pair**
+- `src/lines.rs`, `src/app/lines.rs`: the **Lines** tool, guide and seam lines drawn on the clay (tasks 162 and 163), see **Lines on the clay**
 - `src/app/levels.rs`: the **Levels** menu, D, Shift+D, Ctrl+D and Ctrl+Shift+D, the worker, the swap into the window;
   `levels_bench.rs` is its bench (`BARRO_BENCH_LEVELS`); `open_bench.rs` benches opening a file and a new sphere
   (`BARRO_BENCH_OPEN`, `BARRO_BENCH_NEW`)
@@ -1027,8 +1028,12 @@ The pipeline is Instant Meshes' (Jakob et al. 2015) with a simpler extraction; n
   96.5% of the triangles are in quads); a cube to 600 (corners kept, all twelve edges chains of edges), 90%; a torus to 800, 92%; a ball with a band and a round patch as face
   sets, 88%, with every border point on the model's own border; 76 to 96% of the points have four neighbours in the quads (the corners and borders bring it down). A 200k
   triangle torus to 2k, 8k and 30k quads takes 0.36, 0.44 and 0.83 s (`timing_on_two_hundred_thousand_triangles`, ignored), 95 to 96% quads.
-- **Not here yet.** Guide curves drawn on the model (to steer the loops by hand; the constraint machinery takes any polyline, so it is the drawing and picking that are
-  missing). Edge loops don't yet slide to
+- **Guide lines** (task 162): **Follow guide lines** in the section takes the guide lines drawn with the Lines tool (see **Lines on the clay**). `Options::guides` is a list of
+  polylines in space; `prepare` lays each on the working copy with `lines::snap` (a path of its edges, any stretch further than 2.5 edges from the surface left out) and adds the
+  edges to the feature edges, so a guide is held to exactly as a face set's border is: the direction runs along it, the lattice has a row on it, an open end is a corner. The
+  For baking dialog's quad low takes the guides of every object (placed where it stands) in `QuadLow::options`, **Loops follow guide lines**. Test:
+  `a_guide_line_becomes_a_chain_of_edges_along_it` (a tilted circle on a ball gives a closed chain of new points within a fifth of an edge of it, none of the kind without it).
+- **Not here yet.** Edge loops don't yet slide to
   even out along a line, and a line's nodes are spaced from its own length, so a short line between two corners may carry only its corners.
 
 ### Decimate (`decimate.rs`, `app/decimate.rs`)
@@ -1395,14 +1400,15 @@ Everything is in metres and y up (a glTF's own), and each object stands where it
   (split a quad mesh first); a low with no face sets takes each triangle's from the nearest triangle of the high (`sets_from_nearest`), and one with no paint takes it from the
   nearest place on the high (`colour::carry_nearest`). The dialog's low choice builds `LowFrom::Made(Arc::new(..))`.
 - **UVs** are `rebake::unwrap`'s charts grown to respect seams (`rebake::unwrap_seamed`, `Seams`): a chart never crosses the border between two face sets (when the sets are one part
-  it still cuts there, **Cut the UVs along face set borders**) nor an edge named in `Seams::edges` (a list of point pairs; nothing in the window chooses edges yet, so only
-  face set borders are chosen today). All the parts' charts are packed into one square at one texel size, with a gap round each, for maps of 512 to 4096 a side. The unwrap now
+  it still cuts there, **Cut the UVs along face set borders**) nor an edge named in `Seams::edges` (a list of point pairs). The edges are the **seam lines** drawn with the Lines tool (see **Lines on the clay**): each object's
+  seam lines are polylines in space (placed where the object stands), laid on each of its parts' lows with `lines::snap` (a path of the low's edges; a stretch more than 2.5 of the
+  low's edges from it is left out), and the unwrap does not join two triangles across one. **Cut along seam lines** in the dialog, on when the scene has any. All the parts' charts are packed into one square at one texel size, with a gap round each, for maps of 512 to 4096 a side. The unwrap now
   also checks each chart for crossing itself (the fan of triangles round a rough point can turn more than a full turn flat while every triangle faces the same way) with a grid
   and a separating-axis test on its flat triangles, and grows a chart that does again at tighter angle limits (`REGROW`), in the end triangle by triangle. That check runs for
   Send to Umber and the re-bake too.
 - **Exploded**: each part (its low and high by the same amount) is moved away from the middle of the model until its box, with a tenth of its own size round it, clears every box
   placed before it, the biggest first; parts at the middle go out along spread-out directions. Off, the names do the matching.
-- **Not done**: no quad low yet (task 156); no way in the window to choose seam edges; a model with sculpt layers steps its levels from the surface as shown, not from the clay
+- **Not done**: a model with sculpt layers steps its levels from the surface as shown, not from the clay
   under the layers; the high's normals are split at hard edges (task 164, below) but the low's are smooth.
 - **Hard edges in the high (task 164).** The high's normals are split past 70 degrees (`baking::CREASE`, the angle the low's decimate holds: the export has no setting of its own): `io::baking::split_normals`
   puts the faces that meet at a point and share an edge there in one smoothing group when the fold between them is no sharper than the angle (and what a smooth way round joins is one group), and
@@ -1414,8 +1420,41 @@ Everything is in metres and y up (a glTF's own), and each object stands where it
 - Tests (`baking_tests.rs`, no card): names pair up under Umber's own rule, UVs inside the square with no two triangles overlapping, equal texel size across parts, seams on face set borders
   (and not with the option off), chosen edges cut, high and low the same surface (boxes, area, nearest distances both ways), paint on both, face sets as parts, a level as the low and the
   top as the high, a retopology stand-in through `LowMaker`, exploding, hidden triangles, placed and mirrored objects, a spiral that winds twice cut where it would cross itself, and the
-  files read back through `glb::parse_painted`. `cargo test --release timing_the_unwrap -- --ignored --nocapture` times the unwrap and the whole job: on 1.3 million triangles the unwrap
+  files read back through `glb::parse_painted`. Seam lines: `a_seam_line_cuts_the_charts_of_the_low` (every seam edge of the decimated low has no chart across it, none holds clay from both sides of the
+  circle, and with the option off the same edges are mostly joined) and `seam_lines_are_left_to_the_object_they_were_drawn_on`. `cargo test --release timing_the_unwrap -- --ignored --nocapture` times the unwrap and the whole job: on 1.3 million triangles the unwrap
   takes 0.25 to 0.9 s (16 charts), on 5.2 million 1.8 to 2.7 s, and the whole pair from a 1.3 million triangle high to a 10 000 triangle low takes 1.2 to 3.2 s (the machine was shared).
+
+## Lines on the clay (`lines.rs`, `app/lines.rs`; tasks 162 and 163)
+
+A way to draw a path on the model and hand it to something that wants one: **guide lines** for the quad retopology (an edge loop runs along them, round a mouth or an eye) and **seam lines**
+for the bake export (the UVs are cut along them).
+
+- **One kind of line, a purpose flag.** A line is a chain of the model's points each joined to the next by an edge (`lines::Line`: `purpose`, `pts`, `at`). Guides and seams are drawn the same way,
+  snapped the same way, kept, undone and saved the same way, and a line can be wanted as either; two types would have had two tools, two chunks and two undo paths for a colour. The Lines tool has
+  **Guide lines** and **Seam lines** in its bar to say what the next line is for; guides are drawn teal and seams orange.
+- **Drawing** (tool **Lines**, in the Curves group of the brush panel, no key; the bar has the purpose, the counts, **Finish**, **Take the last away**, **Clear guides**, **Clear seams** and **Show**).
+  Drag on the model: the points the pointer passes over (`pick` is the corner of the hit triangle nearest the hit) are joined by the shortest paths along the edges (`lines::trace`, A* in `edge_path`,
+  checked against a plain Dijkstra), spurs and loops taken out (`straighten`). Or click points and press Enter (a click on the last point, or **Finish**, also ends it; Escape drops it), each joined
+  to the last by the shortest path. A line that ends on, or one edge from, where it began is a loop. Alt+click on a line takes it away. Each of these is **one undo step** (`History::push_lines`, a
+  `Delta::lines` that swaps the model's lines with the step's, so undo and redo are the same object) and undoes with a stroke's own undo left alone. A model keeps up to 512 lines. Locked or hidden
+  objects can't be drawn on (as with the brushes).
+- **Kept on the model** (`SculptMesh::lines`, shared), by point number plus where each point stood (`at`). Sculpting moves the points and the line follows them. What breaks it is rebuilt: dynamic
+  topology that splits one of its edges (the line is snapped again once the stroke is over, `lines::mended`, from where its points are), and a step that builds the model again (a remesh, decimate,
+  retopology, a level, a boolean, and their undo: `install_mesh` carries the lines over and `lines::resnap` lays each along the nearest points of the new mesh by the shortest edge path). A line is
+  cut where the new surface is more than 2.5 of its edges away and dropped if nothing is left, and the status line says how many were dropped. A new or opened model starts with none.
+- **In the project**: a `lins` chunk in each object's chunks (JSON, a small-letter tag, so an older Barro skips it and the file keeps the version its mesh needs); lines that don't fit the points are left out
+  on reading. See `io/barro.rs`.
+- **Used by position**, not by number: the retopology and the export work on copies with their own numbering (a working copy, a decimated low, the top level of the levels), so they are given each
+  line as a polyline in space and snap it to their own mesh (`lines::snap` over a `lines::Plain` graph or the window's own mesh, which are both `lines::Net`).
+- **Overlay**: drawn over the view whenever there are lines (or one is under way) and **Show** is on, or the tool is in hand. A stretch whose points face away from the camera isn't drawn (an approximation
+  of hiding it behind the model: a hollow can show a line through its wall). With no lines it returns on the first test; with them it projects their points (a few hundred) and checks each edge once a
+  frame while no stroke is under way. Only the object in hand's lines are drawn.
+- **Not here yet**: the lines of a parked object aren't drawn until it is in hand (they are still used by the retopology's dialog choice and the export); a mirrored copy of a line (symmetry) isn't made; a
+  line can't be extended or its points dragged, only taken away and drawn again; no guide for Decimate or Remesh to follow.
+- Tests: `lines.rs` (the edge path between two points is joined and the shortest, checked against Dijkstra; no path between pieces; spurs taken out; a polyline in space snaps to a connected path within
+  an edge of it; a stretch in the air ends a path; lines follow moved points and snap again on a finer mesh; JSON; the undo swap; nearest by pages), `retopo.rs` and `baking_tests.rs` (above), `topo.rs`
+  (a line over edges that dynamic topology splits is mended), `history.rs` (draw, draw, clear, then undo and redo all the way, and a stroke's undo leaves the lines) and `io/barro.rs` (lines of two objects
+  round-trip, no chunk when none, no new version, bad lines dropped).
 
 ## Auto-smooth (`smooth.rs`, `app/smoothwork.rs`)
 
@@ -1460,8 +1499,7 @@ Start a ball, sculpt it with a pen, add detail, save, open again, export to Blen
 
 - Layers of sculpting (like Nomad's), vertex paint and PBR paint (share Umber's painter?).
 - Brushes on the GPU for the rest of the list (Scrape, Polish, Pinch, the carving lines, Stamp, Snake hook, Elastic grab, the auto-masks) and the dispatch chain made shorter (see `gpubrush.rs`).
-- Guide curves for the quad retopology, and baking normal maps to a low-poly (Umber's
-  baker could do this).
+- Baking normal maps to a low-poly (Umber's baker could do this).
 - Send to Umber: sculpt, then paint, in one trip.
 
 ## Dynamic topology
