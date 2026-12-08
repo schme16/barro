@@ -171,6 +171,11 @@ pub struct Lids {
     pub reach: Option<f32>,
 }
 
+/// A clump's radius when the recipe gives none, a share of the scene's size: the Tube's own 0.03 makes a lens a scratch on a creature.
+pub const FUR_RADIUS: f32 = 0.08;
+/// A clump's lift when the recipe gives none, in radii: most of the lens above the clay, its underside a little into it so the join holds.
+pub const FUR_LIFT: f32 = 0.2;
+
 /// One clump of hair or fur: the Tube tool with the Clump of hair button's settings, drawn along a path on the model and made clay (joined).
 #[derive(Clone, Debug)]
 pub struct Fur {
@@ -178,6 +183,8 @@ pub struct Fur {
     pub path: Vec<Vec3>,
     /// The tube's radius as a share of the scene's size (the Radius slider).
     pub radius: f32,
+    /// How far the curve sits above the clay, in radii (the Lift slider): the lens is a quarter of its radius thick, so 0 half buries it.
+    pub lift: f32,
     /// The join is the smooth blend, not a plain union.
     pub blend: bool,
     pub step: f32,
@@ -367,12 +374,16 @@ impl Step {
                 if raw.path.len() < 2 {
                     return Err("`path` needs two points on the model or more".to_string());
                 }
-                let radius = raw.radius.unwrap_or(0.03);
+                let radius = raw.radius.unwrap_or(FUR_RADIUS);
                 if !radius.is_finite() || !(0.001..=0.5).contains(&radius) {
                     return Err("`radius` has to be between 0.001 and 0.5, a share of the scene's size".to_string());
                 }
+                let lift = raw.lift.unwrap_or(FUR_LIFT);
+                if !lift.is_finite() || !(0.0..=1.5).contains(&lift) {
+                    return Err("`lift` has to be between 0 and 1.5, in radii".to_string());
+                }
                 let step = step_of(raw.step)?;
-                Ok(Step::Fur(Fur { object: raw.object, path: raw.path.into_iter().map(Vec3::from_array).collect(), radius, blend: raw.blend, step }))
+                Ok(Step::Fur(Fur { object: raw.object, path: raw.path.into_iter().map(Vec3::from_array).collect(), radius, lift, blend: raw.blend, step }))
             }
             "save" => {
                 let raw: SaveRaw = fields(map)?;
@@ -494,6 +505,7 @@ struct FurRaw {
     object: Option<String>,
     path: Vec<[f32; 3]>,
     radius: Option<f32>,
+    lift: Option<f32>,
     #[serde(default)]
     blend: bool,
     step: Option<f32>,

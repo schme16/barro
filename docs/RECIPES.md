@@ -20,6 +20,8 @@ BIN=target/release/barro OUT=target/recipes scripts/capture.sh scripts/captures/
 
 A run keeps its preferences and recovery copies in a scratch folder of its own (unless `BARRO_CONFIG_DIR` or `BARRO_RECOVERY_DIR` is set), takes none of
 yours (keys, layout, pen curves, brush settings), checks for no update and listens to no Blender, so the same recipe does the same on any machine.
+The view shows the clay without the face sets' tint, so paint is seen as it is (the sets are still made, and exported). `BARRO_RECIPE_HOLD=1` leaves
+the window open on the finished model instead of closing it, for a picture (a capture's steps wait for the `recipe: finished` line, then shoot).
 
 ## What it prints
 
@@ -139,8 +141,10 @@ model but the camera sees something nearer), are noted on the step's line. A str
 
 ### `fur`: one clump of hair
 
-`{ "step": "fur", "path": [[0.1, 1.9, 0.3], [0.1, 1.6, 0.7]], "radius": 0.03, "blend": false }`: the Tube tool with the **Clump of hair** button's settings (a lens profile that comes to a point at its end,
-laid on the clay, joined to the model), the pen drawn along `path` (two points or more, on the model, in scene space), then **Make it clay**. `radius` is the Radius slider's, a share of the scene's size (0.03 by default).
+`{ "step": "fur", "path": [[0.1, 1.9, 0.3], [0.1, 1.6, 0.7]], "radius": 0.08, "lift": 0.2, "blend": false }`: the Tube tool with the **Clump of hair** button's settings (a lens profile that comes to a point at its end,
+laid on the clay, joined to the model), the pen drawn along `path` (two points or more, on the model, in scene space), then **Make it clay**. `radius` is the Radius slider's, a share of the scene's size: 0.08 unless said, a tuft
+a twelfth of the model across at its root (the Tube's own 0.03 is a scratch on a creature). `lift` is the Lift slider's, how far the curve sits above the clay in radii:
+0.2 unless said, so most of the lens (a quarter of its radius thick) stands above the clay and its underside joins into it; 0 half buries it.
 Every point must be on the clay and in view, as the pen's press and drag follow the clay. Keep the path clear of the Tube panel (it stands at the top right of the view while the tool is in hand).
 
 ### `save`, `bake`

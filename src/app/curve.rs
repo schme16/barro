@@ -476,6 +476,8 @@ impl BarroApp {
         if kind == Kind::Trace && (self.curve.trace_plane.is_none() || self.curve.trace.is_empty()) {
             self.curve.trace_plane = Some(self.trace_plane_now());
         }
+        // The Radius slider is read before the editor is taken out: after, the window holds an empty one with the default radius.
+        let radius = self.curve.edit(kind).look.radius * self.curve_scale();
         let mut edit = std::mem::take(self.curve.edit_mut(kind));
         let cam = self.ocam();
         let planes: Vec<(Axis, Vec3, Vec3)> = if kind == Kind::Tube { self.sym.planes_in(self.object) } else { Vec::new() };
@@ -518,7 +520,7 @@ impl BarroApp {
             pivot: self.mesh.bounds().centre(),
             snap: &snap,
             plane: plane.map(|p| (p.origin, p.normal())),
-            radius: self.curve.edit(kind).look.radius * self.curve_scale(),
+            radius,
             lift: self.curve.lift,
             size: if kind == Kind::Tube && self.curve.pen_radius { self.pen_share() } else { 1.0 },
         };

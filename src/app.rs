@@ -626,6 +626,10 @@ impl BarroApp {
         app.history_bench = app.bench.as_ref().and_then(|_| history_bench::HistoryBench::from_env());
         app.pose_bench = app.bench.as_ref().and_then(|_| pose_bench::PoseBench::from_env());
         app.skel_bench = app.bench.as_ref().and_then(|_| skeleton_bench::SkelBench::from_env());
+        // A recipe's run shows the clay without the face sets' tint, so its paint is seen as it is (the sets are still there, and exported).
+        if app.recipe_play.is_some() {
+            app.sets.off = true;
+        }
         // BARRO_RIG=1 puts the person's skeleton in a starter figure (for the captures); BARRO_RIG_SELECT=<joint> lights one.
         // For the captures too: BARRO_NOSETS=1 takes the figure's face sets away; BARRO_BLEND=linear|dual, BARRO_SKIN_GEO=0|1 and BARRO_SKIN_SMOOTH=<n> choose how it is
         // skinned and blended; BARRO_WEIGHTS=1 opens the weight view on the lit joint's bone, with the brush; BARRO_JOINT_LOG=1 says where each joint is on the screen.

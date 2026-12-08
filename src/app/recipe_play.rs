@@ -209,9 +209,12 @@ impl BarroApp {
     fn recipe_done(&mut self, p: &mut Play, ctx: &Context) {
         println!("recipe: finished {} steps in {:.1} s", p.steps.len(), p.began.elapsed().as_secs_f32());
         p.over = true;
-        // Nothing is left unsaved as far as the window is concerned: it closes without asking.
+        // Nothing is left unsaved as far as the window is concerned: it closes without asking. BARRO_RECIPE_HOLD=1 leaves it open on the
+        // finished model, for a picture of it (the capture closes it).
         self.files.let_go();
-        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        if std::env::var_os("BARRO_RECIPE_HOLD").is_none() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
     }
 
     /// One frame of the driver: queues the next frame's input, starts a step, or sees one through.
@@ -409,6 +412,7 @@ impl BarroApp {
                     self.curve.tube.look.profile = Profile::Lens;
                     self.curve.tube.look.taper = 1.0;
                     self.curve.tube.look.radius = f.radius;
+                    self.curve.lift = f.lift;
                     self.curve.with = With::Join;
                     self.curve.blend = f.blend;
                     run.prepared = true;
