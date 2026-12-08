@@ -56,6 +56,8 @@ pub struct Remesh {
     sizing: bool,
     /// Asking whether to drop the levels before going on.
     confirm: bool,
+    /// Keep the old surface's sharp edges and corners instead of rounding them to the voxel size (`remesh::remesh_opts`).
+    sharp: bool,
     /// The pill's and the size line's ids, made once so a click on the pill's button lands on the same area it pressed.
     ids: Option<(egui::Id, egui::Id)>,
     /// The last remesh's timings, for the bench.
@@ -152,6 +154,7 @@ impl BarroApp {
         }
         self.remesh_area();
         let size = self.remesh.size;
+        let sharp = self.remesh.sharp;
         if remesh::estimate_tris(self.remesh.area, size) > MAX_TRIS {
             self.files.problem = Some(format!("A voxel size of {} would make over {} million triangles, more than Barro holds.\n\nTry a bigger one.", size_text(size), MAX_TRIS / 1_000_000));
             return false;
@@ -176,7 +179,7 @@ impl BarroApp {
                         p.set(f * share);
                         ctx2.request_repaint();
                     };
-                    let out = remesh::remesh_with(&scene.pos, &scene.tris, &adj, size, remesh::Sign::from_env(), &Ctl { say: &say, cancel: &c })?;
+                    let out = remesh::remesh_opts(&scene.pos, &scene.tris, &adj, size, remesh::Sign::from_env(), sharp, &Ctl { say: &say, cancel: &c })?;
                     // What goes across by where each new point sits on the old surface: the mask and the colour (`remesh::carry`); the face sets go by `faceset::carry_remesh`.
                     let mask_after = if mask.is_empty() { Vec::new() } else { remesh::carry(&mask, &scene.tris, &out.source) };
                     let colour_after = Arc::new(crate::colour::carry_remesh(&scene.colour, &scene.tris, &out.source));
@@ -292,6 +295,7 @@ impl BarroApp {
             if !self.mesh.mask.is_empty() {
                 ui.label(RichText::new("Keeps the mask").color(pal().text_3));
             }
+            ui.checkbox(&mut self.remesh.sharp, "Keep sharp edges").on_hover_text("Put each new point where the old surface's edges and corners are, not at the middle of its voxel, so a crease or a corner stays crisp through the remesh (an eyelid, a lip line, a hard-edged prop). Smooth surfaces come out the same. A little slower");
             ui.separator();
             let can = self.can_remesh();
             let button = ui.add_enabled(can.is_ok(), egui::Button::new("Remesh now"));
