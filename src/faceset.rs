@@ -369,6 +369,12 @@ pub fn from_hidden(ids: &[u16], n: usize, hidden: &[u64], new: u16) -> Vec<u16> 
     (0..n).into_par_iter().map(|t| if bit(hidden, t) { new } else { at(t) }).collect()
 }
 
+/// The triangles of the sets in `from` moved into set `into` (0 is plain clay, so they leave their sets); every other triangle keeps its number. With nothing
+/// painted (no numbers) there is nothing to move and the answer is as empty as the question.
+pub fn merge(ids: &[u16], from: &[u16], into: u16) -> Vec<u16> {
+    ids.par_iter().map(|&i| if i != 0 && from.contains(&i) { into } else { i }).collect()
+}
+
 /// How many triangles are in each set, biggest number last; plain clay (set 0) isn't listed.
 pub fn tally(ids: &[u16]) -> Vec<(u16, usize)> {
     let counts = ids
@@ -619,6 +625,40 @@ mod tests {
         m.apply_face_sets(&change);
         assert_eq!(**m.sets.ids(), next, "redo");
         assert_eq!(m.sets.count(), next.iter().filter(|&&i| i != 0).count());
+    }
+
+    #[test]
+    fn merging_sets_moves_their_triangles_into_another_and_undoes() {
+        let mut m = painted(4);
+        let was = (**m.sets.ids()).clone();
+        let count = |m: &SculptMesh, id: u16| m.sets.ids().iter().filter(|&&i| i == id).count();
+        let (one, two) = (count(&m, 1), count(&m, 2));
+        assert!(one > 0 && two > 0);
+        // Set 2 into set 1: one set where there were two, the clay outside both untouched.
+        let (change, moved) = m.set_face_sets(merge(m.sets.ids(), &[2], 1));
+        assert!(!change.is_empty() && !moved.is_empty());
+        assert_eq!((count(&m, 1), count(&m, 2)), (one + two, 0));
+        assert_eq!(tally(m.sets.ids()), vec![(1, one + two)]);
+        let top = (0..m.pos.len()).find(|&v| m.pos[v].z.abs() < 0.05).unwrap();
+        assert_eq!(m.sets.vert(top), 1, "the points follow");
+        for t in 0..m.tris.len() {
+            assert_eq!(m.sets.id(t) == 0, was[t] == 0, "plain clay stays plain clay");
+        }
+        // One undo step brings the two back.
+        m.apply_face_sets(&change);
+        assert_eq!(**m.sets.ids(), was);
+        // Two sets into a third at once, and into plain clay (which takes them out of their sets).
+        let mut ids = merge(&was, &[1, 2], 7);
+        assert_eq!(ids.iter().filter(|&&i| i == 7).count(), one + two);
+        assert!(!ids.iter().any(|&i| i == 1 || i == 2));
+        ids = merge(&was, &[1, 2], 0);
+        assert!(ids.iter().all(|&i| i == 0));
+        // A set nothing is in changes nothing, and with no numbers there is nothing to move.
+        assert_eq!(merge(&was, &[9], 1), was);
+        assert!(merge(&[], &[1], 2).is_empty());
+        // Merging every set away leaves no sets at all, as Clear all does.
+        m.set_face_sets(merge(m.sets.ids(), &[1, 2], 0));
+        assert!(!m.sets.any() && m.sets.ids().is_empty());
     }
 
     #[test]

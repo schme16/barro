@@ -13,13 +13,18 @@ use glam::{Affine3A, Quat, Vec3};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
+use crate::blobs::{Ball, MAX_BALLS};
 use crate::brush::Tool;
 use crate::primitives::{Kind, Settings};
 
 /// How long a step may take before the run gives up on it, in seconds, unless the recipe says otherwise.
 pub const DEFAULT_TIMEOUT: f32 = 600.0;
-/// How many points of the screen a stroke moves a frame, unless the step says otherwise.
-pub const DEFAULT_STEP: f32 = 6.0;
+/// How many points of the screen a stroke moves a frame, unless the step says otherwise (`spacing`).
+pub const DEFAULT_SPACING: f32 = 6.0;
+/// How wide a `shot` is, in pixels, unless the step says otherwise.
+pub const DEFAULT_SHOT_WIDTH: u32 = 1024;
+/// The narrowest and widest a `shot` may be.
+pub const SHOT_WIDTH: (u32, u32) = (64, 4096);
 
 #[derive(Clone, Debug)]
 pub struct Recipe {
@@ -40,6 +45,10 @@ pub enum Step {
     Fur(Fur),
     Save(Save),
     Bake(Bake),
+    Open(Open),
+    FaceSets(FaceSets),
+    Wait(Wait),
+    Shot(Shot),
 }
 
 impl Step {
@@ -56,6 +65,10 @@ impl Step {
             Step::Fur(_) => "fur",
             Step::Save(_) => "save",
             Step::Bake(_) => "bake",
+            Step::Open(_) => "open",
+            Step::FaceSets(_) => "face_sets",
+            Step::Wait(_) => "wait",
+            Step::Shot(_) => "shot",
         }
     }
 }
@@ -151,8 +164,8 @@ pub struct Stroke {
     pub path: Route,
     /// A pressure for each point of the path (empty: no pen, so a full press all the way).
     pub pressure: Vec<f32>,
-    /// Screen points a frame.
-    pub step: f32,
+    /// Screen points a frame (`spacing`).
+    pub spacing: f32,
     /// Alt held: what the brush adds it takes away, and Paint rubs colour off.
     pub invert: bool,
     /// Flatten and Scrape: Trim on or off for this stroke (the window's own if left out).
@@ -177,6 +190,8 @@ pub struct Lids {
 pub const FUR_RADIUS: f32 = 0.08;
 /// A clump's lift when the recipe gives none, in radii: most of the lens above the clay, its underside a little into it so the join holds.
 pub const FUR_LIFT: f32 = 0.2;
+/// A clump's taper when the recipe gives none: the Clump of hair button's, all the way to a point.
+pub const FUR_TAPER: f32 = 1.0;
 
 /// One clump of hair or fur: the Tube tool with the Clump of hair button's settings, drawn along a path on the model and made clay (joined).
 #[derive(Clone, Debug)]
@@ -189,7 +204,10 @@ pub struct Fur {
     pub lift: f32,
     /// The join is the smooth blend, not a plain union.
     pub blend: bool,
-    pub step: f32,
+    /// How much the tube narrows along its length, 0 to 1 (the Taper slider; the Clump of hair button's 1).
+    pub taper: f32,
+    /// Screen points a frame (`spacing`).
+    pub spacing: f32,
 }
 
 #[derive(Clone, Debug)]
@@ -205,6 +223,44 @@ pub struct Bake {
     pub quads: Option<usize>,
     pub side: Option<u32>,
     pub explode: bool,
+    /// The parts are the objects only, whatever face sets they have (`"split": "objects"`), not each face set of each object when there are sets.
+    pub objects_only: bool,
+}
+
+/// File > Open: a project (or a model Barro reads) replaces the scene.
+#[derive(Clone, Debug)]
+pub struct Open {
+    pub path: PathBuf,
+}
+
+/// What a `face_sets` step does to the sets of an object.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum SetsDo {
+    /// Every triangle out of its set (the Face sets menu's Clear all).
+    Clear,
+    /// The triangles of the sets in `sets` go into the set `into` (0 is plain clay, out of any set).
+    Merge { sets: Vec<u16>, into: u16 },
+}
+
+#[derive(Clone, Debug)]
+pub struct FaceSets {
+    pub object: Option<String>,
+    pub what: SetsDo,
+}
+
+/// Lets the run go a while with nothing asked of the window.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Wait {
+    Seconds(f32),
+    Frames(u32),
+}
+
+/// A picture of the view (the clay as drawn, with no panels or gizmos on it) written as a PNG.
+#[derive(Clone, Debug)]
+pub struct Shot {
+    pub path: PathBuf,
+    /// Pixels across; the height follows the view's shape.
+    pub width: u32,
 }
 
 // ---- reading the file ----
@@ -242,7 +298,7 @@ impl Recipe {
         if list.is_empty() {
             return Err("the recipe has no steps".to_string());
         }
-        let mut names = Names::new();
+        let mut names = Names::new(timeout);
         let mut steps = Vec::with_capacity(list.len());
         for (i, v) in list.into_iter().enumerate() {
             let n = i + 1;
@@ -259,7 +315,7 @@ impl Recipe {
     }
 }
 
-const KINDS: [&str; 11] = ["primitive", "merge", "remesh", "select", "camera", "stroke", "paint", "face_set", "lids", "fur", "save"];
+const KINDS: [&str; 16] = ["primitive", "merge", "remesh", "select", "camera", "stroke", "paint", "face_set", "face_sets", "lids", "fur", "open", "save", "bake", "wait", "shot"];
 
 /// Reads a step's other fields as `T`, with the words serde gives for a field that is missing, unknown or the wrong kind of value.
 fn fields<T: for<'de> Deserialize<'de>>(mut map: Map<String, Value>) -> Result<T, String> {
@@ -269,16 +325,22 @@ fn fields<T: for<'de> Deserialize<'de>>(mut map: Map<String, Value>) -> Result<T
 }
 
 /// The names of the objects the steps so far leave in the scene, so a step that names one that isn't there is found at the start.
-struct Names(Vec<String>);
+struct Names {
+    list: Vec<String>,
+    /// An `open` put the objects its file holds in the scene, which aren't known until it is played: a name is taken on trust until a step makes a new scene.
+    unknown: bool,
+    /// Seconds one step may take, for a `wait` that couldn't finish inside it.
+    timeout: f32,
+}
 
 impl Names {
-    fn new() -> Names {
+    fn new(timeout: f32) -> Names {
         // The sphere Barro opens on.
-        Names(vec!["Sphere".to_string()])
+        Names { list: vec!["Sphere".to_string()], unknown: false, timeout }
     }
 
     fn has(&self, name: &str) -> Result<(), String> {
-        if self.0.iter().any(|n| n == name) { Ok(()) } else { Err(format!("there is no object called \"{name}\" by then (the objects are {})", quoted(&self.0))) }
+        if self.unknown || self.list.iter().any(|n| n == name) { Ok(()) } else { Err(format!("there is no object called \"{name}\" by then (the objects are {})", quoted(&self.list))) }
     }
 
     fn check(&self, object: &Option<String>) -> Result<(), String> {
@@ -307,15 +369,15 @@ impl Step {
                 }
                 // The first object takes the others in, and keeps its place in the scene.
                 let first = raw.objects[0].clone();
-                names.0.retain(|n| !raw.objects[1..].contains(n));
+                names.list.retain(|n| !raw.objects[1..].contains(n));
                 if let Some(name) = &raw.name {
                     if name.trim().is_empty() {
                         return Err("`name` is empty".to_string());
                     }
-                    if name != &first && names.0.contains(name) {
+                    if name != &first && names.list.contains(name) {
                         return Err(format!("there is an object called \"{name}\" already"));
                     }
-                    if let Some(n) = names.0.iter_mut().find(|n| **n == first) {
+                    if let Some(n) = names.list.iter_mut().find(|n| **n == first) {
                         *n = name.clone();
                     }
                 }
@@ -384,8 +446,93 @@ impl Step {
                 if !lift.is_finite() || !(0.0..=1.5).contains(&lift) {
                     return Err("`lift` has to be between 0 and 1.5, in radii".to_string());
                 }
-                let step = step_of(raw.step)?;
-                Ok(Step::Fur(Fur { object: raw.object, path: raw.path.into_iter().map(Vec3::from_array).collect(), radius, lift, blend: raw.blend, step }))
+                let taper = raw.taper.unwrap_or(FUR_TAPER);
+                if !taper.is_finite() || !(0.0..=1.0).contains(&taper) {
+                    return Err("`taper` has to be between 0 (as thick all along) and 1 (to a point)".to_string());
+                }
+                let spacing = spacing_of(raw.spacing)?;
+                Ok(Step::Fur(Fur { object: raw.object, path: raw.path.into_iter().map(Vec3::from_array).collect(), radius, lift, blend: raw.blend, taper, spacing }))
+            }
+            "open" => {
+                let raw: OpenRaw = fields(map)?;
+                if raw.path.trim().is_empty() {
+                    return Err("`path` is empty".to_string());
+                }
+                let path = PathBuf::from(raw.path.trim());
+                if path.file_name().is_none() {
+                    return Err(format!("`path` \"{}\" has no file name", raw.path));
+                }
+                // The objects of the file are its own, so a later step's names are taken on trust until a new scene is made.
+                names.unknown = true;
+                Ok(Step::Open(Open { path }))
+            }
+            "face_sets" => {
+                let raw: FaceSetsRaw = fields(map)?;
+                names.check(&raw.object)?;
+                let what = match raw.action.trim().to_lowercase().as_str() {
+                    "clear" | "clear_all" => {
+                        if raw.sets.is_some() || raw.into.is_some() {
+                            return Err("`clear` takes every triangle out of its set, so it has no `sets` or `into` (use \"merge\" to move some sets into another)".to_string());
+                        }
+                        SetsDo::Clear
+                    }
+                    "merge" => {
+                        let sets = raw.sets.ok_or("\"merge\" needs `sets`, the numbers of the sets to move, such as [2, 3]")?;
+                        let into = raw.into.ok_or("\"merge\" needs `into`, the number of the set they go into (0 is plain clay)")?;
+                        if sets.is_empty() {
+                            return Err("`sets` has no numbers".to_string());
+                        }
+                        if let Some(z) = sets.iter().position(|s| *s == 0) {
+                            return Err(format!("`sets` has a 0 (number {}): plain clay isn't a set to merge; give the sets' numbers, from 1", z + 1));
+                        }
+                        for (i, s) in sets.iter().enumerate() {
+                            if sets[..i].contains(s) {
+                                return Err(format!("set {s} is in `sets` twice"));
+                            }
+                        }
+                        if sets.contains(&into) {
+                            return Err(format!("set {into} is in `sets` and is the set they go `into`"));
+                        }
+                        SetsDo::Merge { sets, into }
+                    }
+                    other => return Err(format!("`do` is \"{other}\", which isn't \"clear\" or \"merge\"")),
+                };
+                Ok(Step::FaceSets(FaceSets { object: raw.object, what }))
+            }
+            "wait" => {
+                let raw: WaitRaw = fields(map)?;
+                let wait = match (raw.seconds, raw.frames) {
+                    (Some(s), None) => {
+                        if !s.is_finite() || s <= 0.0 {
+                            return Err("`seconds` has to be a number over 0".to_string());
+                        }
+                        if s >= names.timeout {
+                            return Err(format!("{s} seconds is no shorter than the recipe's `timeout` ({} s), which would give the wait up", names.timeout));
+                        }
+                        Wait::Seconds(s)
+                    }
+                    (None, Some(f)) => {
+                        if f == 0 {
+                            return Err("`frames` has to be 1 or more".to_string());
+                        }
+                        Wait::Frames(f)
+                    }
+                    (Some(_), Some(_)) => return Err("give `seconds` or `frames`, not both".to_string()),
+                    (None, None) => return Err("it needs `seconds` (such as 1.5) or `frames`".to_string()),
+                };
+                Ok(Step::Wait(wait))
+            }
+            "shot" => {
+                let raw: ShotRaw = fields(map)?;
+                let path = out_path(&raw.path, "png")?;
+                if path.extension().is_none_or(|e| !e.eq_ignore_ascii_case("png")) {
+                    return Err(format!("`path` has to end in .png, not \"{}\"", raw.path));
+                }
+                let width = raw.width.unwrap_or(DEFAULT_SHOT_WIDTH);
+                if !(SHOT_WIDTH.0..=SHOT_WIDTH.1).contains(&width) {
+                    return Err(format!("`width` is pixels across, between {} and {}", SHOT_WIDTH.0, SHOT_WIDTH.1));
+                }
+                Ok(Step::Shot(Shot { path, width }))
             }
             "save" => {
                 let raw: SaveRaw = fields(map)?;
@@ -407,9 +554,14 @@ impl Step {
                 if raw.side.is_some_and(|s| ![512, 1024, 2048, 4096].contains(&s)) {
                     return Err("`side` is the map's width, 512, 1024, 2048 or 4096".to_string());
                 }
-                Ok(Step::Bake(Bake { path, triangles: raw.triangles, quads: raw.quads, side: raw.side, explode: raw.explode }))
+                let objects_only = match raw.split.as_deref().map(|s| s.trim().to_lowercase().replace([' ', '-'], "_")).as_deref() {
+                    None | Some("face_sets") | Some("sets") => false,
+                    Some("objects") | Some("object") => true,
+                    Some(other) => return Err(format!("`split` is \"{other}\", which isn't \"objects\" (one part for each object) or \"face_sets\" (each face set of each object, when there are sets)")),
+                };
+                Ok(Step::Bake(Bake { path, triangles: raw.triangles, quads: raw.quads, side: raw.side, explode: raw.explode, objects_only }))
             }
-            other => Err(format!("there is no step called \"{other}\" (the steps are {}, bake)", KINDS.join(", "))),
+            other => Err(format!("there is no step called \"{other}\" (the steps are {})", KINDS.join(", "))),
         }
     }
 }
@@ -437,6 +589,10 @@ struct PrimitiveRaw {
     pupil: Option<f32>,
     dish: Option<f32>,
     cap: Option<f32>,
+    /// The Blobs shape's balls and capsules: each `[x, y, z, radius]`, or `[ax, ay, az, bx, by, bz, radius]` for a capsule.
+    balls: Option<Vec<Vec<f32>>>,
+    /// How far the Blobs melt into each other.
+    blend: Option<f32>,
 }
 
 #[derive(Deserialize)]
@@ -482,7 +638,7 @@ struct StrokeRaw {
     path: Option<Vec<[f32; 3]>>,
     screen: Option<Vec<[f32; 2]>>,
     pressure: Option<Value>,
-    step: Option<f32>,
+    spacing: Option<f32>,
     #[serde(default)]
     invert: bool,
     trim: Option<bool>,
@@ -511,7 +667,39 @@ struct FurRaw {
     lift: Option<f32>,
     #[serde(default)]
     blend: bool,
-    step: Option<f32>,
+    taper: Option<f32>,
+    spacing: Option<f32>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OpenRaw {
+    path: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FaceSetsRaw {
+    object: Option<String>,
+    /// What to do: `clear` or `merge` (`do` is a word in Rust).
+    #[serde(rename = "do")]
+    action: String,
+    sets: Option<Vec<u16>>,
+    into: Option<u16>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WaitRaw {
+    seconds: Option<f32>,
+    frames: Option<u32>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ShotRaw {
+    path: String,
+    width: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -529,15 +717,17 @@ struct BakeRaw {
     side: Option<u32>,
     #[serde(default)]
     explode: bool,
+    /// `objects` or `face_sets`: what a part is.
+    split: Option<String>,
 }
 
 fn positive(name: &str, v: f32) -> Result<(), String> {
     if v.is_finite() && v > 0.0 { Ok(()) } else { Err(format!("`{name}` has to be a number over 0")) }
 }
 
-fn step_of(step: Option<f32>) -> Result<f32, String> {
-    let s = step.unwrap_or(DEFAULT_STEP);
-    if s.is_finite() && (0.5..=200.0).contains(&s) { Ok(s) } else { Err("`step` has to be between 0.5 and 200 points of the screen a frame".to_string()) }
+fn spacing_of(spacing: Option<f32>) -> Result<f32, String> {
+    let s = spacing.unwrap_or(DEFAULT_SPACING);
+    if s.is_finite() && (0.5..=200.0).contains(&s) { Ok(s) } else { Err("`spacing` has to be between 0.5 and 200 points of the screen a frame".to_string()) }
 }
 
 /// A file the recipe writes: the path as it is given (relative to where Barro was started), with an extension if it has none.
@@ -575,7 +765,7 @@ impl Primitive {
             Some(n) => n,
             None => {
                 let base = kind.name().to_string();
-                let taken: &[String] = if new_scene { &[] } else { &names.0 };
+                let taken: &[String] = if new_scene { &[] } else { &names.list };
                 (1..).map(|i| if i == 1 { base.clone() } else { format!("{base} {i}") }).find(|c| !taken.contains(c)).unwrap_or(base)
             }
         };
@@ -596,6 +786,22 @@ impl Primitive {
         }
         if raw.radius.is_some_and(|r| r <= 0.0) {
             return Err("`radius` has to be over 0".to_string());
+        }
+        if raw.balls.is_some() || raw.blend.is_some() {
+            if kind != Kind::Blobs {
+                return Err(format!("`balls` and `blend` are for the Blobs shape, not {}", kind.name().to_lowercase()));
+            }
+            if let Some(list) = &raw.balls {
+                s.blobs.balls = blob_balls(list, s.blobs.balls)?;
+                s.blobs.count = list.len();
+                s.blobs.picked = 0;
+            }
+            if let Some(b) = raw.blend {
+                if !b.is_finite() || !(0.0..=20.0).contains(&b) {
+                    return Err("`blend` has to be between 0 (a plain union) and 20, how wide the fillet between two surfaces is".to_string());
+                }
+                s.blobs.blend = b;
+            }
         }
         if let Some(d) = raw.detail {
             s.detail = d;
@@ -618,13 +824,38 @@ impl Primitive {
         }
         // Not under the name of another object the recipe made (an object that is added is called what it says, or the scene is rebuilt).
         if new_scene {
-            names.0.clear();
-        } else if names.0.contains(&name) {
+            names.unknown = false;
+            names.list.clear();
+        } else if !names.unknown && names.list.contains(&name) {
             return Err(format!("there is an object called \"{name}\" already: give this one another `name`"));
         }
-        names.0.push(name.clone());
+        names.list.push(name.clone());
         Ok(Primitive { name, new_scene, settings: s.fitted(), transform: placement(position, rotation, scale) })
     }
+}
+
+/// The Blobs shape's balls from a list: `[x, y, z, radius]` is a ball and `[ax, ay, az, bx, by, bz, radius]` a capsule from one end to the other. `slots` is
+/// what the blob holds now, whose spare slots are kept as they are.
+fn blob_balls(list: &[Vec<f32>], mut slots: [Ball; MAX_BALLS]) -> Result<[Ball; MAX_BALLS], String> {
+    if list.is_empty() || list.len() > MAX_BALLS {
+        return Err(format!("`balls` needs 1 to {MAX_BALLS} balls, not {}", list.len()));
+    }
+    for (i, b) in list.iter().enumerate() {
+        let n = i + 1;
+        if b.iter().any(|v| !v.is_finite()) {
+            return Err(format!("ball {n} of `balls` has a number that isn't usable"));
+        }
+        let (a, e, radius) = match b.as_slice() {
+            [x, y, z, r] => (Vec3::new(*x, *y, *z), Vec3::new(*x, *y, *z), *r),
+            [ax, ay, az, bx, by, bz, r] => (Vec3::new(*ax, *ay, *az), Vec3::new(*bx, *by, *bz), *r),
+            other => return Err(format!("ball {n} of `balls` has {} numbers: a ball is [x, y, z, radius] and a capsule [x, y, z, x, y, z, radius]", other.len())),
+        };
+        if !(0.02..=100.0).contains(&radius) {
+            return Err(format!("ball {n} of `balls` has a radius of {radius}: it has to be between 0.02 and 100"));
+        }
+        slots[i] = Ball { a, b: e, radius };
+    }
+    Ok(slots)
 }
 
 /// Where an object stands: turned about X, then Y, then Z (degrees), scaled all round, and moved.
@@ -718,7 +949,7 @@ impl Stroke {
             (None, Tool::FaceSet) => return Err("the Face set brush needs a `set`, the number of the set to paint".to_string()),
             (None, _) => None,
         };
-        Ok(Stroke { label, object: raw.object, tool, size, strength: raw.strength, path, pressure, step: step_of(raw.step)?, invert: raw.invert, trim: raw.trim, colour, set, allow_miss: raw.allow_miss })
+        Ok(Stroke { label, object: raw.object, tool, size, strength: raw.strength, path, pressure, spacing: spacing_of(raw.spacing)?, invert: raw.invert, trim: raw.trim, colour, set, allow_miss: raw.allow_miss })
     }
 }
 
@@ -956,7 +1187,7 @@ mod tests {
         assert_eq!(s.tool, Tool::ClayBuildup);
         assert_eq!(s.size, Size::Screen(40.0));
         assert_eq!(s.pressure, vec![0.3, 1.0]);
-        assert_eq!(s.step, DEFAULT_STEP);
+        assert_eq!(s.spacing, DEFAULT_SPACING);
         let Step::Stroke(p) = &r.steps[6] else { panic!() };
         assert_eq!((p.tool, p.colour), (Tool::Paint, Some([0xe0, 0xa0, 0x40])));
         assert!(matches!(p.path, Route::Screen(_)));
@@ -1066,7 +1297,11 @@ mod tests {
         fails(&stroke(r#""tool": "draw", "radius": 20, "path": [[0, 0, 1]], "strength": 3"#), &["`strength`"]);
         fails(&stroke(r#""tool": "draw", "radius": 20, "path": [[0, 0, 1], [0, 0, 2]], "pressure": [1]"#), &["1 numbers for 2 points"]);
         fails(&stroke(r#""tool": "draw", "radius": 20, "path": [[0, 0, 1]], "pressure": [7]"#), &["`pressure`", "0 and 1"]);
-        fails(&stroke(r#""tool": "draw", "radius": 20, "path": [[0, 0, 1]], "step": 0"#), &["`step`"]);
+        fails(&stroke(r#""tool": "draw", "radius": 20, "path": [[0, 0, 1]], "spacing": 0"#), &["`spacing`"]);
+        fails(&stroke(r#""tool": "draw", "radius": 20, "path": [[0, 0, 1]], "spacing": 500"#), &["`spacing`", "0.5 and 200"]);
+        // The distance a frame is `spacing`: a stroke's own `step` key says which step it is, so it could never be set by that name.
+        let Step::Stroke(sp) = &parse(&stroke(r#""tool": "draw", "radius": 20, "path": [[0, 0, 1], [0, 0, 2]], "spacing": 2.5"#)).unwrap().steps[0] else { panic!("not a stroke") };
+        assert_eq!(sp.spacing, 2.5);
         fails(&stroke(r##""tool": "draw", "radius": 20, "path": [[0, 0, 1]], "colour": "#fff""##), &["Paint brush"]);
         parse(&stroke(r#""tool": "draw", "radius": 20, "path": [[0, 0, 1]], "pressure": 0.5"#)).unwrap();
         let Step::Stroke(t) = &parse(&stroke(r#""tool": "scrape", "radius": 20, "path": [[0, 0, 1]], "trim": true"#)).unwrap().steps[0] else { panic!("not a stroke") };
@@ -1155,11 +1390,154 @@ mod tests {
     }
 
     #[test]
+    fn every_kind_is_listed_and_every_listed_kind_is_read() {
+        // The words that list the steps are the ones the reader knows, bake and the new ones included.
+        for want in ["primitive", "merge", "remesh", "select", "camera", "stroke", "paint", "face_set", "face_sets", "lids", "fur", "open", "save", "bake", "wait", "shot"] {
+            assert!(KINDS.contains(&want), "{want} is missing from the list of steps");
+        }
+        assert_eq!(KINDS.len(), 16);
+        for kind in KINDS {
+            // Whatever is wrong with an empty step, it isn't that the step is unknown.
+            let why = parse(&format!(r#"[ {{ "step": "{kind}" }} ]"#)).err().unwrap_or_default();
+            assert!(!why.contains("no step called"), "{kind} is listed but not read: {why}");
+        }
+        for text in [r#"[ { "step": "dance" } ]"#, r#"[ { "yaw": 3 } ]"#] {
+            let why = parse(text).unwrap_err();
+            for kind in KINDS {
+                assert!(why.contains(kind), "`{why}` should list {kind}");
+            }
+        }
+        // Every kind a step reports for itself is a kind that can be written.
+        let r = parse(r#"[ { "step": "wait", "frames": 2 }, { "step": "shot", "path": "a.png" }, { "step": "open", "path": "a.barro" }, { "step": "face_sets", "do": "clear" } ]"#).unwrap();
+        for s in &r.steps {
+            assert!(KINDS.contains(&s.kind()), "{} isn't a listed kind", s.kind());
+        }
+    }
+
+    #[test]
+    fn a_fur_step_takes_a_taper_and_a_spacing() {
+        let fur = |extra: &str| format!(r#"[ {{ "step": "fur", "path": [[0, 0, 1], [0, 1, 1]]{extra} }} ]"#);
+        let Step::Fur(f) = &parse(&fur("")).unwrap().steps[0] else { panic!() };
+        assert_eq!((f.taper, f.spacing), (FUR_TAPER, DEFAULT_SPACING));
+        assert_eq!(FUR_TAPER, 1.0, "the Clump of hair button's taper");
+        let Step::Fur(f) = &parse(&fur(r#", "taper": 0.25, "spacing": 3"#)).unwrap().steps[0] else { panic!() };
+        assert_eq!((f.taper, f.spacing), (0.25, 3.0));
+        parse(&fur(r#", "taper": 0"#)).unwrap();
+        fails(&fur(r#", "taper": 1.5"#), &["step 1 (fur)", "`taper`", "0 (as thick", "1 (to a point)"]);
+        fails(&fur(r#", "taper": -0.1"#), &["`taper`"]);
+        fails(&fur(r#", "spacing": 0"#), &["step 1 (fur)", "`spacing`"]);
+    }
+
+    #[test]
+    fn wait_needs_seconds_or_frames() {
+        let Step::Wait(w) = &parse(r#"[ { "step": "wait", "seconds": 1.5 } ]"#).unwrap().steps[0] else { panic!() };
+        assert_eq!(*w, Wait::Seconds(1.5));
+        let Step::Wait(w) = &parse(r#"[ { "step": "wait", "frames": 30 } ]"#).unwrap().steps[0] else { panic!() };
+        assert_eq!(*w, Wait::Frames(30));
+        fails(r#"[ { "step": "wait" } ]"#, &["step 1 (wait)", "needs `seconds`", "`frames`"]);
+        fails(r#"[ { "step": "wait", "seconds": 1, "frames": 5 } ]"#, &["step 1 (wait)", "not both"]);
+        fails(r#"[ { "step": "wait", "seconds": 0 } ]"#, &["`seconds`", "over 0"]);
+        fails(r#"[ { "step": "wait", "seconds": -2 } ]"#, &["`seconds`"]);
+        fails(r#"[ { "step": "wait", "frames": 0 } ]"#, &["`frames`", "1 or more"]);
+        fails(r#"[ { "step": "wait", "seconds": "long" } ]"#, &["step 1 (wait)", "invalid type"]);
+        fails(r#"[ { "step": "wait", "secs": 1 } ]"#, &["unknown field `secs`"]);
+        // A wait that can't finish before the step is given up on is refused when the recipe is read.
+        fails(r#"{ "timeout": 10, "steps": [ { "step": "camera" }, { "step": "wait", "seconds": 12 } ] }"#, &["step 2 (wait)", "`timeout`", "10"]);
+        parse(r#"{ "timeout": 10, "steps": [ { "step": "wait", "seconds": 9 } ] }"#).unwrap();
+    }
+
+    #[test]
+    fn a_shot_is_a_png_of_a_width() {
+        let Step::Shot(s) = &parse(r#"[ { "step": "shot", "path": "out/front.png" } ]"#).unwrap().steps[0] else { panic!() };
+        assert_eq!((s.path.as_path(), s.width), (Path::new("out/front.png"), DEFAULT_SHOT_WIDTH));
+        let Step::Shot(s) = &parse(r#"[ { "step": "shot", "path": "out/front", "width": 640 } ]"#).unwrap().steps[0] else { panic!() };
+        assert_eq!((s.path.as_path(), s.width), (Path::new("out/front.png"), 640));
+        fails(r#"[ { "step": "shot" } ]"#, &["step 1 (shot)", "missing field `path`"]);
+        fails(r#"[ { "step": "shot", "path": "a.jpg" } ]"#, &["step 1 (shot)", "end in .png"]);
+        fails(r#"[ { "step": "shot", "path": "" } ]"#, &["`path` is empty"]);
+        fails(r#"[ { "step": "shot", "path": "a.png", "width": 8 } ]"#, &["`width`", "64", "4096"]);
+        fails(r#"[ { "step": "shot", "path": "a.png", "width": 9000 } ]"#, &["`width`"]);
+    }
+
+    #[test]
+    fn open_takes_a_path_and_lets_later_steps_name_what_the_file_holds() {
+        let Step::Open(o) = &parse(r#"[ { "step": "open", "path": "out/x.barro" } ]"#).unwrap().steps[0] else { panic!() };
+        assert_eq!(o.path, Path::new("out/x.barro"));
+        fails(r#"[ { "step": "open" } ]"#, &["step 1 (open)", "missing field `path`"]);
+        fails(r#"[ { "step": "open", "path": "  " } ]"#, &["step 1 (open)", "`path` is empty"]);
+        // Before the open the names are the recipe's own; after it they are the file's, unknown until it is played.
+        fails(r#"[ { "step": "select", "object": "head" } ]"#, &["no object called \"head\""]);
+        parse(r#"[ { "step": "open", "path": "x.barro" }, { "step": "select", "object": "head" }, { "step": "remesh", "voxel": 0.1, "object": "body" } ]"#).unwrap();
+        // A new scene makes the names the recipe's own again.
+        fails(r#"[ { "step": "open", "path": "x.barro" }, { "step": "primitive", "shape": "sphere", "mode": "new", "name": "a" }, { "step": "select", "object": "head" } ]"#, &["step 3 (select)", "no object called \"head\"", "\"a\""]);
+    }
+
+    #[test]
+    fn face_sets_clear_or_merge() {
+        let Step::FaceSets(f) = &parse(r#"[ { "step": "face_sets", "do": "clear" } ]"#).unwrap().steps[0] else { panic!() };
+        assert_eq!((f.object.as_deref(), &f.what), (None, &SetsDo::Clear));
+        let Step::FaceSets(f) = &parse(r#"[ { "step": "face_sets", "do": "merge", "sets": [2, 3], "into": 1, "object": "Sphere" } ]"#).unwrap().steps[0] else { panic!() };
+        assert_eq!((f.object.as_deref(), &f.what), (Some("Sphere"), &SetsDo::Merge { sets: vec![2, 3], into: 1 }));
+        // Into plain clay is a way of taking sets away.
+        parse(r#"[ { "step": "face_sets", "do": "merge", "sets": [2], "into": 0 } ]"#).unwrap();
+        fails(r#"[ { "step": "face_sets" } ]"#, &["step 1 (face_sets)", "missing field `do`"]);
+        fails(r#"[ { "step": "face_sets", "do": "shuffle" } ]"#, &["step 1 (face_sets)", "\"shuffle\"", "\"clear\" or \"merge\""]);
+        fails(r#"[ { "step": "face_sets", "do": "clear", "sets": [1] } ]"#, &["`clear`", "no `sets` or `into`"]);
+        fails(r#"[ { "step": "face_sets", "do": "merge", "into": 1 } ]"#, &["\"merge\" needs `sets`"]);
+        fails(r#"[ { "step": "face_sets", "do": "merge", "sets": [2] } ]"#, &["\"merge\" needs `into`"]);
+        fails(r#"[ { "step": "face_sets", "do": "merge", "sets": [], "into": 1 } ]"#, &["`sets` has no numbers"]);
+        fails(r#"[ { "step": "face_sets", "do": "merge", "sets": [0, 2], "into": 1 } ]"#, &["`sets` has a 0", "number 1"]);
+        fails(r#"[ { "step": "face_sets", "do": "merge", "sets": [2, 2], "into": 1 } ]"#, &["set 2 is in `sets` twice"]);
+        fails(r#"[ { "step": "face_sets", "do": "merge", "sets": [1, 2], "into": 1 } ]"#, &["set 1", "`into`"]);
+        fails(r#"[ { "step": "face_sets", "do": "merge", "sets": [-1], "into": 1 } ]"#, &["step 1 (face_sets)", "invalid value"]);
+        fails(r#"[ { "step": "face_sets", "do": "clear", "object": "ghost" } ]"#, &["no object called \"ghost\""]);
+    }
+
+    #[test]
+    fn bake_splits_into_objects_or_face_sets() {
+        let bake = |extra: &str| format!(r#"[ {{ "step": "bake", "path": "out/x"{extra} }} ]"#);
+        let Step::Bake(b) = &parse(&bake("")).unwrap().steps[0] else { panic!() };
+        assert!(!b.objects_only, "the default stays each face set of each object when there are sets");
+        let Step::Bake(b) = &parse(&bake(r#", "split": "objects""#)).unwrap().steps[0] else { panic!() };
+        assert!(b.objects_only);
+        let Step::Bake(b) = &parse(&bake(r#", "split": "Face sets""#)).unwrap().steps[0] else { panic!() };
+        assert!(!b.objects_only);
+        fails(&bake(r#", "split": "pieces""#), &["step 1 (bake)", "`split`", "\"pieces\"", "\"objects\"", "\"face_sets\""]);
+        fails(&bake(r#", "split": 3"#), &["step 1 (bake)", "invalid type"]);
+    }
+
+    #[test]
+    fn blobs_take_a_list_of_balls_and_capsules() {
+        let blobs = |extra: &str| format!(r#"[ {{ "step": "primitive", "shape": "blobs"{extra} }} ]"#);
+        // Left as they are, the Blobs shape's own three.
+        let Step::Primitive(p) = &parse(&blobs("")).unwrap().steps[0] else { panic!() };
+        assert_eq!(p.settings.blobs.count, 3);
+        let Step::Primitive(p) = &parse(&blobs(r#", "balls": [[0, 0, 0, 0.5], [0.6, 0, 0, 0.4], [0, 0.4, 0, 0, 1.2, 0.2, 0.15]], "blend": 0.2"#)).unwrap().steps[0] else { panic!() };
+        let b = &p.settings.blobs;
+        assert_eq!((b.count, b.blend), (3, 0.2));
+        assert_eq!(b.list()[1], Ball::ball(Vec3::new(0.6, 0.0, 0.0), 0.4));
+        assert!(b.list()[2].is_capsule() && b.list()[2].b == Vec3::new(0.0, 1.2, 0.2) && b.list()[2].radius == 0.15);
+        // One ball is a blob too, and a full twelve.
+        let Step::Primitive(p) = &parse(&blobs(r#", "balls": [[1, 2, 3, 0.5]]"#)).unwrap().steps[0] else { panic!() };
+        assert_eq!(p.settings.blobs.list(), [Ball::ball(Vec3::new(1.0, 2.0, 3.0), 0.5)]);
+        let twelve = vec!["[0, 0, 0, 0.5]"; MAX_BALLS].join(", ");
+        parse(&blobs(&format!(r#", "balls": [{twelve}]"#))).unwrap();
+        fails(&blobs(&format!(r#", "balls": [{twelve}, [0, 0, 0, 0.5]]"#)), &["step 1 (primitive)", "1 to 12 balls, not 13"]);
+        fails(&blobs(r#", "balls": []"#), &["1 to 12 balls, not 0"]);
+        fails(&blobs(r#", "balls": [[0, 0, 0, 0.5], [0, 0, 1]]"#), &["ball 2", "3 numbers", "[x, y, z, radius]"]);
+        fails(&blobs(r#", "balls": [[0, 0, 0, 0.001]]"#), &["ball 1", "radius", "0.02 and 100"]);
+        fails(&blobs(r#", "balls": [[0, 0, 0, -1]]"#), &["ball 1", "radius"]);
+        fails(&blobs(r#", "blend": 50"#), &["`blend`", "20"]);
+        fails(r#"[ { "step": "primitive", "shape": "sphere", "balls": [[0, 0, 0, 1]] } ]"#, &["Blobs shape", "sphere"]);
+        fails(r#"[ { "step": "primitive", "shape": "cylinder", "blend": 0.2 } ]"#, &["Blobs shape"]);
+    }
+
+    #[test]
     fn the_example_recipe_reads() {
         let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/recipes/example.json")).unwrap();
         let r = parse(&text).unwrap();
         let kinds: Vec<&str> = r.steps.iter().map(Step::kind).collect();
-        for want in ["primitive", "merge", "remesh", "stroke", "paint", "save", "bake"] {
+        for want in ["primitive", "merge", "remesh", "stroke", "paint", "shot", "save", "bake"] {
             assert!(kinds.contains(&want), "the example should use {want}");
         }
     }

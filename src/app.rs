@@ -2174,8 +2174,12 @@ impl BarroApp {
             self.picture.step(rs, r, &ctx);
             // A save asked for a small picture of the view: it is drawn now, and taken a frame or two later when the card has brought it.
             if let Some(tx) = self.files.thumb_ask.take() {
-                let w = crate::io::THUMB_WIDTH;
-                r.render_thumb(&rs, [w, ((w as f32 / aspect.clamp(0.4, 2.5)).round() as u32).clamp(64, 400)], &globals, [bg.r() as f64, bg.g() as f64, bg.b() as f64], &draws);
+                // The save file's picture is small and its shape kept in range; a recipe's `shot` asks for its own width and the view's own shape.
+                let (w, h) = match self.files.thumb_width.take() {
+                    Some(w) => (w, ((w as f32 / aspect.max(0.01)).round() as u32).clamp(1, 8192)),
+                    None => (crate::io::THUMB_WIDTH, ((crate::io::THUMB_WIDTH as f32 / aspect.clamp(0.4, 2.5)).round() as u32).clamp(64, 400)),
+                };
+                r.render_thumb(&rs, [w, h], &globals, [bg.r() as f64, bg.g() as f64, bg.b() as f64], &draws);
                 self.files.thumb_wait = Some(tx);
             }
             if self.files.thumb_wait.is_some() {

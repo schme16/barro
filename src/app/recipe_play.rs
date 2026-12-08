@@ -7,6 +7,7 @@
 //! A step that can't be done stops the run: the step's number and kind and why are printed and Barro exits with 1. Each step that
 //! is done prints one line. When the last is done the window closes and Barro exits with 0.
 
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
 use egui::{Context, Event, Modifiers, PointerButton, Pos2, Rect, Vec2};
@@ -86,6 +87,10 @@ enum Work {
     FurPreview { since: u32 },
     /// Make it clay was pressed: the tube is built, added and joined.
     FurMake { objects: usize, since: u32 },
+    /// A `wait`: frames to go, or (with `until`) a time to reach.
+    Wait { frames: u32, until: Option<Instant> },
+    /// A `shot`: the draw that comes next makes the picture, and the card brings it back.
+    Shot { rx: Receiver<Option<(u32, u32, Vec<u8>)>> },
 }
 
 enum Phase {
@@ -151,6 +156,8 @@ impl BarroApp {
         self.active.is_none()
             && self.finishing.is_none()
             && self.nav.is_none()
+            // A swing of the camera (a snapped or recalled view) eases for a moment: a stroke or a picture waits until it has arrived.
+            && !self.cam.snapping()
             && self.pending.is_none()
             && !self.mesh_new
             && !self.history.busy()
@@ -410,7 +417,7 @@ impl BarroApp {
                     self.tool = Tool::Tube;
                     self.curve.tube.reset();
                     self.curve.tube.look.profile = Profile::Lens;
-                    self.curve.tube.look.taper = 1.0;
+                    self.curve.tube.look.taper = f.taper;
                     self.curve.tube.look.radius = f.radius;
                     self.curve.lift = f.lift;
                     self.curve.with = With::Join;
@@ -433,9 +440,55 @@ impl BarroApp {
             }
             Step::Bake(b) => {
                 make_parent(&b.path)?;
-                self.bake_recipe(ctx, b.path.clone(), b.triangles, b.quads, b.side, b.explode)?;
+                self.bake_recipe(ctx, b.path.clone(), b.triangles, b.quads, b.side, b.explode, b.objects_only)?;
                 run.line = format!("exporting {}", short(&b.path));
                 run.phase = Phase::Working(Work::File);
+            }
+            Step::Open(o) => {
+                if !o.path.is_file() {
+                    return Err(format!("{} isn't a file (paths are relative to where Barro was started)", short(&o.path)));
+                }
+                // File > Open, without the question about unsaved work: a recipe's scene is its own.
+                self.start_open(ctx, o.path.clone(), false);
+                if !self.files.working() {
+                    return Err("Barro wouldn't start opening the file".to_string());
+                }
+                run.line = format!("opening {}", short(&o.path));
+                run.phase = Phase::Working(Work::File);
+            }
+            Step::FaceSets(f) => {
+                if self.recipe_use(f.object.as_ref())? {
+                    run.phase = Phase::Pause(2);
+                    return Ok(());
+                }
+                run.line = self.sets_recipe(ctx, &f.what)?;
+                run.phase = Phase::Settle;
+            }
+            Step::Wait(w) => {
+                let (frames, until) = match *w {
+                    recipe::Wait::Frames(n) => (n, None),
+                    recipe::Wait::Seconds(s) => (0, Some(Instant::now() + Duration::from_secs_f32(s))),
+                };
+                run.line = match *w {
+                    recipe::Wait::Frames(n) => format!("{n} frames"),
+                    recipe::Wait::Seconds(s) => format!("{s} s"),
+                };
+                run.phase = Phase::Working(Work::Wait { frames, until });
+            }
+            Step::Shot(s) => {
+                if self.renderer.is_none() {
+                    return Err("there is no window to draw the picture in".to_string());
+                }
+                if self.files.thumb_ask.is_some() || self.files.thumb_wait.is_some() {
+                    return Err("a picture of the view is already being made".to_string());
+                }
+                make_parent(&s.path)?;
+                // The save file's own small picture of the view, made bigger: the clay as the view draws it, with no panels or gizmos over it.
+                let (tx, rx) = channel();
+                self.files.thumb_width = Some(s.width);
+                self.files.thumb_ask = Some(tx);
+                ctx.request_repaint();
+                run.phase = Phase::Working(Work::Shot { rx });
             }
         }
         Ok(())
@@ -508,7 +561,7 @@ impl BarroApp {
         if !s.pressure.is_empty() {
             p.pen_used = true;
         }
-        let samples = recipe::plan(&points, &s.pressure, s.step);
+        let samples = recipe::plan(&points, &s.pressure, s.spacing);
         let frames = input_frames(&samples, p.pen_used, s.invert);
         Ok(Playing { frames, at: 0, began: false, steps_before: self.history.len(), note, fur: false })
     }
@@ -520,7 +573,7 @@ impl BarroApp {
         if missed > 0 || hidden > 0 {
             return Err(format!("{} of the {} points of the path aren't on the clay as the camera sees it: a clump is drawn on the clay under the pen (its point is {})", missed + hidden, points.len(), if missed > 0 { "off the model" } else { "hidden behind other clay" }));
         }
-        let samples = recipe::plan(&points, &[], f.step);
+        let samples = recipe::plan(&points, &[], f.spacing);
         // The Tube tool draws a curve from the pen, which is no stroke of a brush, so there is no pressure to give it.
         let frames = input_frames(&samples, p.pen_used, false);
         Ok(Playing { frames, at: 0, began: false, steps_before: self.history.len(), note: Vec::new(), fur: true })
@@ -660,6 +713,9 @@ impl BarroApp {
                         let size = std::fs::metadata(&s.path).map(|m| m.len()).map_err(|e| format!("{} wasn't written: {e}", short(&s.path)))?;
                         run.line = format!("saved {} ({:.1} MB)", short(&s.path), size as f64 / 1e6);
                     }
+                    Step::Open(o) => {
+                        run.line = format!("opened {}: {} triangles, {} objects", short(&o.path), self.mesh.tris.len(), self.objs.len());
+                    }
                     Step::Bake(b) => {
                         let (low, high) = crate::baking::pair_paths(&b.path);
                         let mut sizes = Vec::new();
@@ -700,6 +756,24 @@ impl BarroApp {
                 run.line = format!("{}, joined, {} triangles", run.line, self.mesh.tris.len());
                 run.phase = Phase::Settle;
             }
+            Work::Wait { frames, until } => {
+                let over = match until {
+                    Some(t) => Instant::now() >= t,
+                    None => frames <= 1,
+                };
+                run.phase = if over { Phase::Settle } else { Phase::Working(Work::Wait { frames: frames.saturating_sub(1), until }) };
+            }
+            Work::Shot { rx } => match rx.try_recv() {
+                Ok(Some((w, h, px))) => {
+                    let Step::Shot(s) = step else { return Ok(false) };
+                    crate::picture::write_png(&s.path, [w, h], &px).map_err(|e| format!("{} wasn't written: {e}", short(&s.path)))?;
+                    run.line = format!("wrote {} ({w} x {h})", short(&s.path));
+                    run.phase = Phase::Settle;
+                }
+                Ok(None) => return Err("the card brought back no picture of the view".to_string()),
+                Err(TryRecvError::Empty) => run.phase = Phase::Working(Work::Shot { rx }),
+                Err(TryRecvError::Disconnected) => return Err("the picture of the view was lost on its way".to_string()),
+            },
         }
         let _ = p;
         Ok(false)
