@@ -304,11 +304,13 @@ pub fn quad_copy(pos: &[Vec3], tris: &[[u32; 3]], target: usize, ctl: &Ctl) -> R
 pub struct QuadLow {
     pub quads: usize,
     pub options: Options,
+    /// A count of quads for the objects named (any case), in place of `quads`.
+    pub budgets: Vec<(String, usize)>,
 }
 
 impl QuadLow {
     pub fn new(quads: usize) -> QuadLow {
-        QuadLow { quads, options: Options::default() }
+        QuadLow { quads, options: Options::default(), budgets: Vec::new() }
     }
 }
 
@@ -318,8 +320,19 @@ impl crate::baking::LowMaker for QuadLow {
     }
 
     fn make(&self, high: &crate::baking::Piece, ctl: &Ctl) -> Result<crate::baking::Piece, Stop> {
+        self.make_with(self.quads, high, ctl)
+    }
+
+    fn make_named(&self, name: &str, high: &crate::baking::Piece, ctl: &Ctl) -> Result<crate::baking::Piece, Stop> {
+        let quads = self.budgets.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map_or(self.quads, |b| b.1);
+        self.make_with(quads, high, ctl)
+    }
+}
+
+impl QuadLow {
+    fn make_with(&self, quads: usize, high: &crate::baking::Piece, ctl: &Ctl) -> Result<crate::baking::Piece, Stop> {
         let sets = if high.sets.len() == high.tris.len() { &high.sets[..] } else { &[] };
-        let out = quadrangulate(&Input { pos: &high.pos, tris: &high.tris, mask: &[], hidden: &[], sets }, &Options { target: self.quads, ..self.options.clone() }, ctl)?;
+        let out = quadrangulate(&Input { pos: &high.pos, tris: &high.tris, mask: &[], hidden: &[], sets }, &Options { target: quads, ..self.options.clone() }, ctl)?;
         // No colour: the export takes it from the nearest place on the high.
         Ok(crate::baking::Piece { pos: out.pos, tris: out.tris, sets: out.sets, colour: Vec::new(), pair: out.pair })
     }

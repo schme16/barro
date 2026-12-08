@@ -721,3 +721,155 @@ fn seam_lines_are_left_to_the_object_they_were_drawn_on() {
     // The charts the seam added are all the first ball's: the first ball alone gains the same number.
     assert_eq!(with.charts - without.charts, solo(&first) - solo(&plain), "the second ball's charts changed");
 }
+
+// ---------------------------------------------------------------------------------------------
+// The budget (task 175) and the size (task 170)
+
+#[test]
+fn a_tiny_part_gets_the_floor_and_the_rest_share_what_is_left() {
+    // Shared by size alone, a pupil of 500 beside a body of 100000 gets 5 of 1000.
+    assert_eq!(share_budget(1000, &[100_000, 500], &[0, 0], &[None, None]), [995, 5]);
+    // With a floor of 200 the pupil has 200 and the body the other 800: the total is kept.
+    assert_eq!(share_budget(1000, &[100_000, 500], &[200, 200], &[None, None]), [800, 200]);
+    // Four parts: the two small ones take the floor, the big two share the rest by size (and the sum is the asked one).
+    let s = share_budget(2000, &[60_000, 30_000, 400, 300], &[300; 4], &[None; 4]);
+    assert_eq!((s[2], s[3]), (300, 300));
+    assert_eq!(s.iter().sum::<usize>(), 2000);
+    assert!((s[0] as f32 / s[1] as f32 - 2.0).abs() < 0.02, "{s:?}");
+    // A part whose high has fewer than the floor keeps what it has.
+    let s = share_budget(1000, &[100, 5000, 5000], &[200; 3], &[None; 3]);
+    assert_eq!(s[0], 100);
+    assert_eq!(s.iter().sum::<usize>(), 1000);
+    // Nothing goes over its high: what it can't take goes to the others.
+    let s = share_budget(25_000, &[100, 400, 20_000], &[0; 3], &[None; 3]);
+    assert_eq!((s[0], s[1], s[2]), (100, 400, 20_000));
+    let s = share_budget(3000, &[1000, 1000, 100_000], &[900; 3], &[None, None, Some(50_000)]);
+    assert_eq!(s, [900, 900, 50_000]);
+    // An object with a count of its own gets it, out of the total.
+    let s = share_budget(1000, &[100_000, 50_000, 500], &[100; 3], &[None, Some(400), None]);
+    assert_eq!((s[1], s[2]), (400, 100));
+    assert_eq!(s.iter().sum::<usize>(), 1000);
+    // Floors that cost more than the total win.
+    let s = share_budget(300, &[9000, 9000, 9000], &[200; 3], &[None; 3]);
+    assert_eq!(s, [200, 200, 200]);
+}
+
+/// A big ball and a small one side by side (the small one is a pupil, the big one a head).
+fn big_and_small() -> Scene {
+    let mut scene = scene_of(&ball(4), "Head");
+    let small = scene_of(&ball(2), "Pupil");
+    scene.more = vec![small];
+    scene.more[0].props.transform = glam::Affine3A::from_translation(Vec3::new(40.0, 0.0, 0.0)).to_cols_array();
+    scene
+}
+
+#[test]
+fn a_small_object_keeps_its_floor_in_the_thinned_low() {
+    let scene = big_and_small();
+    let tris = |b: &Built, n: &str| b.parts.iter().find(|p| p.name == n).unwrap().low.tris.len();
+    let opts = Options { low: LowFrom::Decimate(Target::Tris(400)), min_tris: 0, ..options() };
+    let none = run(&scene, &opts);
+    // By size alone the pupil (320 of 5440 triangles) is left with about 24.
+    assert!(tris(&none, "Pupil") < 60, "{} triangles without a floor", tris(&none, "Pupil"));
+    let floored = run(&scene, &Options { min_tris: 150, ..opts.clone() });
+    assert!((tris(&floored, "Pupil") as i32 - 150).abs() <= 25, "{} triangles with a floor of 150", tris(&floored, "Pupil"));
+    let total = tris(&floored, "Head") + tris(&floored, "Pupil");
+    assert!((total as i32 - 400).abs() <= 40, "{total} triangles in all for 400");
+    // A count of its own, in any case, comes out about as asked, and the head has the rest.
+    let own = run(&scene, &Options { budgets: vec![("pupil".into(), 100)], ..opts.clone() });
+    assert!((tris(&own, "Pupil") as i32 - 100).abs() <= 20, "{} triangles with 100 asked", tris(&own, "Pupil"));
+    let total = tris(&own, "Head") + tris(&own, "Pupil");
+    assert!((total as i32 - 400).abs() <= 40, "{total} triangles in all for 400");
+    // A name no object has is said.
+    let odd = run(&scene, &Options { budgets: vec![("iris".into(), 100)], ..opts });
+    assert!(odd.notes.iter().any(|n| n.contains("no object called iris")), "{:?}", odd.notes);
+}
+
+#[test]
+fn face_sets_as_parts_each_keep_the_floor_and_floors_over_the_total_are_said() {
+    let mut m = ball(4);
+    with_sets(&mut m, |c| if c.x > 0.0 { 1 } else { 2 });
+    let scene = scene_of(&m, "Ball");
+    let opts = Options { low: LowFrom::Decimate(Target::Tris(100)), parts: Parts::FaceSets, min_tris: 120, ..options() };
+    let built = run(&scene, &opts);
+    // Two parts at 120 each: the object is thinned to 240, which is more than the 100 asked, and the note says so.
+    let total: usize = built.parts.iter().map(|p| p.low.tris.len()).sum();
+    assert!(total > 200, "{total}");
+    assert!(built.notes.iter().any(|n| n.contains("not the 100 asked for")), "{:?}", built.notes);
+}
+
+/// The bounds of every node of a glTF, in the metres the file says.
+fn file_bounds(bytes: &[u8]) -> (Vec3, Vec3) {
+    let p = crate::io::glb::parse_painted(bytes, None).unwrap();
+    p.pos.iter().fold((Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)), |(l, h), v| (l.min(*v), h.max(*v)))
+}
+
+#[test]
+fn both_files_come_out_at_the_size_asked_for() {
+    use crate::units::Unit;
+    // A ball about 20 tall.
+    let scene = scene_of(&ball(3), "Ball");
+    let dir = crate::io::tests::temp_dir("barro-bake-size");
+    let reference = {
+        let b = run(&scene, &Options { to: Unit::Mm, ..options() });
+        let (l, h) = b.parts[0].high.bounds().unwrap();
+        h.y - l.y
+    };
+    assert!((reference - 20.0).abs() < 1.5, "{reference}");
+    for (name, size, per_unit) in [("scene", Size::Scene, 0.001), ("mm", Size::Unit(Unit::Mm), 0.001), ("cm", Size::Unit(Unit::Cm), 0.01), ("m", Size::Unit(Unit::M), 1.0), ("in", Size::Unit(Unit::In), 0.0254)] {
+        // The scene says millimetres here, so only `Size::Scene` follows it.
+        let opts = Options { size, from: Unit::Mm, to: Unit::M, ..options() };
+        let (low, high, _) = export(&dir.join(format!("{name}.glb")), &scene, &opts, &Progress::default()).unwrap();
+        for f in [low, high] {
+            let (lo, hi) = file_bounds(&std::fs::read(&f).unwrap());
+            let tall = hi.y - lo.y;
+            assert!((tall - reference * per_unit).abs() < reference * per_unit * 0.06, "{name}: {tall} m tall in {}", f.display());
+        }
+    }
+    // The scene's own unit moves the default.
+    let cm = Options { size: Size::Scene, from: Unit::Cm, to: Unit::M, ..options() };
+    let (low, _, _) = export(&dir.join("scene_cm.glb"), &scene, &cm, &Progress::default()).unwrap();
+    let (lo, hi) = file_bounds(&std::fs::read(&low).unwrap());
+    assert!(((hi.y - lo.y) - reference * 0.01).abs() < reference * 0.0006);
+    // A height: both files are that tall, whatever the scene's unit.
+    for from in [Unit::Mm, Unit::M] {
+        let opts = Options { size: Size::Height(1.2), from, ..options() };
+        let (low, high, _) = export(&dir.join(format!("tall_{}.glb", from.short())), &scene, &opts, &Progress::default()).unwrap();
+        let (hl, hh) = file_bounds(&std::fs::read(&high).unwrap());
+        assert!(((hh.y - hl.y) - 1.2).abs() < 1e-4, "{} m", hh.y - hl.y);
+        let (ll, lh) = file_bounds(&std::fs::read(&low).unwrap());
+        assert!(((lh.y - ll.y) - 1.2).abs() < 0.08, "{} m", lh.y - ll.y);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_model_that_comes_out_a_speck_or_a_giant_is_said() {
+    use crate::units::Unit;
+    let scene = scene_of(&ball(2), "Ball");
+    let mut tiny = ball(2);
+    let shrunk: Vec<Vec3> = tiny.pos.iter().map(|p| *p * 0.1).collect();
+    tiny.set_positions(shrunk);
+    let small = run(&scene_of(&tiny, "Ball"), &Options { to: Unit::M, ..options() });
+    assert!(small.notes.first().is_some_and(|n| n.contains("tall in the files") && n.contains("speck")), "{:?}", small.notes);
+    let fine = run(&scene, &Options { size: Size::Unit(Unit::Cm), to: Unit::M, ..options() });
+    assert!(fine.notes.iter().all(|n| !n.contains("tall in the files")), "{:?}", fine.notes);
+    let mut big = ball(2);
+    let grown: Vec<Vec3> = big.pos.iter().map(|p| *p * 20.0).collect();
+    big.set_positions(grown);
+    let giant = run(&scene_of(&big, "Ball"), &Options { size: Size::Unit(Unit::M), to: Unit::M, ..options() });
+    assert!(giant.notes.first().is_some_and(|n| n.contains("enormous")), "{:?}", giant.notes);
+    let asked = run(&scene, &Options { size: Size::Height(1.7), to: Unit::M, ..options() });
+    assert!(asked.notes.is_empty(), "{:?}", asked.notes);
+}
+
+#[test]
+fn a_quad_retopology_takes_a_count_for_an_object_named() {
+    let scene = big_and_small();
+    let mut maker = crate::retopo::QuadLow::new(300);
+    maker.budgets = vec![("PUPIL".into(), 60)];
+    let built = run(&scene, &Options { low: LowFrom::Made(Arc::new(maker)), ..options() });
+    let quads = |n: &str| quads_in(built.parts.iter().find(|p| p.name == n).unwrap());
+    assert!(quads("Head") > 150, "{} quads in the head", quads("Head"));
+    assert!(quads("Pupil") < 110, "{} quads in the pupil", quads("Pupil"));
+}

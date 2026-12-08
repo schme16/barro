@@ -433,7 +433,7 @@ impl BarroApp {
             }
             Step::Bake(b) => {
                 make_parent(&b.path)?;
-                self.bake_recipe(ctx, b.path.clone(), b.triangles, b.quads, b.side, b.explode)?;
+                self.bake_recipe(ctx, b)?;
                 run.line = format!("exporting {}", short(&b.path));
                 run.phase = Phase::Working(Work::File);
             }

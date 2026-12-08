@@ -205,6 +205,12 @@ pub struct Bake {
     pub quads: Option<usize>,
     pub side: Option<u32>,
     pub explode: bool,
+    /// What one scene unit is in the files (`mm`, `cm`, `m` or `in`), or the model's height in metres; at most one. With neither, the scene's own unit.
+    pub unit: Option<crate::units::Unit>,
+    pub height: Option<f32>,
+    /// The fewest triangles a part of a thinned low may have, and a count for each object named (triangles, or quads with `quads`).
+    pub min_triangles: Option<usize>,
+    pub budgets: Vec<(String, usize)>,
 }
 
 // ---- reading the file ----
@@ -407,7 +413,21 @@ impl Step {
                 if raw.side.is_some_and(|s| ![512, 1024, 2048, 4096].contains(&s)) {
                     return Err("`side` is the map's width, 512, 1024, 2048 or 4096".to_string());
                 }
-                Ok(Step::Bake(Bake { path, triangles: raw.triangles, quads: raw.quads, side: raw.side, explode: raw.explode }))
+                let unit = match &raw.unit {
+                    None => None,
+                    Some(u) => Some(crate::units::Unit::from_slug(&u.trim().to_ascii_lowercase()).ok_or_else(|| format!("`unit` is what one unit of the scene is: mm, cm, m or in, not \"{u}\""))?),
+                };
+                if unit.is_some() && raw.height.is_some() {
+                    return Err("`unit` (what one unit of the scene is) and `height` (how tall the model is in metres) are two ways to set the size: give one".to_string());
+                }
+                if let Some(h) = raw.height {
+                    positive("height", h)?;
+                }
+                let budgets: Vec<(String, usize)> = raw.budgets.unwrap_or_default().into_iter().collect();
+                if let Some((name, _)) = budgets.iter().find(|(_, n)| *n < 24) {
+                    return Err(format!("`budgets` gives {name} under 24: a low can't be under 24 triangles or quads"));
+                }
+                Ok(Step::Bake(Bake { path, triangles: raw.triangles, quads: raw.quads, side: raw.side, explode: raw.explode, unit, height: raw.height, min_triangles: raw.min_triangles, budgets }))
             }
             other => Err(format!("there is no step called \"{other}\" (the steps are {}, bake)", KINDS.join(", "))),
         }
@@ -529,6 +549,10 @@ struct BakeRaw {
     side: Option<u32>,
     #[serde(default)]
     explode: bool,
+    unit: Option<String>,
+    height: Option<f32>,
+    min_triangles: Option<usize>,
+    budgets: Option<std::collections::BTreeMap<String, usize>>,
 }
 
 fn positive(name: &str, v: f32) -> Result<(), String> {
@@ -1104,6 +1128,21 @@ mod tests {
         let r = parse(r#"[ { "step": "save", "path": "out/x" }, { "step": "fur", "path": [[0, 0, 1], [0, 1, 1]] } ]"#).unwrap();
         let Step::Save(s) = &r.steps[0] else { panic!() };
         assert_eq!(s.path, Path::new("out/x.barro"));
+    }
+
+    #[test]
+    fn a_bake_takes_a_unit_or_a_height_a_floor_and_counts_for_objects() {
+        let r = parse(r#"[ { "step": "bake", "path": "a", "triangles": 3000, "unit": "M", "min_triangles": 300, "budgets": { "eye_l": 400, "eye_r": 400 } } ]"#).unwrap();
+        let Step::Bake(b) = &r.steps[0] else { panic!() };
+        assert_eq!((b.unit, b.height, b.min_triangles), (Some(crate::units::Unit::M), None, Some(300)));
+        assert_eq!(b.budgets, [("eye_l".to_string(), 400), ("eye_r".to_string(), 400)]);
+        let r = parse(r#"[ { "step": "bake", "path": "a", "height": 1.2 } ]"#).unwrap();
+        let Step::Bake(b) = &r.steps[0] else { panic!() };
+        assert_eq!((b.unit, b.height, b.min_triangles, b.budgets.len()), (None, Some(1.2), None, 0));
+        fails(r#"[ { "step": "bake", "path": "a", "unit": "m", "height": 1 } ]"#, &["give one"]);
+        fails(r#"[ { "step": "bake", "path": "a", "unit": "yards" } ]"#, &["`unit`", "yards"]);
+        fails(r#"[ { "step": "bake", "path": "a", "height": 0 } ]"#, &["`height`"]);
+        fails(r#"[ { "step": "bake", "path": "a", "budgets": { "eye": 5 } } ]"#, &["`budgets`", "eye"]);
     }
 
     #[test]

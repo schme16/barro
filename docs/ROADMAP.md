@@ -1452,6 +1452,18 @@ An expression made as a sculpt layer (smile, blink, brow up) leaves in a `.glb` 
 The low has a node for each part called `<part>` with points, normals, UVs and the paint (`COLOR_0`); the high has `<part>_high`, with points, normals and the paint.
 Everything is in metres and y up (a glTF's own), and each object stands where it is placed.
 
+- **Size (task 170).** One scene unit is what the scene's unit says (`print.unit`, millimetres by default; the ordinary glTF export does the same, `Format::Gltf` writes `Unit::M`), so a model modelled 3 across in a
+  default scene is 3 mm and comes out as a speck in an engine. `baking::Size` chooses otherwise: `Scene` (the default, matching the view's readout and the glTF export, so a starter figure at its real size is right),
+  `Unit(u)` (every 1 is a mm, cm, m or inch whatever the scene says) or `Height(m)` (scaled so the model is that tall, lowest to highest point of the highs, measured before exploding). The scale is applied to both files' points at
+  once in `build`, so the pair still match. A model under 2 cm or over 200 m tall in the files puts a note first in `Built::notes` (the toast and the log) naming the unit it was read as. The dialog has **One unit of the model is** and the
+  height it comes to; a recipe's `bake` has `unit` and `height`.
+- **The budget (task 175).** A thinned low's `Target::Tris` is for all the objects. `baking::share_budget` gives each object a share by its high's triangle count, then holds any object the share would put under its floor
+  (`min_tris`, 200 by default, times the parts it will be split into when face sets are parts, and never more than its high has) at the floor, holds any over its high at its high, and shares what is left among
+  the rest again until it settles (water-filling; whole numbers by largest remainder), so the total stays what was asked unless the floors cost more (a note says so). `Options::budgets` names objects (any case) that get exactly a
+  count, taken out first; for a quad retopology the same list is quads (`QuadLow::budgets`, through `LowMaker::make_named`). Face sets inside one object are still thinned together by the decimator (it keeps the borders
+  between them): the floor for an object with face sets is a floor times its sets, not a guarantee for each. The dialog has **No part under** and **A count for one object**. A pupil of 320 triangles beside a head of 5120 asked 400 in all
+  came out 24 and now comes out 150 with a floor of 150 (the head 250).
+
 - **Parts.** An object, or each face set of an object (`Arm_set2`, with what is in no set as `Arm_rest`). Names are made safe for Umber's matcher (`highpoly::match_name`: it
   drops a trailing `.001` and a `_low`, `_high`, `-lp`, ` hp`... ending), so a `.` becomes `_`, a name that ends like a marker gets `_part`, and no two names are alike in any case.
 - **The high** is the sculpt as it is, or the top level of its levels (an object standing lower is stepped up on the worker with `multires::raise`).
