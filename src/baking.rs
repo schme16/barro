@@ -8,7 +8,8 @@
 //!
 //! **A part** is an object, or, with face sets, each face set of an object (`Arm_set2`, with what is in no set as `Arm_rest`).
 //!
-//! **The high** is the sculpt as it is, or the top level of its levels (`multires.rs`) stepped up to on the worker.
+//! **The high** is the sculpt as it is, or the top level of its levels (`multires.rs`) stepped up to on the worker. Its normals are split at folds past [`CREASE`]
+//! (`io::baking::split_normals`) so a hard edge stays hard in its file; the low's are smooth.
 //!
 //! **The low** is one of: a level of the multires (the same level for every object, never above the high), a decimate of the high (`decimate.rs`: edges and
 //! the borders of face sets kept sharp, so the parts' outlines hold), or whatever a [`LowMaker`] makes. The last is the hook for a retopology: it gets the
@@ -555,7 +556,7 @@ pub fn write(path: &Path, built: &Built, progress: &Progress) -> Result<(PathBuf
     let (a, b) = (Progress::default(), Progress::default());
     crate::io::atomic::write(&low_path, false, |w| crate::io::baking::write(w, &low, &a)).with_context(|| format!("couldn't write {}", low_path.display()))?;
     progress.set(0.95);
-    crate::io::atomic::write(&high_path, false, |w| crate::io::baking::write(w, &high, &b)).with_context(|| format!("couldn't write {}", high_path.display()))?;
+    crate::io::atomic::write(&high_path, false, |w| crate::io::baking::write_with(w, &high, Some(CREASE), &b)).with_context(|| format!("couldn't write {}", high_path.display()))?;
     progress.set(1.0);
     Ok((low_path, high_path))
 }

@@ -1320,6 +1320,13 @@ transforms, a second set of UVs, alpha cut-outs.
   sculpt or a lighter copy to paint on (`decimate_copy`, default over 150k triangles), and unwraps a model that has no UVs (`rebake::unwrap`, the same unwrap a re-bake makes: charts grown to within about 45
   degrees of their direction, looked at straight on, turned to the tightest box, one scale for all, shelf-packed; task 116 kept it and dropped a second, simpler one); a painted model goes with its own UVs and maps
   (laid over the copy by `transfer.rs`). Umber is found from `UMBER_EXECUTABLE`, the program chosen in the dialog (`umber.json`), its desktop entry, or the path.
+  **Morph targets (task 164).** A send of the whole sculpt writes its sculpt layers as morph targets, as the export does (`morph_targets` on the worker, so no frame cost: the window
+  only copies the layers' numbers). Umber's loader (`mesh.rs` `gltf_mesh`) reads `POSITION`, normals, UVs and colour and ignores `targets` and `weights`; its export (`gltf_keep.rs`
+  `patch`) keeps the file's morph targets through, makes sparse ones whole and copies them with a vertex its unwrap splits, so the game model Umber exports has them. Nothing there chokes
+  on them. The cost is that the file's points are the clay under the layers (what a morph target must sit on), so that is what Umber paints, and a layer that is on shows in the sculpt
+  and not in Umber; the painting is laid back by where each triangle sits, so it still lands. A **lighter copy** is the model as it shows and has no targets, as the thinned export has
+  none (the dialog says which applies). Test: `app::umber::tests::the_sculpt_layers_go_to_umber_as_morph_targets_on_the_clay_under_them` (names, deltas per written point with and
+  without an unwrap's seams, the clay as the points, none on a copy or with no layers, the file read back as the same layers).
   While a hand-off is on, the folder is looked at once a second for a glTF with maps newer than the send that has stopped changing; the line at the bottom
   offers it (**Bring it back**, or **File > Bring back from Umber...**, which also picks a file). Bringing back reads Umber's glTF (`glb::read`), lays its UVs
   and materials over the sculpt's own triangles by where each sits (`transfer::lay_over`, against the surface as it was sent while the triangles are still
@@ -1343,7 +1350,7 @@ An expression made as a sculpt layer (smile, blink, brow up) leaves in a `.glb` 
   because a reader refuses an accessor with no data. No `NORMAL` deltas: engines blend the base normals, Blender ignores them, and they would double the file.
 - **Where.** All four glTF writers: `glb::write` (the generic export, several objects joined by `morph::joined`), `print::write_glb` (the Export dialog's: per object, in the file's unit and way
   up, shared by a mesh's face-set primitives, merged by name when objects are merged; **thinning leaves them out**, the new points having no layers), `painted::write` (a seam's copies of a point
-  all take its delta) and `glbskin::write` (the rigged export, beside the skin: `rigit.rs` takes the layers off the points at rest, which are shown, to get the clay). Send to Umber writes none.
+  all take its delta) and `glbskin::write` (the rigged export, beside the skin: `rigit.rs` takes the layers off the points at rest, which are shown, to get the clay) and Send to Umber (task 164: see below).
 - **What comes in.** `glb::parse_painted` reads the targets (sparse and empty ones too) by `targetNames` (mesh or primitive extras, else "Morph 1"), the mesh's or node's `weights` as the
   strengths, through each node's transform, joined by name across primitives; at most 64 (`MAX_LAYERS`, raised from 16 so a 52-shape ARKit face comes in whole; each layer is 12 bytes a point) and the rest are counted. They go through the weld like `COLOR_0` (the file's triangles
   kept to follow the corners), then `morph::open` puts each delta in the point's frame and makes the scene's `sl.*` layers, with the model shown at the weights. Points at one place are joined by the weld, so a
@@ -1374,7 +1381,14 @@ Everything is in metres and y up (a glTF's own), and each object stands where it
 - **Exploded**: each part (its low and high by the same amount) is moved away from the middle of the model until its box, with a tenth of its own size round it, clears every box
   placed before it, the biggest first; parts at the middle go out along spread-out directions. Off, the names do the matching.
 - **Not done**: no quad low yet (task 156); no way in the window to choose seam edges; a model with sculpt layers steps its levels from the surface as shown, not from the clay
-  under the layers; the high's normals are smooth by point (a hard edge is smoothed in the high's file, as in every other export).
+  under the layers; the high's normals are split at hard edges (task 164, below) but the low's are smooth.
+- **Hard edges in the high (task 164).** The high's normals are split past 70 degrees (`baking::CREASE`, the angle the low's decimate holds: the export has no setting of its own): `io::baking::split_normals`
+  puts the faces that meet at a point and share an edge there in one smoothing group when the fold between them is no sharper than the angle (and what a smooth way round joins is one group), and
+  `write_with` writes the point once for each group, the same place and the same `COLOR_0`, with the group's normal (area-weighted over its faces). A cube's corner is three points holding the three face
+  normals, a ball is unchanged, and no position moves, so Umber's bake projection sees the same surface: it welds the high's corners by place (`highpoly::triangle_ids`) and reads the normal it
+  interpolates, so the split is just a harder normal at an edge. The **low is left smooth**: Umber bakes in the low's tangent space and casts along its averaged normals
+  (`Rays::averaged`), a low that is smooth over its hard edges is what a normal map is made for, and splitting it would cost points and need hard edges in the game too. One sequential pass over the points, working in
+  a few words a corner; tests in `io/baking.rs`.
 - Tests (`baking_tests.rs`, no card): names pair up under Umber's own rule, UVs inside the square with no two triangles overlapping, equal texel size across parts, seams on face set borders
   (and not with the option off), chosen edges cut, high and low the same surface (boxes, area, nearest distances both ways), paint on both, face sets as parts, a level as the low and the
   top as the high, a retopology stand-in through `LowMaker`, exploding, hidden triangles, placed and mirrored objects, a spiral that winds twice cut where it would cross itself, and the

@@ -199,6 +199,8 @@ impl BarroApp {
         let pos = Arc::new(self.mesh.pos.clone());
         let tris = self.mesh.tris.clone();
         let paint = self.mesh.skin().map(|s| s.painting());
+        // The sculpt layers, to go as morph targets on a send of the whole sculpt: the numbers are copied here and carried to the world on the worker (`io/morph.rs`).
+        let layers = if copy { None } else { crate::io::morph::Source::of_mesh(&self.mesh) };
         let (progress, cancel) = (Progress::default(), Arc::new(AtomicBool::new(false)));
         let (p, c, ctx2) = (progress.clone(), cancel.clone(), ctx.clone());
         let (tx, rx) = channel();
@@ -206,7 +208,7 @@ impl BarroApp {
         let (pos2, tris2) = (pos.clone(), tris.clone());
         std::thread::spawn(move || {
             let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                pool().install(|| write_for_umber(&h, &pos2, &tris2, paint.as_ref(), copy.then_some(target), unwrap, &p, &c, &ctx2))
+                pool().install(|| write_for_umber(&h, &pos2, &tris2, paint.as_ref(), layers.as_ref(), copy.then_some(target), unwrap, &p, &c, &ctx2))
             }));
             let done = done.unwrap_or_else(|_| Err(Stop::Failed("something went wrong inside Barro while doing this".to_string())));
             let _ = tx.send(done);
@@ -394,6 +396,7 @@ impl BarroApp {
         let p = pal();
         let n = self.mesh.tris.len();
         let painted = self.mesh.skin().is_some();
+        let layers = crate::sculptlayers::stack(&self.mesh).is_some_and(|s| !s.list.is_empty());
         let can = self.umber_can_send();
         let mut close = false;
         let mut send = false;
@@ -425,6 +428,10 @@ impl BarroApp {
             .response
             .on_hover_text("Painting is as good on fifty thousand triangles as on five million, and Umber is quicker. The painting comes back to the whole sculpt by where each triangle sits");
             ui.add_space(4.0);
+            if layers && !d.copy {
+                ui.label(RichText::new("Its sculpt layers go as morph targets (blend shapes), and it is the clay under them that is painted.").color(p.text_2)).on_hover_text("Umber keeps them through to its export, so the game model has them. A lighter copy has the layers as they show, with no morph targets, as the thinned export does");
+                ui.add_space(4.0);
+            }
             if painted {
                 ui.label(RichText::new("It is painted already: its UVs and maps go with it.").color(p.text_2));
             } else {
@@ -522,11 +529,35 @@ impl BarroApp {
     }
 }
 
+/// The sculpt layers as morph targets for a send: the clay under the layers (the points the file's `POSITION` holds) and the targets, each a delta for every
+/// one of those points but the ones no live triangle uses (which `live` drops, so the deltas go with them). `None` when there are no layers, or they don't fit
+/// the points. Like the export's (`io::print`), and carried to the world here on the worker.
+fn morph_targets(layers: Option<&crate::io::morph::Source>, pos: &[Vec3], tris: &[[u32; 3]]) -> Option<(Vec<Vec3>, Vec<crate::io::morph::Target>)> {
+    let m = layers?.morphs();
+    if m.targets.is_empty() || m.base.len() != pos.len() {
+        return None;
+    }
+    let mut used = vec![false; pos.len()];
+    for t in tris.iter().filter(|t| !crate::mesh::is_blank(**t)) {
+        for &c in t {
+            used[c as usize] = true;
+        }
+    }
+    let targets = m.targets.into_iter().map(|t| crate::io::morph::Target { delta: t.delta.iter().zip(&used).filter(|(_, u)| **u).map(|(d, _)| *d).collect(), ..t }).collect();
+    Some((m.base, targets))
+}
+
 /// The worker for **Send to Umber**: the model as a glTF in the hand-off folder. Takes a lighter copy first if asked, and unwraps a model that has no UVs.
 #[allow(clippy::too_many_arguments)]
-fn write_for_umber(h: &Handoff, pos: &[Vec3], tris: &[[u32; 3]], paint: Option<&Painting>, copy: Option<usize>, unwrap: bool, progress: &Progress, cancel: &AtomicBool, ctx: &Context) -> Result<Written, Stop> {
+fn write_for_umber(h: &Handoff, pos: &[Vec3], tris: &[[u32; 3]], paint: Option<&Painting>, layers: Option<&crate::io::morph::Source>, copy: Option<usize>, unwrap: bool, progress: &Progress, cancel: &AtomicBool, ctx: &Context) -> Result<Written, Stop> {
     let failed = |e: anyhow::Error| Stop::Failed(format!("{e:#}"));
-    let (pos, tris, paint) = live(pos, tris, paint);
+    // The layers as morph targets sit on the clay under them, which is then the surface that goes: with none, it is the model as it shows.
+    let mut targets = Vec::new();
+    let base: Option<Vec<Vec3>> = morph_targets(layers.filter(|_| copy.is_none()), pos, tris).map(|(b, t)| {
+        targets = t;
+        b
+    });
+    let (pos, tris, paint) = live(base.as_deref().unwrap_or(pos), tris, paint);
     let from = tris.len();
     let say = |f: f32| {
         progress.set(f * 0.8);
@@ -560,7 +591,7 @@ fn write_for_umber(h: &Handoff, pos: &[Vec3], tris: &[[u32; 3]], paint: Option<&
     let painted = paint.as_ref().is_some_and(|p| !p.source.materials.is_empty());
     let name = h.sent.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     std::fs::create_dir_all(h.sent.parent().unwrap_or(Path::new("."))).map_err(|e| failed(e.into()))?;
-    let part = crate::io::painted::Part { name: &name, pos: &pos, tris: &tris, paint: paint.as_ref(), morphs: &[] };
+    let part = crate::io::painted::Part { name: &name, pos: &pos, tris: &tris, paint: paint.as_ref(), morphs: &targets };
     crate::io::atomic::write(&h.sent, false, |w| crate::io::painted::write(w, &[part], &Progress::default())).map_err(failed)?;
     progress.set(1.0);
     // The time of the file itself, so what comes after it in the folder is compared with when it was really written.
@@ -619,6 +650,82 @@ mod tests {
         tris.len()
     }
 
+    /// A sphere with two layers (a bump along the normals, a nudge along the headings), the second named and turned up to 150 per cent, its points as they show.
+    fn layered() -> SculptMesh {
+        use crate::sculptlayers as sl;
+        let mut m = SculptMesh::icosphere(3, 1.0);
+        sl::add_layer(&mut m).unwrap();
+        sl::add_layer(&mut m).unwrap();
+        let n = m.pos.len();
+        for v in 0..n {
+            if v % 3 != 0 {
+                m.layers.channel_mut(1).values[v * 3 + 2] = 0.02 * ((v % 7) as f32 - 3.0);
+            }
+            if v % 5 == 0 {
+                m.layers.channel_mut(2).values[v * 3] = 0.03;
+            }
+        }
+        let mut st = sl::stack(&m).unwrap().clone();
+        st.list[0].name = "Smile".into();
+        st.list[1].name = "Blink".into();
+        st.list[1].strength = 1.5;
+        sl::set_stack(&mut m, st);
+        let effs = sl::stack(&m).unwrap().effs();
+        let pos: Vec<Vec3> = (0..n).map(|v| sl::shown(&m, &effs, v)).collect();
+        m.set_positions(pos);
+        m
+    }
+
+    /// The sculpt layers go to Umber as the morph targets the export writes. Umber's loader (`mesh.rs` `gltf_mesh`) reads `POSITION`, normals, UVs and colour and
+    /// ignores `targets` and `weights`, and its export (`gltf_keep.rs`) copies the targets through, sparse ones made whole and a vertex an unwrap splits copied
+    /// with its offsets: so they are sent, the clay under the layers being the surface that is painted.
+    #[test]
+    fn the_sculpt_layers_go_to_umber_as_morph_targets_on_the_clay_under_them() {
+        use crate::io::morph;
+        let m = layered();
+        let layers = morph::Source::of_mesh(&m).unwrap();
+        let want = layers.morphs();
+        let root = temp("morphs");
+        let h = Handoff::new(&root, "Hero");
+        let (progress, cancel) = (Progress::default(), AtomicBool::new(false));
+        // Both with its UVs made here (an unwrap splits points along its seams) and plain.
+        for unwrap in [true, false] {
+            write_for_umber(&h, &m.pos, &m.tris, None, Some(&layers), None, unwrap, &progress, &cancel, &Context::default()).unwrap();
+            let g = gltf::Gltf::from_slice(&std::fs::read(&h.sent).unwrap()).unwrap();
+            let blob = g.blob.clone().unwrap();
+            let mesh = g.meshes().next().unwrap();
+            let prim = mesh.primitives().next().unwrap();
+            let r = prim.reader(|_| Some(&blob[..]));
+            let points: Vec<Vec3> = r.read_positions().unwrap().map(Vec3::from).collect();
+            let moves: Vec<Vec<Vec3>> = r.read_morph_targets().map(|(p, _, _)| p.unwrap().map(Vec3::from).collect()).collect();
+            assert_eq!(moves.len(), 2, "unwrap {unwrap}: a target for each layer");
+            assert_eq!(morph::names_in(mesh.extras()), ["Smile", "Blink"], "named after the layers");
+            assert!(unwrap == (points.len() > m.pos.len()), "an unwrap splits points at its seams, and without one they are the sculpt's");
+            // The points are the clay under the layers, not the shape on screen, and each copy of a point has that point's offsets.
+            let at: std::collections::HashMap<[u32; 3], usize> = want.base.iter().enumerate().map(|(i, p)| (p.to_array().map(f32::to_bits), i)).collect();
+            assert_eq!(at.len(), want.base.len());
+            for (k, p) in points.iter().enumerate() {
+                let i = at[&p.to_array().map(f32::to_bits)];
+                for (t, mv) in want.targets.iter().zip(&moves) {
+                    assert_eq!(mv[k], t.delta[i], "unwrap {unwrap}: point {k} is the sculpt's {i}");
+                }
+            }
+            assert!(want.base != m.pos, "the layers show on screen, so the clay differs from the shape");
+            // And Barro reads the file back as the same layers.
+            let back = crate::io::glb::read(&h.sent, &Progress::default()).unwrap();
+            assert_eq!(back.morphs.iter().map(|(t, _)| t.name.as_str()).collect::<Vec<_>>(), ["Smile", "Blink"]);
+        }
+        // A lighter copy is the model as it shows, with no targets (the thinned export does the same).
+        write_for_umber(&h, &m.pos, &m.tris, None, Some(&layers), Some(600), true, &progress, &cancel, &Context::default()).unwrap();
+        let g = gltf::Gltf::from_slice(&std::fs::read(&h.sent).unwrap()).unwrap();
+        assert_eq!(g.meshes().next().unwrap().primitives().next().unwrap().morph_targets().count(), 0);
+        // A sculpt with no layers is as it was.
+        write_for_umber(&h, &m.pos, &m.tris, None, None, None, false, &progress, &cancel, &Context::default()).unwrap();
+        let g = gltf::Gltf::from_slice(&std::fs::read(&h.sent).unwrap()).unwrap();
+        assert_eq!(g.meshes().next().unwrap().primitives().next().unwrap().morph_targets().count(), 0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn a_sculpt_goes_out_with_uvs_comes_back_painted_and_keeps_its_triangles() {
         let m = SculptMesh::icosphere(4, 1.0);
@@ -627,7 +734,7 @@ mod tests {
         let ctx = Context::default();
         let (progress, cancel) = (Progress::default(), AtomicBool::new(false));
         // A lighter copy, unwrapped here.
-        let w = write_for_umber(&h, &m.pos, &m.tris, None, Some(900), true, &progress, &cancel, &ctx).unwrap();
+        let w = write_for_umber(&h, &m.pos, &m.tris, None, None, Some(900), true, &progress, &cancel, &ctx).unwrap();
         assert_eq!(w.from, m.tris.len());
         assert!(w.tris <= 905 && w.tris > 300 && w.charts.unwrap() >= 4 && !w.painted, "{} triangles, {:?} charts", w.tris, w.charts);
         let sent = crate::io::glb::read(&h.sent, &Progress::default()).unwrap();
@@ -674,7 +781,7 @@ mod tests {
         let root = temp("painted");
         let h = Handoff::new(&root, "Painted");
         let (progress, cancel) = (Progress::default(), AtomicBool::new(false));
-        let w = write_for_umber(&h, &m.pos, &m.tris, Some(&paint), Some(800), false, &progress, &cancel, &Context::default()).unwrap();
+        let w = write_for_umber(&h, &m.pos, &m.tris, Some(&paint), None, Some(800), false, &progress, &cancel, &Context::default()).unwrap();
         assert!(w.painted && w.charts.is_none() && w.tris < 900);
         let sent = crate::io::glb::read(&h.sent, &Progress::default()).unwrap();
         let p = sent.painting.expect("the maps went with it");
