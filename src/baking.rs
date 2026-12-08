@@ -67,7 +67,6 @@ pub enum LowFrom {
     /// The high thinned (`decimate.rs`). `Target::Tris` is for all the objects together, shared out by how many triangles each high has.
     Decimate(Target),
     /// Whatever a retopology (or anything else) makes of the high.
-    #[allow(dead_code)] // the quad retopology (task 156) is what builds this; the tests build it with a stand-in
     Made(Arc<dyn LowMaker>),
 }
 
@@ -75,7 +74,7 @@ pub enum LowFrom {
 /// face sets and colour in the high's own numbering). It gives back triangles; the face sets and colour are optional (see the module's note).
 pub trait LowMaker: Send + Sync {
     /// What to call it in a message.
-    #[allow(dead_code)] // for the dialog, once there is a retopology to choose
+    #[allow(dead_code)] // for a message, when a maker has something to say
     fn name(&self) -> String;
     fn make(&self, high: &Piece, ctl: &Ctl) -> Result<Piece, Stop>;
 }

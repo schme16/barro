@@ -77,6 +77,7 @@ mod boolean_bench;
 mod cut;
 mod cut_bench;
 mod decimate;
+mod retopo;
 mod decimate_bench;
 mod extract;
 mod extract_bench;
@@ -193,6 +194,8 @@ pub struct BarroApp {
     remesh: remesh::Remesh,
     /// Decimate: how many triangles to keep, and one under way on a worker (`app/decimate.rs`).
     decimate: decimate::Decimate,
+    /// Quad retopology: how many quads, what the loops follow, and one under way on a worker (`app/retopo.rs`).
+    retopo: retopo::Retopo,
     /// The Cut tool: what's chosen, the outline being drawn, and a cut under way on a worker (`app/cut.rs`).
     cut: cut::Cut,
     /// The Tube and the Lathe: curves drawn in the view, built into surfaces with a live preview (`app/curve.rs`).
@@ -479,6 +482,7 @@ impl BarroApp {
             // BARRO_REMESH_SHARP=1 ticks Keep sharp edges from the start, for captures and the bench.
             remesh: crate::app::remesh::Remesh::with_sharp(std::env::var("BARRO_REMESH_SHARP").is_ok_and(|v| v == "1")),
             decimate: Default::default(),
+            retopo: Default::default(),
             cut: Default::default(),
             curve: Default::default(),
             extract: Default::default(),
@@ -683,6 +687,7 @@ impl BarroApp {
         self.levels.cancel();
         self.remesh.cancel();
         self.decimate.cancel();
+        self.retopo.cancel();
         self.cut.cancel();
         self.extract.close();
         self.prims.cancel();
@@ -2491,6 +2496,7 @@ impl eframe::App for BarroApp {
         self.levels_ui(&ctx);
         self.remesh_frame(&ctx);
         self.decimate_frame(&ctx);
+        self.retopo_frame(&ctx);
         self.painting_frame(&ctx);
         self.cut_frame(&ctx);
         self.compose_frame(&ctx);

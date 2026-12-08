@@ -55,6 +55,8 @@ stack, its look and its lessons (`docs/LESSONS.md`).
 - `src/decimate.rs`: decimate: quadric error edge collapse that keeps sharp edges (creases, the rims of holes, the borders of
   face sets and of what's hidden), optionally holding the mask still or thinning only it; cut into regions for the cores and
   put back together; GPU-free, on a worker, and `decimate_copy` is the call for an exporter that wants a thinned copy
+- `src/retopo.rs`, `src/retopofield.rs`: quad retopology (task 156): the model remade as quads at a target count, kept as pairs of triangles; fields on a hierarchy
+  (`retopofield.rs`), then sites, cells, the dual mended into one surface, quads, settling (`retopo.rs`); GPU-free, on a worker; `quad_copy` and `QuadLow` are for the game export
 - `src/cut.rs`: cutting along an outline drawn on the screen: the outline as a polygon (a line is a half plane cut to a
   polygon; self-crossings made into corners), every triangle it passes through split exactly, each crossing of a mesh edge
   one shared point so the pieces stay watertight, and each piece told inside from outside; GPU-free, a pass per symmetry copy
@@ -286,6 +288,8 @@ stack, its look and its lessons (`docs/LESSONS.md`).
   the question about dropping levels; `remesh_bench.rs` is its bench (`BARRO_BENCH_REMESH`)
 - `src/app/decimate.rs`: the **Decimate** section of the **Remesh** menu (how much to keep, sharp edges, the mask), the worker, the
   progress pill with Cancel and the question about dropping levels; `decimate_bench.rs` is its bench (`BARRO_BENCH_DECIMATE`)
+- `src/app/retopo.rs`: the **Quad retopology** section of the **Remesh** menu (how many quads, what the loops follow, the density by face set and mask), the worker, the
+  progress pill with Cancel and the question about dropping levels, and `quad_pairs`
 - `src/app/boolean.rs`: the **Boolean** menu and panel (the first is the object in hand, the second is picked), the worker, the pill with
   Cancel, the seam and the blend's band drawn on the surface, and the second object's going and coming with the step (`splitlink.rs`);
   `boolean_bench.rs` is its bench (`BARRO_BENCH_BOOL`)
@@ -961,6 +965,50 @@ It is for after heavy pulling has stretched the triangles, or to make the mesh e
   and both sides to `adopt_mesh` (shared with a level step), which swaps it in, pushes the topology step and starts the
   8 MB a frame stream to the card. Sculpting waits for it (`BarroApp::swapping`).
 
+### Quad retopology (`retopo.rs`, `retopofield.rs`, `app/retopo.rs`; task 156)
+
+Remakes the model as a game-ready low-poly mesh of clean quads, automatically. **Remesh > Quad retopology**: how many quads, whether the loops follow face set borders
+and sharp edges (and how sharp), whether to lean along the curve, how much finer under the mask, and a density multiplier for each face set (an eye or a mouth wants more
+than a cheek). Barro is triangles throughout (pages, picking, Loop levels), so the result is a triangle mesh and **each quad is kept as a pair of triangles**: `Quadded::pair`
+says which triangle is whose other half (`UNPAIRED` for a triangle that stands alone), `Quadded::quads()` reads the quads back as four points each and `loose()` the triangles
+left. The window remembers the last pairing for as long as the model keeps those triangles (`BarroApp::quad_pairs`: a stroke only moves points, so it lasts through sculpting; a
+step that changes the triangles drops it), for a quad export or a wireframe to ask for. One undo step ("Quad retopology"), mask, colour, face sets and hidden carry across.
+
+The pipeline is Instant Meshes' (Jakob et al. 2015) with a simpler extraction; nothing here touches the GPU:
+
+- **Fields** (`retopofield.rs`). A 4-RoSy direction field and a field of lattice positions a quad's width apart, smoothed by Gauss-Seidel on a hierarchy (points paired off
+  with the neighbour they face most, 40 sweeps on the coarsest level, 6 on each finer one; coarse to fine, directions then positions). A point takes the neighbours'
+  directions, each turned to the quarter turn that suits it, and the nearest lattice nodes of their lattices. **Feature lines** are hard constraints: the direction runs
+  along the line and the line is cut into equal parts (`space_chains`) whose nodes the position field is held to, so the lattice beside a line lines up with them; a line
+  is cut at a corner where it turns by more than 50 degrees over a lattice step (measured over a step, so a ragged border doesn't count) and a corner always has a node.
+  Feature lines are the borders of face sets and of what's hidden, the rims of holes and creases past the crease angle (45 by default). **Curvature** is a soft prior:
+  the shape operator is fitted to each point's ring, and where the two principal curvatures differ by more than 0.4 of a lattice step the direction leans along the larger
+  (capped at 0.3 of the pull), so a ball and noisy clay have no say and a limb or a ring does. Density is a lattice spacing per point (`edge / density`), where the edge
+  length comes from `sum(area * density^2) / target quads`.
+- **Sites.** Each point votes for the lattice node nearest it; points that agree (nodes within 0.3 of a step) are one site, at the mean. The feature lines' nodes go in first,
+  every one a site; lattice sites within 0.6 of a step of a line are left out, and any two closer than 0.45 of a step are one.
+- **Cells and the dual.** Every point is given to the site nearest it, grown outwards from each site's seed (best first, so a cell is one lump); a stretch further than a step
+  from its site gets a site of its own (up to three rounds). A triangle of the model whose three points are in three cells is a triangle of the result (the Delaunay dual,
+  wound as the model is). `repair` mends it: a triangle twice is one, an edge claimed twice one way keeps the roundest, holes are capped by cutting ears (shortest new
+  edge first, none that repeats an edge), a point two fans meet at is split. A closed model comes out one closed manifold skin; the rim of an open one is left open.
+- **Quads.** Triangles pair with the neighbour that makes the squarest quad (corners within 42 degrees of square, flat within 53 degrees of each other, the same face set;
+  pairs up to 62 degrees count only when nothing better is left), best first, then single augmenting paths (depth 3) move a partner on to give a lone triangle one.
+- **Settling.** Three rounds of: pair, move each free point to the mean of its neighbours (not across a quad's diagonal) and back onto the old surface (never into a fold),
+  flip every edge that isn't Delaunay (same set, same side), pair again; then four more rounds of settling. Points on a feature line stay.
+- **Face sets and the rest.** A new triangle's set is its region's: the points off the lines are joined by the edges between them into regions, and a region is the set most
+  of it lies in (one plainly in two, where a line has a gap, goes point by point), so a border is exactly the line of points on it. A quad is never across a border. Hidden
+  bits go by the old triangle nearest each new one; the mask and colour by where each new point sits on the old surface (`Carry`).
+- **For the game export.** `retopo::quad_copy(pos, tris, target, ctl)` works on slices and gives points, triangles and the pairing; `retopo::QuadLow` is a
+  `baking::LowMaker`, and the **For baking** dialog has **a quad retopology** (quads for each object) among the low's sources. The export's `Piece` has no pairing, so
+  the file has the triangles only.
+- **Numbers** (release, the tests' own meshes; "quad share" is quads over quads plus loose triangles): a ball of 20k triangles to about 300 and 800 quads, 94% and 93% (97% and
+  96.5% of the triangles are in quads); a cube to 600 (corners kept, all twelve edges chains of edges), 90%; a torus to 800, 92%; a ball with a band and a round patch as face
+  sets, 88%, with every border point on the model's own border; 76 to 96% of the points have four neighbours in the quads (the corners and borders bring it down). A 200k
+  triangle torus to 2k, 8k and 30k quads takes 0.36, 0.44 and 0.83 s (`timing_on_two_hundred_thousand_triangles`, ignored), 95 to 96% quads.
+- **Not here yet.** Guide curves drawn on the model (to steer the loops by hand; the constraint machinery takes any polyline, so it is the drawing and picking that are
+  missing), and a quad wireframe or a quad export from the model's own file (the pairing is held by the window, not saved in a `.barro`). Edge loops don't yet slide to
+  even out along a line, and a line's nodes are spaced from its own length, so a short line between two corners may carry only its corners.
+
 ### Decimate (`decimate.rs`, `app/decimate.rs`)
 
 Takes triangles away and keeps the shape, for printing and game engines.
@@ -1314,9 +1362,9 @@ Everything is in metres and y up (a glTF's own), and each object stands where it
 - **The high** is the sculpt as it is, or the top level of its levels (an object standing lower is stepped up on the worker with `multires::raise`).
 - **The low** is a level of the levels (the same level for every object; an object with none below the high is thinned to a quarter and the toast says so), the high thinned
   (`decimate.rs`, face set borders held, folds held only past 70 degrees so sculpted detail doesn't stop it short of the target, `Target::Tris` shared out by each high's size),
-  or a **`LowMaker`**: the hook for task 156's quad retopology. A maker gets one object's high (`Piece`: points, triangles, face sets, paint) and gives back a triangle mesh
+  or a **`LowMaker`**: the hook the quad retopology plugs into (`retopo::QuadLow`, **a quad retopology** in the dialog, with a count for each object). A maker gets one object's high (`Piece`: points, triangles, face sets, paint) and gives back a triangle mesh
   (split a quad mesh first); a low with no face sets takes each triangle's from the nearest triangle of the high (`sets_from_nearest`), and one with no paint takes it from the
-  nearest place on the high (`colour::carry_nearest`). Add a variant of the dialog's low choice that builds `LowFrom::Made(Arc::new(..))`; nothing else changes.
+  nearest place on the high (`colour::carry_nearest`). The dialog's low choice builds `LowFrom::Made(Arc::new(..))`.
 - **UVs** are `rebake::unwrap`'s charts grown to respect seams (`rebake::unwrap_seamed`, `Seams`): a chart never crosses the border between two face sets (when the sets are one part
   it still cuts there, **Cut the UVs along face set borders**) nor an edge named in `Seams::edges` (a list of point pairs; nothing in the window chooses edges yet, so only
   face set borders are chosen today). All the parts' charts are packed into one square at one texel size, with a gap round each, for maps of 512 to 4096 a side. The unwrap now
@@ -1376,7 +1424,7 @@ Start a ball, sculpt it with a pen, add detail, save, open again, export to Blen
 
 - Layers of sculpting (like Nomad's), vertex paint and PBR paint (share Umber's painter?).
 - Brushes on the GPU for the rest of the list (Scrape, Polish, Pinch, the carving lines, Stamp, Snake hook, Elastic grab, the auto-masks) and the dispatch chain made shorter (see `gpubrush.rs`).
-- Retopology helpers, baking normal maps to a low-poly (Umber's
+- Guide curves for the quad retopology, and baking normal maps to a low-poly (Umber's
   baker could do this).
 - Send to Umber: sculpt, then paint, in one trip.
 

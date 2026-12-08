@@ -209,7 +209,7 @@ impl BarroApp {
         if let Some(live) = &self.prims.live
             && self.prim_attached()
         {
-            let touched = self.active.is_some() || self.history.len() != live.steps || self.levels.busy() || self.remesh.busy() || self.decimate.busy() || self.sets.busy() || self.mask_tools.busy();
+            let touched = self.active.is_some() || self.history.len() != live.steps || self.levels.busy() || self.remesh.busy() || self.decimate.busy() || self.retopo.busy() || self.sets.busy() || self.mask_tools.busy();
             if touched {
                 self.prim_commit();
             }
@@ -304,6 +304,7 @@ impl BarroApp {
                 self.levels.cancel();
                 self.remesh.cancel();
                 self.decimate.cancel();
+                self.retopo.cancel();
                 self.history.clear();
                 self.sets.reset();
                 self.objs.reset(kind.name());

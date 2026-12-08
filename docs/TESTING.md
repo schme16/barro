@@ -279,6 +279,15 @@ once-a-day stamp and your answer away from the real settings.
 
 `BARRO_PRINT=<unit>+<figures>` (`mm`, `cm`, `m`, `in`; `mini28`, `mini32`, `coin`, `hand`; `noreadout`) opens in that unit with those scale figures beside the model. `PRINT_SAMPLES=<dir> cargo test --release print_samples -- --ignored` writes sample 3MF, STL and OBJ files (two objects, face sets, inches, z up, thinned) for a validator to open: `pip install lib3mf` in a venv and read them with `QueryReader("3mf")` in strict mode. `cargo test --release print_timing -- --ignored --nocapture` times a 1.3 million triangle export.
 
+Quad retopology (`retopo.rs`) is tested without a window or a card: `cargo test retopo` builds a ball, a cube and a torus (and a ball with face sets, a hemisphere, a masked
+and part-hidden ball) and checks each result is one closed manifold skin (every edge once each way, every point one fan, the Euler number of the model, wound outwards), the
+quad share (over 90% on the ball), that the count lands near the target, the share of points with four neighbours, that the surface stays within 0.35 of an edge of the
+model, the cube's corners and the twelve chains along its edges, that a face set's border is a loop of edges (every border point has two border edges, each within a tenth of a
+quad of the model's own border, no quad across it), density by face set and by mask (twice as many across is about four times the faces), an open model's rim, the pairing
+reading back as quads and loose triangles, and cancelling (before it starts and half way). Each test prints its numbers with `--nocapture`.
+`cargo test --release retopo::tests::timing -- --ignored --nocapture` times a 200k triangle torus to 2k, 8k and 30k quads, with the progress marks. `cargo test baking` has
+the retopology through the export too (names that pair, UVs in the square).
+
 The game export pair (`baking.rs`) is tested without a window: `cargo test baking` (names, UVs, seams, the same surface, paint, parts, levels, a retopology stand-in, exploding, the files read back through the importer) and `cargo test rebake`; `cargo test --release timing_the_unwrap -- --ignored --nocapture` times the unwrap on 1.3 and 5.2 million triangles and the whole job from a 1.3 million triangle high.
 
 `BARRO_PAINT_ANSWER=<keep|drop|ask>` (with `BARRO_PRINTFIT=...+plan+go` on a painted model, `BARRO_LOOK=painted`) answers the painting question Split to fit asks (Keep by default; `ask` leaves it on screen to shoot).

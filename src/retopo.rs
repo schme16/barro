@@ -88,6 +88,7 @@ pub struct Input<'a> {
 
 /// How it came out, for the line the window says and for the tests.
 #[derive(Clone, Copy, Debug, Default)]
+#[allow(dead_code)] // the tests read all of it; the window says a few
 pub struct Stats {
     /// Quads (pairs of triangles), and triangles with no partner.
     pub quads: usize,
@@ -124,6 +125,7 @@ pub struct Quadded {
 
 pub const UNPAIRED: u32 = NONE;
 
+#[allow(dead_code)] // a quad export or a wireframe reads these (task 153's pairing, and the tests)
 impl Quadded {
     /// The quads, each as four points in order round it (wound as the triangles are).
     pub fn quads(&self) -> Vec<[u32; 4]> {
@@ -174,6 +176,33 @@ pub fn most_quads(tris: usize) -> usize {
 pub fn quad_copy(pos: &[Vec3], tris: &[[u32; 3]], target: usize, ctl: &Ctl) -> Result<(Vec<Vec3>, Vec<[u32; 3]>, Vec<u32>), Stop> {
     let out = quadrangulate(&Input { pos, tris, mask: &[], hidden: &[], sets: &[] }, &Options { target, ..Default::default() }, ctl)?;
     Ok((out.pos, out.tris, out.pair))
+}
+
+/// The game export's low from a quad retopology (`baking::LowMaker`): for each object, a mesh of about `quads` quads, with the face sets it was given
+/// (so the export's parts and seams follow the borders the loops follow). It gives triangles, as the export wants; the quads are the pairs
+/// [`quadrangulate`] and [`quad_copy`] record, which the export doesn't carry (a `baking::Piece` is points, triangles, sets and colour).
+pub struct QuadLow {
+    pub quads: usize,
+    pub options: Options,
+}
+
+impl QuadLow {
+    pub fn new(quads: usize) -> QuadLow {
+        QuadLow { quads, options: Options::default() }
+    }
+}
+
+impl crate::baking::LowMaker for QuadLow {
+    fn name(&self) -> String {
+        format!("Quad retopology to {} quads", self.quads)
+    }
+
+    fn make(&self, high: &crate::baking::Piece, ctl: &Ctl) -> Result<crate::baking::Piece, Stop> {
+        let sets = if high.sets.len() == high.tris.len() { &high.sets[..] } else { &[] };
+        let out = quadrangulate(&Input { pos: &high.pos, tris: &high.tris, mask: &[], hidden: &[], sets }, &Options { target: self.quads, ..self.options.clone() }, ctl)?;
+        // No colour: the export takes it from the nearest place on the high.
+        Ok(crate::baking::Piece { pos: out.pos, tris: out.tris, sets: out.sets, colour: Vec::new() })
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -287,8 +316,6 @@ struct Prepared {
     /// The feature edges of each point.
     feat: Rows,
     edge: f32,
-    /// The finest area of each triangle, for the dual's orientation checks and nothing else.
-    total_area: f32,
     /// The evenly spaced nodes along every feature line, and the lattice step there.
     chain_nodes: Vec<(Vec3, f32)>,
 }
@@ -300,12 +327,10 @@ fn prepare(w: &Work, input: &Input, opts: &Options) -> Prepared {
     let mut n = vec![Vec3::ZERO; nv];
     let mut area = vec![0.0f32; nv];
     let mut tri_nrm = Vec::with_capacity(nt);
-    let mut total_area = 0.0f32;
     for tri in &w.tris {
         let [a, b, c] = tri.map(|v| w.pos[v as usize]);
         let cr = (b - a).cross(c - a);
         let ar = cr.length() * 0.5;
-        total_area += ar;
         tri_nrm.push(cr.normalize_or_zero());
         for &v in tri {
             n[v as usize] += cr;
@@ -378,7 +403,7 @@ fn prepare(w: &Work, input: &Input, opts: &Options) -> Prepared {
         let soft: Vec<Vec3> = (0..nv).into_par_iter().map(|v| if feat.list(v).is_empty() { curvature_prior(&l0, &links, v, edge) } else { Vec3::ZERO }).collect();
         l0.soft = soft;
     }
-    Prepared { l0, on_line, feat, edge, total_area, chain_nodes }
+    Prepared { l0, on_line, feat, edge, chain_nodes }
 }
 
 /// Walks each feature line from corner to corner (or once round, for a loop) and gives its points to evenly spaced lattice nodes: the line is cut
@@ -390,7 +415,7 @@ fn space_chains(l: &mut Level, feat: &Rows) -> Vec<(Vec3, f32)> {
     let mut seen: HashSet<(u32, u32)> = HashSet::new();
     let is_end = |_: &Level, v: usize| feat.list(v).len() != 2;
     let mut chains: Vec<Vec<u32>> = Vec::new();
-    let mut walk = |l: &Level, from: usize, first: u32, seen: &mut HashSet<(u32, u32)>| -> Vec<u32> {
+    let walk = |l: &Level, from: usize, first: u32, seen: &mut HashSet<(u32, u32)>| -> Vec<u32> {
         let mut chain = vec![from as u32, first];
         seen.insert((from.min(first as usize) as u32, from.max(first as usize) as u32));
         loop {
@@ -1779,6 +1804,38 @@ mod tests {
         assert!(b_up / b_down > 2.6 && b_up / b_down < 6.0, "the finer half has {}x the faces", b_up / b_down);
         let r = analyse(&fine, &pos, &tris);
         assert!(r.closed && r.manifold_points && r.euler == 2);
+    }
+
+    #[test]
+    fn a_mask_asks_for_finer_quads_where_it_is_and_the_hidden_carry_across() {
+        let (pos, tris) = ball(5);
+        let mask: Vec<f32> = pos.iter().map(|p| if p.z > 0.0 { 1.0 } else { 0.0 }).collect();
+        // The southern triangles are hidden.
+        let mut hidden = vec![0u64; tris.len().div_ceil(64)];
+        for (t, tri) in tris.iter().enumerate() {
+            if tri.iter().map(|&v| pos[v as usize].y).sum::<f32>() < -0.3 {
+                hidden[t / 64] |= 1 << (t % 64);
+            }
+        }
+        let opts = Options { target: 600, mask_density: 2.0, ..Default::default() };
+        let o = ctl_run(|c| quadrangulate(&Input { pos: &pos, tris: &tris, mask: &mask, hidden: &hidden, sets: &[] }, &opts, c)).unwrap();
+        let count = |up: bool| o.tris.iter().filter(|t| { let c = (o.pos[t[0] as usize] + o.pos[t[1] as usize] + o.pos[t[2] as usize]) / 3.0; (c.z > 0.05) == up && c.z.abs() > 0.05 }).count() as f32;
+        println!("masked {} unmasked {}", count(true), count(false));
+        assert!(count(true) / count(false) > 2.5, "the masked half has {}x the faces", count(true) / count(false));
+        let r = analyse(&o, &pos, &tris);
+        assert!(r.closed && r.manifold_points && r.euler == 2);
+        // Hidden bits go across by the old triangle nearest each new one: a new triangle is hidden when it sits where the old ones were.
+        let bits = crate::hide::gather_bits(&hidden, &o.tri_from);
+        let hid = |t: usize| bits[t / 64] >> (t % 64) & 1 == 1;
+        let (mut wrong, mut total) = (0, 0);
+        for (t, tri) in o.tris.iter().enumerate() {
+            let c = (o.pos[tri[0] as usize] + o.pos[tri[1] as usize] + o.pos[tri[2] as usize]) / 3.0;
+            if c.y.abs() > 0.5 {
+                total += 1;
+                wrong += (hid(t) != (c.y < 0.0)) as usize;
+            }
+        }
+        assert!(total > 100 && wrong == 0, "{wrong} of {total} triangles took the wrong hidden bit");
     }
 
     #[test]
