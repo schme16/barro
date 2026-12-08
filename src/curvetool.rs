@@ -175,6 +175,34 @@ pub fn with_pressure(mut keep: Vec<usize>, sizes: &[f32]) -> Vec<usize> {
     keep
 }
 
+/// How far a stroke's points in space may stray from a straight run between two kept ones, as a share of the tube's radius.
+const SPACE_FIT: f32 = 0.2;
+/// The most points a stroke is let to keep for its shape in space.
+const MOST_IN_SPACE: usize = 96;
+
+/// `keep` with the points added where the stroke, placed in space (`at`, one for each point of the stroke), strays from a straight run
+/// between the kept ones by more than `fit`: a stroke drawn straight across a ball keeps enough points to follow the clay round.
+pub fn in_space(mut keep: Vec<usize>, at: &[Vec3], fit: f32) -> Vec<usize> {
+    while keep.len() < MOST_IN_SPACE {
+        let mut worst: Option<(f32, usize)> = None;
+        for w in keep.windows(2) {
+            let (a, b) = (at[w[0]], at[w[1]]);
+            let ab = b - a;
+            for k in w[0] + 1..w[1] {
+                let t = if ab.length_squared() < 1e-12 { 0.0 } else { ((at[k] - a).dot(ab) / ab.length_squared()).clamp(0.0, 1.0) };
+                let off = (at[k] - (a + ab * t)).length();
+                if off > fit && worst.is_none_or(|(o, _)| off > o) {
+                    worst = Some((off, k));
+                }
+            }
+        }
+        let Some((_, k)) = worst else { break };
+        let i = keep.partition_point(|&x| x < k);
+        keep.insert(i, k);
+    }
+    keep
+}
+
 fn v2(p: Pos2) -> Vec2 {
     Vec2::new(p.x, p.y)
 }
@@ -423,7 +451,10 @@ impl Edit {
                 let kept: Vec<(Vec3, bool, f32)> = if travel < STROKE_LEAST {
                     vec![(placed[0].0, placed[0].1, sizes[0])]
                 } else {
-                    let keep = with_pressure(simplify(&raw, STROKE_FIT), &sizes);
+                    // On the clay the screen's straight line may be a curve in space (across a ball it bows out to the viewer), so points are kept
+                    // where the stroke strays from the run between kept ones by more than a share of the radius: else the tube cuts a chord under the clay.
+                    let at: Vec<Vec3> = placed.iter().map(|p| p.0).collect();
+                    let keep = with_pressure(in_space(simplify(&raw, STROKE_FIT), &at, h.radius * SPACE_FIT), &sizes);
                     keep.into_iter().map(|k| (placed[k].0, placed[k].1, sizes[k])).collect()
                 };
                 self.add_points(&kept, h.radius);
@@ -772,6 +803,28 @@ mod tests {
         assert_eq!((e.look.profile, e.closed), (Profile::Flat, true));
         e.reset();
         assert!(e.pts.is_empty() && !e.can_undo() && e.look.profile == Profile::Flat);
+    }
+
+    #[test]
+    fn a_stroke_straight_on_the_screen_across_a_ball_keeps_points_round_the_clay() {
+        // Straight on the screen, so the screen's fit keeps only its ends; in space it runs over a ball of radius 1, a quarter turn.
+        let at: Vec<Vec3> = (0..=40).map(|k| { let a = k as f32 / 40.0 * std::f32::consts::FRAC_PI_2; Vec3::new(a.sin(), 0.0, a.cos()) }).collect();
+        let raw: Vec<Pos2> = at.iter().map(|p| Pos2::new(p.x * 100.0, 0.0)).collect();
+        let flat = simplify(&raw, STROKE_FIT);
+        assert_eq!(flat, vec![0, 40]);
+        let keep = in_space(flat, &at, 0.03 * SPACE_FIT);
+        // Every point of the stroke is within the fit of the run between the kept ones round it, so a tube of radius 0.03 doesn't sink.
+        for w in keep.windows(2) {
+            let (a, b) = (at[w[0]], at[w[1]]);
+            for p in &at[w[0]..=w[1]] {
+                let t = ((*p - a).dot(b - a) / (b - a).length_squared()).clamp(0.0, 1.0);
+                assert!((*p - (a + (b - a) * t)).length() <= 0.03 * SPACE_FIT + 1e-5);
+            }
+        }
+        assert!(keep.len() > 4 && keep.len() <= 41, "{} kept", keep.len());
+        // A stroke that is straight in space keeps just its ends.
+        let line: Vec<Vec3> = (0..=20).map(|k| Vec3::new(k as f32 * 0.1, 0.0, 0.0)).collect();
+        assert_eq!(in_space(vec![0, 20], &line, 0.01), vec![0, 20]);
     }
 
     #[test]

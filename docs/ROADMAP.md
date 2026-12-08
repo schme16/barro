@@ -1131,6 +1131,9 @@ fixed once the first point is down, a trace's in a plane square to the view thro
   curve's length it is, to nothing at the end, a little fuller than a cone) make one stroke one pointed clump. A lens lies on the clay it was drawn on: the editor keeps the way the clay faced
   where the first stroke went down (`Edit.lay`) and `laid_up` turns it into the tube's up, so the thin way is along the surface's normal. **Clump of hair** in the panel sets lens, full taper and Join to the model.
   A taper is ignored on a ring, which has no end.
+- **A stroke on the clay follows it round** (task 155's look). A drag is thinned to points on the screen (`simplify`, 3 pixels), and a drag straight on the screen across a ball kept only its two
+  ends, so the tube ran as a chord under the clay and a Clump of hair came out as a speck. `in_space` then adds back the stroke's points where, placed in space, it strays from the run between
+  kept ones by more than a fifth of the radius (at most 96). Test: `a_stroke_straight_on_the_screen_across_a_ball_keeps_points_round_the_clay`.
 - **In the window** (`BARRO_BENCH=8 BARRO_BENCH_CURVE=tube200,lathe64`, a 1.3 million triangle sphere in the scene): the first preview of a
   200 point tube is on screen 65 ms after it is drawn (5.3 ms of it the build on the worker), then dragging a point for 240 frames builds a
   preview a frame (3.2 ms median, worst 6.7 on the worker) and the window's own thread takes a median of 2.6 ms and a worst of 4.5 ms a
