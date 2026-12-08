@@ -6,7 +6,7 @@
 //   BIN=target/release/barro OUT=target/recipes scripts/capture.sh scripts/captures/recipe.sh --recipe scripts/recipes/example.json
 //
 // or with a window on the display you are using:  barro --recipe scripts/recipes/example.json   (BARRO_RECIPE=<file> does the same).
-// It writes target/recipes/example.barro, example_low.glb and example_high.glb, relative to where Barro was started.
+// It writes target/recipes/example_front.png, example.barro, example_low.glb and example_high.glb, relative to where Barro was started.
 // The format is in docs/RECIPES.md. Points of a `path` are in the scene's space, on the model, as the camera sees it: the body is a ball of
 // radius 1 at the middle and the head a ball of radius 0.75 at (0, 1.2, 0.2), so a point on the head's front is (x, y, 0.2 + sqrt(0.5625 - x*x - (y - 1.2)^2)).
 {
@@ -35,6 +35,9 @@
     // Colour: a pale belly, a warm forehead.
     { "step": "paint", "colour": "#f2dcb0", "radius": 70, "strength": 1.0, "path": [[0, 0.2, 0.98], [0, -0.1, 0.995], [0, -0.3, 0.954]], "pressure": 1.0 },
     { "step": "paint", "colour": "#e8a96a", "radius": 40, "strength": 1.0, "path": [[-0.3, 1.5, 0.8185], [0, 1.6, 0.834], [0.3, 1.5, 0.8185]], "pressure": 1.0 },
+
+    // A picture of the finished clay from the front (just the model, no panels), 800 pixels across.
+    { "step": "shot", "path": "target/recipes/example_front.png", "width": 800 },
 
     // The project, and the pair for baking: example_low.glb and example_high.glb (the high thinned to about 3000 triangles for the low).
     { "step": "save", "path": "target/recipes/example.barro" },

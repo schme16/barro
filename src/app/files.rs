@@ -214,6 +214,8 @@ pub struct Files {
     pub(super) thumb_ask: Option<Sender<Option<(u32, u32, Vec<u8>)>>>,
     /// The picture has been asked of the card and is on its way back.
     pub(super) thumb_wait: Option<Sender<Option<(u32, u32, Vec<u8>)>>>,
+    /// How wide the picture asked for is, in pixels, when it isn't the save file's small one (a recipe's `shot`).
+    pub(super) thumb_width: Option<u32>,
 }
 
 impl Files {
@@ -242,6 +244,7 @@ impl Files {
             recent: super::recent::RecentUi::default(),
             thumb_ask: None,
             thumb_wait: None,
+            thumb_width: None,
         }
     }
 

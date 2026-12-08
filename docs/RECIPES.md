@@ -88,8 +88,9 @@ Made the way the Add menu makes one, and standing where it says.
 | `radius`, `size` `[across, up, deep]`, `rounding`, `thickness`, `caps` | the shape's sliders (the Add popover's), in the shape's own units |
 | `level` | the sphere's icosphere level (5 by default, up to 9); `detail` is the quads along the longest side for the other shapes |
 | `iris`, `pupil`, `dish`, `cap` | the eye's and the cornea's sliders. The Eye has the iris and pupil as face sets (1 sclera, 2 iris, 3 pupil) looking along +Z |
+| `balls`, `blend` | **blobs** only. `balls` is the list of balls, up to 12, each `[x, y, z, radius]`, or `[x1, y1, z1, x2, y2, z2, radius]` for a capsule from one end to the other (radius 0.02 to 100). The numbers are in the shape's own units, before `position`, `rotation` and `scale`. Without `balls` the shape's own three are made. `blend` (0 to 20, 0.5 by default) is how wide the fillet is where two surfaces meet: 0 is a plain union. `detail` is the cells along the longest side, as the popover has it |
 
-The shape is made clay at once, as the first stroke does.
+The shape is made clay at once, as the first stroke does. A blob's voxel is never more than half its smallest radius, so a ball much smaller than the rest is still drawn round, and `detail` gives way to that.
 
 ### `merge`
 
@@ -107,6 +108,8 @@ menu's Keep sharp edges, which also turns the smooth angle on at 40 degrees if i
 `{ "step": "camera", "yaw": 20, "pitch": 10, "frame": "scene", "zoom": 0.8 }`: `yaw` and `pitch` in degrees (yaw 0, pitch 0 looks down -Z from +Z; pitch is above the horizon),
 `frame` is `"scene"` (all of it in view), `"object"` (the one in hand) or `"keep"`, `zoom` multiplies the distance after framing (under 1 comes closer), `ortho` is true or false.
 A stroke's model points are projected through the camera as it is then, so aim it first. Adding a shape frames the whole scene, as it does in the window.
+The step is done once the camera has finished moving (a swing to a snapped or saved view eases for a moment, and a stroke or `shot` after it must see the final view, so none starts until the camera is still).
+The recipe's own camera step sets the view where it says at once, so in practice it is still the next frame.
 
 ### `stroke`, `paint`, `face_set`: a brush along a path
 
@@ -122,7 +125,7 @@ A stroke's model points are projected through the camera as it is then, so aim i
 | `strength` | 0 to 1 (the brush's own if left out) |
 | `path` | points on the model, each `[x, y, z]` **in the scene's space**, projected to the screen through the camera. Or `screen`: points of the view, each `[across, down]` from 0 to 1. One of the two |
 | `pressure` | a number from 0 to 1 for each point, or one number for all. Eased between the points. Turns the pen on for this stroke and every stroke after it (a stroke with no `pressure` then presses at 1) |
-| `step` | points of the screen the pointer moves a frame (6 unless said) |
+| `spacing` | points of the screen the pointer moves a frame (6 unless said, 0.5 to 200). It was called `step`, which is the key that says what a step is, so it could not be set: use `spacing` (the same in `paint`, `face_set` and `fur`) |
 | `invert` | Alt held: Draw digs, Paint rubs colour off |
 | `trim` | `true` or `false`: Flatten's and Scrape's Trim for this stroke, a flat facet cut to the plane under the start of the stroke (the window's own if left out, and it stays as set for the strokes after) |
 | `object` | the object to work on |
@@ -142,11 +145,39 @@ model but the camera sees something nearer), are noted on the step's line. A str
 
 ### `fur`: one clump of hair
 
-`{ "step": "fur", "path": [[0.1, 1.9, 0.3], [0.1, 1.6, 0.7]], "radius": 0.08, "lift": 0.2, "blend": false }`: the Tube tool with the **Clump of hair** button's settings (a lens profile that comes to a point at its end,
-laid on the clay, joined to the model), the pen drawn along `path` (two points or more, on the model, in scene space), then **Make it clay**. `radius` is the Radius slider's, a share of the scene's size: 0.08 unless said, a tuft
+`{ "step": "fur", "path": [[0.1, 1.9, 0.3], [0.1, 1.6, 0.7]], "radius": 0.08, "lift": 0.2, "taper": 1.0, "blend": false }`: the Tube tool with the **Clump of hair** button's settings (a lens profile that comes to a point at its end,
+laid on the clay, joined to the model), the pen drawn along `path` (two points or more, on the model, in scene space), then **Make it clay**. `taper` is the Taper slider's, 0 to 1: 1 unless said (the button's), narrowing to a point;
+0 keeps the clump as thick all along. `spacing` is as in a stroke. `radius` is the Radius slider's, a share of the scene's size: 0.08 unless said, a tuft
 a twelfth of the model across at its root (the Tube's own 0.03 is a scratch on a creature). `lift` is the Lift slider's, how far the curve sits above the clay in radii:
 0.2 unless said, so most of the lens (a quarter of its radius thick) stands above the clay and its underside joins into it; 0 half buries it.
 Every point must be on the clay and in view, as the pen's press and drag follow the clay. Keep the path clear of the Tube panel (it stands at the top right of the view while the tool is in hand).
+
+### `face_sets`: clear them or merge them
+
+```json
+{ "step": "face_sets", "do": "clear" }
+{ "step": "face_sets", "do": "merge", "sets": [2, 3], "into": 1, "object": "head" }
+```
+
+Works on the sets of `object` (the one in hand if left out), as one undo step. Not to be mistaken for `face_set`, the stroke with the Face set brush.
+`"do": "clear"` is the Face sets menu's **Clear all**: every triangle out of its set (nothing to do when none is in one, which is noted, not an error). `"do": "merge"` moves every triangle of the sets in `sets`
+into the set `into`: the menu has no merge, so this is a step of the recipe's own (it makes the same change the menu's operations make, `faceset::merge`). `into` may be 0, which takes them out of their sets (plain clay).
+It fails if none of `sets` has a triangle in it, and says which sets the object has. A set can't be in `sets` and be `into` as well. The brush's current set becomes `into`.
+
+### `open`: a project from a file
+
+`{ "step": "open", "path": "out/creature.barro" }` is **File > Open**: the file replaces the scene, and the step waits until it has loaded (the objects, levels, paint and sets it holds). Whatever was in the scene is dropped
+without the question about unsaved work, since a recipe's scene is its own. Later steps name the file's own objects, which can't be known when the recipe is read, so names are taken on trust until a primitive that makes a new
+scene; one that isn't there is a failed step. A file that isn't there, or that Barro can't read, fails the step.
+
+### `wait`, `shot`
+
+`{ "step": "wait", "seconds": 1.5 }` or `{ "step": "wait", "frames": 30 }` (one of the two): lets the window run. Every step already waits for what it started, so this is for a pause a picture or a person wants.
+`seconds` has to be shorter than the recipe's `timeout`.
+
+`{ "step": "shot", "path": "out/front.png", "width": 1024 }` writes a PNG of the view: the clay as the view draws it (the camera, the look, the paint) and nothing else, no panels, ring or gizmo, in the same way the
+small picture saved inside a `.barro` file is made, only wider. `width` is pixels across (1024 unless said, 64 to 4096) and the height follows the view's shape. A shot waits like any step for the window to be quiet and the camera to be
+still, then asks the card for the picture, so it shows the model after the step before it, with every stroke in. A `camera` step and a `shot` for each view makes a turntable of a creature.
 
 ### `save`, `bake`
 
@@ -154,8 +185,8 @@ Every point must be on the clay and in view, as the pen's press and drag follow 
 
 `{ "step": "bake", "path": "out/creature", "triangles": 3000, "side": 1024 }` is **File > Export > For baking**: `out/creature_low.glb` and `out/creature_high.glb`, a low and a high that
 Umber's bake matches by part name (see **Game export pair** in `docs/ROADMAP.md`). The choices are the dialog's own starting ones, except what is said here: `triangles` (the low is the high thinned to about that many in all) or
-`quads` (a quad retopology of that many quads for each object; not both), `side` (512, 1024, 2048 or 4096, the UV map's size), `explode` (move the parts apart). The parts are the objects, or each face set of each object when
-the model has face sets.
+`quads` (a quad retopology of that many quads for each object; not both), `side` (512, 1024, 2048 or 4096, the UV map's size), `explode` (move the parts apart). The parts are each face set of each object when the model has face sets (the dialog's default), or the objects.
+`"split": "objects"` makes the parts the objects only, whatever face sets they have (the dialog's **A part is: an object**); `"split": "face_sets"` is the default, said out loud (a model with no sets has the objects for parts either way).
 
 ## What a recipe can't do
 

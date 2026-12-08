@@ -206,6 +206,41 @@ impl BarroApp {
         }
     }
 
+    /// A recipe's `face_sets` step on the object in hand: Clear all is the menu's own, and a merge moves the triangles of some sets into another as one undo
+    /// step, as the menu's operations install their numbers. Says what it did, or why it couldn't.
+    pub(super) fn sets_recipe(&mut self, ctx: &Context, what: &crate::recipe::SetsDo) -> Result<String, String> {
+        if let Some(why) = self.objs.why_not() {
+            return Err(why.to_string());
+        }
+        if !self.sets_free() {
+            return Err("something else is still working on the model".to_string());
+        }
+        let list = faceset::tally(self.mesh.sets.ids());
+        match what {
+            crate::recipe::SetsDo::Clear => {
+                if list.is_empty() {
+                    return Ok("no triangle was in a set".to_string());
+                }
+                let n: usize = list.iter().map(|(_, c)| c).sum();
+                self.sets_do(ctx, Op::ClearAll);
+                Ok(format!("{n} triangles out of {} sets", list.len()))
+            }
+            crate::recipe::SetsDo::Merge { sets, into } => {
+                let moved: usize = list.iter().filter(|(s, _)| sets.contains(s)).map(|(_, c)| c).sum();
+                if moved == 0 {
+                    let has = list.iter().map(|(s, _)| s.to_string()).collect::<Vec<_>>().join(", ");
+                    return Err(format!("none of the sets {} has a triangle in it (the object's sets are {})", sets.iter().map(u16::to_string).collect::<Vec<_>>().join(", "), if has.is_empty() { "none".to_string() } else { has }));
+                }
+                let ids = faceset::merge(self.mesh.sets.ids(), sets, *into);
+                self.sets_install(ids);
+                if *into != 0 {
+                    self.sets.current = *into;
+                }
+                Ok(format!("{moved} triangles of sets {} into {}", sets.iter().map(u16::to_string).collect::<Vec<_>>().join(", "), if *into == 0 { "plain clay".to_string() } else { format!("set {into}") }))
+            }
+        }
+    }
+
     /// Whether an operation can do anything now, and if not why not.
     fn sets_can(&self, op: Op) -> Result<(), &'static str> {
         if let Some(why) = self.objs.why_not() {
