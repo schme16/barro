@@ -991,6 +991,21 @@ It is for after heavy pulling has stretched the triangles, or to make the mesh e
   against 184 and 176 default (178 and 187 sharp against 183 and 175 before), at 0.01 (396 thousand) 419 and 440 against 347 and 387 (361 and 356
   against 329 and 334 before), at 0.005 (1.58 million) 1.64 and 1.52 s against 1.58 and 1.49 (1.17 and 1.30 against 1.14 and 1.35 before), so
   0 to 20 percent over the default, the most at the smallest models (`cargo test --release remesh_timing -- --ignored --nocapture` runs them back to back).
+- **Skin inside another shell.** Two closed objects put into one mesh without a boolean (a body and a head merged) each carry their skin on
+  inside the other. The field is the distance to the union's surface, so that buried skin only does harm: the nearest triangle of a point
+  near the crease was often a buried one (the point snapped in towards it, and carried its mask and colour), and with Keep sharp edges the
+  fit took in its plane. `bury` (`remesh.rs`) finds it first, for a mesh with two shells or more (a union-find over the corners) whose boxes
+  meet: the winding number of the whole mesh at a point a tenth of a voxel off a triangle's outer side, at its three corners and its middle, is 0
+  where the skin is in the open and 1 or more where another shell wraps it. All four inside is buried, and the triangle is left out of the
+  block lists altogether (distance, sign, planes, snap and carry all work from them; indices still point into the old mesh); some inside
+  is a triangle that crosses the crease, which stays in (it is real skin up to the crease), but a point is not snapped to a place on it that
+  is itself buried. A mesh of one shell, shells that do not meet and a mesh with holes build no tree and cost what they did (the
+  union-find is linear, too small to measure on a level 5 ball, 5.2 ms against 5.7). Two balls (body 1, head 0.75 at 0, 1.2, 0.2, level 5, 41 thousand triangles, 15
+  percent of them buried and 1 percent crossing) cost about 18 ms more of 46 ms at 0.04, the tree and its 160 thousand queries. Worst
+  distance of a new point from the union's surface (voxels): rounded 0.04 and 0.26 at 0.04 and 0.07 before, 0.10 and 0.21 after; Keep sharp edges
+  0.47 and 0.50 before (8 and 26 points over a quarter of a voxel) and 0.010 and 0.011 after (none); edges folded over a right angle
+  fell from 30 and 28 to 8 and 10 with sharp on. Tests: `the_crease_of_two_merged_balls_lies_on_the_unions_surface`,
+  `the_crease_circle_of_two_merged_balls_is_followed_smoothly`, `buried_skin_is_found_only_where_shells_overlap`.
 - **Where it runs.** `app/remesh.rs` takes the model the way a save does, runs `remesh::remesh_opts` on the levels pool (half the
   cores), reports progress and watches a cancel flag between blocks, builds the finished `SculptMesh` there, and hands it
   and both sides to `adopt_mesh` (shared with a level step), which swaps it in, pushes the topology step and starts the
