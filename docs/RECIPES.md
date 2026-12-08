@@ -183,10 +183,20 @@ still, then asks the card for the picture, so it shows the model after the step 
 
 `{ "step": "save", "path": "out/creature.barro" }` writes the project (File > Save as).
 
-`{ "step": "bake", "path": "out/creature", "triangles": 3000, "side": 1024 }` is **File > Export > For baking**: `out/creature_low.glb` and `out/creature_high.glb`, a low and a high that
+`{ "step": "bake", "path": "out/creature", "triangles": 3000, "side": 1024, "unit": "m", "min_triangles": 300 }` is **File > Export > For baking**: `out/creature_low.glb` and `out/creature_high.glb`, a low and a high that
 Umber's bake matches by part name (see **Game export pair** in `docs/ROADMAP.md`). The choices are the dialog's own starting ones, except what is said here: `triangles` (the low is the high thinned to about that many in all) or
 `quads` (a quad retopology of that many quads for each object; not both), `side` (512, 1024, 2048 or 4096, the UV map's size), `explode` (move the parts apart). The parts are each face set of each object when the model has face sets (the dialog's default), or the objects.
 `"split": "objects"` makes the parts the objects only, whatever face sets they have (the dialog's **A part is: an object**); `"split": "face_sets"` is the default, said out loud (a model with no sets has the objects for parts either way).
+
+**Size.** The files are glTF, so in metres, and by default one scene unit is what the scene's unit says (millimetres unless the project says otherwise, the same as File > Export > glTF and the size the
+view shows): a creature modelled 3 units tall comes out 3 mm tall, which a game engine shows as a speck. Say what the numbers mean instead with `"unit": "m"` (one scene unit is one metre; also `"cm"`, `"mm"`, `"in"`),
+or give the height you want with `"height": 1.2` (metres, from the model's lowest point to its highest; the model is scaled to it). Give one, not both. Both files get the same one, so the bake matches them. When the
+model comes out under 2 cm or over 200 m tall the run says so in its log.
+
+**Triangle budget.** `triangles` is shared out among the objects by the size of their highs, but no object gets fewer than `min_triangles` (200 unless said; with face sets as parts, that many for each set the object has),
+so a pupil or a tooth keeps a shape and the big parts share what is left (the total stays as near `triangles` as the floors allow; if they cost more than it, the log says so). `"budgets": { "eye_l": 400, "eye_r": 400 }`
+gives the named objects exactly that many (matched in any case), taken out of the total first. With `quads`, `budgets` are quads for those objects in place of `quads`, and `min_triangles` has no meaning (every object already gets `quads`).
+A `budgets` count is at least 24, and a name no object has is noted in the log.
 
 ## What a recipe can't do
 

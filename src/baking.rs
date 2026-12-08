@@ -22,6 +22,12 @@
 //! high's edges, so it is laid on the low by where it runs (`lines::snap`: each stretch of it within a couple of the low's edges is joined by the shortest edge
 //! path between the low's nearest points), and a stretch of it that isn't near a part's low is left to the part it is near.
 //!
+//! **The budget** of a thinned low is for all the objects together. [`share_budget`] gives each object a share by how many triangles its high has, but no object
+//! goes under `min_tris` (for each part it will be split into: a small pupil keeps a pupil's worth), an object named in `budgets` gets exactly the count it names,
+//! and the rest share what is left, so the total stays as near the one asked for as the floors allow.
+//!
+//! **The size** is the scene's unit read as metres, or a unit of its own, or the whole model's height asked for in metres ([`Size`]), and both files get the same one.
+//!
 //! **Exploded**, each part (its low and its high together, by the same amount) is moved away from the middle of the model until its box clears every other,
 //! so a baker that ignores names can't catch a neighbour's surface. Left in place, the names alone do the matching.
 //!
@@ -79,6 +85,10 @@ pub trait LowMaker: Send + Sync {
     #[allow(dead_code)] // for a message, when a maker has something to say
     fn name(&self) -> String;
     fn make(&self, high: &Piece, ctl: &Ctl) -> Result<Piece, Stop>;
+    /// The same for the object called `name`, which a maker may give a count of its own; by default it is the same as [`make`](LowMaker::make).
+    fn make_named(&self, _name: &str, high: &Piece, ctl: &Ctl) -> Result<Piece, Stop> {
+        self.make(high, ctl)
+    }
 }
 
 /// What the person chose.
@@ -100,11 +110,28 @@ pub struct Options {
     /// The scene's unit, and the file's (glTF says metres).
     pub from: Unit,
     pub to: Unit,
+    /// How big the model comes out in the file.
+    pub size: Size,
+    /// A thinned low gives no object (or, with face sets as parts, no part of one) fewer triangles than this, unless its high has fewer.
+    pub min_tris: usize,
+    /// Triangles (or, for a quad retopology, quads) for the objects named (any case), taken out of the budget before the rest is shared.
+    pub budgets: Vec<(String, usize)>,
+}
+
+/// How big the model comes out in the files.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Size {
+    /// One scene unit is what the scene says (`Options::from`), as the ordinary glTF export does: a model 3 across in a scene of millimetres is 3 mm.
+    Scene,
+    /// One scene unit is this, whatever the scene says.
+    Unit(Unit),
+    /// The model is this many metres from its lowest point to its highest, whatever its units (the size of the model's y).
+    Height(f32),
 }
 
 impl Default for Options {
     fn default() -> Options {
-        Options { parts: Parts::Objects, high: HighFrom::TopLevel, low: LowFrom::Decimate(Target::Tris(10_000)), explode: None, side: 2048, sets_as_seams: true, seam_lines: true, visible_only: true, from: Unit::Mm, to: Unit::M }
+        Options { parts: Parts::Objects, high: HighFrom::TopLevel, low: LowFrom::Decimate(Target::Tris(10_000)), explode: None, side: 2048, sets_as_seams: true, seam_lines: true, visible_only: true, from: Unit::Mm, to: Unit::M, size: Size::Scene, min_tris: 200, budgets: Vec::new() }
     }
 }
 
@@ -364,10 +391,97 @@ fn objects_of(scene: &Scene, opts: &Options, ctl: &Ctl, notes: &mut Vec<String>)
     Ok(out)
 }
 
+/// Shares `total` triangles out among objects whose highs have `highs` triangles. An object in `fixed` gets that many (no more than its high has); the rest
+/// share what is left by the size of their highs, except that none goes under its `floors` entry (or its high, when that has fewer) and none goes over its high,
+/// and what that takes from or gives to the others is shared out again among them until it settles. The shares add to `total` when the floors and fixed counts
+/// leave room for that, and to a little more when they don't.
+pub fn share_budget(total: usize, highs: &[usize], floors: &[usize], fixed: &[Option<usize>]) -> Vec<usize> {
+    let n = highs.len();
+    let mut out = vec![0usize; n];
+    let mut pinned = vec![false; n];
+    let mut left = total as f64;
+    for i in 0..n {
+        if let Some(f) = fixed.get(i).copied().flatten() {
+            out[i] = f.min(highs[i]);
+            pinned[i] = true;
+            left -= out[i] as f64;
+        }
+    }
+    let floor = |i: usize| floors.get(i).copied().unwrap_or(0).min(highs[i]);
+    loop {
+        let weight: f64 = (0..n).filter(|&i| !pinned[i]).map(|i| highs[i] as f64).sum();
+        if weight <= 0.0 {
+            break;
+        }
+        let ideal = |i: usize| left.max(0.0) * highs[i] as f64 / weight;
+        // The ones the shares would put under their floor are held at it first; then, with what that leaves, the ones over their high are held at that.
+        let low: Vec<usize> = (0..n).filter(|&i| !pinned[i] && ideal(i) < floor(i) as f64).collect();
+        let over: Vec<usize> = if low.is_empty() { (0..n).filter(|&i| !pinned[i] && ideal(i) > highs[i] as f64).collect() } else { Vec::new() };
+        if low.is_empty() && over.is_empty() {
+            // Settled: whole numbers that add up, the largest remainders taking the spare ones.
+            let free: Vec<usize> = (0..n).filter(|&i| !pinned[i]).collect();
+            let want = left.max(0.0).round() as usize;
+            let mut given = 0;
+            for &i in &free {
+                out[i] = ideal(i).floor() as usize;
+                given += out[i];
+            }
+            let mut order = free.clone();
+            order.sort_by(|&a, &b| (ideal(b) - ideal(b).floor()).total_cmp(&(ideal(a) - ideal(a).floor())));
+            for &i in order.iter().take(want.saturating_sub(given)) {
+                if out[i] < highs[i] {
+                    out[i] += 1;
+                }
+            }
+            break;
+        }
+        for i in low {
+            out[i] = floor(i);
+            pinned[i] = true;
+            left -= out[i] as f64;
+        }
+        for i in over {
+            out[i] = highs[i];
+            pinned[i] = true;
+            left -= out[i] as f64;
+        }
+    }
+    out
+}
+
+/// How many parts the object will be split into: its face sets, when they are parts and it has some, else one.
+fn parts_in(o: &Object, opts: &Options) -> usize {
+    if opts.parts == Parts::FaceSets && o.high.sets.iter().any(|&s| s != 0) { o.high.set_ids().len().max(1) } else { 1 }
+}
+
+/// What `opts.budgets` says for the object called `name`.
+fn budget_for(opts: &Options, name: &str) -> Option<usize> {
+    opts.budgets.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|b| b.1)
+}
+
 /// The low of each object.
-fn lows(objects: &mut [Object], opts: &Options, ctl: &Ctl) -> Result<Vec<Piece>, Stop> {
-    let total: usize = objects.iter().map(|o| o.high.tris.len()).sum::<usize>().max(1);
+fn lows(objects: &mut [Object], opts: &Options, ctl: &Ctl, notes: &mut Vec<String>) -> Result<Vec<Piece>, Stop> {
     let n = objects.len();
+    for (name, _) in &opts.budgets {
+        if !objects.iter().any(|o| o.name.eq_ignore_ascii_case(name)) {
+            notes.push(format!("there is no object called {name} to give a count to (the objects are {})", objects.iter().map(|o| o.name.as_str()).collect::<Vec<_>>().join(", ")));
+        }
+    }
+    // A thinned low is shared out by the budget; the others make theirs as they go.
+    let shares = match &opts.low {
+        LowFrom::Decimate(Target::Tris(all)) => {
+            let highs: Vec<usize> = objects.iter().map(|o| o.high.tris.len()).collect();
+            let floors: Vec<usize> = objects.iter().map(|o| opts.min_tris * parts_in(o, opts)).collect();
+            let fixed: Vec<Option<usize>> = objects.iter().map(|o| budget_for(opts, &o.name)).collect();
+            let shares = share_budget(*all, &highs, &floors, &fixed);
+            let sum: usize = shares.iter().sum();
+            if sum > *all + n {
+                notes.push(format!("the low came to about {sum} triangles, not the {all} asked for: the smallest a part may have ({}) and the counts given to objects came to more than that", opts.min_tris));
+            }
+            Some(shares)
+        }
+        _ => None,
+    };
     let mut out = Vec::with_capacity(n);
     for (k, o) in objects.iter_mut().enumerate() {
         ctl.check()?;
@@ -376,8 +490,8 @@ fn lows(objects: &mut [Object], opts: &Options, ctl: &Ctl) -> Result<Vec<Piece>,
         let inner = Ctl { say: &say, cancel: ctl.cancel };
         let low = match (&opts.low, o.low.take()) {
             (_, Some(level)) => level,
-            (LowFrom::Made(maker), _) => maker.make(&o.high, &inner)?,
-            (LowFrom::Decimate(Target::Tris(all)), _) => decimated(&o.high, Target::Tris((*all as f64 * o.high.tris.len() as f64 / total as f64).round() as usize), &inner)?,
+            (LowFrom::Made(maker), _) => maker.make_named(&o.name, &o.high, &inner)?,
+            (LowFrom::Decimate(Target::Tris(_)), _) => decimated(&o.high, Target::Tris(shares.as_ref().map_or(0, |s| s[k])), &inner)?,
             (LowFrom::Decimate(t), _) => decimated(&o.high, *t, &inner)?,
             // A level that isn't there: a quarter, which is what one level down is.
             (LowFrom::Level(_), _) => decimated(&o.high, Target::Percent(25.0), &inner)?,
@@ -547,7 +661,7 @@ pub fn build(scene: &Scene, opts: &Options, ctl: &Ctl) -> Result<Built, Stop> {
     let mut notes = Vec::new();
     let mut objects = objects_of(scene, opts, ctl, &mut notes)?;
     (ctl.say)(0.4);
-    let lows = lows(&mut objects, opts, ctl)?;
+    let lows = lows(&mut objects, opts, ctl, &mut notes)?;
     (ctl.say)(0.7);
     let seam_lines: Vec<Vec<Vec<Vec3>>> = objects.iter().map(|o| o.seams.clone()).collect();
     let mut owners = Vec::new();
@@ -558,14 +672,38 @@ pub fn build(scene: &Scene, opts: &Options, ctl: &Ctl) -> Result<Built, Stop> {
     let after = Ctl { say: &|f| (ctl.say)(0.7 + 0.2 * f), cancel: ctl.cancel };
     let (uvs, charts, area) = unwrap_lows(&split, &seam_lines, &owners, opts, &after)?;
     let mut parts: Vec<Part> = split.into_iter().zip(uvs).map(|((name, low, high), uv)| Part { name, low, uv, high }).collect();
+    let height_of = parts.iter().filter_map(|p| p.high.bounds()).map(|(a, b)| (a.y, b.y)).reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)));
     if let Some(gap) = opts.explode {
         explode(&mut parts, gap);
     }
-    let scale = opts.from.to(opts.to, 1.0);
+    // The height is the model's own, measured before the parts move apart.
+    let scale = match opts.size {
+        Size::Scene => opts.from.to(opts.to, 1.0),
+        Size::Unit(u) => u.to(opts.to, 1.0),
+        Size::Height(h) => {
+            let (lo, hi) = height_of.unwrap_or((0.0, 0.0));
+            if hi - lo <= 1e-9 {
+                return Err(failed("the model has no height to give a size to"));
+            }
+            h / (hi - lo)
+        }
+    };
     if scale != 1.0 {
         for p in &mut parts {
             for v in p.low.pos.iter_mut().chain(p.high.pos.iter_mut()) {
                 *v *= scale;
+            }
+        }
+    }
+    if opts.to == Unit::M {
+        if let Some(tall) = height_of.map(|(a, b)| (b - a) * scale) {
+            if !(0.02..=200.0).contains(&tall) {
+                let how = match opts.size {
+                    Size::Scene => format!("the scene's unit is {}", opts.from.name().to_lowercase()),
+                    Size::Unit(u) => format!("a unit was taken for {}", u.name().to_lowercase()),
+                    Size::Height(_) => "a height was asked for".to_string(),
+                };
+                notes.insert(0, format!("the model is {} tall in the files ({how}), which a game engine will show as {}; ask for another unit or a height to change it", crate::units::length(Unit::M, tall), if tall < 1.0 { "a speck" } else { "enormous" }));
             }
         }
     }

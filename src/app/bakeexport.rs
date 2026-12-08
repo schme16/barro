@@ -4,7 +4,7 @@
 use egui::{Context, RichText};
 
 use super::BarroApp;
-use crate::baking::{self, HighFrom, LowFrom, Parts};
+use crate::baking::{self, HighFrom, LowFrom, Parts, Size};
 use crate::decimate::Target;
 use crate::io::group_digits;
 use crate::theme::{self, pal};
@@ -30,6 +30,12 @@ pub(super) struct Ask {
     tris: usize,
     /// How many quads each object's low comes to, for `LowChoice::Quads`.
     quads: usize,
+    /// The fewest triangles any part of a thinned low gets.
+    min_tris: usize,
+    /// A count of its own for an object: its name, whether it has one, and the count (triangles, or quads for a quad retopology).
+    budgets: Vec<(String, bool, usize)>,
+    /// How big the model comes out in the files.
+    size: Size,
     sets_as_seams: bool,
     /// Cut the UVs along the seam lines drawn with the Lines tool.
     seam_lines: bool,
@@ -48,6 +54,9 @@ pub(super) struct Ask {
 #[derive(Clone, Default)]
 struct Facts {
     objects: usize,
+    /// The objects' names, and how tall everything is (y, in the scene's unit).
+    names: Vec<String>,
+    height: f32,
     sets: bool,
     hidden: bool,
     /// How many seam lines the objects have, and their guide lines as polylines where each object stands.
@@ -67,10 +76,12 @@ struct Facts {
 impl Ask {
     /// What the dialog came to, for the worker. `from` is the scene's unit; a glTF is in metres.
     pub(super) fn options(&self, from: Unit) -> baking::Options {
+        let budgets: Vec<(String, usize)> = self.budgets.iter().filter(|b| b.1).map(|b| (b.0.clone(), b.2)).collect();
         let low = match self.low {
             LowChoice::Level if self.facts.levels > 1 => LowFrom::Level(self.level),
             LowChoice::Quads => {
                 let mut maker = crate::retopo::QuadLow::new(self.quads);
+                maker.budgets = budgets.clone();
                 if self.guide_lines {
                     maker.options.guides = self.facts.guides.clone();
                 }
@@ -83,6 +94,9 @@ impl Ask {
             high: self.high,
             low,
             explode: self.explode.then_some(0.1),
+            size: self.size,
+            min_tris: self.min_tris,
+            budgets,
             side: self.side,
             sets_as_seams: self.sets_as_seams,
             seam_lines: self.seam_lines && self.facts.seams > 0,
@@ -100,6 +114,9 @@ impl BarroApp {
         let objects: Vec<usize> = (0..self.objs.len()).filter(|&i| self.objs.exported(i)).collect();
         let objects = if objects.is_empty() { vec![self.objs.active] } else { objects };
         f.objects = objects.len();
+        f.names = objects.iter().map(|&i| self.objs.list[i].name.clone()).collect();
+        let b = super::scene::bounds(&self.objs, &self.mesh, self.object);
+        f.height = if b.min.y > b.max.y { 0.0 } else { b.max.y - b.min.y };
         let mut per_level: Vec<Vec<usize>> = Vec::new();
         for &i in &objects {
             let m = self.mesh_of_object(i);
@@ -134,6 +151,9 @@ impl BarroApp {
             level: 0,
             tris: (high_tris / 50).clamp(500, 20_000).min(high_tris.max(1)),
             quads: (high_tris / 200).clamp(200, 5_000).min(crate::retopo::most_quads(high_tris)),
+            min_tris: 200,
+            budgets: f.names.iter().map(|n| (n.clone(), false, 500)).collect(),
+            size: Size::Scene,
             sets_as_seams: true,
             seam_lines: true,
             guide_lines: true,
@@ -147,10 +167,27 @@ impl BarroApp {
     }
 
     /// A recipe's export for baking: the dialog's own starting choices, with the low as the recipe says (the high thinned to `triangles`, or a quad
-    /// retopology of `quads` for each object) and the map's size, written beside `path`. Says why when it can't start.
-    pub(super) fn bake_recipe(&mut self, ctx: &Context, path: std::path::PathBuf, triangles: Option<usize>, quads: Option<usize>, side: Option<u32>, explode: bool, objects_only: bool) -> Result<(), String> {
+    /// retopology of `quads` for each object), the size, the floor and the objects' own counts, and the map's size, written beside `path`. Says why when it can't start.
+    pub(super) fn bake_recipe(&mut self, ctx: &Context, b: &crate::recipe::Bake) -> Result<(), String> {
+        let (path, triangles, quads, side, explode, objects_only) = (b.path.clone(), b.triangles, b.quads, b.side, b.explode, b.objects_only);
         self.bake_open();
         let Some(ask) = &mut self.print.bake else { return Err("the export for baking wouldn't open".to_string()) };
+        if let Some(u) = b.unit {
+            ask.size = Size::Unit(u);
+        }
+        if let Some(h) = b.height {
+            ask.size = Size::Height(h);
+        }
+        if let Some(m) = b.min_triangles {
+            ask.min_tris = m;
+        }
+        for (name, count) in &b.budgets {
+            match ask.budgets.iter_mut().find(|e| e.0.eq_ignore_ascii_case(name)) {
+                Some(e) => (e.1, e.2) = (true, *count),
+                // Said anyway, so the export can say there is no such object.
+                None => ask.budgets.push((name.clone(), true, *count)),
+            }
+        }
         // (The dialog turns the high to the sculpt when no object stands below its top level, as it is drawn.)
         if !ask.facts.below_top {
             ask.high = HighFrom::Sculpt;
@@ -235,6 +272,11 @@ impl BarroApp {
                     ui.add(egui::DragValue::new(&mut ask.tris).range(24..=most).speed(50.0).suffix(" triangles"));
                     ui.label(RichText::new("in all, shared out by size").font(theme::medium(11.5)).color(pal().text_3));
                 });
+                ui.horizontal(|ui| {
+                    ui.add_space(20.0);
+                    ui.label("No part under");
+                    ui.add(egui::DragValue::new(&mut ask.min_tris).range(0..=5_000).speed(10.0).suffix(" triangles")).on_hover_text("A small part (an eye, a tooth) keeps at least this many, and the bigger ones share what is left. A part whose high has fewer keeps what it has");
+                });
             }
             ui.radio_value(&mut ask.low, LowChoice::Quads, "a quad retopology").on_hover_text("Each object remade as clean quads that follow its face set borders and sharp edges, then split into triangles for the file. Takes a few seconds an object");
             if ask.low == LowChoice::Quads {
@@ -250,6 +292,19 @@ impl BarroApp {
                         ui.checkbox(&mut ask.guide_lines, format!("Loops follow guide lines ({})", ask.facts.guides.len())).on_hover_text("An edge loop of the new low runs along each guide line drawn on the model with the Lines tool");
                     });
                 }
+            }
+            if ask.facts.names.len() > 1 && matches!(ask.low, LowChoice::Thin | LowChoice::Quads) {
+                let on = ask.budgets.iter().filter(|b| b.1).count();
+                let unit = if ask.low == LowChoice::Quads { "quads" } else { "triangles" };
+                ui.collapsing(if on > 0 { format!("A count for one object ({on})") } else { "A count for one object".to_string() }, |ui| {
+                    note(ui, "An object with its own count gets exactly that, taken out of the total before the rest is shared.");
+                    for b in &mut ask.budgets {
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut b.1, &b.0);
+                            ui.add_enabled(b.1, egui::DragValue::new(&mut b.2).range(24..=100_000).speed(10.0).suffix(format!(" {unit}")));
+                        });
+                    }
+                });
             }
             ui.add_space(6.0);
             ui.horizontal(|ui| {
@@ -271,7 +326,38 @@ impl BarroApp {
             }
             ui.checkbox(&mut ask.explode, "Move the parts apart").on_hover_text("Each low and its high move together until no part's box touches another's, so a baker that ignores names can't pick up a neighbour. Off, the parts stay where they are and the names do the matching");
             ui.add_space(6.0);
-            note(ui, "In metres, y up, like any glTF.");
+            let scene_unit = self.print.unit;
+            ui.horizontal(|ui| {
+                ui.label("One unit of the model is");
+                let name = |s: Size| match s {
+                    Size::Scene => format!("the scene's ({})", scene_unit.short()),
+                    Size::Unit(u) => format!("1 {}", u.short()),
+                    Size::Height(_) => "set by the height".to_string(),
+                };
+                egui::ComboBox::from_id_salt("bake size").selected_text(name(ask.size)).show_ui(ui, |ui| {
+                    ui.selectable_value(&mut ask.size, Size::Scene, name(Size::Scene)).on_hover_text("As File > Export > glTF does, and as the size shown in the view says");
+                    for u in [Unit::Mm, Unit::Cm, Unit::M, Unit::In] {
+                        ui.selectable_value(&mut ask.size, Size::Unit(u), name(Size::Unit(u))).on_hover_text("Reads every 1 in the model as this, whatever the scene's unit says. A model about 3 across that is meant to be 3 m: choose 1 m");
+                    }
+                    if !matches!(ask.size, Size::Height(_)) && ui.selectable_label(false, "set by the height").on_hover_text("Scales the model so it is this tall, from its lowest point to its highest").clicked() {
+                        ask.size = Size::Height(1.7);
+                    }
+                });
+            });
+            if let Size::Height(h) = &mut ask.size {
+                ui.horizontal(|ui| {
+                    ui.add_space(20.0);
+                    ui.add(egui::DragValue::new(h).range(0.001..=1000.0).speed(0.02).suffix(" m tall"));
+                });
+            }
+            let tall = match ask.size {
+                Size::Scene => Some(scene_unit.to(Unit::M, ask.facts.height)),
+                Size::Unit(u) => Some(u.to(Unit::M, ask.facts.height)),
+                Size::Height(h) => Some(h),
+            };
+            if let Some(t) = tall {
+                note(ui, &format!("In metres, y up, like any glTF: the model comes out {} tall in both files.", crate::units::length(Unit::M, t)));
+            }
             ui.add_space(6.0);
             if ui.add_enabled(!picking, egui::Button::new("Export\u{2026}")).on_hover_text("Choose where it goes").clicked() {
                 go = true;
