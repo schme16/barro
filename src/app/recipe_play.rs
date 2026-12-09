@@ -12,13 +12,14 @@ use std::time::{Duration, Instant};
 
 use egui::{Context, Event, Modifiers, PointerButton, Pos2, Rect, Vec2};
 use glam::Vec3;
+use rayon::prelude::*;
 
 use super::BarroApp;
 use super::curve::With;
 use crate::brush::Tool;
 use crate::camera::OrbitCamera;
 use crate::pen::PenSample;
-use crate::recipe::{self, Fill, Frame, Fur, Recipe, Region, Route, Sample, Size, Step, Stroke};
+use crate::recipe::{self, Fill, Frame, Fur, Paint, Recipe, Region, Route, Sample, Size, Step, Stroke};
 use crate::strokepath::{Spot, Walker};
 use crate::surfacepath::{self, Site};
 use crate::rings::Profile;
@@ -755,6 +756,7 @@ impl BarroApp {
             return Err(why.to_string());
         }
         let flags;
+        let weights;
         let (reach, what) = match &f.region {
             Region::Object => (crate::colour::Reach::All, "all of the object".to_string()),
             Region::FaceSets(sets) => {
@@ -772,14 +774,33 @@ impl BarroApp {
                 }
                 if *outside { (crate::colour::Reach::Free, "outside the mask".to_string()) } else { (crate::colour::Reach::Masked, "the mask".to_string()) }
             }
+            Region::Shape(shape) => {
+                // The shape is drawn in the scene's world space: each point is placed by the object's own placement, its normal turned the same way.
+                let (place, feather) = (self.object, f.feather);
+                let nrm = &self.mesh.nrm;
+                weights = self.mesh.pos.par_iter().enumerate().map(|(v, p)| shape.coverage(place.transform_point3(*p), place.transform_vector3(nrm.get(v).copied().unwrap_or(Vec3::Z)).normalize_or_zero(), feather)).collect::<Vec<f32>>();
+                let inside = weights.iter().filter(|&&w| w > 0.0).count();
+                (crate::colour::Reach::Weights(&weights), format!("the shape ({inside} points reached)"))
+            }
         };
-        let [r, g, b] = f.colour;
-        let step = crate::colour::fill_reach(&mut self.mesh, &mut self.dirty, Some(f.colour), &reach, f.strength);
+        let field;
+        let (step, shown) = match &f.paint {
+            Paint::Colour(c) => {
+                let [r, g, b] = *c;
+                (crate::colour::fill_reach(&mut self.mesh, &mut self.dirty, Some(*c), &reach, f.strength), format!("coloured #{r:02x}{g:02x}{b:02x}"))
+            }
+            Paint::Channel { channel, value } => (crate::colour::fill_channel(&mut self.mesh, &mut self.dirty, *channel, &crate::colour::Level::Constant(*value), &reach, f.strength), format!("set {} towards {value}", ["red", "green", "blue"][*channel])),
+            Paint::Radial { channel, field: radial } => {
+                let place = self.object;
+                field = self.mesh.pos.par_iter().map(|p| radial.value(place.transform_point3(*p))).collect::<Vec<f32>>();
+                (crate::colour::fill_channel(&mut self.mesh, &mut self.dirty, *channel, &crate::colour::Level::Field(&field), &reach, f.strength), format!("set {} to the distance from the axis", ["red", "green", "blue"][*channel]))
+            }
+        };
         let said = match step {
             Some(step) => {
                 let n = step.verts.len();
                 self.keep_step(step);
-                format!("{n} points coloured #{r:02x}{g:02x}{b:02x} in {what}")
+                format!("{n} points {shown} in {what}")
             }
             None => format!("no point of {what} changed (it was that colour already, or nothing is there)"),
         };

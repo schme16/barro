@@ -271,16 +271,31 @@ pub enum Region {
     FaceSets(Vec<u16>),
     /// Where the mask is, by how much it is (`"mask": true`), or (`outside`) what the mask leaves free, as the Paint bar's Fill does.
     Mask { outside: bool },
+    /// A designed shape (`"shape"`), drawn as a distance field in the scene's world space; a point is in it by how far inside it is (see `feather`).
+    Shape(crate::shapefield::Shape),
+}
+
+/// What a `fill` puts in its region.
+#[derive(Clone, PartialEq, Debug)]
+pub enum Paint {
+    /// All of a colour (red, green, blue).
+    Colour([u8; 3]),
+    /// One channel (0 red, 1 green, 2 blue) towards `value` (0 to 1); the other two stay as they are.
+    Channel { channel: usize, value: f32 },
+    /// One channel towards a field of the distance from a line (an eye's axis).
+    Radial { channel: usize, field: crate::shapefield::Radial },
 }
 
 /// Colours a whole region at once, as the Paint bar's Fill does the free clay: one undo step.
 #[derive(Clone, Debug)]
 pub struct Fill {
     pub object: Option<String>,
-    pub colour: [u8; 3],
+    pub paint: Paint,
     pub region: Region,
     /// How far each point goes towards the colour, 0 to 1 (1: all the way).
     pub strength: f32,
+    /// The soft edge of a `shape`, in scene units (0 is hard).
+    pub feather: f32,
 }
 
 /// Lets the run go a while with nothing asked of the window.
@@ -688,6 +703,11 @@ struct FillRaw {
     color: Option<Value>,
     face_set: Option<Value>,
     mask: Option<Value>,
+    shape: Option<Value>,
+    feather: Option<f32>,
+    channel: Option<Value>,
+    value: Option<f32>,
+    radial: Option<Value>,
     strength: Option<f32>,
 }
 
@@ -938,13 +958,44 @@ impl Fill {
     fn read(map: Map<String, Value>, names: &Names) -> Result<Fill, String> {
         let raw: FillRaw = fields(map)?;
         names.check(&raw.object)?;
-        let colour = match raw.colour.or(raw.color) {
-            Some(v) => colour_of(&v)?,
-            None => return Err("it needs a `colour`, \"#rrggbb\" or [red, green, blue]".to_string()),
-        };
         if raw.strength.is_some_and(|s| !s.is_finite() || !(0.0..=1.0).contains(&s)) {
             return Err("`strength` has to be between 0 (nothing) and 1 (all the way to the colour)".to_string());
         }
+        // What goes in: a whole colour, or (with `channel`) one channel of it, a number or a field.
+        let channel = match &raw.channel {
+            None => None,
+            Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+                "r" | "red" => Some(0),
+                "g" | "green" => Some(1),
+                "b" | "blue" => Some(2),
+                _ => return Err(format!("`channel` is \"r\", \"g\" or \"b\", not \"{s}\"")),
+            },
+            Some(_) => return Err("`channel` is \"r\", \"g\" or \"b\"".to_string()),
+        };
+        if raw.value.is_some_and(|v| !v.is_finite() || !(0.0..=1.0).contains(&v)) {
+            return Err("`value` is how far up the channel goes, between 0 and 1".to_string());
+        }
+        let has_colour = raw.colour.is_some() || raw.color.is_some();
+        let paint = match (channel, &raw.radial) {
+            (None, None) => {
+                if raw.value.is_some() {
+                    return Err("`value` goes with a `channel` (the one it is written to)".to_string());
+                }
+                match raw.colour.or(raw.color) {
+                    Some(v) => Paint::Colour(colour_of(&v)?),
+                    None => return Err("it needs a `colour`, \"#rrggbb\" or [red, green, blue] (or a `channel` with a `value`, or a `radial`)".to_string()),
+                }
+            }
+            (None, Some(_)) => return Err("a `radial` field is written to one `channel` (\"r\", \"g\" or \"b\"): say which".to_string()),
+            (Some(_), _) if has_colour => return Err("give a `colour` (all three channels) or a `channel` (one of them), not both".to_string()),
+            (Some(channel), None) => Paint::Channel { channel, value: raw.value.unwrap_or(1.0) },
+            (Some(channel), Some(r)) => {
+                if raw.value.is_some() {
+                    return Err("a `radial` field gives the value at each point: give it or a `value`, not both".to_string());
+                }
+                Paint::Radial { channel, field: crate::shapefield::read_radial(r, "`radial`")? }
+            }
+        };
         let sets = match raw.face_set {
             None => None,
             Some(Value::Number(n)) => Some(vec![set_number(&n)?]),
@@ -968,13 +1019,21 @@ impl Fill {
             Some(Value::String(s)) if s.trim().eq_ignore_ascii_case("inside") => Some(false),
             Some(_) => return Err("`mask` is true (where the mask is, weighted by it) or \"outside\" (where it isn't, as the Paint bar's Fill does)".to_string()),
         };
-        let region = match (sets, mask) {
-            (Some(_), Some(_)) => return Err("give `face_set` (the points of a set) or `mask`, not both: a fill has one region".to_string()),
-            (Some(sets), None) => Region::FaceSets(sets),
-            (None, Some(outside)) => Region::Mask { outside },
-            (None, None) => Region::Object,
+        if raw.feather.is_some_and(|f| !f.is_finite() || f < 0.0) {
+            return Err("`feather` is the width of the shape's soft edge in scene units, 0 (a hard edge) or more".to_string());
+        }
+        if raw.feather.is_some() && raw.shape.is_none() {
+            return Err("`feather` is the soft edge of a `shape`: there is no shape to give it to".to_string());
+        }
+        let shape = raw.shape.as_ref().map(|v| crate::shapefield::Shape::read(v, "`shape`")).transpose()?;
+        let region = match (sets, mask, shape) {
+            (None, None, None) => Region::Object,
+            (Some(sets), None, None) => Region::FaceSets(sets),
+            (None, Some(outside), None) => Region::Mask { outside },
+            (None, None, Some(shape)) => Region::Shape(shape),
+            _ => return Err("give one of `face_set` (the points of a set), `mask` or `shape`, not more: a fill has one region".to_string()),
         };
-        Ok(Fill { object: raw.object, colour, region, strength: raw.strength.unwrap_or(1.0) })
+        Ok(Fill { object: raw.object, paint, region, strength: raw.strength.unwrap_or(1.0), feather: raw.feather.unwrap_or(0.0) })
     }
 }
 
@@ -1452,7 +1511,7 @@ mod tests {
         };
         // No region is all of the object; the colour is a hex string or three numbers, `color` too.
         let f = read(r##""colour": "#e8a96a""##);
-        assert_eq!((f.colour, f.region.clone(), f.strength, f.object.clone()), ([0xe8, 0xa9, 0x6a], Region::Object, 1.0, None));
+        assert_eq!((f.paint.clone(), f.region.clone(), f.strength, f.object.clone(), f.feather), (Paint::Colour([0xe8, 0xa9, 0x6a]), Region::Object, 1.0, None, 0.0));
         assert_eq!(read(r#""color": [1, 2, 3], "object": "Sphere", "strength": 0.25"#).strength, 0.25);
         // A face set is a number or a list of them, 0 being the clay in no set.
         assert_eq!(read(r##""colour": "#fff", "face_set": 3"##).region, Region::FaceSets(vec![3]));
@@ -1464,7 +1523,7 @@ mod tests {
         fails(&fill(r#""face_set": 2"#), &["step 1 (fill)", "needs a `colour`"]);
         fails(&fill(r##""colour": "#ggg""##), &["step 1 (fill)", "isn't \"#rrggbb\""]);
         fails(&fill(r##""colour": "#fff", "strength": 1.5"##), &["`strength`", "0 (nothing) and 1"]);
-        fails(&fill(r##""colour": "#fff", "face_set": 2, "mask": true"##), &["`face_set`", "`mask`", "not both"]);
+        fails(&fill(r##""colour": "#fff", "face_set": 2, "mask": true"##), &["`face_set`", "`mask`", "`shape`", "not more"]);
         fails(&fill(r##""colour": "#fff", "face_set": []"##), &["`face_set` is a list with no numbers"]);
         fails(&fill(r##""colour": "#fff", "face_set": -1"##), &["`face_set` has -1", "isn't a set's number"]);
         fails(&fill(r##""colour": "#fff", "face_set": 70000"##), &["`face_set` has 70000"]);
@@ -1473,6 +1532,47 @@ mod tests {
         fails(&fill(r##""colour": "#fff", "mask": "inverted""##), &["`mask` is true", "\"outside\""]);
         fails(&fill(r##""colour": "#fff", "object": "ghost""##), &["step 1 (fill)", "no object called \"ghost\""]);
         fails(&fill(r##""colour": "#fff", "radius": 3"##), &["step 1 (fill)", "unknown field `radius`"]);
+    }
+
+    #[test]
+    fn fills_by_shape_and_by_channel_are_read_and_checked() {
+        let fill = |extra: &str| format!(r##"[ {{ "step": "fill", {extra} }} ]"##);
+        let read = |extra: &str| match parse(&fill(extra)).unwrap().steps.remove(0) {
+            Step::Fill(f) => f,
+            _ => panic!("not a fill"),
+        };
+        // A shape is the region, with its feather in scene units; the muzzle is a smooth union of a mirrored ellipse and one more.
+        let f = read(
+            r##""colour": "#f4e6cc", "feather": 0.025, "shape": { "union": [
+                { "ellipse": { "centre": [0.2, 0.02, 0.5], "radii": [0.27, 0.22], "rotate": 0, "view": [0, 0, 1], "facing": 0.15 }, "mirror": "x" },
+                { "ellipse": { "centre": [0, -0.12, 0.5], "radii": [0.22, 0.16] } } ], "smooth": 0.08 }"##,
+        );
+        assert_eq!((f.feather, f.paint.clone()), (0.025, Paint::Colour([0xf4, 0xe6, 0xcc])));
+        let Region::Shape(shape) = &f.region else { panic!("not a shape") };
+        let crate::shapefield::Kind::Union { items, smooth } = &shape.kind else { panic!("not a union") };
+        assert_eq!((items.len(), *smooth, items[0].mirror, items[1].mirror), (2, 0.08, Some(crate::shapefield::Axis::X), None));
+        // A channel moves one channel towards a value (1 unless said), the colour left out.
+        assert_eq!(read(r#""channel": "g", "shape": { "sphere": { "centre": [0, 0, 0], "radius": 1 } }"#).paint, Paint::Channel { channel: 1, value: 1.0 });
+        assert_eq!(read(r#""channel": "R", "value": 0.25"#).paint, Paint::Channel { channel: 0, value: 0.25 });
+        assert_eq!(read(r#""channel": "blue", "value": 0"#).region, Region::Object);
+        // A radial field writes the distance from an axis into a channel.
+        let f = read(r#""object": "Sphere", "channel": "r", "radial": { "point": [0.42, 0.6, 1.0], "axis": [0, 0, 1], "radius": 0.3, "invert": true }"#);
+        let Paint::Radial { channel, field } = f.paint else { panic!("not a radial") };
+        assert_eq!((channel, field.radius, field.invert, field.axis), (0, 0.3, true, Vec3::Z));
+        // Mistakes name the field.
+        fails(&fill(r##""colour": "#fff", "shape": { "ellipse": { "centre": [0, 0, 0], "radi": [1, 1] } }"##), &["step 1 (fill)", "`shape`.ellipse", "unknown field `radi`"]);
+        fails(&fill(r##""colour": "#fff", "shape": { "ball": 1 }"##), &["`shape`", "unknown field `ball`"]);
+        fails(&fill(r##""colour": "#fff", "shape": { "sphere": { "centre": [0, 0, 0], "radius": 1 } }, "face_set": 2"##), &["`face_set`", "`shape`", "not more"]);
+        fails(&fill(r##""colour": "#fff", "feather": 0.1"##), &["`feather`", "no shape"]);
+        fails(&fill(r##""colour": "#fff", "feather": -1, "shape": { "sphere": { "centre": [0, 0, 0], "radius": 1 } }"##), &["`feather`", "0 (a hard edge) or more"]);
+        fails(&fill(r##""colour": "#fff", "channel": "r""##), &["`colour`", "`channel`", "not both"]);
+        fails(&fill(r#""channel": "alpha""#), &["`channel` is", "\"alpha\""]);
+        fails(&fill(r#""channel": "r", "value": 2"#), &["`value`", "between 0 and 1"]);
+        fails(&fill(r#""value": 0.5"#), &["`value` goes with a `channel`"]);
+        fails(&fill(r#""radial": { "point": [0, 0, 0], "axis": [0, 0, 1], "radius": 1 }"#), &["`radial`", "`channel`"]);
+        fails(&fill(r#""channel": "r", "value": 1, "radial": { "point": [0, 0, 0], "axis": [0, 0, 1], "radius": 1 }"#), &["`radial`", "not both"]);
+        fails(&fill(r#""channel": "r", "radial": { "point": [0, 0, 0], "axis": [0, 0, 1], "radius": 0 }"#), &["step 1 (fill)", "`radial`", "`radius`"]);
+        fails(&fill(r#""channel": "r", "radial": { "point": [0, 0, 0], "axis": [0, 0, 1], "radius": 1, "reach": 2 }"#), &["`radial`", "unknown field `reach`"]);
     }
 
     #[test]

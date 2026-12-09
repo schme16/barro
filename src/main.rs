@@ -110,6 +110,7 @@ mod strokepath;
 mod surfacepath;
 mod sym_ui;
 mod shape;
+mod shapefield;
 mod tips;
 mod tipspanel;
 mod vdm;

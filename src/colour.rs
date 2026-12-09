@@ -150,6 +150,8 @@ pub enum Reach<'a> {
     Masked,
     /// Exactly the points flagged (a face set's points, say), whatever the mask says.
     Flags(&'a [bool]),
+    /// Each point by its own share, 0 to 1 (a designed shape's coverage), whatever the mask says.
+    Weights(&'a [f32]),
 }
 
 impl Reach<'_> {
@@ -160,6 +162,7 @@ impl Reach<'_> {
             Reach::All => 1.0,
             Reach::Masked => mesh.mask.get(v),
             Reach::Flags(f) => f.get(v).map_or(0.0, |&on| if on { 1.0 } else { 0.0 }),
+            Reach::Weights(w) => w.get(v).map_or(0.0, |&w| w.clamp(0.0, 1.0)),
         }
     }
 }
@@ -186,6 +189,49 @@ pub fn fill_reach(mesh: &mut crate::mesh::SculptMesh, dirty: &mut crate::brush::
             mesh.colour.set(v, now);
             dirty.note_mask(v as u32);
         }
+    }
+    if mesh.colour.values().iter().all(|&c| amount(c) == 0) {
+        mesh.colour.clear();
+    }
+    (!verts.is_empty()).then(|| crate::brush::Step { verts, colour: old, ..Default::default() })
+}
+
+/// What a channel is taken towards: one number for every point, or a number each (a field, such as the distance from an eye's axis).
+pub enum Level<'a> {
+    Constant(f32),
+    Field(&'a [f32]),
+}
+
+/// Takes one channel (0 red, 1 green, 2 blue) of each point `reach` and `strength` give a share of towards `level` (0 to 1), and leaves the other two as they
+/// are. The channel is worked on as the file shows it (`to_glb`: bare clay reads white), so a point comes out fully painted with the colour the file would
+/// have given it, apart from that channel: three masks in the three channels, a red one written after a green one, never undo each other. A point whose
+/// shown colour doesn't change is left as it was.
+pub fn fill_channel(mesh: &mut crate::mesh::SculptMesh, dirty: &mut crate::brush::Dirty, channel: usize, level: &Level, reach: &Reach, strength: f32) -> Option<crate::brush::Step> {
+    mesh.colour.ensure(mesh.pos.len());
+    let (mut verts, mut old) = (Vec::new(), Vec::new());
+    for v in 0..mesh.pos.len() {
+        let w = (reach.weight(mesh, v) * strength).clamp(0.0, 1.0);
+        if w <= 0.0 {
+            continue;
+        }
+        let was = mesh.colour.get(v);
+        let mut rgb = [0u8; 3];
+        rgb.copy_from_slice(&to_glb(was)[..3]);
+        let to = match level {
+            Level::Constant(x) => *x,
+            Level::Field(f) => f.get(v).copied().unwrap_or(0.0),
+        };
+        let to = (to.clamp(0.0, 1.0) * 255.0).round();
+        let from = rgb[channel] as f32;
+        let new = if w >= 1.0 { to } else { from + (to - from) * w };
+        rgb[channel] = new.round().clamp(0.0, 255.0) as u8;
+        if rgb[channel] == to_glb(was)[channel] {
+            continue;
+        }
+        verts.push(v as u32);
+        old.push(was);
+        mesh.colour.set(v, pack([rgb[0], rgb[1], rgb[2], 255]));
+        dirty.note_mask(v as u32);
     }
     if mesh.colour.values().iter().all(|&c| amount(c) == 0) {
         mesh.colour.clear();
@@ -484,6 +530,47 @@ mod tests {
         assert!(set_points(&m, &[0]).iter().all(|&b| !b));
         let both = set_points(&m, &[1, 2]);
         assert!(both.iter().all(|&b| b));
+    }
+
+    #[test]
+    fn a_channel_write_moves_one_channel_and_leaves_the_other_two() {
+        let mut m = crate::mesh::SculptMesh::icosphere(3, 1.0);
+        let n = m.pos.len();
+        let mut d = crate::brush::Dirty::default();
+        d.begin(n);
+        // Start from black, then write three masks, one a channel, each over the +X, +Y and +Z half.
+        fill_reach(&mut m, &mut d, Some([0, 0, 0]), &Reach::All, 1.0).unwrap();
+        let half = |axis: usize| -> Vec<f32> { m.pos.iter().map(|p| if p[axis] > 0.0 { 1.0 } else { 0.0 }).collect() };
+        let (hx, hy, hz) = (half(0), half(1), half(2));
+        fill_channel(&mut m, &mut d, 0, &Level::Constant(1.0), &Reach::Weights(&hx), 1.0).unwrap();
+        fill_channel(&mut m, &mut d, 1, &Level::Constant(0.5), &Reach::Weights(&hy), 1.0).unwrap();
+        let mut last = fill_channel(&mut m, &mut d, 2, &Level::Constant(1.0), &Reach::Weights(&hz), 1.0).unwrap();
+        for (v, p) in m.pos.iter().enumerate() {
+            let want = [if p.x > 0.0 { 255 } else { 0 }, if p.y > 0.0 { 128 } else { 0 }, if p.z > 0.0 { 255 } else { 0 }, 255];
+            assert_eq!(unpack(m.colour.get(v)), want, "point {v}");
+        }
+        // One undo step takes only the last channel back.
+        last.swap(&mut m, &mut d);
+        for (v, p) in m.pos.iter().enumerate() {
+            assert_eq!(unpack(m.colour.get(v))[2], 0);
+            assert_eq!(unpack(m.colour.get(v))[0], if p.x > 0.0 { 255 } else { 0 });
+        }
+        // A share of the way, by the weight times the strength; a point nothing changes in is left out of the step.
+        let half_way = fill_channel(&mut m, &mut d, 2, &Level::Constant(1.0), &Reach::Weights(&vec![0.5; n]), 0.5).unwrap();
+        assert_eq!(half_way.verts.len(), n);
+        assert!((0..n).all(|v| unpack(m.colour.get(v))[2] == 64));
+        assert!(fill_channel(&mut m, &mut d, 0, &Level::Constant(0.0), &Reach::Weights(&vec![0.0; n]), 1.0).is_none());
+        // A field gives each point its own number, and a bare point reads white (the file's view), so writing 1 into red changes nothing there.
+        let mut b = crate::mesh::SculptMesh::icosphere(3, 1.0);
+        let field: Vec<f32> = b.pos.iter().map(|p| p.x.abs()).collect();
+        assert!(fill_channel(&mut b, &mut d, 0, &Level::Constant(1.0), &Reach::All, 1.0).is_none());
+        let mut st = fill_channel(&mut b, &mut d, 0, &Level::Field(&field), &Reach::All, 1.0).unwrap();
+        for (v, p) in b.pos.iter().enumerate() {
+            let c = unpack(b.colour.get(v));
+            assert_eq!([c[0], c[1], c[2]], [(p.x.abs() * 255.0).round() as u8, 255, 255]);
+        }
+        st.swap(&mut b, &mut d);
+        assert!(b.colour.is_empty() || b.colour.values().iter().all(|&c| c == BARE));
     }
 
     #[test]

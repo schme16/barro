@@ -186,6 +186,8 @@ A few dabs a frame, so a long path takes a moment.
 { "step": "fill", "colour": "#202020", "face_set": 3 }
 { "step": "fill", "colour": "#fff", "face_set": [2, 5], "strength": 0.5 }
 { "step": "fill", "colour": "#cc3333", "mask": true }
+{ "step": "fill", "colour": "#f4e6cc", "feather": 0.025, "shape": { "ellipse": { "centre": [0, -0.35, 1], "radii": [0.55, 0.5] } } }
+{ "step": "fill", "channel": "g", "shape": { "cap": { "point": [0, 0, 0], "normal": [0, 1, 0], "offset": 1.8 } }, "feather": 0.025 }
 ```
 
 Colours a region in one go, a stroke's worth of paint with no strokes (390 strokes over 12 cameras become a handful of steps), as one undo step. It is the Paint bar's **Fill** (the same code) with
@@ -197,11 +199,72 @@ the region chosen by the step:
 | `object` | the object to fill (the one in hand if left out) |
 | `face_set` | a set's number, or a list of them: every point of a triangle in one of the sets (0 is the clay in no set). A point on the border of two sets is in both, so it takes whichever fills last. A set the object doesn't have fails the step and lists the sets it has |
 | `mask` | `true`: where the mask is, **weighted by it** (a half-masked point takes half the way to the colour). `"outside"`: where it isn't (what the mask leaves free), which is exactly what the window's Fill does. An object with no mask fails the step |
+| `shape` | a designed shape, as the region (below) |
+| `feather` | with a `shape`: the width of its soft edge, in scene units (0, a hard edge, if left out) |
+| `channel` | `"r"`, `"g"` or `"b"` (`"red"` and so on work): write only that channel, towards `value` (0 to 1, 1 if left out), with no `colour` (below) |
+| `radial` | with a `channel`, in place of `value`: the channel is the distance from a line (below) |
 | `strength` | 0 to 1 (1 if left out): how far each point goes towards the colour. 1 is the colour outright; 0.5 on bare clay is the colour at half the paint, on painted clay the half way between |
 
-Give at most one of `face_set` and `mask`. With neither, **all of the object** is filled, whatever the mask says (the window's Fill leaves masked clay alone: use `"mask": "outside"` for that).
+Give at most one of `face_set`, `mask` and `shape`. With none, **all of the object** is filled, whatever the mask says (the window's Fill leaves masked clay alone: use `"mask": "outside"` for that).
 A fill by face set ignores the mask. The step's line says how many points changed, and a fill of what is already that colour says it changed none. Filling over paint blends as the brush does: the
 colour moves each point towards itself by `strength`, and the amount of paint towards full.
+
+#### `shape`: a region drawn on purpose
+
+A colour made by a mask or a brush has the mask's ragged edge. A `shape` is a region drawn as a **signed distance field** (negative inside, 0 on the edge), asked of every point of the object, in the **scene's world space**
+(the points after the object's own placement, so a shape stays where the picture is when the object is moved or scaled). A point's coverage is `1 - smoothstep(-feather/2, feather/2, distance)`, so the soft edge is the same
+width all round, whatever the shape, and the point is painted by coverage times `strength` (like a face set's points, whatever the mask says). A `feather` of 0 is a hard edge.
+
+**Units.** Every length (`centre`, `radii`, `point`, `offset`, `radius`, `min`, `max`, `smooth`, a wave's `height`, and the step's `feather`) is in **scene units**, the numbers a recipe's `position` and paths already use. What
+a scene unit is in the world is the scene's unit (millimetres, unless the project says otherwise, and a bake's `unit` says what it is in the files): a recipe whose creature is built in metres (`"unit": "m"` when it bakes)
+takes `"feather": 0.025` as 25 mm, and one built 3 units tall takes a feather to match (about one vertex spacing of the clay is a good edge). Nothing is scaled for you.
+
+A shape is an object with one key naming it (and, on any of them, `mirror`; on a `union`, `smooth`):
+
+| shape | fields |
+| --- | --- |
+| `ellipse` | seen along `view` (a direction, `[0, 0, 1]`, the front, if left out): the distance in the plane across the view to an ellipse at `centre` with `radii` `[across, up]`, turned `rotate` degrees (0 if left out). Across is X and up is Y for the front; for another view up is as near +Y as it gets (+Z when looking straight along Y). `facing` (-1 to 1, a hard gate): only where the surface's normal dotted with `view` is more than that, outside it elsewhere (0.15 keeps what looks at the viewer, and leaves the cheek's far side and the back alone). The distance is an approximation (as the script's `ell2`): exact on the edge, squashed a little off it |
+| `cap` | the part beyond a plane through `point` with `normal`: the distance is `offset - (p - point) . normal`, so the part more than `offset` along the normal is inside. `wave` `{ "height": 0.02, "frequency": 6, "along": [1, 1, 0] }` makes the line wobble: it moves up to `height` either way, as `height * cos(frequency * (p . along))` (`along` is `[1, 1, 0]`, x + y, if left out) |
+| `sphere` | `centre`, `radius` |
+| `box` | `min`, `max`: the two opposite corners (axis-aligned, in the scene) |
+| `union` | a list of shapes: inside any of them. `smooth` (0 if left out) is a smooth minimum as wide as that, so two blobs flow into one shape |
+| `intersect` | a list of shapes: inside all of them |
+| `subtract` | `[a, b]`: `a` with `b` cut out of it |
+| `mirror` | `"x"`, `"y"` or `"z"`, with any of the above: the point's coordinate on that axis is made positive (about 0 in the scene) before it is asked, so one cheek, ear or paw makes both. A `facing` is mirrored with it |
+
+Boxes and caps are the way to limit a shape in space (the script gates a cap with a box such as "|x| > 0.4 and y > 1.1": `intersect` a cap with `{ "box": ... }` or a mirrored `cap`). `facing` is a hard gate on the
+normal, so use it for "the front, not the back" and let the shape's own edge draw the line.
+
+The muzzle (two cheek lobes mirrored and a chin, flowing into one shape) and an eye's catchlight, from the creature's colour:
+
+```json
+{ "step": "fill", "object": "creature", "colour": "#f4e6cc", "feather": 0.025, "shape": {
+    "union": [
+      { "ellipse": { "centre": [0.2, 0.02, 0.5], "radii": [0.27, 0.22], "rotate": 0, "view": [0, 0, 1], "facing": 0.15 }, "mirror": "x" },
+      { "ellipse": { "centre": [0, -0.12, 0.5], "radii": [0.22, 0.16], "view": [0, 0, 1] } }
+    ], "smooth": 0.08 } }
+{ "step": "fill", "object": "eye_l", "channel": "b", "feather": 0.025, "shape": { "ellipse": { "centre": [0.35, 0.675, 1.0], "radii": [0.035, 0.035] } } }
+```
+
+A shape is read when the recipe is read, and a mistake names its place, as in: step 7 (fill): `shape`.union[1].ellipse: unknown field `radi`.
+
+#### `channel` and `radial`: three masks in the three channels
+
+Umber reads the model's red, green and blue as three separate masks, so a `channel` fill writes **one channel and leaves the other two**: it is taken a share of the way (coverage times `strength`) towards `value` (0 to 1, 1 if
+left out), and the point comes out fully painted. The channel is worked on as the file shows it, so bare clay reads white (all three at 1): **fill the object `#000000` first** for a mask that is 0 where nothing is written.
+A channel fill takes `shape`, `face_set` or `mask` as its region like any other (or none, all of the object), and is one undo step.
+
+`radial` gives each point its own value in place of `value`: `{ "point": [0.42, 0.6, 1.0], "axis": [0, 0, 1], "radius": 0.3 }` is the distance from the line through `point` along `axis`, over `radius`, held between 0 on the
+line and 1 at `radius` and beyond (`"invert": true` is 1 on the line and 0 at `radius`). It is how an eye's pupil and iris are drawn as true circles from the high poly. The field is written only where the region says, so
+limit it to the front of the eye with a `shape` (the back keeps what it had, black after the first fill):
+
+```json
+{ "step": "fill", "object": "eye_l", "colour": "#000000" }
+{ "step": "fill", "object": "eye_l", "channel": "r", "feather": 0.01, "shape": { "cap": { "point": [0, 0, 1.0], "normal": [0, 0, 1] } },
+  "radial": { "point": [0.42, 0.6, 1.0], "axis": [0, 0, 1], "radius": 0.3, "invert": true } }
+```
+
+`scripts/recipes/shapes.json` plays a small creature with a muzzle, a belly, wavy-cut tips, a sphere cut by a box and an eye, for a picture.
 
 ### `lids`: fit lids to an eye
 
@@ -271,5 +334,6 @@ A `budgets` count is at least 24, and a name no object has is noted in the log.
 
 ## Where it is in the code
 
-`src/recipe.rs` reads and checks the file (and has the tests); `src/app/recipe_play.rs` plays it (`BARRO_RECIPE` is read in `main.rs`, the events go in through `raw_input_hook` as the bench's do);
+`src/recipe.rs` reads and checks the file (and has the tests); `src/shapefield.rs` is the shapes' maths (distances, smooth union, feather, mirror, the radial field; pure, with tests) and `Region::Shape` / `Paint` are
+played by `recipe_fill` in `src/app/recipe_play.rs`, which hands the coverage to `colour::fill_reach` (`Reach::Weights`) or `colour::fill_channel`; `src/app/recipe_play.rs` plays it (`BARRO_RECIPE` is read in `main.rs`, the events go in through `raw_input_hook` as the bench's do);
 `scripts/recipes/example.json` and `scripts/captures/recipe.sh` are the example and the capture.
