@@ -32,6 +32,13 @@ recipe: step 4/12 remesh: voxel 0.04: 41230 triangles (worker 380 ms) (1.9 s)
 recipe: finished 12 steps in 31.0 s
 ```
 
+When strokes under `allow_miss` left out points that were off the clay, a line before the last adds them up and names the steps, so a recipe that
+misses more than it should is seen without reading every step's line:
+
+```text
+recipe: 5 points off the clay skipped (allow_miss) in 2 strokes: step 5: 3 of 40, step 9: 2 of 8
+```
+
 A step that can't be done stops the run. It prints the step's number and kind and why to standard error, and Barro exits with 1:
 
 ```text

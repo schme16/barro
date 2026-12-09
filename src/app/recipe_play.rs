@@ -168,11 +168,13 @@ pub struct Play {
     frames: u32,
     began: Instant,
     over: bool,
+    /// The strokes that left out points off the clay under `allow_miss`: the step's number (from 1), how many points and of how many.
+    misses: Vec<(usize, usize, usize)>,
 }
 
 impl Play {
     pub fn new(recipe: &Recipe) -> Play {
-        Play { steps: recipe.steps.clone(), timeout: Duration::from_secs_f32(recipe.timeout), next: 0, run: None, events: Vec::new(), pen: Vec::new(), pen_used: false, calm: 0, frames: 0, began: Instant::now(), over: false }
+        Play { steps: recipe.steps.clone(), timeout: Duration::from_secs_f32(recipe.timeout), next: 0, run: None, events: Vec::new(), pen: Vec::new(), pen_used: false, calm: 0, frames: 0, began: Instant::now(), over: false, misses: Vec::new() }
     }
 }
 
@@ -187,6 +189,17 @@ impl Play {
 enum Flow {
     Go,
     Done,
+}
+
+/// The line printed before the last, when strokes under `allow_miss` left points out: how many in all, and in which steps.
+fn misses_line(misses: &[(usize, usize, usize)]) -> Option<String> {
+    if misses.is_empty() {
+        return None;
+    }
+    let points: usize = misses.iter().map(|m| m.1).sum();
+    let each = misses.iter().map(|(step, n, of)| format!("step {step}: {n} of {of}")).collect::<Vec<_>>().join(", ");
+    let strokes = if misses.len() == 1 { "stroke" } else { "strokes" };
+    Some(format!("recipe: {points} point{} off the clay skipped (allow_miss) in {} {strokes}: {each}", if points == 1 { "" } else { "s" }, misses.len()))
 }
 
 fn short(path: &std::path::Path) -> String {
@@ -262,6 +275,9 @@ impl BarroApp {
     }
 
     fn recipe_done(&mut self, p: &mut Play, ctx: &Context) {
+        if let Some(line) = misses_line(&p.misses) {
+            println!("{line}");
+        }
         println!("recipe: finished {} steps in {:.1} s", p.steps.len(), p.began.elapsed().as_secs_f32());
         p.over = true;
         // Nothing is left unsaved as far as the window is concerned: it closes without asking. BARRO_RECIPE_HOLD=1 leaves it open on the
@@ -452,11 +468,11 @@ impl BarroApp {
                     return Ok(());
                 }
                 if let Route::Surface(_) = s.path {
-                    let l = self.recipe_surface(s)?;
+                    let l = self.recipe_surface(p, run.index, s)?;
                     run.phase = Phase::Laying(l);
                     return Ok(());
                 }
-                let pl = self.recipe_stroke(p, s, rect)?;
+                let pl = self.recipe_stroke(p, run.index, s, rect)?;
                 run.phase = Phase::Playing(pl);
             }
             Step::Fill(f) => {
@@ -620,7 +636,7 @@ impl BarroApp {
     }
 
     /// Sets the brush up for a stroke and lays its path out on the screen.
-    fn recipe_stroke(&mut self, p: &mut Play, s: &Stroke, rect: Rect) -> Result<Playing, String> {
+    fn recipe_stroke(&mut self, p: &mut Play, index: usize, s: &Stroke, rect: Rect) -> Result<Playing, String> {
         if let Some(why) = self.objs.why_not() {
             return Err(why.to_string());
         }
@@ -642,6 +658,7 @@ impl BarroApp {
             points = recipe::keep_hits(&points, &flags);
             if missed > 0 {
                 note.push(format!("{missed} of {total} points off the clay, skipped"));
+                p.misses.push((index + 1, missed, total));
             }
         } else {
             let first_misses = flags.first().copied().unwrap_or(false);
@@ -664,7 +681,7 @@ impl BarroApp {
     }
 
     /// Sets the brush up for a stroke given on the surface and works out where its dabs go on the clay. Nothing is laid yet (`recipe_lay` does that).
-    fn recipe_surface(&mut self, s: &Stroke) -> Result<Laying, String> {
+    fn recipe_surface(&mut self, p: &mut Play, index: usize, s: &Stroke) -> Result<Laying, String> {
         if let Some(why) = self.objs.why_not() {
             return Err(why.to_string());
         }
@@ -675,6 +692,7 @@ impl BarroApp {
         let plan = surfacepath::plan(&self.mesh, &self.object.inverse(), points, &s.pressure, spacing, radius, s.allow_miss)?;
         let mut note = note;
         if !plan.skipped.is_empty() {
+            p.misses.push((index + 1, plan.skipped.len(), points.len()));
             note.push(format!("point{} {} more than {radius:.3} from the clay, skipped", if plan.skipped.len() == 1 { "" } else { "s" }, plan.skipped.iter().map(usize::to_string).collect::<Vec<_>>().join(", ")));
         }
         if plan.sites.is_empty() {
@@ -1006,6 +1024,13 @@ mod tests {
 
     fn sample(x: f32, y: f32, pressure: f32) -> Sample {
         Sample { at: Pos2::new(x, y), pressure }
+    }
+
+    #[test]
+    fn the_points_skipped_under_allow_miss_are_summed_up_at_the_end() {
+        assert_eq!(misses_line(&[]), None);
+        assert_eq!(misses_line(&[(7, 1, 12)]).unwrap(), "recipe: 1 point off the clay skipped (allow_miss) in 1 stroke: step 7: 1 of 12");
+        assert_eq!(misses_line(&[(5, 3, 40), (9, 2, 8)]).unwrap(), "recipe: 5 points off the clay skipped (allow_miss) in 2 strokes: step 5: 3 of 40, step 9: 2 of 8");
     }
 
     #[test]
