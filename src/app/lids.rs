@@ -180,12 +180,14 @@ impl BarroApp {
                 }
             }
         }
+        // Skin lids are smoothed over the points they move, which needs who is joined to whom: for the points copied only, so it follows the band and not the model.
+        let nbrs: Vec<Vec<u32>> = if skin.is_some() { points.iter().map(|p| self.mesh.neighbours(p.0).to_vec()).collect() } else { Vec::new() };
         let (tx, rx) = channel();
         let ctx2 = ctx.clone();
         let started = Instant::now();
         std::thread::spawn(move || {
             let moves = pool().install(|| match skin {
-                Some(skin) => lids::fit_skin(&points, &skin, &params),
+                Some(skin) => lids::fit_skin_relaxed(&points, &nbrs, &skin, &params),
                 None => {
                     let pos = lids::into_frame(&eye_pos, to_head);
                     let surface = Surface::of_mesh(&pos, &eye_tris);

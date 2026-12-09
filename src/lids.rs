@@ -288,9 +288,9 @@ impl Skin {
         // from the few points near the middle, spread thin and torn), so it is laid along that stretch with a radial stretch of `1 / k`, and the clay nearer the axis is left alone.
         let k = ((p.rho_c - 0.5 * r) / (end + 4.0 * tuck)).clamp(0.25, 1.0);
         let s = (p.rho_c - rho) / k;
-        // Past the edge the skin tucks in. The stretch a rim's thickness either side of the edge is pressed together to half its spacing, so the edge is a tight line of points rather
-        // than one left jagged by where the points fell (still one-to-one and in order, so nothing turns over: gathering them onto a line would). Beyond that the skin lies along the ball
-        // at the clearance for a rim's thickness (under the lip), then dives straight into the ball for two more, where the clay that is left alone begins.
+        // Past the edge the skin tucks in. The stretch a rim's thickness either side of the edge is eased in to the edge (squeezed almost onto it, so the edge is a tight line of points
+        // rather than one left jagged by where the points fell, and still one-to-one and in order, so nothing turns over: gathering them onto a line would). Beyond that the skin lies
+        // along the ball at the clearance for a rim's thickness (under the lip), then dives straight into the ball for two more, where the clay that is left alone begins.
         if s <= 0.0 || s > end + 4.0 * tuck {
             return None;
         }
@@ -302,7 +302,13 @@ impl Skin {
             let psi = (psi - beyond.min(tuck) / (r + params.clearance)).max(0.0);
             return Some(Vec3::new(radius * psi.sin() * phi.cos(), radius * psi.sin() * phi.sin(), radius * psi.cos()));
         }
-        let s = if s > end - tuck { end - tuck + (s - (end - tuck)) * 0.5 } else { s };
+        let s = if s > end - tuck {
+            // Eased in to the edge (a cubic that goes flat there): the points near the edge are squeezed almost onto it, and the edge is a tight line of them, but still one-to-one.
+            let u = ((s - (end - tuck)) / (2.0 * tuck)).min(1.0);
+            end - tuck + tuck * (1.0 - (1.0 - u) * (1.0 - u) * (1.0 - u))
+        } else {
+            s
+        };
         // The profile at arclength `s` from where the fillet leaves the face: out from the axis, forward of the eye's middle, and the way out of the skin there.
         let (at, out) = if s <= p.s_f {
             let a = -HALF_PI - s / p.lf;
@@ -343,6 +349,124 @@ pub fn fit_skin(points: &[(u32, Vec3, f32)], skin: &Skin, params: &Params) -> Ve
         })
         .collect();
     moves.sort_unstable_by_key(|m| m.0);
+    moves
+}
+
+/// Taubin steps over the wrapped band: this many pairs of a shrinking step and a growing one.
+const RELAX_PAIRS: usize = 10;
+/// The shrinking and the growing step of one Taubin pair (the growing one a little larger, so low frequencies come back and the band does not shrink).
+const LAMBDA: f32 = 0.5;
+const MU: f32 = -0.53;
+
+/// `fit_skin`, then the wrapped band smoothed: the wrap lays each point by where it fell in the sheet, so on an irregular mesh the rim and the fillet come out ragged, point
+/// by point. `nbrs[i]` are the numbers of the points joined to `points[i]` by an edge (those not in `points` are left out). Only points the wrap moved are smoothed (so the work
+/// follows the band, not the mesh), with a Taubin step and its growing partner a few times, feathered to nothing over the first two points in from where the band ends. After
+/// every step the rules are put back: the skin on show keeps off the ball by the clearance (the lip, which rests on it, is put back on it), the clay tucked into the ball under the
+/// lip is not touched, and masked or half-masked clay stays as the wrap put it.
+pub fn fit_skin_relaxed(points: &[(u32, Vec3, f32)], nbrs: &[Vec<u32>], skin: &Skin, params: &Params) -> Vec<(u32, Vec3)> {
+    let mut moves = fit_skin(points, skin, params);
+    if moves.is_empty() || nbrs.len() != points.len() {
+        return moves;
+    }
+    let at: std::collections::HashMap<u32, usize> = points.iter().enumerate().map(|(i, p)| (p.0, i)).collect();
+    let mut cur: Vec<Vec3> = points.iter().map(|p| p.1).collect();
+    let mut moved = vec![false; points.len()];
+    for &(v, to) in &moves {
+        if let Some(&i) = at.get(&v) {
+            cur[i] = to;
+            moved[i] = true;
+        }
+    }
+    // Each point of the band: its neighbours that are in the band, how far in from the band's end it is (hops), and what it is held to.
+    let band: Vec<usize> = (0..points.len()).filter(|&i| moved[i]).collect();
+    let near: Vec<Vec<usize>> = band.iter().map(|&i| nbrs[i].iter().filter_map(|v| at.get(v).copied()).collect()).collect();
+    let local: std::collections::HashMap<usize, usize> = band.iter().enumerate().map(|(k, &i)| (i, k)).collect();
+    let mut depth = vec![u32::MAX; band.len()];
+    let mut queue = std::collections::VecDeque::new();
+    for (k, ring) in near.iter().enumerate() {
+        if nbrs[band[k]].len() != ring.len() || ring.iter().any(|&j| !moved[j]) {
+            depth[k] = 0;
+            queue.push_back(k);
+        }
+    }
+    while let Some(k) = queue.pop_front() {
+        for &j in &near[k] {
+            if let Some(&m) = local.get(&j) {
+                if depth[m] == u32::MAX {
+                    depth[m] = depth[k] + 1;
+                    queue.push_back(m);
+                }
+            }
+        }
+    }
+    let (rest, tol) = (skin.radius + params.clearance.max(0.0), 2e-4 * skin.radius);
+    // The first stretch of the dive, until it is a quarter of the clearance inside the clearance, is still in sight past the ball: it is smoothed with the rest, and kept out of the ball.
+    let hidden = skin.radius + 0.25 * params.clearance.max(0.0);
+    #[derive(Clone, Copy, PartialEq)]
+    enum Hold {
+        Free,
+        /// Rests on the ball at the clearance: kept on it.
+        Lip,
+        /// Not touched: tucked well into the ball, or held by a mask.
+        Fixed,
+    }
+    let hold: Vec<Hold> = band
+        .iter()
+        .map(|&i| {
+            let d = (cur[i] - skin.centre).length();
+            if points[i].2 < 1.0 || d < hidden {
+                Hold::Fixed
+            } else if (d - rest).abs() < tol {
+                Hold::Lip
+            } else {
+                Hold::Free
+            }
+        })
+        .collect();
+    // The skin proper keeps off the ball by the clearance; the dive's first stretch only off the ball.
+    let floors: Vec<bool> = band.iter().map(|&i| (cur[i] - skin.centre).length() >= rest - tol).collect();
+    let weight: Vec<f32> = depth.iter().map(|&d| (d.min(2) as f32) / 2.0).collect();
+    for step in 0..2 * RELAX_PAIRS {
+        let k = if step % 2 == 0 { LAMBDA } else { MU };
+        let next: Vec<Vec3> = (0..band.len())
+            .into_par_iter()
+            .map(|b| {
+                let i = band[b];
+                if hold[b] == Hold::Fixed || weight[b] <= 0.0 {
+                    return cur[i];
+                }
+                // The average of the neighbours that are not tucked away: the skin smooths along itself, not towards what lies under the lip.
+                let (mut sum, mut n) = (Vec3::ZERO, 0.0);
+                for &j in &near[b] {
+                    if local.get(&j).is_none_or(|&m| hold[m] != Hold::Fixed) {
+                        sum += cur[j];
+                        n += 1.0;
+                    }
+                }
+                if n == 0.0 {
+                    return cur[i];
+                }
+                let mut p = cur[i] + (sum / n - cur[i]) * (k * weight[b]);
+                let off = p - skin.centre;
+                let d = off.length();
+                if d > 1e-9 {
+                    let floor = if floors[b] { rest } else { hidden };
+                    if hold[b] == Hold::Lip || d < floor {
+                        p = skin.centre + off / d * if hold[b] == Hold::Lip { rest } else { floor };
+                    }
+                }
+                p
+            })
+            .collect();
+        for (b, &i) in band.iter().enumerate() {
+            cur[i] = next[b];
+        }
+    }
+    for m in moves.iter_mut() {
+        if let Some(&i) = at.get(&m.0) {
+            m.1 = cur[i];
+        }
+    }
     moves
 }
 
@@ -743,6 +867,107 @@ mod tests {
             assert!(counted > 100, "only {counted} triangles of skin");
             assert_eq!((against, inward), (0, 0), "{against} of {counted} triangles of skin face against how they did, and {inward} over the ball face into the eye");
         }
+    }
+
+    /// A unit sphere head whose points are shifted a little along it by a fixed pseudo-random amount (a third of their spacing), as a remeshed model's are: the regular
+    /// icosphere lays its points in rows the wrap keeps tidy, an irregular mesh does not.
+    fn rough_head() -> SculptMesh {
+        let mut head = SculptMesh::icosphere(6, 1.0);
+        let mut seed = 12345u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 8) as f32 / (1u32 << 24) as f32 - 0.5
+        };
+        let pos: Vec<Vec3> = head
+            .pos
+            .iter()
+            .map(|&p| {
+                let n = p.normalize();
+                let (a, b) = (n.any_orthonormal_vector(), n.cross(n.any_orthonormal_vector()));
+                (p + (a * next() + b * next()) * 0.012).normalize()
+            })
+            .collect();
+        head.pos = pos.into();
+        head
+    }
+
+    fn neighbours_of(head: &SculptMesh) -> Vec<Vec<u32>> {
+        let mut nbrs: Vec<Vec<u32>> = vec![Vec::new(); head.pos.len()];
+        for t in head.tris.iter() {
+            for k in 0..3 {
+                let (a, b) = (t[k], t[(k + 1) % 3]);
+                if !nbrs[a as usize].contains(&b) {
+                    nbrs[a as usize].push(b);
+                }
+                if !nbrs[b as usize].contains(&a) {
+                    nbrs[b as usize].push(a);
+                }
+            }
+        }
+        nbrs
+    }
+
+    /// How crinkled the wrapped skin is on show: the mean turn between the normals of triangles that share an edge (1 less their dot), over the pairs both on show.
+    fn crinkle(head: &SculptMesh, after: &[Vec3], moves: &[(u32, Vec3)], skin: &Skin, params: &Params) -> f32 {
+        let moved: std::collections::HashSet<u32> = moves.iter().map(|m| m.0).collect();
+        let normal = |t: &[u32; 3]| (after[t[1] as usize] - after[t[0] as usize]).cross(after[t[2] as usize] - after[t[0] as usize]).normalize_or_zero();
+        let mut edges: std::collections::HashMap<(u32, u32), Vec<usize>> = std::collections::HashMap::new();
+        for (i, t) in head.tris.iter().enumerate() {
+            if t.iter().all(|v| moved.contains(v) && showing(after, *v, skin, params)) {
+                for k in 0..3 {
+                    let (a, b) = (t[k], t[(k + 1) % 3]);
+                    edges.entry((a.min(b), a.max(b))).or_default().push(i);
+                }
+            }
+        }
+        let (mut total, mut n) = (0.0, 0);
+        for tris in edges.values().filter(|t| t.len() == 2) {
+            total += 1.0 - normal(&head.tris[tris[0]]).dot(normal(&head.tris[tris[1]]));
+            n += 1;
+        }
+        total / n.max(1) as f32
+    }
+
+    #[test]
+    fn smoothing_the_band_takes_the_ragged_rim_out_and_keeps_the_lip_on_the_ball() {
+        let head = rough_head();
+        let (skin, params) = (skin_scene(Some(UPPER), Some(LOWER), 5.0).1, skin_scene(Some(UPPER), Some(LOWER), 5.0).2);
+        let points: Vec<(u32, Vec3, f32)> = head.pos.iter().enumerate().map(|(i, &p)| (i as u32, p, head.free(i))).collect();
+        let nbrs: Vec<Vec<u32>> = {
+            let all = neighbours_of(&head);
+            points.iter().map(|p| all[p.0 as usize].clone()).collect()
+        };
+        let plain = fit_skin(&points, &skin, &params);
+        let relaxed = fit_skin_relaxed(&points, &nbrs, &skin, &params);
+        assert_eq!(plain.iter().map(|m| m.0).collect::<Vec<_>>(), relaxed.iter().map(|m| m.0).collect::<Vec<_>>());
+        let (mut a, mut b) = (head.pos.to_vec(), head.pos.to_vec());
+        apply(&mut a, &plain);
+        apply(&mut b, &relaxed);
+        let (rough, smooth) = (crinkle(&head, &a, &plain, &skin, &params), crinkle(&head, &b, &relaxed, &skin, &params));
+        assert!(smooth < 0.5 * rough, "the band's crinkle went from {rough} to {smooth}");
+        // Nothing on show comes nearer the ball than the clearance, and what rested on it still does; the clay tucked in under the lip is as it was.
+        let rest = EYE_R + params.clearance;
+        for (p, r) in plain.iter().zip(&relaxed) {
+            let (d0, d1) = ((p.1 - skin.centre).length(), (r.1 - skin.centre).length());
+            let hidden = EYE_R + 0.25 * params.clearance;
+            if d0 < hidden {
+                assert!((p.1 - r.1).length() < 1e-6, "tucked clay moved");
+            } else if (d0 - rest).abs() < 2e-4 * EYE_R {
+                assert!((d1 - rest).abs() < 1e-5, "a lip point is {} from the ball", d1 - EYE_R);
+            } else if d0 < rest {
+                assert!(d1 > hidden - 1e-5, "the dive's first stretch went into the ball: {}", d1 - EYE_R);
+            } else {
+                assert!(d1 > rest - 1e-5, "skin on show is {} from the ball", d1 - EYE_R);
+            }
+        }
+        // Where the wrap moved nothing, nothing moves; a held point is not smoothed.
+        let mut held = points.clone();
+        for p in held.iter_mut().filter(|p| p.0 % 7 == 0) {
+            p.2 = 0.0;
+        }
+        let with_held = fit_skin_relaxed(&held, &nbrs, &skin, &params);
+        assert!(with_held.iter().all(|m| m.0 % 7 != 0));
+        assert!(!with_held.is_empty());
     }
 
     #[test]
