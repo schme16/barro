@@ -29,9 +29,14 @@
     // An eye: black all over, then red the distance from its axis (1 on the axis) on the front only: a crisp round pupil and iris.
     { "step": "fill", "object": "eye_l", "colour": "#000000" },
     { "step": "fill", "object": "eye_l", "channel": "r", "shape": { "cap": { "point": [0, 0, 0.9], "normal": [0, 0, 1] } }, "feather": 0.01, "radial": { "point": [0.3, 1.3, 0.85], "axis": [0, 0, 1], "radius": 0.1, "invert": true } },
+    // Its iris's fibres in green: noise round the axis, on a ring between the pupil and the iris's edge (two spheres round the front of the eye, at the end of its axis).
+    { "step": "fill", "object": "eye_l", "channel": "g", "feather": 0.01, "shape": { "subtract": [ { "sphere": { "centre": [0.3, 1.3, 1.0], "radius": 0.085 } }, { "sphere": { "centre": [0.3, 1.3, 1.0], "radius": 0.04 } } ] }, "angular": { "point": [0.3, 1.3, 0.85], "axis": [0, 0, 1], "count": 23, "seed": 4 } },
     { "step": "wait", "frames": 5 },
     { "step": "shot", "path": "target/recipes/muzzle_crown_front.png", "width": 1100 },
     { "step": "camera", "yaw": 60, "pitch": 5, "frame": "scene", "zoom": 0.85 },
     { "step": "shot", "path": "target/recipes/shapes_three_quarter.png", "width": 1100 },
+    { "step": "select", "object": "eye_l" },
+    { "step": "camera", "yaw": 0, "pitch": 0, "frame": "object", "zoom": 0.8 },
+    { "step": "shot", "path": "target/recipes/eye_close.png", "width": 800 },
   ],
 }

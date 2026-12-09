@@ -203,6 +203,7 @@ the region chosen by the step:
 | `feather` | with a `shape`: the width of its soft edge, in scene units (0, a hard edge, if left out) |
 | `channel` | `"r"`, `"g"` or `"b"` (`"red"` and so on work): write only that channel, towards `value` (0 to 1, 1 if left out), with no `colour` (below) |
 | `radial` | with a `channel`, in place of `value`: the channel is the distance from a line (below) |
+| `angular` | with a `channel`, in place of `value`: the channel is noise round a line, an iris's fibres (below) |
 | `strength` | 0 to 1 (1 if left out): how far each point goes towards the colour. 1 is the colour outright; 0.5 on bare clay is the colour at half the paint, on painted clay the half way between |
 
 Give at most one of `face_set`, `mask` and `shape`. With none, **all of the object** is filled, whatever the mask says (the window's Fill leaves masked clay alone: use `"mask": "outside"` for that).
@@ -263,6 +264,19 @@ limit it to the front of the eye with a `shape` (the back keeps what it had, bla
 { "step": "fill", "object": "eye_l", "colour": "#000000" }
 { "step": "fill", "object": "eye_l", "channel": "r", "feather": 0.01, "shape": { "cap": { "point": [0, 0, 1.0], "normal": [0, 0, 1] } },
   "radial": { "point": [0.42, 0.6, 1.0], "axis": [0, 0, 1], "radius": 0.3, "invert": true } }
+```
+
+`angular` gives each point a value from the angle round a line: `{ "point": [0.42, 0.6, 1.0], "axis": [0, 0, 1], "count": 23, "seed": 4 }` is smooth noise
+round the turn, `count` bumps a turn (2 to 1000) with a finer layer of twice as many over them, between 0 and 1, the same every run for the same `seed` (0 if
+left out; another seed is another pattern, so the two eyes can differ). It is the same all along the axis and out from it, so limit it to the iris with a
+`shape`, a ring as a sphere minus a smaller one, both centred on the front of the eye where its axis comes out (here the eye's front is at
+z 1.18; spheres round the eye's middle would hold all of its surface or none), and the feather fades it in and out at the iris's edges:
+
+```json
+{ "step": "fill", "object": "eye_l", "channel": "g", "value": 0 }
+{ "step": "fill", "object": "eye_l", "channel": "g", "feather": 0.02,
+  "shape": { "subtract": [ { "sphere": { "centre": [0.42, 0.6, 1.18], "radius": 0.18 } }, { "sphere": { "centre": [0.42, 0.6, 1.18], "radius": 0.1 } } ] },
+  "angular": { "point": [0.42, 0.6, 1.0], "axis": [0, 0, 1], "count": 23, "seed": 4 } }
 ```
 
 `scripts/recipes/shapes.json` plays a small creature with a muzzle, a belly, wavy-cut tips, a sphere cut by a box and an eye, for a picture.
@@ -336,6 +350,6 @@ A `budgets` count is at least 24, and a name no object has is noted in the log.
 
 ## Where it is in the code
 
-`src/recipe.rs` reads and checks the file (and has the tests); `src/shapefield.rs` is the shapes' maths (distances, smooth union, feather, mirror, the radial field; pure, with tests) and `Region::Shape` / `Paint` are
+`src/recipe.rs` reads and checks the file (and has the tests); `src/shapefield.rs` is the shapes' maths (distances, smooth union, feather, mirror, the radial and angular fields; pure, with tests) and `Region::Shape` / `Paint` are
 played by `recipe_fill` in `src/app/recipe_play.rs`, which hands the coverage to `colour::fill_reach` (`Reach::Weights`) or `colour::fill_channel`; `src/app/recipe_play.rs` plays it (`BARRO_RECIPE` is read in `main.rs`, the events go in through `raw_input_hook` as the bench's do);
 `scripts/recipes/example.json` and `scripts/captures/recipe.sh` are the example and the capture.

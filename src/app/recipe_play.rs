@@ -795,6 +795,11 @@ impl BarroApp {
                 field = self.mesh.pos.par_iter().map(|p| radial.value(place.transform_point3(*p))).collect::<Vec<f32>>();
                 (crate::colour::fill_channel(&mut self.mesh, &mut self.dirty, *channel, &crate::colour::Level::Field(&field), &reach, f.strength), format!("set {} to the distance from the axis", ["red", "green", "blue"][*channel]))
             }
+            Paint::Angular { channel, field: angular } => {
+                let place = self.object;
+                field = self.mesh.pos.par_iter().map(|p| angular.value(place.transform_point3(*p))).collect::<Vec<f32>>();
+                (crate::colour::fill_channel(&mut self.mesh, &mut self.dirty, *channel, &crate::colour::Level::Field(&field), &reach, f.strength), format!("set {} to the noise round the axis", ["red", "green", "blue"][*channel]))
+            }
         };
         let said = match step {
             Some(step) => {

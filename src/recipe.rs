@@ -284,6 +284,8 @@ pub enum Paint {
     Channel { channel: usize, value: f32 },
     /// One channel towards a field of the distance from a line (an eye's axis).
     Radial { channel: usize, field: crate::shapefield::Radial },
+    /// One channel towards a field of the angle round a line (an iris's fibres).
+    Angular { channel: usize, field: crate::shapefield::Angular },
 }
 
 /// Colours a whole region at once, as the Paint bar's Fill does the free clay: one undo step.
@@ -708,6 +710,7 @@ struct FillRaw {
     channel: Option<Value>,
     value: Option<f32>,
     radial: Option<Value>,
+    angular: Option<Value>,
     strength: Option<f32>,
 }
 
@@ -976,7 +979,15 @@ impl Fill {
             return Err("`value` is how far up the channel goes, between 0 and 1".to_string());
         }
         let has_colour = raw.colour.is_some() || raw.color.is_some();
+        if raw.radial.is_some() && raw.angular.is_some() {
+            return Err("give a `radial` or an `angular` field, not both (two fills write one after the other)".to_string());
+        }
+        let angular = raw.angular.as_ref().map(|a| crate::shapefield::read_angular(a, "`angular`")).transpose()?;
         let paint = match (channel, &raw.radial) {
+            (None, None) if angular.is_some() => return Err("an `angular` field is written to one `channel` (\"r\", \"g\" or \"b\"): say which".to_string()),
+            (Some(_), None) if angular.is_some() && has_colour => return Err("give a `colour` (all three channels) or a `channel` (one of them), not both".to_string()),
+            (Some(_), None) if angular.is_some() && raw.value.is_some() => return Err("an `angular` field gives the value at each point: give it or a `value`, not both".to_string()),
+            (Some(channel), None) if angular.is_some() => Paint::Angular { channel, field: angular.expect("looked at just above") },
             (None, None) => {
                 if raw.value.is_some() {
                     return Err("`value` goes with a `channel` (the one it is written to)".to_string());
@@ -1559,6 +1570,13 @@ mod tests {
         let f = read(r#""object": "Sphere", "channel": "r", "radial": { "point": [0.42, 0.6, 1.0], "axis": [0, 0, 1], "radius": 0.3, "invert": true }"#);
         let Paint::Radial { channel, field } = f.paint else { panic!("not a radial") };
         assert_eq!((channel, field.radius, field.invert, field.axis), (0, 0.3, true, Vec3::Z));
+        // An angular field writes noise round an axis into a channel; it needs a channel, and goes alone.
+        let f = read(r#""channel": "g", "angular": { "point": [0.42, 0.6, 1.0], "axis": [0, 0, 1], "count": 23 }"#);
+        let Paint::Angular { channel, field } = f.paint else { panic!("not an angular") };
+        assert_eq!((channel, field.count, field.seed), (1, 23, 0));
+        fails(&fill(r#""angular": { "point": [0, 0, 0], "axis": [0, 0, 1], "count": 9 }"#), &["`angular`", "`channel`"]);
+        fails(&fill(r#""channel": "g", "value": 1, "angular": { "point": [0, 0, 0], "axis": [0, 0, 1], "count": 9 }"#), &["`angular`", "not both"]);
+        fails(&fill(r#""channel": "g", "radial": { "point": [0, 0, 0], "axis": [0, 0, 1], "radius": 1 }, "angular": { "point": [0, 0, 0], "axis": [0, 0, 1], "count": 9 }"#), &["`radial`", "`angular`", "not both"]);
         // Mistakes name the field.
         fails(&fill(r##""colour": "#fff", "shape": { "ellipse": { "centre": [0, 0, 0], "radi": [1, 1] } }"##), &["step 1 (fill)", "`shape`.ellipse", "unknown field `radi`"]);
         fails(&fill(r##""colour": "#fff", "shape": { "ball": 1 }"##), &["`shape`", "unknown field `ball`"]);

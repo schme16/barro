@@ -149,6 +149,49 @@ impl Radial {
     }
 }
 
+/// A field that changes with the angle round a line (an iris's fibres): smooth value noise round the turn, `count` bumps a turn with a finer layer of
+/// twice as many over them, the same every run for the same `seed`, between 0 and 1. It is the same all along the axis and out from it (limit it with a shape).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Angular {
+    pub point: Vec3,
+    pub axis: Vec3,
+    pub count: u32,
+    pub seed: u32,
+}
+
+impl Angular {
+    pub fn value(&self, p: Vec3) -> f32 {
+        let d = p - self.point;
+        let across = d - self.axis * d.dot(self.axis);
+        // Two fixed directions across the axis, so the angle is measured from the same place every run.
+        let u = self.axis.any_orthonormal_vector();
+        let v = self.axis.cross(u);
+        let turn = across.dot(v).atan2(across.dot(u)) / std::f32::consts::TAU + 0.5;
+        (0.65 * round_noise(turn, self.count, self.seed) + 0.35 * round_noise(turn, self.count * 2, self.seed.wrapping_add(0x9e37))).clamp(0.0, 1.0)
+    }
+}
+
+/// Smooth noise round a turn (`turn` 0 to 1) of `cells` values, which comes back to where it began.
+fn round_noise(turn: f32, cells: u32, seed: u32) -> f32 {
+    let t = turn.rem_euclid(1.0) * cells as f32;
+    let i = (t.floor() as u32).min(cells - 1);
+    let f = t - t.floor();
+    let f = f * f * (3.0 - 2.0 * f);
+    let (a, b) = (hash01(i, seed), hash01((i + 1) % cells, seed));
+    a + (b - a) * f
+}
+
+/// A number between 0 and 1 for each whole number and seed, the same every run.
+fn hash01(i: u32, seed: u32) -> f32 {
+    let mut h = i.wrapping_mul(0x9e37_79b1) ^ seed.wrapping_mul(0x85eb_ca6b);
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x2c1b_3c6d);
+    h ^= h >> 12;
+    h = h.wrapping_mul(0x297a_2d39);
+    h ^= h >> 15;
+    (h >> 8) as f32 / (1u32 << 24) as f32
+}
+
 // ---- reading them from a recipe ----
 
 const KINDS: [&str; 7] = ["ellipse", "cap", "sphere", "box", "union", "intersect", "subtract"];
@@ -201,6 +244,25 @@ struct RadialRaw {
     axis: [f32; 3],
     radius: f32,
     invert: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AngularRaw {
+    point: [f32; 3],
+    axis: [f32; 3],
+    count: u32,
+    seed: Option<u32>,
+}
+
+/// Reads a `fill`'s `angular` (`path` says where it is, for the errors).
+pub fn read_angular(v: &Value, path: &str) -> Result<Angular, String> {
+    let raw: AngularRaw = serde_json::from_value(v.clone()).map_err(|e| format!("{path}: {e}"))?;
+    finite(path, "point", &raw.point)?;
+    if !(2..=1000).contains(&raw.count) {
+        return Err(format!("{path}: `count` is how many bumps a turn, 2 to 1000"));
+    }
+    Ok(Angular { point: raw.point.into(), axis: direction(path, "axis", raw.axis)?, count: raw.count, seed: raw.seed.unwrap_or(0) })
 }
 
 fn finite(path: &str, what: &str, v: &[f32]) -> Result<(), String> {
@@ -503,6 +565,26 @@ mod tests {
         assert!((big.coverage(Vec3::new(5.005, 0.0, 0.0), UP, 0.025) - small.coverage(Vec3::new(0.505, 0.0, 0.0), UP, 0.025)).abs() < 1e-3);
         // Hard when 0: the edge itself is in.
         assert_eq!((coverage(0.0, 0.0), coverage(1e-6, 0.0), coverage(-1e-6, 0.0)), (1.0, 0.0, 1.0));
+    }
+
+    #[test]
+    fn an_angular_field_goes_round_the_axis_and_comes_back() {
+        let a = read_angular(&serde_json::from_str(r#"{ "point": [0.42, 0.6, 1.0], "axis": [0, 0, 1], "count": 23, "seed": 4 }"#).unwrap(), "`angular`").unwrap();
+        let at = |f: &Angular, t: f32, r: f32, z: f32| f.value(Vec3::new(0.42 + r * t.cos(), 0.6 + r * t.sin(), z));
+        let round: Vec<f32> = (0..2000).map(|i| at(&a, i as f32 / 2000.0 * std::f32::consts::TAU, 0.1, 1.0)).collect();
+        // Between 0 and 1, with a spread (not flat), and smooth: no jump from one sample to the next, the seam where the turn closes included.
+        assert!(round.iter().all(|v| (0.0..=1.0).contains(v)));
+        let (lo, hi) = round.iter().fold((1f32, 0f32), |(l, h), &v| (l.min(v), h.max(v)));
+        assert!(hi - lo > 0.4, "{lo} to {hi}");
+        let jump = round.windows(2).map(|w| (w[1] - w[0]).abs()).chain([(round[0] - round[1999]).abs()]).fold(0f32, f32::max);
+        assert!(jump < 0.05, "{jump}");
+        // The same along the axis and out from it; another seed is another pattern; the same numbers read again are the same field.
+        assert!((at(&a, 1.0, 0.1, 1.0) - at(&a, 1.0, 0.25, 3.0)).abs() < 1e-5);
+        let b = Angular { seed: 5, ..a };
+        assert!((0..50).any(|i| (at(&a, i as f32, 0.1, 1.0) - at(&b, i as f32, 0.1, 1.0)).abs() > 0.1));
+        assert_eq!(a, read_angular(&serde_json::from_str(r#"{ "point": [0.42, 0.6, 1.0], "axis": [0, 0, 1], "count": 23, "seed": 4 }"#).unwrap(), "`angular`").unwrap());
+        let e = read_angular(&serde_json::from_str(r#"{ "point": [0, 0, 0], "axis": [0, 0, 1], "count": 1 }"#).unwrap(), "`angular`").unwrap_err();
+        assert!(e.contains("`angular`") && e.contains("`count`"), "{e}");
     }
 
     #[test]
