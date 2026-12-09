@@ -227,6 +227,7 @@ A shape is an object with one key naming it (and, on any of them, `mirror`; on a
 | `ellipse` | seen along `view` (a direction, `[0, 0, 1]`, the front, if left out): the distance in the plane across the view to an ellipse at `centre` with `radii` `[across, up]`, turned `rotate` degrees (0 if left out). Across is X and up is Y for the front; for another view up is as near +Y as it gets (+Z when looking straight along Y). `facing` (-1 to 1, a hard gate): only where the surface's normal dotted with `view` is more than that, outside it elsewhere (0.15 keeps what looks at the viewer, and leaves the cheek's far side and the back alone). The distance is an approximation (as the script's `ell2`): exact on the edge, squashed a little off it |
 | `cap` | the part beyond a plane through `point` with `normal`: the distance is `offset - (p - point) . normal`, so the part more than `offset` along the normal is inside. `wave` `{ "height": 0.02, "frequency": 6, "along": [1, 1, 0] }` makes the line wobble: it moves up to `height` either way, as `height * cos(frequency * (p . along))` (`along` is `[1, 1, 0]`, x + y, if left out) |
 | `sphere` | `centre`, `radius` |
+| `ring` | `point`, `axis`, `inner` (0 if left out: a rod), `outer`: the band between two distances from the line through `point` along `axis`, endless along it (an iris's ring, whatever the eye's depth) |
 | `box` | `min`, `max`: the two opposite corners (axis-aligned, in the scene) |
 | `union` | a list of shapes: inside any of them. `smooth` (0 if left out) is a smooth minimum as wide as that, so two blobs flow into one shape |
 | `intersect` | a list of shapes: inside all of them |
@@ -269,13 +270,13 @@ limit it to the front of the eye with a `shape` (the back keeps what it had, bla
 `angular` gives each point a value from the angle round a line: `{ "point": [0.42, 0.6, 1.0], "axis": [0, 0, 1], "count": 23, "seed": 4 }` is smooth noise
 round the turn, `count` bumps a turn (2 to 1000) with a finer layer of twice as many over them, between 0 and 1, the same every run for the same `seed` (0 if
 left out; another seed is another pattern, so the two eyes can differ). It is the same all along the axis and out from it, so limit it to the iris with a
-`shape`, a ring as a sphere minus a smaller one, both centred on the front of the eye where its axis comes out (here the eye's front is at
-z 1.18; spheres round the eye's middle would hold all of its surface or none), and the feather fades it in and out at the iris's edges:
+`shape`: a `ring` takes the iris's inner and outer radii as they are, from the eye's axis, wherever along it the iris sits. The ring goes through the back
+of the eye too, so a `cap` keeps it to the front, and the feather fades it in and out at the iris's edges:
 
 ```json
 { "step": "fill", "object": "eye_l", "channel": "g", "value": 0 }
 { "step": "fill", "object": "eye_l", "channel": "g", "feather": 0.02,
-  "shape": { "subtract": [ { "sphere": { "centre": [0.42, 0.6, 1.18], "radius": 0.18 } }, { "sphere": { "centre": [0.42, 0.6, 1.18], "radius": 0.1 } } ] },
+  "shape": { "intersect": [ { "ring": { "point": [0.42, 0.6, 1.0], "axis": [0, 0, 1], "inner": 0.1, "outer": 0.18 } }, { "cap": { "point": [0, 0, 1.0], "normal": [0, 0, 1] } } ] },
   "angular": { "point": [0.42, 0.6, 1.0], "axis": [0, 0, 1], "count": 23, "seed": 4 } }
 ```
 

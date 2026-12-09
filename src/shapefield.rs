@@ -51,6 +51,8 @@ pub enum Kind {
     /// The part beyond a plane: `(p - point) . normal > offset` is inside.
     Cap { point: Vec3, normal: Vec3, offset: f32, wave: Option<Wave> },
     Sphere { centre: Vec3, radius: f32 },
+    /// The band between `inner` and `outer` from the line through `point` along `axis` (a unit vector): a tube, endless along the line (`inner` 0 is a rod).
+    Ring { point: Vec3, axis: Vec3, inner: f32, outer: f32 },
     Box { min: Vec3, max: Vec3 },
     Union { items: Vec<Shape>, smooth: f32 },
     Intersect(Vec<Shape>),
@@ -115,6 +117,12 @@ impl Shape {
                 offset + wobble - t
             }
             Kind::Sphere { centre, radius } => (p - *centre).length() - radius,
+            Kind::Ring { point, axis, inner, outer } => {
+                let d = p - *point;
+                let r = (d - *axis * d.dot(*axis)).length();
+                // With no hole, the line itself is the deepest inside (the band's own measure would put it on an edge).
+                if *inner <= 0.0 { r - outer } else { (inner - r).max(r - outer) }
+            }
             Kind::Box { min, max } => {
                 let (mid, half) = ((*min + *max) * 0.5, (*max - *min) * 0.5);
                 let q = (p - mid).abs() - half;
@@ -194,7 +202,7 @@ fn hash01(i: u32, seed: u32) -> f32 {
 
 // ---- reading them from a recipe ----
 
-const KINDS: [&str; 7] = ["ellipse", "cap", "sphere", "box", "union", "intersect", "subtract"];
+const KINDS: [&str; 8] = ["ellipse", "cap", "sphere", "ring", "box", "union", "intersect", "subtract"];
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -221,6 +229,15 @@ struct WaveRaw {
     height: f32,
     frequency: f32,
     along: Option<[f32; 3]>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RingRaw {
+    point: [f32; 3],
+    axis: [f32; 3],
+    inner: Option<f32>,
+    outer: f32,
 }
 
 #[derive(Deserialize)]
@@ -369,6 +386,15 @@ impl Shape {
                     return Err(format!("{here}: `radius` has to be more than 0 (scene units)"));
                 }
                 Kind::Sphere { centre: r.centre.into(), radius: r.radius }
+            }
+            "ring" => {
+                let r: RingRaw = serde_json::from_value(value.clone()).map_err(|e| format!("{here}: {e}"))?;
+                finite(&here, "point", &r.point)?;
+                let inner = r.inner.unwrap_or(0.0);
+                if !inner.is_finite() || !r.outer.is_finite() || inner < 0.0 || r.outer <= inner {
+                    return Err(format!("{here}: `inner` (0 or more, 0 if left out) and `outer` are distances from the axis in scene units, `outer` the larger"));
+                }
+                Kind::Ring { point: r.point.into(), axis: direction(&here, "axis", r.axis)?, inner, outer: r.outer }
             }
             "box" => {
                 let r: BoxRaw = serde_json::from_value(value.clone()).map_err(|e| format!("{here}: {e}"))?;
@@ -565,6 +591,22 @@ mod tests {
         assert!((big.coverage(Vec3::new(5.005, 0.0, 0.0), UP, 0.025) - small.coverage(Vec3::new(0.505, 0.0, 0.0), UP, 0.025)).abs() < 1e-3);
         // Hard when 0: the edge itself is in.
         assert_eq!((coverage(0.0, 0.0), coverage(1e-6, 0.0), coverage(-1e-6, 0.0)), (1.0, 0.0, 1.0));
+    }
+
+    #[test]
+    fn a_ring_is_the_band_between_two_distances_from_its_axis() {
+        let s = Shape::read(&serde_json::from_str(r#"{ "ring": { "point": [0.42, 0.6, 1.0], "axis": [0, 0, 2], "inner": 0.1, "outer": 0.18 } }"#).unwrap(), "`shape`").unwrap();
+        let at = |r: f32, z: f32| s.distance(Vec3::new(0.42 + r, 0.6, z), Vec3::Z);
+        // The radii as given, wherever along the axis the surface is (an iris at z 1.088 or the ball's front).
+        for z in [1.088, 1.18, -3.0] {
+            assert!(at(0.1, z).abs() < 1e-5 && at(0.18, z).abs() < 1e-5);
+            assert!((at(0.14, z) + 0.04).abs() < 1e-5 && (at(0.05, z) - 0.05).abs() < 1e-5 && (at(0.3, z) - 0.12).abs() < 1e-5);
+        }
+        // With no `inner`, a rod.
+        let rod = Shape::read(&serde_json::from_str(r#"{ "ring": { "point": [0, 0, 0], "axis": [1, 0, 0], "outer": 0.5 } }"#).unwrap(), "`shape`").unwrap();
+        assert!((rod.distance(Vec3::new(7.0, 0.0, 0.0), Vec3::Y) + 0.5).abs() < 1e-5);
+        let e = Shape::read(&serde_json::from_str(r#"{ "ring": { "point": [0, 0, 0], "axis": [0, 0, 1], "inner": 0.3, "outer": 0.2 } }"#).unwrap(), "`shape`").unwrap_err();
+        assert!(e.contains("ring") && e.contains("`outer`"), "{e}");
     }
 
     #[test]
