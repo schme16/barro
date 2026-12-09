@@ -16,6 +16,9 @@ use rayon::prelude::*;
 
 use crate::bvh::Bvh;
 
+/// How far the nearest way out of an eye's mesh may turn from straight out from its middle before the lids go straight out instead (the cosine of the angle).
+const LOOKS_OUT: f32 = 0.8;
+
 /// What the lids are fitted to.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Params {
@@ -32,7 +35,8 @@ pub enum Surface<'a> {
     #[allow(dead_code)]
     Ball { centre: Vec3, radius: f32 },
     /// Any closed mesh (a sculpted eye, the cornea): the nearest point of its triangles, and the side of that triangle the point is on.
-    Mesh { bvh: Bvh<'a>, pos: &'a [Vec3], tris: &'a [[u32; 3]], diagonal: f32 },
+    /// `centre` is the middle of the eye's box and `core` half its shortest side (see `LOOKS_OUT`).
+    Mesh { bvh: Bvh<'a>, pos: &'a [Vec3], tris: &'a [[u32; 3]], diagonal: f32, centre: Vec3, core: f32 },
 }
 
 impl<'a> Surface<'a> {
@@ -40,7 +44,7 @@ impl<'a> Surface<'a> {
     pub fn of_mesh(pos: &'a [Vec3], tris: &'a [[u32; 3]]) -> Surface<'a> {
         let bvh = Bvh::build(pos, tris);
         let (lo, hi) = bvh.bounds();
-        Surface::Mesh { bvh, pos, tris, diagonal: (hi - lo).length() }
+        Surface::Mesh { bvh, pos, tris, diagonal: (hi - lo).length(), centre: (lo + hi) * 0.5, core: (hi - lo).min_element() * 0.5 }
     }
 
     /// The box round the eye, in the lid object's space.
@@ -60,7 +64,7 @@ impl<'a> Surface<'a> {
                 let len = off.length();
                 (len > 1e-9 * radius.max(1e-9) && len - radius <= limit).then(|| (len - radius, off / len))
             }
-            Surface::Mesh { bvh, pos, tris, diagonal } => {
+            Surface::Mesh { bvh, pos, tris, diagonal, centre, core } => {
                 let near = bvh.nearest(p, *diagonal + limit, |_| false)?;
                 let t = tris[near.tri as usize];
                 let [a, b, c] = t.map(|v| pos[v as usize]);
@@ -72,6 +76,22 @@ impl<'a> Surface<'a> {
                 }
                 let inside = off.dot(normal) < 0.0;
                 let (d, out) = if inside { (-dist, -off / dist) } else { (dist, off / dist) };
+                if inside {
+                    // The nearest surface from inside is the way out only where the eye is a ball. The iris's dish is nearer the middle than the ball is, so clay
+                    // that the ball passes through near its axis found the dish nearest and was lifted out through the pupil, to stand over the iris. A point whose
+                    // nearest way out turns more than about 37 degrees from straight out from the middle goes straight out from it instead, to where that line
+                    // leaves the eye; one near the middle, where straight out is no telling, is left where it is, inside the eye and hidden by it.
+                    let radial = p - *centre;
+                    let len = radial.length();
+                    if len < core * 0.25 {
+                        return None;
+                    }
+                    let up = radial / len;
+                    if out.dot(up) < LOOKS_OUT {
+                        let hit = bvh.ray(p, up, *diagonal, |_| false)?;
+                        return Some((-hit.t, up));
+                    }
+                }
                 (d <= limit).then_some((d, out))
             }
         }
@@ -220,6 +240,42 @@ mod tests {
             assert_eq!(folded(&head.pos, &pos, &head.tris), 0);
             assert!(moves.iter().all(|&(v, to)| (to - centre).length() >= (head.pos[v as usize] - centre).length() - 1e-6));
         }
+    }
+
+    /// The creature recipe's eye and head (task 177): a sphere head whose skin runs through the middle of an eye that looks along +Z with a dished iris, so
+    /// the eye's ball stands out of the face and the skin inside it has to be pushed out sideways, to the rim of the ball, and never forward over the iris.
+    #[test]
+    fn clay_the_eye_passes_through_is_not_lifted_over_its_iris_and_pupil() {
+        let head = SculptMesh::icosphere(6, 0.9);
+        let (iris, pupil) = (40.0, 22.0);
+        let eye = Settings { radius: EYE_R, iris, pupil, ..Settings::starting(Kind::Eye) }.build();
+        // Where the recipe puts it: the centre a little in front of the skin (the head's surface here is a hair behind the eye's centre).
+        let centre = Vec3::new(0.42, 0.15, (0.9f32 * 0.9 - 0.42 * 0.42 - 0.15 * 0.15).sqrt() + 0.03);
+        let pos: Vec<Vec3> = eye.pos.iter().map(|&p| p + centre).collect();
+        let params = Params { clearance: 0.06 * EYE_R, reach: 0.3 * EYE_R };
+        let surface = Surface::of_mesh(&pos, &eye.tris);
+        let inside = |p: Vec3| (p - centre).length() < EYE_R * 0.95;
+        let in_front = |pos: &[Vec3]| {
+            // Clay in front of the middle of the eye, within the iris's cone and the ball's reach: what shows in the pupil or over the iris.
+            pos.iter().filter(|&&p| {
+                let q = p - centre;
+                q.z > 0.0 && q.length() < EYE_R * 1.3 && q.z > q.length() * iris.to_radians().cos()
+            }).count()
+        };
+        let skin_through = head.pos.iter().filter(|&&p| inside(p)).count();
+        assert!(skin_through > 200, "the skin should run through the eye: {skin_through} points");
+        let mut pos_after = head.pos.clone();
+        let moves = fit_head(&head, &surface, &params);
+        assert!(!moves.is_empty());
+        apply(&mut pos_after, &moves);
+        let before = in_front(&head.pos);
+        let after = in_front(&pos_after);
+        assert_eq!((before, after), (0, 0), "clay in front of the iris, before and after the lids");
+        // And the lids still stand off the ball: all of the head's clay is outside the eye's ball (a mesh ball's facets sag a little inside its radius), but the
+        // clay near the middle, which stays inside the eye and is hidden by it.
+        let hidden = |p: Vec3| (p - centre).length() < EYE_R * 0.4;
+        let too_near = pos_after.iter().filter(|&&p| !hidden(p) && (p - centre).length() < EYE_R * 0.99).count();
+        assert_eq!(too_near, 0, "clay inside the eye's ball");
     }
 
     #[test]
