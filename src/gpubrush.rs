@@ -882,6 +882,8 @@ mod tests {
         let mut cpu = bumpy_at(level);
         let mut dirty = Dirty::default();
         let mut s = Stroke::begin(tool, &cpu, Before::default());
+        // The card merges each dab's copies by themselves (see `Stroke::per_dab`), so the processor it is held to does too.
+        s.per_dab();
         s.symmetry(copies.clone());
         s.shaped(shape.clone(), Vec3::X);
         if let Some(offset) = drag {
