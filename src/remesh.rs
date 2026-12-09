@@ -49,6 +49,12 @@
 //!    out 0.4 of a voxel in, even, where the mean left them up to 0.9; its edges, now the mean's points carried onto the arc, 0.4 to 0.7). A smooth surface
 //!    has no such cell and costs what it did.
 //!
+//!    Where two shells meet (a crease whose cell has old triangles of more than one shell: `Crease::seam`) a fillet a voxel wide is still only a row or two of
+//!    points across, so it follows the lattice, a bump about every voxel along the seam (the surface's normal strays 2.4 degrees from its running mean there).
+//!    Once the quads are made, the points within three voxels of such a crease are smoothed over the triangles' edges, twelve rounds, weighted by a smooth step
+//!    of the distance to the crease (`blend_seam`): the fillet is about three voxels wide, the normal strays 1.0 degree, and the corner is cut 0.8 of a voxel
+//!    deep at the seam of two balls (0.43 before). A sculpted valley, a cube's edge or a mesh of one shell has no such crease and is as it was.
+//!
 //!    The points of a sharp crease (a fit with two directions or three) lie on one line, so a quad round a lattice edge the crease crosses has
 //!    four points on it and no area, and which way its halves face is the noise in the last digits; the card draws a half facing away as a grey back
 //!    face. Each such point is moved `CREASE_SPREAD` (0.02) of the way to its cell's middle at the last, at most 0.017 of a voxel off the crease, which
@@ -601,6 +607,8 @@ struct Crease {
     bend: f32,
     amount: f32,
     out: f32,
+    /// Whether it is where two shells meet (the seam of a merge), as the old triangles in its cell belong to more than one (`blend_seam`).
+    seam: bool,
 }
 
 /// How far in radii the middle of the arc is from the crease along the bisector, for a crease whose planes bend `bend`.
@@ -626,6 +634,117 @@ fn fillet_profile(d: f32, bend: f32) -> (f32, f32) {
     }
     let phi = bend * 0.5 * (1.0 - d / t);
     (t - phi.sin() - d, 1.0 - phi.cos())
+}
+
+/// The seam of a merge, rounded: how far (in voxels) either side of it the new points are smoothed, the weight going from 1 within `SEAM_FULL` of it down to 0
+/// at `SEAM_REACH` (a smooth step, so the smoothed band meets the clay without a kink), and the rounds of smoothing, each point going `SEAM_STEP` of the way to the
+/// middle of its neighbours (`blend_seam`). Measured at 0.04 and 0.07 on two balls: three voxels and twelve rounds make the fillet about three voxels wide and take the
+/// scallops out; fewer rounds or a shorter reach leave bumps, more cut the corner deeper (20 rounds over four voxels 0.96 of a voxel against 0.81).
+const SEAM_REACH: f32 = 3.0;
+const SEAM_FULL: f32 = 1.0;
+const SEAM_ROUNDS: usize = 12;
+const SEAM_STEP: f32 = 0.5;
+
+/// Widens and evens the fillet along the seam of two shells merged into one mesh. A fillet a voxel wide has a row or two of points across it and so follows
+/// the lattice, a bump about every voxel along the seam, however the points are placed; so the new points within `SEAM_REACH` voxels of `seams` (a piece of the
+/// seam's line at each place a cell found it: its middle and which way it runs) are given `SEAM_ROUNDS` rounds of smoothing over the triangles' edges, each
+/// weighted by a smooth step of how far it is from the seam, which rounds the crease off over a few voxels and spaces the rows evenly along it. `candidates` are the points that
+/// can be that near (the blocks round the creases), so the rest of the mesh is not looked at. A point whose smoothing would turn one of its triangles over (against
+/// `facing`, the way the old surface faced there) goes back to where it was.
+fn blend_seam(pos: &mut [Vec3], tris: &[[u32; 3]], seams: &[(Vec3, Vec3)], candidates: &[u32], size: f32, facing: &(dyn Fn(u32) -> Vec3 + Sync)) {
+    let reach = SEAM_REACH * size;
+    let cell_of = |p: Vec3| (p / reach).floor().as_ivec3();
+    let mut hash: std::collections::HashMap<IVec3, Vec<u32>> = std::collections::HashMap::new();
+    for (i, s) in seams.iter().enumerate() {
+        hash.entry(cell_of(s.0)).or_default().push(i as u32);
+    }
+    // Each candidate's weight: the smooth step of its distance to the nearest piece of the seam (a piece runs 0.75 of a voxel either way from its middle).
+    let weighed: Vec<(u32, f32)> = candidates
+        .par_iter()
+        .filter_map(|&i| {
+            let p = pos[i as usize];
+            let home = cell_of(p);
+            let mut best = f32::MAX;
+            for d in 0..27 {
+                let Some(list) = hash.get(&(home + IVec3::new(d % 3 - 1, d / 3 % 3 - 1, d / 9 - 1))) else { continue };
+                for &j in list {
+                    let (at, dir) = seams[j as usize];
+                    let along = (p - at).dot(dir).clamp(-0.75 * size, 0.75 * size);
+                    best = best.min((p - at - dir * along).length_squared());
+                }
+            }
+            let t = ((best.sqrt() / size - SEAM_FULL) / (SEAM_REACH - SEAM_FULL)).clamp(0.0, 1.0);
+            let w = 1.0 - t * t * (3.0 - 2.0 * t);
+            (w > 0.0).then_some((i, w))
+        })
+        .collect();
+    if weighed.is_empty() {
+        return;
+    }
+    let slot: std::collections::HashMap<u32, u32> = weighed.iter().enumerate().map(|(k, &(i, _))| (i, k as u32)).collect();
+    // A bit for each point of the band, to pass over the triangles that have none without a lookup.
+    let mut bits = vec![0u64; pos.len() / 64 + 1];
+    for &(i, _) in &weighed {
+        bits[(i >> 6) as usize] |= 1 << (i & 63);
+    }
+    let inside = |v: u32| bits[(v >> 6) as usize] >> (v & 63) & 1 == 1;
+    // The neighbours of each point of the band: the far end of each edge it has, once.
+    let mut next: Vec<Vec<u32>> = vec![Vec::new(); weighed.len()];
+    for t in tris {
+        if !t.iter().any(|&v| inside(v)) {
+            continue;
+        }
+        for k in 0..3 {
+            let (a, b) = (t[k], t[(k + 1) % 3]);
+            if inside(a) {
+                next[slot[&a] as usize].push(b);
+            }
+            if inside(b) {
+                next[slot[&b] as usize].push(a);
+            }
+        }
+    }
+    for n in next.iter_mut() {
+        n.sort_unstable();
+        n.dedup();
+    }
+    let before: Vec<Vec3> = weighed.iter().map(|&(i, _)| pos[i as usize]).collect();
+    for _ in 0..SEAM_ROUNDS {
+        let moved: Vec<Vec3> = weighed
+            .par_iter()
+            .zip(next.par_iter())
+            .map(|(&(i, w), n)| {
+                let p = pos[i as usize];
+                if n.is_empty() {
+                    return p;
+                }
+                let mean = n.iter().map(|&j| pos[j as usize]).sum::<Vec3>() / n.len() as f32;
+                p + (mean - p) * (SEAM_STEP * w)
+            })
+            .collect();
+        for (&(i, _), m) in weighed.iter().zip(moved) {
+            pos[i as usize] = m;
+        }
+    }
+    // A triangle turned over (against the way the old surface faced) puts its points back, twice over.
+    for _ in 0..2 {
+        let mut back: Vec<u32> = Vec::new();
+        for t in tris {
+            if !t.iter().any(|&v| inside(v)) {
+                continue;
+            }
+            let [a, b, c] = t.map(|v| pos[v as usize]);
+            if (b - a).cross(c - a).dot(t.iter().map(|&v| facing(v)).sum::<Vec3>()) < 0.0 {
+                back.extend(t.iter().filter(|&&v| inside(v)));
+            }
+        }
+        if back.is_empty() {
+            break;
+        }
+        for v in back {
+            pos[v as usize] = before[slot[&v] as usize];
+        }
+    }
 }
 
 const NONE: u16 = u16::MAX;
@@ -760,7 +879,7 @@ fn crease_fit(planes: &[(Vec3, Vec3)], cell: Vec3, vals: &[f32; 8], ratio: f32, 
     let bent = cos.clamp(-1.0, 1.0).acos().min(std::f32::consts::FRAC_PI_2);
     // (A mesh turned inside out has its planes' normals pointing in, which swaps what low and high mean as well: `out` is per the outside.)
     let out = if to_low < to_high { 1.0 } else { -1.0 } * if flip { -1.0 } else { 1.0 };
-    Some((Crease { at: Vec3::ZERO, dir: dir.normalize_or_zero(), faces, bend: bent, amount: bend * sure, out }, bisector.normalize() * if flip { -1.0 } else { 1.0 }))
+    Some((Crease { at: Vec3::ZERO, dir: dir.normalize_or_zero(), faces, bend: bent, amount: bend * sure, out, seam: false }, bisector.normalize() * if flip { -1.0 } else { 1.0 }))
 }
 
 /// For a sharp remesh: of one block's old triangles (`keys` low 32 bits, as the block's list is kept; `at` gives a triangle's corners in lattice
@@ -888,7 +1007,7 @@ const MAX_SHELLS: usize = 2000;
 /// the one to the union and no point is pulled in towards skin that is not there. A triangle with some of its corners and middle in the open and some
 /// buried crosses the crease and stays in, being the real skin up to the crease. A mesh with one shell, or shells whose boxes do not meet,
 /// has nothing buried and costs a union-find over its corners and nothing more: no tree is built.
-fn bury(pos: &[Vec3], tris: &[[u32; 3]], size: f32, flip: bool) -> Option<(Vec<Skin>, Winding)> {
+fn bury(pos: &[Vec3], tris: &[[u32; 3]], size: f32, flip: bool) -> Option<(Vec<Skin>, Winding, Vec<u32>)> {
     // Shells: the corners that share a triangle are one.
     let mut parent: Vec<u32> = (0..pos.len() as u32).collect();
     fn find(parent: &mut [u32], mut i: u32) -> u32 {
@@ -958,7 +1077,7 @@ fn bury(pos: &[Vec3], tris: &[[u32; 3]], size: f32, flip: bool) -> Option<(Vec<S
             }
         })
         .collect();
-    skin.iter().any(|&k| k != Skin::Exposed).then(|| (skin, tree))
+    skin.iter().any(|&k| k != Skin::Exposed).then(|| (skin, tree, of_tri))
 }
 
 /// Which way to cut the quad `p` (its four points in order round it) in two: `true` for the diagonal from the first point to the third, `false` for
@@ -1055,6 +1174,7 @@ pub fn remesh_opts(pos: &[Vec3], tris: &[[u32; 3]], adj: &Adjacency, size: f32, 
     let flip = signed_volume(pos, tris) < 0.0;
     // Shells that overlap each carry their skin on inside the other: that skin is left out of the field (see `bury`). Not tried on a mesh with holes.
     let burial = if sign == Sign::Winding && rim.is_empty() { bury(pos, tris, size, flip) } else { None };
+    let shells: Option<&[u32]> = burial.as_ref().map(|b| &b.2[..]);
     (ctl.say)(0.02);
 
     // 1. Each triangle against the blocks it reaches.
@@ -1344,6 +1464,11 @@ pub fn remesh_opts(pos: &[Vec3], tris: &[[u32; 3]], adj: &Adjacency, size: f32, 
                         if !sharp && rank >= 2 {
                             if let Some((mut crease, bisector)) = crease_fit(&planes[..np], cell, &vals, ratio, flip) {
                                 crease.at = (x + grid.lo.as_vec3()) * size;
+                                if let Some(shells) = shells {
+                                    let ci = (cz * B + cy) * B + cx;
+                                    let mut near = bins[bin_at[ci] as usize..bin_at[ci + 1] as usize].iter().map(|&ti| shells[ti as usize]);
+                                    crease.seam = near.next().is_some_and(|first| near.any(|s| s != first));
+                                }
                                 if rank == 2 && crease.dir != Vec3::ZERO {
                                     out.creases.push(crease);
                                 } else if rank == 3 && x.cmpge(cell).all() && x.cmple(cell + Vec3::ONE).all() {
@@ -1648,6 +1773,12 @@ pub fn remesh_opts(pos: &[Vec3], tris: &[[u32; 3]], adj: &Adjacency, size: f32, 
             }
         }
     }
+    // Where two shells meet, the fillet is widened and evened (`blend_seam`); a mesh of one shell has no such crease and costs nothing.
+    let seams: Vec<(Vec3, Vec3)> = creases.iter().filter(|c| c.seam).map(|c| (c.at, c.dir)).collect();
+    if !seams.is_empty() {
+        let candidates: Vec<u32> = beside.iter().flat_map(|&bi| base[bi]..base[bi] + cells[bi].pos.len() as u32).collect();
+        blend_seam(&mut new_pos, &new_tris, &seams, &candidates, size, &|v| old_normal(source[v as usize].tri));
+    }
     drop((quads, cells, dist, which, keys, table));
     if new_tris.is_empty() {
         return fail("the voxels are bigger than the model");
@@ -1872,13 +2003,13 @@ mod tests {
                 let (worst, over, crease) = union_report(&r, size);
                 println!("size {size} sharp {sharp}: {} points, worst {worst:.3} voxel, {over} over a quarter, worst by the crease {crease:.3}", r.pos.len());
                 // Before the buried skin was left out: worst 0.04 and 0.26 voxel rounded, 0.47 and 0.50 sharp, with 0, 2, 8 and 26 points over a quarter.
-                // Rounded, the crease is a fillet a voxel in radius, which is up to 0.3 of a voxel off the union's surface (the mean
+                // Rounded, the crease is a fillet a few voxels wide (`blend_seam`), up to 0.65 of a voxel off the union's surface (a fillet a voxel in radius was up to 0.3, the mean
                 // was up to 0.2 off); sharp, the fit lands on it.
                 if sharp {
                     assert_eq!(over, 0, "{over} points over a quarter of a voxel off the union at {size}, sharp {sharp}");
                 }
-                assert!(worst < if sharp { 0.05 } else { 0.35 }, "worst {worst} voxel at {size}, sharp {sharp}");
-                assert!(crease < if sharp { 0.05 } else { 0.35 }, "worst by the crease {crease} voxel at {size}, sharp {sharp}");
+                assert!(worst < if sharp { 0.05 } else { 0.75 }, "worst {worst} voxel at {size}, sharp {sharp}");
+                assert!(crease < if sharp { 0.05 } else { 0.75 }, "worst by the crease {crease} voxel at {size}, sharp {sharp}");
                 assert_eq!(edge_problems(&r.tris), (0, 0), "at {size}, sharp {sharp}");
                 assert_eq!(euler(&r), 2, "one closed surface at {size}, sharp {sharp}");
             }
@@ -1949,6 +2080,67 @@ mod tests {
         cut_turn_mean: f32,
         cut_turn_max: f32,
         cut_share_mean: f32,
+        /// The scallops: the surface's normal (the corners' normals blended at the nearest point) against the union's at places a half to three voxels either
+        /// side of the circle (on each ball, measured along it), at 720 places round it: the angle between them (degrees) against its running mean over two voxels along the circle, as the root mean square and the worst
+        /// over every offset (the fillet cuts the corner, so the angle itself is mostly steady; a bump about each voxel is what this picks out).
+        scallop_rms: f32,
+        scallop_max: f32,
+        /// The mean of the distance (in voxels) from the circle to the surface, which is how far the fillet cuts the corner off the union.
+        depth_mean: f32,
+    }
+
+    /// The scallop figures (see `Seam::scallop_rms`): `(root mean square, worst)`.
+    fn scallops(r: &Remeshed, size: f32) -> (f32, f32) {
+        let mut vn = vec![Vec3::ZERO; r.pos.len()];
+        for t in &r.tris {
+            let [a, b, c] = t.map(|i| r.pos[i as usize]);
+            let n = (b - a).cross(c - a);
+            for &i in t {
+                vn[i as usize] += n;
+            }
+        }
+        let ring = crease_circle(720);
+        let near: Vec<[u32; 3]> = r.tris.iter().copied().filter(|t| {
+            let m = (r.pos[t[0] as usize] + r.pos[t[1] as usize] + r.pos[t[2] as usize]) / 3.0;
+            ring.iter().step_by(6).any(|&c| (m - c).length() < 5.0 * size)
+        }).collect();
+        let n = ring.len();
+        let w = ((2.0 * size / (ring[1] - ring[0]).length()).round() as usize).max(2);
+        let (mut sum, mut count, mut worst) = (0f32, 0usize, 0f32);
+        for head in [false, true] {
+            for s in [0.5f32, 1.0, 1.5, 2.0, 3.0] {
+                let err: Vec<f32> = (0..n).into_par_iter().map(|k| {
+                    let c = ring[k];
+                    let t = (ring[(k + 1) % n] - ring[(k + n - 1) % n]).normalize();
+                    let (n1, n2) = (c.normalize(), (c - HEAD).normalize());
+                    let (q, exact) = if head {
+                        let e = t.cross(n2).normalize();
+                        let e = if e.dot(n1) > 0.0 { e } else { -e };
+                        let d = ((c - HEAD) + e * s * size).normalize();
+                        (HEAD + d * 0.75, d)
+                    } else {
+                        let e = t.cross(n1).normalize();
+                        let e = if e.dot(n2) > 0.0 { e } else { -e };
+                        let d = (c + e * s * size).normalize();
+                        (d, d)
+                    };
+                    let mut best = (f32::MAX, [0.0f32; 3], [0u32; 3]);
+                    for t in &near {
+                        let (_, bary, d2, _) = closest(q, r.pos[t[0] as usize], r.pos[t[1] as usize], r.pos[t[2] as usize]);
+                        if d2 < best.0 {
+                            best = (d2, bary, *t);
+                        }
+                    }
+                    let mine = (vn[best.2[0] as usize] * best.1[0] + vn[best.2[1] as usize] * best.1[1] + vn[best.2[2] as usize] * best.1[2]).normalize_or_zero();
+                    mine.dot(exact).clamp(-1.0, 1.0).acos().to_degrees()
+                }).collect();
+                let resid: Vec<f32> = (0..n).map(|i| err[i] - (0..=2 * w).map(|k| err[(i + n + k - w) % n]).sum::<f32>() / (2 * w + 1) as f32).collect();
+                sum += resid.iter().map(|d| d * d).sum::<f32>();
+                count += n;
+                worst = worst.max(resid.iter().fold(0f32, |a, d| a.max(d.abs())));
+            }
+        }
+        ((sum / count as f32).sqrt(), worst)
     }
 
     /// The cuts across the fillet (see `Seam::cut_turn_mean`): `(mean over places of the worst corner's turn, the worst of those, the mean share)`.
@@ -2020,7 +2212,7 @@ mod tests {
         let near_ring = |p: Vec3| ring.iter().map(|&c| (p - c).length()).fold(f32::MAX, f32::min);
         let cross = |t: [u32; 3]| (r.pos[t[1] as usize] - r.pos[t[0] as usize]).cross(r.pos[t[2] as usize] - r.pos[t[0] as usize]);
         let mut seen: HashMap<(u32, u32), (Vec3, f32)> = HashMap::new();
-        let mut seam = Seam { folded: 0, folded_real: 0, bent_off: 0, spread: 0.0, range: 0.0, rough: 0.0, rough_max: 0.0, thin: 0, facet_mean: 0.0, facet_p95: 0.0, facet_max: 0.0, cut_turn_mean: 0.0, cut_turn_max: 0.0, cut_share_mean: 0.0 };
+        let mut seam = Seam { folded: 0, folded_real: 0, bent_off: 0, spread: 0.0, range: 0.0, rough: 0.0, rough_max: 0.0, thin: 0, facet_mean: 0.0, facet_p95: 0.0, facet_max: 0.0, cut_turn_mean: 0.0, cut_turn_max: 0.0, cut_share_mean: 0.0, scallop_rms: 0.0, scallop_max: 0.0, depth_mean: 0.0 };
         let mut facets: Vec<f32> = Vec::new();
         for &t in r.tris.iter() {
             let (n, area) = (cross(t).normalize_or_zero(), cross(t).length() * 0.5 / (size * size));
@@ -2049,6 +2241,10 @@ mod tests {
             .collect();
         let n = depth.len();
         let mean = depth.iter().sum::<f32>() / n as f32;
+        seam.depth_mean = mean;
+        let (rms, top) = scallops(r, size);
+        seam.scallop_rms = rms;
+        seam.scallop_max = top;
         seam.spread = (depth.iter().map(|d| (d - mean) * (d - mean)).sum::<f32>() / n as f32).sqrt();
         seam.range = depth.iter().cloned().fold(f32::MIN, f32::max) - depth.iter().cloned().fold(f32::MAX, f32::min);
         let w = ((2.0 * size / (ring[1] - ring[0]).length()).round() as usize).max(2);
@@ -2095,8 +2291,8 @@ mod tests {
                 let s = seam_report(&r, size);
                 let (worst, over, _) = union_report(&r, size);
                 println!(
-                    "size {size} sharp {sharp}: folded {} ({} over a hundredth of a voxel squared), bent off the crease {}, depth spread {:.3} range {:.3}, sawtooth {:.3} worst {:.3}, thin {}, facets mean {:.1} p95 {:.1} max {:.1} degrees, cut corner mean {:.1} worst {:.1} share {:.2}, worst off the union {worst:.3} ({over} over a quarter), {} triangles",
-                    s.folded, s.folded_real, s.bent_off, s.spread, s.range, s.rough, s.rough_max, s.thin, s.facet_mean, s.facet_p95, s.facet_max, s.cut_turn_mean, s.cut_turn_max, s.cut_share_mean, r.tris.len()
+                    "size {size} sharp {sharp}: folded {} ({} over a hundredth of a voxel squared), bent off the crease {}, depth spread {:.3} range {:.3}, sawtooth {:.3} worst {:.3}, thin {}, facets mean {:.1} p95 {:.1} max {:.1} degrees, cut corner mean {:.1} worst {:.1} share {:.2}, scallop rms {:.2} worst {:.2} degrees, fillet depth mean {:.3} voxel, worst off the union {worst:.3} ({over} over a quarter), {} triangles",
+                    s.folded, s.folded_real, s.bent_off, s.spread, s.range, s.rough, s.rough_max, s.thin, s.facet_mean, s.facet_p95, s.facet_max, s.cut_turn_mean, s.cut_turn_max, s.cut_share_mean, s.scallop_rms, s.scallop_max, s.depth_mean, r.tris.len()
                 );
             }
         }
@@ -2128,6 +2324,10 @@ mod tests {
     /// voxels of the crease are spread evenly over their planes and carried onto one circle a voxel in radius (`fillet_profile`): 14 and 9 thin
     /// triangles, the faces at most 7.6 and 8.0 degrees apart (the 95th percentile 2.7 and 4.6, as the sharp remesh's are), no folded edge, for a sawtooth
     /// of 0.034 and 0.048 (a chord of the arc where the point rows leave a gap, which a hard line had none of) and a depth that varies by 0.045 and 0.058.
+    /// A fillet a voxel wide still has only a row or two of points across it, so it followed the lattice (a bump about every voxel along the seam, see
+    /// `the_seam_of_two_merged_balls_has_no_scallops`); the points within three voxels of where two shells meet are now smoothed (`blend_seam`), which
+    /// makes the fillet about three voxels wide: no thin triangle, the sawtooth 0.024 and 0.028 (worst 0.054 and 0.076), a depth that varies by 0.057 and 0.053, and
+    /// faces beside it up to 15 degrees apart (the 95th percentile 9 degrees, since the arc is now wide enough to turn that much between one voxel's edges).
     #[test]
     fn the_rounded_seam_of_two_merged_balls_is_an_even_fillet() {
         let m = body_and_head();
@@ -2138,15 +2338,37 @@ mod tests {
                 "size {size}: sawtooth {:.3} worst {:.3}, depth spread {:.3} range {:.3}, {} thin, {} folded ({} with area), faces beside the fillet {:.1} mean {:.1} p95 {:.1} worst degrees apart",
                 s.rough, s.rough_max, s.spread, s.range, s.thin, s.folded, s.folded_real, s.facet_mean, s.facet_p95, s.facet_max
             );
-            assert!(s.rough < 0.06, "sawtooth {} of a voxel at {size}", s.rough);
-            assert!(s.rough_max < 0.22, "worst {} of a voxel off the running mean at {size}", s.rough_max);
+            assert!(s.rough < 0.04, "sawtooth {} of a voxel at {size}", s.rough);
+            assert!(s.rough_max < 0.1, "worst {} of a voxel off the running mean at {size}", s.rough_max);
             assert!(s.spread < 0.075, "the fillet's depth varies by {} of a voxel at {size}", s.spread);
-            assert_eq!(s.folded_real, 0, "{} folded edges with some area at {size}", s.folded_real);
-            assert!(s.thin <= 20, "{} thin triangles by the crease at {size}", s.thin);
-            assert!(s.facet_p95 < 5.5 && s.facet_max < 10.0, "faces beside the fillet up to {} degrees apart ({} at the 95th percentile) at {size}", s.facet_max, s.facet_p95);
+            assert_eq!(s.folded, 0, "{} folded edges at {size}", s.folded);
+            assert!(s.thin <= 4, "{} thin triangles by the crease at {size}", s.thin);
+            assert!(s.facet_p95 < 11.0 && s.facet_max < 18.0, "faces beside the fillet up to {} degrees apart ({} at the 95th percentile) at {size}", s.facet_max, s.facet_p95);
             assert_eq!(s.bent_off, 0);
             assert_eq!(edge_problems(&r.tris), (0, 0));
             assert_eq!(euler(&r), 2);
+        }
+    }
+
+    /// The rounded seam used to scallop: a fillet a voxel wide has a row or two of points across it, so the shading followed the lattice, a bump about
+    /// every voxel along the seam (the surface's normal, a half to three voxels either side of the circle on each ball, strays from its running mean over
+    /// two voxels along the circle by 2.4 and 2.2 degrees by the root mean square, 10.9 and 13.8 at worst, at 0.04 and 0.07). The points within three voxels of the
+    /// seam are smoothed (`blend_seam`), which makes the fillet about three voxels wide and takes it to 1.0 and 1.1 degrees, 5.0 and 4.5 at worst, at the cost
+    /// of cutting the corner off the union deeper: the fillet's depth at the circle was 0.43 of a voxel and is 0.81 and 0.75 (the points are at most 0.63 and 0.60 off the union).
+    /// A mesh of one shell, and a sharp remesh, have no such band.
+    #[test]
+    fn the_seam_of_two_merged_balls_has_no_scallops() {
+        let m = body_and_head();
+        for size in [0.04f32, 0.07] {
+            let r = run_with(&m, size, false);
+            let (rms, worst) = scallops(&r, size);
+            let s = seam_report(&r, size);
+            println!("size {size}: scallops {rms:.2} degrees by the root mean square, {worst:.2} at worst; fillet depth {:.3} voxel", s.depth_mean);
+            assert!(rms < 1.4, "the normal strays {rms} degrees from its running mean along the seam at {size}");
+            assert!(worst < 6.5, "worst {worst} degrees at {size}");
+            assert!(s.depth_mean > 0.5 && s.depth_mean < 1.0, "the fillet cuts the corner {} of a voxel at {size}", s.depth_mean);
+            let faced = faces_away(&r, size, 4.0);
+            assert_eq!(faced, (0, 0), "faces turned away by the seam at {size}");
         }
     }
 
@@ -2204,14 +2426,14 @@ mod tests {
     #[test]
     fn buried_skin_is_found_only_where_shells_overlap() {
         let m = body_and_head();
-        let (skin, _) = bury(&m.pos, &m.tris, 0.04, false).expect("two balls that cross have skin inside each other");
+        let (skin, _, _) = bury(&m.pos, &m.tris, 0.04, false).expect("two balls that cross have skin inside each other");
         let count = |k: Skin| skin.iter().filter(|&&s| s == k).count();
         let (exposed, straddles, buried) = (count(Skin::Exposed), count(Skin::Straddles), count(Skin::Buried));
         println!("{exposed} exposed, {straddles} straddling, {buried} buried of {}", skin.len());
         assert!(buried > skin.len() / 10 && straddles > 0 && straddles < buried / 4, "{exposed} exposed, {straddles} straddling, {buried} buried");
         // The head's skin all faces the same way as the body's, whichever way round the mesh is turned.
         let turned: Vec<[u32; 3]> = m.tris.iter().map(|t| [t[0], t[2], t[1]]).collect();
-        let (again, _) = bury(&m.pos, &turned, 0.04, true).unwrap();
+        let (again, _, _) = bury(&m.pos, &turned, 0.04, true).unwrap();
         assert_eq!(again, skin);
         let one = SculptMesh::icosphere(5, 1.0);
         assert!(bury(&one.pos, &one.tris, 0.04, false).is_none(), "one shell");
@@ -2227,7 +2449,7 @@ mod tests {
     #[test]
     fn the_new_points_of_two_merged_balls_carry_exposed_skin() {
         let m = body_and_head();
-        let (skin, _) = bury(&m.pos, &m.tris, 0.04, false).unwrap();
+        let (skin, _, _) = bury(&m.pos, &m.tris, 0.04, false).unwrap();
         for sharp in [false, true] {
             let r = run_with(&m, 0.04, sharp);
             let on_buried = r.source.iter().filter(|c| skin[c.tri as usize] == Skin::Buried).count();
