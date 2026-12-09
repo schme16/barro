@@ -21,6 +21,14 @@ use crate::theme::{self, pal};
 /// How many points of a fit are laid on the clay in a frame (the card's normals and upload follow them).
 const LAY_PER_FRAME: usize = 10_000;
 
+/// The lids a recipe asked for: each lid's cover and rim, and the tilt of their edges in degrees.
+#[derive(Clone, Copy)]
+pub struct SkinLids {
+    pub upper: Option<lids::Lid>,
+    pub lower: Option<lids::Lid>,
+    pub tilt: f32,
+}
+
 /// What a worker found.
 struct Found {
     moves: Vec<(u32, Vec3)>,
@@ -51,6 +59,8 @@ pub struct Lids {
     /// How far from the eye the lids stand, and how far past that they are drawn out to meet the rest, each as a part of the eye's radius.
     clearance: f32,
     reach: f32,
+    /// Skin lids over the eyeball, from a recipe's `upper` and `lower` (the panel fits the plain way, so it clears this).
+    skin: Option<SkinLids>,
     job: Option<Job>,
     laying: Option<Laying>,
     said: Option<String>,
@@ -58,7 +68,7 @@ pub struct Lids {
 
 impl Default for Lids {
     fn default() -> Lids {
-        Lids { open: false, eye: None, clearance: 0.06, reach: 0.3, job: None, laying: None, said: None }
+        Lids { open: false, eye: None, clearance: 0.06, reach: 0.3, skin: None, job: None, laying: None, said: None }
     }
 }
 
@@ -86,6 +96,7 @@ impl BarroApp {
         let others = self.lids_others();
         let pick = id.or(self.lids.eye).filter(|id| others.iter().any(|o| o.1 == *id)).or_else(|| others.iter().find(|o| o.2.to_lowercase().contains("eye")).or(others.first()).map(|o| o.1));
         self.lids.eye = pick;
+        self.lids.skin = None;
         self.lids.said = None;
         self.lids.open = true;
     }
@@ -118,8 +129,9 @@ impl BarroApp {
     }
 
     /// A recipe's fit: this object is the eye, with the sliders as the recipe gave them (the panel's own if it didn't). Says why when it can't start.
-    pub(super) fn lids_recipe(&mut self, ctx: &Context, eye: u64, clearance: Option<f32>, reach: Option<f32>) -> Result<(), &'static str> {
+    pub(super) fn lids_recipe(&mut self, ctx: &Context, eye: u64, clearance: Option<f32>, reach: Option<f32>, skin: Option<SkinLids>) -> Result<(), &'static str> {
         self.lids.eye = Some(eye);
+        self.lids.skin = skin;
         self.lids.clearance = clearance.unwrap_or(self.lids.clearance);
         self.lids.reach = reach.unwrap_or(self.lids.reach);
         self.lids.said = None;
@@ -147,7 +159,13 @@ impl BarroApp {
             (m.pos.clone(), m.tris.clone(), lids::box_in(b.min, b.max, to_head))
         };
         // The points of the object in hand that could be reached, found through its pages: those inside the eye's box grown by how far the lids reach.
-        let margin = Vec3::splat(params.clearance + params.reach);
+        let skin = self.lids.skin.map(|k| {
+            // The eye's own frame in the object's space: it looks along its +Z, with +Y up, so a turned eye takes its lids with it.
+            let centre = (eye_box.0 + eye_box.1) * 0.5;
+            lids::Skin::new(centre, to_head.transform_vector3(Vec3::Y), to_head.transform_vector3(Vec3::Z), radius, k.upper, k.lower, k.tilt.to_radians())
+        });
+        let wide = skin.map_or(0.0, |k| k.extent(&params) - radius);
+        let margin = Vec3::splat((params.clearance + params.reach).max(wide + 0.01 * radius));
         let (lo, hi) = (eye_box.0 - margin, eye_box.1 + margin);
         let mut points: Vec<(u32, Vec3, f32)> = Vec::new();
         for (p, b) in self.mesh.pages.iter().enumerate() {
@@ -166,10 +184,13 @@ impl BarroApp {
         let ctx2 = ctx.clone();
         let started = Instant::now();
         std::thread::spawn(move || {
-            let moves = pool().install(|| {
-                let pos = lids::into_frame(&eye_pos, to_head);
-                let surface = Surface::of_mesh(&pos, &eye_tris);
-                lids::fit(&points, &surface, &params)
+            let moves = pool().install(|| match skin {
+                Some(skin) => lids::fit_skin(&points, &skin, &params),
+                None => {
+                    let pos = lids::into_frame(&eye_pos, to_head);
+                    let surface = Surface::of_mesh(&pos, &eye_tris);
+                    lids::fit(&points, &surface, &params)
+                }
             });
             let _ = tx.send(Found { moves, ms: started.elapsed().as_secs_f32() * 1000.0 });
             ctx2.request_repaint();

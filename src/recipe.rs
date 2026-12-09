@@ -190,6 +190,18 @@ pub struct Lids {
     pub eye: String,
     pub clearance: Option<f32>,
     pub reach: Option<f32>,
+    /// With an `upper` or a `lower` lid, the lids are skin over the eyeball (see `lids::Skin`); with neither, the plain fit.
+    pub upper: Option<LidEdge>,
+    pub lower: Option<LidEdge>,
+    /// Degrees the lids' edges are turned about the way the eye looks.
+    pub tilt: Option<f32>,
+}
+
+/// One lid of a `lids` step: how far it comes over the eyeball and how thick its rolled rim is, each as a share of the eye's radius.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LidEdge {
+    pub cover: f32,
+    pub rim: f32,
 }
 
 /// A clump's radius when the recipe gives none, a share of the scene's size: the Tube's own 0.03 makes a lens a scratch on a creature.
@@ -482,7 +494,27 @@ impl Step {
                         }
                     }
                 }
-                Ok(Step::Lids(Lids { object: raw.object, eye: raw.eye, clearance: raw.clearance, reach: raw.reach }))
+                let mut edges = [None, None];
+                for (i, (name, edge)) in [("upper", &raw.upper), ("lower", &raw.lower)].into_iter().enumerate() {
+                    let Some(e) = edge else { continue };
+                    if !e.cover.is_finite() || !(e.cover > 0.0 && e.cover <= 1.0) {
+                        return Err(format!("`{name}`'s `cover` has to be a share of the eye's radius above 0 and up to 1 (1 comes as far as the eyeball's middle)"));
+                    }
+                    let rim = e.rim.unwrap_or(crate::lids::RIM);
+                    if !rim.is_finite() || !(0.0..=0.3).contains(&rim) {
+                        return Err(format!("`{name}`'s `rim` has to be a share of the eye's radius between 0 and 0.3"));
+                    }
+                    edges[i] = Some(LidEdge { cover: e.cover, rim });
+                }
+                if let Some(t) = raw.tilt {
+                    if edges.iter().all(Option::is_none) {
+                        return Err("`tilt` turns the lids' edges, so it needs an `upper` or a `lower` lid".to_string());
+                    }
+                    if !t.is_finite() || t.abs() > 60.0 {
+                        return Err("`tilt` is degrees between -60 and 60".to_string());
+                    }
+                }
+                Ok(Step::Lids(Lids { object: raw.object, eye: raw.eye, clearance: raw.clearance, reach: raw.reach, upper: edges[0], lower: edges[1], tilt: raw.tilt }))
             }
             "fur" => {
                 let raw: FurRaw = fields(map)?;
@@ -744,6 +776,16 @@ struct LidsRaw {
     eye: String,
     clearance: Option<f32>,
     reach: Option<f32>,
+    upper: Option<LidEdgeRaw>,
+    lower: Option<LidEdgeRaw>,
+    tilt: Option<f32>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LidEdgeRaw {
+    cover: f32,
+    rim: Option<f32>,
 }
 
 #[derive(Deserialize)]
@@ -1681,6 +1723,33 @@ mod tests {
         let Step::Stroke(a) = &r.steps[0] else { panic!() };
         let Step::Stroke(b) = &r.steps[1] else { panic!() };
         assert_eq!((a.colour, b.colour), (Some([10, 20, 30]), Some([0xaa, 0xbb, 0xcc])));
+    }
+
+    #[test]
+    fn lids_are_the_plain_fit_unless_an_upper_or_lower_lid_is_given() {
+        const HEAD: &str = r#"{ "step": "primitive", "shape": "sphere", "name": "head" }, { "step": "primitive", "shape": "eye", "name": "eye" }"#;
+        let lids = |fields: &str| parse(&format!(r#"[ {HEAD}, {{ "step": "lids", "eye": "eye", "object": "head"{fields} }} ]"#));
+        let Step::Lids(plain) = &lids("").unwrap().steps[2] else { panic!() };
+        assert_eq!((plain.upper, plain.lower, plain.tilt), (None, None, None));
+        let r = lids(r#", "upper": { "cover": 0.35, "rim": 0.08 }, "lower": { "cover": 0.2 }, "tilt": 5"#).unwrap();
+        let Step::Lids(l) = &r.steps[2] else { panic!() };
+        assert_eq!(l.upper, Some(LidEdge { cover: 0.35, rim: 0.08 }));
+        assert_eq!(l.lower, Some(LidEdge { cover: 0.2, rim: crate::lids::RIM }));
+        assert_eq!(l.tilt, Some(5.0));
+        for (fields, words) in [
+            (r#", "upper": { "cover": 0 }"#, &["`upper`", "`cover`"][..]),
+            (r#", "lower": { "cover": 1.5 }"#, &["`lower`", "`cover`"]),
+            (r#", "upper": { "cover": 0.3, "rim": 0.9 }"#, &["`rim`"]),
+            (r#", "upper": { "cover": 0.3, "thick": 1 }"#, &["unknown field `thick`"]),
+            (r#", "upper": { "rim": 0.1 }"#, &["missing field `cover`"]),
+            (r#", "tilt": 5"#, &["`tilt`", "needs an `upper` or a `lower`"]),
+            (r#", "upper": { "cover": 0.3 }, "tilt": 80"#, &["`tilt`", "between -60 and 60"]),
+        ] {
+            let why = lids(fields).expect_err("this lid should be refused");
+            for w in words {
+                assert!(why.contains(w), "`{why}` should say `{w}`");
+            }
+        }
     }
 
     #[test]

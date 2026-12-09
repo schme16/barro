@@ -136,6 +136,213 @@ pub fn fit(points: &[(u32, Vec3, f32)], eye: &Surface, params: &Params) -> Vec<(
     moves
 }
 
+/// One lid's edge: how far down the eyeball (up, for the lower lid) it comes, and the thickness of its rounded rim, each as a share of the eye's radius.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Lid {
+    /// How far from the eyeball's top (or bottom) the edge comes, as a share of the eye's radius, 0 to 1 (1 is as far as the eyeball's middle).
+    pub cover: f32,
+    /// How thick the lid and its rolled rim are, as a share of the eye's radius.
+    pub rim: f32,
+}
+
+/// Lids that are skin over the eyeball: an upper and a lower, in the eye's frame (its up, and the way it looks, which `on_the_face` turns to the face's normal), their edges turned by `tilt` about it.
+///
+/// Fitting these does not push clay out along the shortest way (which can only lay it on the ball's widest ring, as a ledge); it wraps the clay of the face round the eye.
+/// Look along the way the eye looks, with the face as a flat sheet round the eye. Each radial line of that sheet (at azimuth `phi` about the eye's axis) is laid along
+/// one profile in the plane through the axis and that line, with no stretch along it: first a concave fillet of radius `reach` that rises from the face and meets
+/// the skin's sphere (the ball, the clearance and the lid's thickness out) smoothly, then that sphere from its rim in towards the front, then the lid's rolled edge,
+/// a quarter round that dips from the skin's thickness down to the clearance where it ends. Clay from the middle of the sheet, which the ball would hide, is left
+/// where it is. The edge is an almond in azimuth, deepest in the middle of each lid and meeting the other lid's at the eye's two corners, where the profile is just
+/// the fillet and its rolled edge, so a lid that comes to nothing at the corners still rolls into the cheek with no step.
+#[derive(Clone, Copy, Debug)]
+pub struct Skin {
+    pub centre: Vec3,
+    pub up: Vec3,
+    pub forward: Vec3,
+    /// The eye's radius, in the lid object's units.
+    pub radius: f32,
+    pub upper: Option<Lid>,
+    pub lower: Option<Lid>,
+    /// How far the lids' edges are turned about the way the eye looks (counter-clockwise seen from in front, so the eye's +X corner goes up), in radians.
+    pub tilt: f32,
+}
+
+/// The shape of the profile at one azimuth, in the plane through the eye's axis: the skin's sphere `rf`, the fillet of radius `lf` that meets it, where the fillet
+/// touches the face (`rho_c` out from the axis), its length `s_f`, and the angle from the axis at which it meets the sphere.
+struct Profile {
+    rf: f32,
+    lf: f32,
+    rho_c: f32,
+    s_f: f32,
+    psi_t: f32,
+}
+
+/// The rim of a lid with no thickness given: a flat skin would leave no lip to see, and 8% of the eye's radius reads as a lid's thickness on a cartoon eye.
+pub const RIM: f32 = 0.08;
+
+/// How far in front of the eye's middle (in eye radii) the clay of the face may lie and still be wrapped: clay further forward is something else (a muzzle).
+const FRONT_LIMIT: f32 = 0.5;
+
+const HALF_PI: f32 = std::f32::consts::FRAC_PI_2;
+
+fn wrap(a: f32) -> f32 {
+    (a + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI
+}
+
+impl Skin {
+    /// The eye in the lid object's space: its centre, its up and the way it looks (they need not be unit or square, they are made so), its radius, and the lids.
+    pub fn new(centre: Vec3, up: Vec3, forward: Vec3, radius: f32, upper: Option<Lid>, lower: Option<Lid>, tilt: f32) -> Skin {
+        let forward = forward.normalize_or_zero();
+        let up = (up - forward * up.dot(forward)).normalize_or_zero();
+        Skin { centre, up, forward, radius, upper, lower, tilt }
+    }
+
+    /// The thickness of the skin at azimuth `phi`: each lid's own, run into the other's across the eye's corners.
+    fn rim_at(&self, phi: f32) -> f32 {
+        match (self.upper, self.lower) {
+            (Some(u), Some(l)) => (l.rim + (u.rim - l.rim) * (0.5 + 0.5 * (phi - self.tilt).sin())) * self.radius,
+            (Some(l), None) | (None, Some(l)) => l.rim * self.radius,
+            (None, None) => 0.0,
+        }
+    }
+
+    fn profile(&self, params: &Params, rim: f32) -> Profile {
+        let rf = self.radius + params.clearance.max(0.0) + rim;
+        let lf = params.reach.max(0.02 * self.radius);
+        let rho_c = (rf * rf + 2.0 * rf * lf).sqrt();
+        let theta_c = lf.atan2(rho_c);
+        Profile { rf, lf, rho_c, s_f: lf * (HALF_PI - theta_c), psi_t: HALF_PI - theta_c }
+    }
+
+    /// The same lids with their axis turned to the face's normal at the eye, where the clay `points` round the eye lie in a sheet that is not square to the way the eye looks
+    /// (an eye on the side of a round head looks straight ahead but the skin round it faces out): the sheet is wrapped about its own normal, so the fillet is level all round.
+    /// The normal is the sheet's thinnest direction (the clay within 1.6 radii of the eye's middle, by inverse iteration on its covariance, from the way the eye looks), and
+    /// the eye's own look is kept when there is too little clay to tell or the sheet is more than 60 degrees from it.
+    pub fn on_the_face(&self, points: &[(u32, Vec3, f32)]) -> Skin {
+        let near: Vec<Vec3> = points.iter().map(|p| p.1).filter(|p| (*p - self.centre).length() < 1.6 * self.radius).collect();
+        if near.len() < 30 {
+            return *self;
+        }
+        let mean = near.iter().fold(Vec3::ZERO, |a, p| a + *p) / near.len() as f32;
+        let (mut xx, mut xy, mut xz, mut yy, mut yz, mut zz) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
+        for p in &near {
+            let d = (*p - mean).as_dvec3();
+            (xx, xy, xz, yy, yz, zz) = (xx + d.x * d.x, xy + d.x * d.y, xz + d.x * d.z, yy + d.y * d.y, yz + d.y * d.z, zz + d.z * d.z);
+        }
+        let n = near.len() as f64;
+        let ridge = (xx + yy + zz) / n * 1e-6 + 1e-30;
+        let cov = glam::DMat3::from_cols(glam::DVec3::new(xx / n + ridge, xy / n, xz / n), glam::DVec3::new(xy / n, yy / n + ridge, yz / n), glam::DVec3::new(xz / n, yz / n, zz / n + ridge));
+        let inverse = cov.inverse();
+        let mut v = self.forward.as_dvec3();
+        for _ in 0..40 {
+            let w = inverse * v;
+            if !w.is_finite() || w.length() < 1e-300 {
+                return *self;
+            }
+            v = w.normalize();
+        }
+        let mut normal = v.as_vec3();
+        if normal.dot(self.forward) < 0.0 {
+            normal = -normal;
+        }
+        if normal.dot(self.forward) < 0.5 {
+            return *self;
+        }
+        Skin::new(self.centre, self.up, normal, self.radius, self.upper, self.lower, self.tilt)
+    }
+
+    /// How far out from the eye's axis the skin's clay can come from: where the widest fillet meets the face.
+    pub fn extent(&self, params: &Params) -> f32 {
+        let rim = self.upper.iter().chain(self.lower.iter()).map(|l| l.rim).fold(0.0, f32::max) * self.radius;
+        self.profile(params, rim).rho_c
+    }
+
+    /// How much of the profile past the fillet one lid lays over the ball at azimuth `phi`: its almond, deepest in the middle of the lid (at azimuth `mid`).
+    fn lid_arc(&self, lid: &Lid, mid: f32, phi: f32, p: &Profile, params: &Params) -> f32 {
+        let u = wrap(phi - mid - self.tilt) / HALF_PI;
+        if u.abs() >= 1.0 || lid.cover <= 0.0 {
+            return 0.0;
+        }
+        let lip_radius = self.radius + params.clearance.max(0.0);
+        let edge = (self.radius * (1.0 - lid.cover.min(1.0)) / lip_radius).clamp(0.0, 1.0).asin();
+        p.rf * (p.psi_t - edge).max(0.0) * (1.0 - u * u).powf(1.25)
+    }
+
+    /// Where the clay of the face at `(x, y, z)` in the eye's frame (x across, y up, z the way it looks) goes, in that frame, or nothing where it stays.
+    pub fn target(&self, x: f32, y: f32, z: f32, params: &Params) -> Option<Vec3> {
+        let r = self.radius;
+        let rho = x.hypot(y);
+        if rho < 1e-6 * r.max(1e-9) || z > FRONT_LIMIT * r {
+            return None;
+        }
+        let phi = y.atan2(x);
+        let rim = self.rim_at(phi);
+        let p = self.profile(params, rim);
+        if z < -p.rho_c {
+            return None;
+        }
+        let arc = self.upper.map_or(0.0, |l| self.lid_arc(&l, HALF_PI, phi, &p, params)) + self.lower.map_or(0.0, |l| self.lid_arc(&l, -HALF_PI, phi, &p, params));
+        let end = p.s_f + arc;
+        let s = p.rho_c - rho;
+        // Past the edge the skin tucks in: the clay a rim's thickness beyond the edge is gathered onto it, so the edge is a clean line of points whichever side of the line the
+        // points happened to fall (an edge left to them would be jagged by their spacing); beyond that it lies along the ball at the clearance for the same again (under the lip),
+        // then dives straight into the ball for two more, where the clay that is left alone begins.
+        let tuck = rim.max(params.clearance).max(0.02 * r);
+        if s <= 0.0 || s > end + 4.0 * tuck {
+            return None;
+        }
+        let beyond = s - end - tuck;
+        if beyond > 0.0 {
+            let psi = (p.psi_t - (end - p.s_f) / p.rf).max(0.0);
+            let radius = r + params.clearance - (beyond - tuck).max(0.0);
+            // On along the ball under the lip: angle by the way the sheet was going, which is in towards the front.
+            let psi = (psi - beyond.min(tuck) / (r + params.clearance)).max(0.0);
+            return Some(Vec3::new(radius * psi.sin() * phi.cos(), radius * psi.sin() * phi.sin(), radius * psi.cos()));
+        }
+        let s = s.min(end);
+        // The profile at arclength `s` from where the fillet leaves the face: out from the axis, forward of the eye's middle, and the way out of the skin there.
+        let (at, out) = if s <= p.s_f {
+            let a = -HALF_PI - s / p.lf;
+            ((p.rho_c + p.lf * a.cos(), p.lf + p.lf * a.sin()), (-a.cos(), -a.sin()))
+        } else {
+            let psi = p.psi_t - (s - p.s_f) / p.rf;
+            ((p.rf * psi.sin(), p.rf * psi.cos()), (psi.sin(), psi.cos()))
+        };
+        // The rolled edge: a quarter round over the last stretch of the skin, thickness long, that dips from the skin's thickness to the clearance where it ends.
+        let a = if rim > 1e-6 * r { (end - s) / rim } else { 1.0 };
+        let dip = if a < 1.0 { rim * (1.0 - (1.0 - (1.0 - a) * (1.0 - a)).sqrt()) } else { 0.0 };
+        let (rho_img, mut z_img) = (at.0 - out.0 * dip, at.1 - out.1 * dip);
+        // The face is not level with the eye's middle (it falls away behind it): its height is carried along the fillet and let go of by the time it meets the ball.
+        if s < p.s_f {
+            let k = 1.0 - s / p.s_f;
+            z_img += z * k * k;
+        }
+        Some(Vec3::new(rho_img * phi.cos(), rho_img * phi.sin(), z_img))
+    }
+}
+
+/// The points among `points` (as for `fit`) that skin lids over an eye move, and where each goes. Sorted by point number. Masked clay stays put and half-masked clay goes half way.
+pub fn fit_skin(points: &[(u32, Vec3, f32)], skin: &Skin, params: &Params) -> Vec<(u32, Vec3)> {
+    let skin = &skin.on_the_face(points);
+    let side = skin.up.cross(skin.forward);
+    let reach = (skin.extent(params) + skin.radius) * 1.5;
+    let mut moves: Vec<(u32, Vec3)> = points
+        .par_iter()
+        .filter_map(|&(v, p, keep)| {
+            let rel = p - skin.centre;
+            if keep <= 0.0 || rel.length() > reach {
+                return None;
+            }
+            let to = skin.target(rel.dot(side), rel.dot(skin.up), rel.dot(skin.forward), params)?;
+            let to = skin.centre + side * to.x + skin.up * to.y + skin.forward * to.z;
+            let to = p + (to - p) * keep;
+            (to != p && to.is_finite()).then_some((v, to))
+        })
+        .collect();
+    moves.sort_unstable_by_key(|m| m.0);
+    moves
+}
+
 /// The box (corners `lo` and `hi`) of a part that sits in one object's space, in another's: the box round its eight corners carried over.
 pub fn box_in(lo: Vec3, hi: Vec3, to: Affine3A) -> (Vec3, Vec3) {
     let mut out = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
@@ -340,5 +547,204 @@ mod tests {
         let to = Affine3A::from_rotation_translation(glam::Quat::from_rotation_z(std::f32::consts::FRAC_PI_2), Vec3::new(10.0, 0.0, 0.0));
         let (lo, hi) = box_in(Vec3::new(0.0, 0.0, 0.0), Vec3::new(2.0, 1.0, 1.0), to);
         assert!((lo - Vec3::new(9.0, 0.0, 0.0)).length() < 1e-5 && (hi - Vec3::new(10.0, 2.0, 1.0)).length() < 1e-5, "{lo} {hi}");
+    }
+
+    // ---- Skin lids: an upper and a lower lid over the ball, with a rolled rim ----
+
+    /// A unit sphere head with the ball (radius `EYE_R`) sitting just proud of its skin, looking out along +Z, and the lids' parameters as the panel's default shares of the radius.
+    fn skin_scene(upper: Option<Lid>, lower: Option<Lid>, tilt_degrees: f32) -> (SculptMesh, Skin, Params) {
+        let head = SculptMesh::icosphere(6, 1.0);
+        let skin = Skin::new(Vec3::new(0.0, 0.0, 1.03), Vec3::Y, Vec3::Z, EYE_R, upper, lower, tilt_degrees.to_radians());
+        (head, skin, Params { clearance: 0.06 * EYE_R, reach: 0.3 * EYE_R })
+    }
+
+    fn skin_fit(head: &SculptMesh, skin: &Skin, params: &Params) -> (Vec<Vec3>, Vec<(u32, Vec3)>) {
+        let points: Vec<(u32, Vec3, f32)> = head.pos.iter().enumerate().map(|(i, &p)| (i as u32, p, head.free(i))).collect();
+        let moves = fit_skin(&points, skin, params);
+        let mut pos = head.pos.to_vec();
+        apply(&mut pos, &moves);
+        (pos, moves)
+    }
+
+    /// Whether a point of the skin is on show: outside the ball by the clearance or more (past the lip the clay tucks into the ball, out of sight).
+    fn showing(after: &[Vec3], v: u32, skin: &Skin, params: &Params) -> bool {
+        (after[v as usize] - skin.centre).length() > EYE_R + params.clearance - 0.002
+    }
+
+    /// How far the skin goes on past the lip under it, along the ball (the larger of the rim and the clearance, and not less than 2% of the radius).
+    const TUCK: f32 = 0.08 * EYE_R;
+
+    const UPPER: Lid = Lid { cover: 0.35, rim: 0.08 };
+    const LOWER: Lid = Lid { cover: 0.2, rim: 0.06 };
+
+    #[test]
+    fn the_upper_lid_comes_down_by_its_cover_and_leaves_the_eye_open_below_its_edge() {
+        let (head, skin, params) = skin_scene(Some(UPPER), None, 0.0);
+        let (after, moves) = skin_fit(&head, &skin, &params);
+        assert!(moves.len() > 200, "{} moved", moves.len());
+        let edge = EYE_R * (1.0 - UPPER.cover);
+        let (mut over, mut lowest) = (0, f32::MAX);
+        for &(v, _) in moves.iter().filter(|m| showing(&after, m.0, &skin, &params)) {
+            let rel = after[v as usize] - skin.centre;
+            // Skin over the front of the ball: its height is not below the edge (the rolled rim dips a little at the very edge, and the skin lies along the ball under it).
+            if rel.z > 0.3 * EYE_R && rel.x.abs() < 0.1 * EYE_R && rel.length() < EYE_R + params.clearance + UPPER.rim * EYE_R + 0.01 {
+                over += 1;
+                lowest = lowest.min(rel.y);
+            }
+        }
+        assert!(over > 20, "only {over} points lie over the ball");
+        assert!(lowest > edge - TUCK - 0.012, "the lid comes down to {lowest}, past its edge at {edge}");
+        // It does come down to the edge, not stop short of it.
+        assert!(lowest < edge + 0.03, "the lid stops at {lowest}, short of its edge at {edge}");
+        // Below the edge, in front of the ball, there is no clay: the eye is open.
+        for (v, p) in after.iter().enumerate() {
+            let rel = *p - skin.centre;
+            if rel.z > 0.3 * EYE_R && rel.x.abs() < 0.1 * EYE_R && rel.y < edge - TUCK - 0.012 && rel.x.hypot(rel.y) < 0.9 * EYE_R {
+                assert!(rel.length() < EYE_R, "point {v} stands over the open eye at {rel}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_upper_and_lower_lids_leave_an_open_almond_and_each_has_its_own_cover() {
+        let (head, skin, params) = skin_scene(Some(UPPER), Some(LOWER), 0.0);
+        let (after, moves) = skin_fit(&head, &skin, &params);
+        let (mut top, mut bottom) = (f32::MAX, f32::MIN);
+        for &(v, _) in moves.iter().filter(|m| showing(&after, m.0, &skin, &params)) {
+            let rel = after[v as usize] - skin.centre;
+            if rel.z > 0.3 * EYE_R && rel.x.abs() < 0.1 * EYE_R && rel.length() < EYE_R + params.clearance + 0.1 * EYE_R + 0.01 {
+                if rel.y > 0.0 {
+                    top = top.min(rel.y);
+                } else {
+                    bottom = bottom.max(rel.y);
+                }
+            }
+        }
+        // Upper lid to 0.35 of the radius down from the top, lower to 0.2 up from the bottom.
+        assert!(top < EYE_R * 0.65 + 0.03 && top > EYE_R * 0.65 - TUCK - 0.012, "upper edge at {top}");
+        assert!(bottom > -EYE_R * 0.8 - 0.03 && bottom < -EYE_R * 0.8 + TUCK + 0.012, "lower edge at {bottom}");
+        for p in after.iter() {
+            let rel = *p - skin.centre;
+            if rel.z > 0.3 * EYE_R && rel.x.abs() < 0.1 * EYE_R && rel.y < EYE_R * 0.65 - TUCK - 0.012 && rel.y > -EYE_R * 0.8 + TUCK + 0.012 && rel.x.hypot(rel.y) < 0.9 * EYE_R {
+                assert!(rel.length() < EYE_R, "clay stands over the open eye at {rel}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_rim_is_a_rounded_lip_of_its_thickness_that_touches_the_ball_at_the_clearance() {
+        let (head, skin, params) = skin_scene(Some(UPPER), Some(LOWER), 0.0);
+        let (after, moves) = skin_fit(&head, &skin, &params);
+        // No skin on show is nearer the eye than the clearance, and the lip comes right down to it (the clay tucked in under it is inside the ball, out of sight).
+        let ds: Vec<f32> = moves.iter().map(|&(v, _)| (after[v as usize] - skin.centre).length() - EYE_R).filter(|d| *d > params.clearance - 0.002).collect();
+        let nearest = ds.iter().cloned().fold(f32::MAX, f32::min);
+        assert!(nearest > params.clearance - 2.5e-3, "a point is {nearest} from the ball, nearer than the clearance {}", params.clearance);
+        assert!(nearest < params.clearance + 0.006, "the lip stops {nearest} from the ball, short of the clearance {}", params.clearance);
+        // The skin over the ball lies a thickness out: the median over the upper lid is the clearance plus its rim.
+        let mut over: Vec<f32> = moves
+            .iter()
+            .filter(|&&(v, _)| {
+                let rel = after[v as usize] - skin.centre;
+                rel.z > 0.3 * EYE_R && rel.y > 0.0 && rel.x.abs() < 0.1 * EYE_R && showing(&after, v, &skin, &params)
+            })
+            .map(|&(v, _)| (after[v as usize] - skin.centre).length() - EYE_R)
+            .collect();
+        assert!(over.len() > 8, "{} points down the middle of the upper lid", over.len());
+        over.sort_by(|a, b| a.total_cmp(b));
+        let median = over[over.len() / 2];
+        let want = params.clearance + UPPER.rim * EYE_R;
+        assert!((median - want).abs() < 0.003, "the upper lid's skin lies {median} from the ball, not {want}");
+        assert!(over.iter().all(|d| *d < want + 1e-3), "something stands past the skin's thickness {want}");
+        // The rim is round: the distance from the ball rises through the lip's thickness, from the clearance at its edge.
+        assert!(over[0] < want - 0.002, "the lip's edge is {} from the ball", over[0]);
+    }
+
+    /// The sheet's points along a strip out from the eye's axis, as (how far out they were, where they are now), far to near.
+    fn strip_profile(head: &SculptMesh, after: &[Vec3], skin: &Skin, along: Vec3, across: Vec3) -> Vec<(f32, Vec3)> {
+        let mut strip: Vec<(f32, Vec3)> = Vec::new();
+        for (v, &p) in head.pos.iter().enumerate() {
+            let rel = p - skin.centre;
+            if after[v] != p && rel.dot(across).abs() < 0.012 && rel.dot(along) > 0.0 && rel.dot(along) < 1.5 * EYE_R && rel.z < 0.1 && rel.z > -0.5 {
+                strip.push((rel.dot(along), after[v]));
+            }
+        }
+        strip.sort_by(|a, b| b.0.total_cmp(&a.0));
+        strip
+    }
+
+    #[test]
+    fn the_skin_runs_from_the_face_onto_the_ball_with_no_step_up_the_lid_or_round_the_widest_point() {
+        let (head, skin, params) = skin_scene(Some(UPPER), Some(LOWER), 0.0);
+        let (after, _) = skin_fit(&head, &skin, &params);
+        // Up through the middle of the upper lid, down through the lower, and out sideways at the eye's widest point (a corner, where only the fillet is).
+        for (along, across) in [(Vec3::Y, Vec3::X), (Vec3::X, Vec3::Y), (-Vec3::Y, Vec3::X)] {
+            let strip = strip_profile(&head, &after, &skin, along, across);
+            assert!(strip.len() > 6, "{} points in the strip", strip.len());
+            for w in strip.windows(2) {
+                // The sheet is laid on the profile a step at a time: neighbours end up about as far apart as they were (the lip's roll and the heights of the face add a little).
+                let was = w[0].0 - w[1].0;
+                let step = (w[0].1 - w[1].1).length();
+                assert!(step < 2.5 * was + 0.034, "a step of {step} where the points were {was} apart, at {}", w[1].0);
+                // And no jump in how far the skin stands from the eye's surface: a ledge is a sudden change in it.
+                let (d0, d1) = ((w[0].1 - skin.centre).length() - EYE_R, (w[1].1 - skin.centre).length() - EYE_R);
+                assert!((d0 - d1).abs() < 2.0 * was + 0.004, "the distance from the eye jumps from {d0} to {d1} at {}", w[1].0);
+            }
+        }
+    }
+
+    #[test]
+    fn the_fillet_rolls_the_face_into_the_ball_round_the_whole_eye_with_no_lid_there() {
+        // Cover 0: no lid, only the fillet round the eye. The face rises smoothly to the ball's skin: nothing stands nearer than the clearance, nothing folds over.
+        let none = Lid { cover: 0.0, rim: 0.08 };
+        let (head, skin, params) = skin_scene(Some(none), None, 0.0);
+        let (after, moves) = skin_fit(&head, &skin, &params);
+        assert!(moves.len() > 100);
+        for &(v, _) in moves.iter().filter(|m| showing(&after, m.0, &skin, &params)) {
+            let d = (after[v as usize] - skin.centre).length() - EYE_R;
+            assert!(d > params.clearance - 3e-3, "a point is {d} from the ball");
+        }
+        let n = folded(&head.pos, &after, &head.tris);
+        assert!(n * 100 < head.tris.len(), "{n} of {} triangles fold", head.tris.len());
+    }
+
+    #[test]
+    fn the_lids_fit_without_folding_the_clay_over_much() {
+        let (head, skin, params) = skin_scene(Some(UPPER), Some(LOWER), 5.0);
+        let (after, _) = skin_fit(&head, &skin, &params);
+        let n = folded(&head.pos, &after, &head.tris);
+        assert!(n * 100 < head.tris.len(), "{n} of {} triangles fold", head.tris.len());
+        assert!(after.iter().all(|p| p.is_finite()));
+    }
+
+    #[test]
+    fn tilt_turns_the_edge_about_the_way_the_eye_looks() {
+        // The upper lid's deepest point is at the top with no tilt, and 30 degrees counter-clockwise (towards -X, as the +X corner rises) with it.
+        let apex = |tilt: f32| {
+            let (head, skin, params) = skin_scene(Some(UPPER), None, tilt);
+            let (after, moves) = skin_fit(&head, &skin, &params);
+            // The point of the lid nearest the eye's axis seen from in front is where the edge comes deepest.
+            let lip = moves.iter().filter(|m| showing(&after, m.0, &skin, &params)).map(|&(v, _)| after[v as usize] - skin.centre).filter(|r| r.z > 0.1 * EYE_R).min_by(|a, b| a.x.hypot(a.y).total_cmp(&b.x.hypot(b.y))).expect("a lid");
+            lip.y.atan2(lip.x).to_degrees()
+        };
+        let (level, tilted) = (apex(0.0), apex(30.0));
+        assert!((level - 90.0).abs() < 12.0, "the lid's deepest point is at {level} degrees");
+        assert!((tilted - level - 30.0).abs() < 12.0, "tilted by {} degrees", tilted - level);
+    }
+
+    #[test]
+    fn masked_clay_is_left_by_the_skin_and_a_far_eye_moves_nothing() {
+        let (head, skin, params) = skin_scene(Some(UPPER), Some(LOWER), 0.0);
+        let points: Vec<(u32, Vec3, f32)> = head.pos.iter().enumerate().map(|(i, &p)| (i as u32, p, head.free(i))).collect();
+        let free = fit_skin(&points, &skin, &params);
+        let half: Vec<(u32, Vec3, f32)> = points.iter().map(|&(v, p, _)| (v, p, 0.5)).collect();
+        let held: Vec<(u32, Vec3, f32)> = points.iter().map(|&(v, p, _)| (v, p, 0.0)).collect();
+        assert!(fit_skin(&held, &skin, &params).is_empty());
+        let halved = fit_skin(&half, &skin, &params);
+        assert_eq!(halved.len(), free.len());
+        for (a, b) in free.iter().zip(&halved) {
+            assert!(((points[a.0 as usize].1 + a.1) * 0.5 - b.1).length() < 1e-5);
+        }
+        let far = Skin { centre: Vec3::new(9.0, 0.0, 0.0), ..skin };
+        assert!(fit_skin(&points, &far, &params).is_empty());
     }
 }

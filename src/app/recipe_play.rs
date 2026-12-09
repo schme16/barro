@@ -490,7 +490,11 @@ impl BarroApp {
                     return Ok(());
                 }
                 let eye = self.recipe_id(&l.eye)?;
-                self.lids_recipe(ctx, eye, l.clearance, l.reach).map_err(str::to_string)?;
+                let skin = (l.upper.is_some() || l.lower.is_some()).then(|| {
+                    let lid = |e: crate::recipe::LidEdge| crate::lids::Lid { cover: e.cover, rim: e.rim };
+                    super::lids::SkinLids { upper: l.upper.map(lid), lower: l.lower.map(lid), tilt: l.tilt.unwrap_or(0.0) }
+                });
+                self.lids_recipe(ctx, eye, l.clearance, l.reach, skin).map_err(str::to_string)?;
                 run.phase = Phase::Working(Work::Lids);
             }
             Step::Fur(f) => {
