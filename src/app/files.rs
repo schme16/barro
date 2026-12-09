@@ -686,7 +686,7 @@ impl BarroApp {
         let (p, line) = (path.clone(), said.clone());
         self.start_job(ctx, Kind::Bake { path, said }, move |progress| {
             let (low, high, built) = crate::baking::export(&p, &snap.into_scene(), &opts, progress)?;
-            let mut text = format!("Exported {} and {} ({} parts, {} charts, {:.0}% of the map)", short(&low), short(&high), built.parts.len(), built.charts, built.coverage * 100.0);
+            let mut text = format!("Exported {} and {} ({} parts, {} charts, {:.0}% of the map, texels {:.1} times too coarse or fine at worst, {:.1} on average)", short(&low), short(&high), built.parts.len(), built.charts, built.coverage * 100.0, built.worst_stretch, built.mean_stretch);
             for note in &built.notes {
                 log::warn!("export for baking: {note}");
             }

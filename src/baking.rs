@@ -46,6 +46,7 @@ use crate::io::{Progress, Scene};
 use crate::mesh::{SculptMesh, is_blank};
 use crate::multires::{self, Source};
 use crate::rebake::{self, Seams};
+use crate::uvislands;
 use crate::remesh::{Ctl, Stop};
 use crate::units::Unit;
 
@@ -105,6 +106,9 @@ pub struct Options {
     pub sets_as_seams: bool,
     /// A chart stops along the seam lines drawn on the model (`lines.rs`), laid on the low by where they run.
     pub seam_lines: bool,
+    /// About how many UV islands the whole low is cut into (parts that are separate pieces get one each at least), laid flat with as little stretch as they
+    /// go and packed tight (`uvislands.rs`); 0 grows charts only while a triangle faces about the way its chart does (`rebake::unwrap_seamed`: many small ones).
+    pub islands: usize,
     /// Leave out the triangles that are hidden.
     pub visible_only: bool,
     /// The scene's unit, and the file's (glTF says metres).
@@ -131,7 +135,7 @@ pub enum Size {
 
 impl Default for Options {
     fn default() -> Options {
-        Options { parts: Parts::Objects, high: HighFrom::TopLevel, low: LowFrom::Decimate(Target::Tris(10_000)), explode: None, side: 2048, sets_as_seams: true, seam_lines: true, visible_only: true, from: Unit::Mm, to: Unit::M, size: Size::Scene, min_tris: 200, budgets: Vec::new() }
+        Options { parts: Parts::Objects, high: HighFrom::TopLevel, low: LowFrom::Decimate(Target::Tris(10_000)), explode: None, side: 2048, sets_as_seams: true, seam_lines: true, islands: 10, visible_only: true, from: Unit::Mm, to: Unit::M, size: Size::Scene, min_tris: 200, budgets: Vec::new() }
     }
 }
 
@@ -234,6 +238,9 @@ pub struct Built {
     /// How many charts the UVs came to, and how much of the square they cover.
     pub charts: usize,
     pub coverage: f32,
+    /// How much the worst triangle of the low's UVs stretches the surface, and the average by area (1 is none, 2 is a texel twice too coarse or too fine one way).
+    pub worst_stretch: f32,
+    pub mean_stretch: f32,
     /// Things the person should know (a level that wasn't there, a part that lost its low).
     pub notes: Vec<String>,
 }
@@ -568,7 +575,7 @@ fn split(objects: Vec<Object>, lows: Vec<Piece>, opts: &Options, notes: &mut Vec
 // UVs
 
 /// Unwraps every part's low into one square: charts that stop at the seams, packed at one size.
-fn unwrap_lows(parts: &[(String, Piece, Piece)], seam_lines: &[Vec<Vec<Vec3>>], owners: &[usize], opts: &Options, ctl: &Ctl) -> Result<(Vec<Vec<[f32; 2]>>, usize, f32), Stop> {
+fn unwrap_lows(parts: &[(String, Piece, Piece)], seam_lines: &[Vec<Vec<Vec3>>], owners: &[usize], opts: &Options, ctl: &Ctl) -> Result<Unwrapped, Stop> {
     // The parts side by side in one mesh, so one packing covers them (they share no points, so no chart joins two parts).
     let (mut pos, mut tris, mut sets) = (Vec::new(), Vec::new(), Vec::new());
     // The seam lines, laid on each part's own low (a line is laid only where it runs beside the low), in the numbers of the whole.
@@ -585,15 +592,32 @@ fn unwrap_lows(parts: &[(String, Piece, Piece)], seam_lines: &[Vec<Vec<Vec3>>], 
         sets.extend(if low.sets.len() == low.tris.len() { low.sets.clone() } else { vec![0; low.tris.len()] });
     }
     let seam_sets: &[u16] = if opts.sets_as_seams && sets.iter().any(|&s| s != 0) { &sets } else { &[] };
-    let got = rebake::unwrap_seamed(&pos, &tris, opts.side, &Seams { sets: seam_sets, edges: (!cuts.is_empty()).then_some(&cuts) }, ctl)?;
+    let seams = Seams { sets: seam_sets, edges: (!cuts.is_empty()).then_some(&cuts) };
+    let (uv, charts, area, worst_stretch, mean_stretch) = if opts.islands > 0 {
+        let got = uvislands::unwrap_islands(&pos, &tris, opts.side, &seams, opts.islands, ctl)?;
+        (got.uv, got.charts, got.coverage, got.worst, got.mean)
+    } else {
+        let got = rebake::unwrap_seamed(&pos, &tris, opts.side, &seams, ctl)?;
+        let area: f32 = got.uv.chunks(3).map(|q| { let (a, b, c) = (glam::Vec2::from(q[0]), glam::Vec2::from(q[1]), glam::Vec2::from(q[2])); (b - a).perp_dot(c - a).abs() * 0.5 }).sum();
+        let (worst, mean) = uvislands::stretch_of(&pos, &tris, &got.uv);
+        (got.uv, got.charts, area, worst, mean)
+    };
     let mut uvs = Vec::with_capacity(parts.len());
     let mut at = 0;
     for (_, low, _) in parts.iter() {
-        uvs.push(got.uv[at * 3..(at + low.tris.len()) * 3].to_vec());
+        uvs.push(uv[at * 3..(at + low.tris.len()) * 3].to_vec());
         at += low.tris.len();
     }
-    let area: f32 = got.uv.chunks(3).map(|q| { let (a, b, c) = (glam::Vec2::from(q[0]), glam::Vec2::from(q[1]), glam::Vec2::from(q[2])); (b - a).perp_dot(c - a).abs() * 0.5 }).sum();
-    Ok((uvs, got.charts, area))
+    Ok(Unwrapped { uvs, charts, coverage: area, worst_stretch, mean_stretch })
+}
+
+/// The UVs of every part's low, and how they came out.
+struct Unwrapped {
+    uvs: Vec<Vec<[f32; 2]>>,
+    charts: usize,
+    coverage: f32,
+    worst_stretch: f32,
+    mean_stretch: f32,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -670,7 +694,7 @@ pub fn build(scene: &Scene, opts: &Options, ctl: &Ctl) -> Result<Built, Stop> {
         return Err(failed("no part has both a high and a low to write"));
     }
     let after = Ctl { say: &|f| (ctl.say)(0.7 + 0.2 * f), cancel: ctl.cancel };
-    let (uvs, charts, area) = unwrap_lows(&split, &seam_lines, &owners, opts, &after)?;
+    let Unwrapped { uvs, charts, coverage, worst_stretch, mean_stretch } = unwrap_lows(&split, &seam_lines, &owners, opts, &after)?;
     let mut parts: Vec<Part> = split.into_iter().zip(uvs).map(|((name, low, high), uv)| Part { name, low, uv, high }).collect();
     let height_of = parts.iter().filter_map(|p| p.high.bounds()).map(|(a, b)| (a.y, b.y)).reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)));
     if let Some(gap) = opts.explode {
@@ -708,7 +732,7 @@ pub fn build(scene: &Scene, opts: &Options, ctl: &Ctl) -> Result<Built, Stop> {
         }
     }
     (ctl.say)(0.9);
-    Ok(Built { parts, charts, coverage: area, notes })
+    Ok(Built { parts, charts, coverage, worst_stretch, mean_stretch, notes })
 }
 
 /// Where the pair of `path` goes: `name.glb` makes `name_low.glb` and `name_high.glb`.

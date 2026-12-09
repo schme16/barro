@@ -97,6 +97,9 @@ mod rigik;
 mod rigpose;
 mod skeleton;
 mod rebake;
+mod uvislands;
+#[cfg(test)]
+mod uvislands_tests;
 mod baking;
 #[cfg(test)]
 mod baking_tests;

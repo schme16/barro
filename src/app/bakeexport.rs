@@ -37,6 +37,8 @@ pub(super) struct Ask {
     /// How big the model comes out in the files.
     size: Size,
     sets_as_seams: bool,
+    /// About how many UV islands the low is cut into (0 for many small planar charts).
+    islands: usize,
     /// Cut the UVs along the seam lines drawn with the Lines tool.
     seam_lines: bool,
     /// The quad retopology follows the guide lines drawn with the Lines tool.
@@ -99,6 +101,7 @@ impl Ask {
             budgets,
             side: self.side,
             sets_as_seams: self.sets_as_seams,
+            islands: self.islands,
             seam_lines: self.seam_lines && self.facts.seams > 0,
             visible_only: self.visible_only,
             from,
@@ -155,6 +158,7 @@ impl BarroApp {
             budgets: f.names.iter().map(|n| (n.clone(), false, 500)).collect(),
             size: Size::Scene,
             sets_as_seams: true,
+            islands: 10,
             seam_lines: true,
             guide_lines: true,
             visible_only: f.hidden,
@@ -203,6 +207,9 @@ impl BarroApp {
         }
         if let Some(s) = side {
             ask.side = s;
+        }
+        if let Some(n) = b.islands {
+            ask.islands = n;
         }
         ask.explode = explode;
         if objects_only {
@@ -314,6 +321,11 @@ impl BarroApp {
                         ui.selectable_value(&mut ask.side, s, format!("{s} \u{d7} {s}"));
                     }
                 });
+            });
+            ui.horizontal(|ui| {
+                ui.label("About");
+                ui.add(egui::DragValue::new(&mut ask.islands).range(0..=1000).speed(0.2)).on_hover_text("How many islands the UVs are cut into in all, each laid flat with as little stretch as it will go: about 10 suits a creature. Seams go where a person would put them (creases, the back and underside, face set borders and seam lines), and a part with its own face set or object gets at least one. 0 keeps many small planar charts instead");
+                ui.label("UV islands");
             });
             if ask.facts.sets {
                 ui.checkbox(&mut ask.sets_as_seams, "Cut the UVs along face set borders").on_hover_text("A chart of the UVs stops where one face set meets another, so each set can be painted and bent on its own");

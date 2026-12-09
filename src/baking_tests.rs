@@ -713,9 +713,10 @@ fn seam_lines_are_left_to_the_object_they_were_drawn_on() {
     second.props.transform = glam::Affine3A::from_translation(Vec3::new(40.0, 0.0, 0.0)).to_cols_array();
     first.more = vec![second];
     let plain = Scene { lines: Arc::default(), ..first.clone() };
-    let with = run(&first, &Options { seam_lines: true, ..options() });
-    let without = run(&plain, &Options { seam_lines: true, ..options() });
-    let solo = |s: &Scene| run(&Scene { more: Vec::new(), ..s.clone() }, &Options { seam_lines: true, ..options() }).charts;
+    // (With the planar charts, whose count the seam raises; with islands the count is the one asked for, seam or not.)
+    let with = run(&first, &Options { seam_lines: true, islands: 0, ..options() });
+    let without = run(&plain, &Options { seam_lines: true, islands: 0, ..options() });
+    let solo = |s: &Scene| run(&Scene { more: Vec::new(), ..s.clone() }, &Options { seam_lines: true, islands: 0, ..options() }).charts;
     assert_eq!(with.parts.len(), 2);
     assert!(with.charts > without.charts, "the seam added no charts ({} and {})", with.charts, without.charts);
     // The charts the seam added are all the first ball's: the first ball alone gains the same number.
