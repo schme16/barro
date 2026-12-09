@@ -359,7 +359,8 @@ fn grainy_clay_still_comes_out_in_few_islands_without_overlap() {
     let planar = run(&scene, &options(0));
     let built = run(&scene, &options(10));
     assert_sound("grainy", &built, 2048);
-    assert!(built.charts < 150 && built.charts * 10 < planar.charts, "{} charts against {} planar", built.charts, planar.charts);
+    // (53 islands before small charts that will not join a neighbour all the way along were let hang off one by a hinge.)
+    assert!(built.charts <= 50 && built.charts * 10 < planar.charts, "{} charts against {} planar", built.charts, planar.charts);
     assert!(built.coverage > planar.coverage + 0.15, "{:.0}% against {:.0}%", built.coverage * 100.0, planar.coverage * 100.0);
 }
 
@@ -458,4 +459,105 @@ fn a_recipes_bake_can_say_how_many_islands() {
     assert_eq!(islands(r#", "islands": 12"#), Some(12));
     assert_eq!(islands(r#", "islands": 0"#), Some(0));
     assert!(Recipe::parse(r#"[ { "step": "bake", "path": "out/x", "islands": 5000 } ]"#).unwrap_err().contains("islands"));
+}
+
+/// The islands of a bare triangle mesh, with no face sets or seam lines: (islands, worst stretch, triangles flipped, overlapping texels).
+fn unwrap_bare(pos: &[Vec3], tris: &[[u32; 3]], islands: usize) -> (usize, f32, usize, usize) {
+    let (cancel, say) = (AtomicBool::new(false), |_: f32| {});
+    let got = crate::uvislands::unwrap_islands(pos, tris, 1024, &crate::rebake::Seams::default(), islands, &Ctl { say: &say, cancel: &cancel }).unwrap();
+    (got.charts, got.worst, flipped(&got.uv), overlapping(&got.uv, 1024))
+}
+
+/// A cone with its tip at the top, `rings` rings of `around` points down to a base circle of radius 1, `slope` the sine of its half angle (a flat disk is 1).
+fn cone(rings: usize, around: usize, slope: f32) -> (Vec<Vec3>, Vec<[u32; 3]>) {
+    let height = (1.0 - slope * slope).sqrt() / slope;
+    let mut pos = vec![Vec3::new(0.0, height, 0.0)];
+    for r in 1..=rings {
+        let f = r as f32 / rings as f32;
+        pos.extend((0..around).map(|i| {
+            let a = i as f32 / around as f32 * std::f32::consts::TAU;
+            Vec3::new(a.cos() * f, height * (1.0 - f), a.sin() * f)
+        }));
+    }
+    let at = |r: usize, i: usize| 1 + (r - 1) * around + i % around;
+    let mut tris: Vec<[u32; 3]> = (0..around).map(|i| [0, at(1, i + 1) as u32, at(1, i) as u32]).collect();
+    for r in 1..rings {
+        for i in 0..around {
+            tris.push([at(r, i) as u32, at(r, i + 1) as u32, at(r + 1, i) as u32]);
+            tris.push([at(r, i + 1) as u32, at(r + 1, i + 1) as u32, at(r + 1, i) as u32]);
+        }
+    }
+    (pos, tris)
+}
+
+#[test]
+fn a_cone_is_slit_open_and_lies_flat_in_one_island() {
+    // The surface of a cone has all its curve in the tip, so a slit from the tip to the rim opens it into a sector with no stretch; before, the tip was spread
+    // over every triangle and the cone cut into wedges.
+    for slope in [0.3f32, 0.45, 0.6] {
+        let (pos, tris) = cone(6, 24, slope);
+        let (charts, worst, flips, overlaps) = unwrap_bare(&pos, &tris, 1);
+        assert_eq!((charts, flips, overlaps), (1, 0, 0), "slope {slope}: {charts} islands, {flips} flipped, {overlaps} overlapping texels");
+        assert!(worst < 1.7, "slope {slope}: stretch {worst:.2}");
+    }
+}
+
+/// A flat square grid of `n` by `n` squares with the middle `hole` by `hole` squares left out: a ring that no disk covers.
+fn square_ring(n: usize, hole: usize) -> (Vec<Vec3>, Vec<[u32; 3]>) {
+    let pos: Vec<Vec3> = (0..=n).flat_map(|y| (0..=n).map(move |x| Vec3::new(x as f32, y as f32, 0.0))).collect();
+    let at = |x: usize, y: usize| (y * (n + 1) + x) as u32;
+    let mut tris = Vec::new();
+    for y in 0..n {
+        for x in 0..n {
+            if (n - hole) / 2 <= x && x < (n + hole) / 2 && (n - hole) / 2 <= y && y < (n + hole) / 2 {
+                continue;
+            }
+            tris.push([at(x, y), at(x + 1, y + 1), at(x + 1, y)]);
+            tris.push([at(x, y), at(x, y + 1), at(x + 1, y + 1)]);
+        }
+    }
+    (pos, tris)
+}
+
+#[test]
+fn a_ring_is_slit_from_its_hole_to_its_rim_and_stays_one_island() {
+    // Flat, so one slit lays it out with no stretch; before, a ring was halved into two bent strips.
+    let (pos, tris) = square_ring(16, 6);
+    let (charts, worst, flips, overlaps) = unwrap_bare(&pos, &tris, 1);
+    assert_eq!((charts, flips, overlaps), (1, 0, 0), "{charts} islands, {flips} flipped, {overlaps} overlapping texels");
+    assert!(worst < 1.1, "stretch {worst:.2}");
+}
+
+/// The creature with the features the lids and the fur make: two sharp conical sockets in the face and five cones standing on the head, pulled out of the clay
+/// along its normals.
+fn featured() -> SculptMesh {
+    let mut m = creature();
+    let n = crate::rebake::vertex_normals(&m.pos, &m.tris);
+    let head = Vec3::new(0.0, 1.1, 0.35);
+    let on_head = |d: Vec3| {
+        let q = head + d.normalize() * 0.75;
+        m.pos.iter().copied().min_by(|a, b| a.distance(q).total_cmp(&b.distance(q))).unwrap()
+    };
+    let mut features = vec![(on_head(Vec3::new(0.5, 0.35, 1.0)), 0.3, -0.5), (on_head(Vec3::new(-0.5, 0.35, 1.0)), 0.3, -0.5)];
+    for d in [Vec3::new(0.0, 1.0, 0.3), Vec3::new(0.5, 0.9, 0.0), Vec3::new(-0.5, 0.9, 0.0), Vec3::new(0.3, 0.8, 0.6), Vec3::new(-0.3, 0.8, 0.6)] {
+        features.push((on_head(d), 0.18, 0.7));
+    }
+    // A thin raised lip round each socket, as a lid has.
+    let lip = |p: Vec3| features[..2].iter().map(|(c, r, _)| 0.12 * (1.0 - (p.distance(*c) - r).abs() / 0.04).max(0.0)).sum::<f32>();
+    let pos: Vec<Vec3> = m.pos.iter().zip(&n).map(|(p, n)| *p + *n * (lip(*p) + features.iter().map(|(c, r, h)| h * (1.0 - p.distance(*c) / r).max(0.0)).sum::<f32>())).collect();
+    m.set_positions(pos);
+    m
+}
+
+#[test]
+fn sharp_sockets_and_cones_come_out_sound_in_a_few_islands() {
+    // Two sockets with a lip and five cones: each cone is one island (slit open), not wedges, so a creature with fur and lids stays in the tens. Stretch stayed
+    // above the bound here before (4.1: a lone triangle of a chart was judged against the smoothed surface it was not laid out on).
+    let scene = scene_of(&featured(), "Featured");
+    let built = run(&scene, &options(10));
+    assert_sound("featured", &built, 2048);
+    let low = &built.parts[0];
+    let n = charts_of(&low.low.tris, &low.uv).into_iter().collect::<std::collections::HashSet<_>>().len();
+    assert!(n <= 32, "{n} islands");
+    assert!(built.coverage > 0.5, "{:.0}% of the map", built.coverage * 100.0);
 }

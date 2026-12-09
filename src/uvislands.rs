@@ -10,13 +10,16 @@
 //!    neighbouring chart they fit better (a chart's own mean normal and middle) with the border's length counted at a price per edge. An edge is cheap
 //!    where a seam hides: a concave crease, a sharp fold, the back and the underside (the front is +Z), so borders settle there.
 //! 3. **Flattening.** Each chart is laid flat by least squares conformal maps (Levy, Petitjean, Ray and Maillot), solved by conjugate gradients from a
-//!    planar start. A chart that is not a disk (a hole, a pinched point), folds over itself or stretches the surface past [`STRETCH`] is cut in two and
-//!    tried again; then small charts are folded into the neighbour they share most with while the result still flattens well, down towards the count asked.
+//!    planar start. A slit is cut inside a chart first where one saves a chart: from each hole to the rim, and from each cone (a sharp tip, such as a lid's
+//!    socket or a tuft of fur) to the rim or another slit, which a conformal map could not lay flat otherwise (`slit_cuts`). A chart that still is not a disk
+//!    (a handle, a pinched point), folds over itself or stretches the surface past [`STRETCH`] is cut in two and tried again; then small charts are folded into
+//!    the neighbour they share most with while the result still flattens well, down towards the count asked, and one that will not join all the way along
+//!    hangs off its neighbour by a hinge instead, the rest of their border a slit (`hinge_cuts`).
 //! 4. **Packing.** Each chart is turned to a handful of angles, drawn as a bitmap of cells (with room round it for the gutter), and set in the lowest place
 //!    on the map where it fits (a bit field kept as the distance to the next filled cell along each row), at the biggest one scale for all the charts.
 
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 
 use glam::{Vec2, Vec3};
 use rayon::prelude::*;
@@ -41,6 +44,13 @@ const FRONT_SHRINK: f32 = 0.85;
 const FRONT_COST: f32 = 5.0;
 /// How much the distance from a chart's middle counts against a triangle, beside how far its normal is from the chart's.
 const COMPACT: f32 = 1.5;
+/// How far the corner angles round a point may fall short of (or run over) a full turn before it is a cone to slit open, and the most cones one chart is slit for.
+const CONE: f32 = 2.0;
+const MAX_CONES: usize = 6;
+/// A chart smaller than this share of an average chart (the whole's area over the islands asked for) that will not merge into a neighbour all the way along may
+/// hang off one by a hinge, as long a stretch of their border as each of these says (a share of the longest run of it).
+const HINGE_BELOW: f32 = 0.4;
+const HINGES: [f32; 2] = [0.5, 0.2];
 
 /// How hard the packing tries for `charts` charts: how many angles each is turned to, how many orders they are set down in, and how many cells a side the grid has.
 /// A few big charts get all the effort there is; hundreds of small ones pack well enough with little.
@@ -473,9 +483,13 @@ fn cluster(cx: &Ctx, sc: &mut Scratch, faces: &[u32], k: usize) -> Vec<Vec<u32>>
 
 /// A chart laid flat.
 struct Flat {
-    /// The points it uses, sorted, and where each lies in the flat, scaled so the flat's area is the surface's.
+    /// The points it lays flat, and where each lies in the flat, scaled so the flat's area is the surface's. A point a slit runs through is there twice or more
+    /// (once for each side), so these are not sorted or unique; `tris` is each triangle's corners in this numbering.
     verts: Vec<u32>,
+    tris: Vec<[usize; 3]>,
     uv: Vec<Vec2>,
+    /// The edges (as point pairs, the lower first) a slit runs along inside the chart, so a cone lies flat.
+    cuts: Vec<(u32, u32)>,
     /// The worst stretch among its triangles, and the stretch averaged by area.
     worst: f32,
     mean: f32,
@@ -535,13 +549,70 @@ pub fn stretch_of(pos: &[Vec3], tris: &[[u32; 3]], uv: &[[f32; 2]]) -> (f32, f32
     (worst, if area > 0.0 { (sum / area) as f32 } else { 1.0 })
 }
 
+/// The chart's points and each triangle's corners in them. With no cut that is every point once, in order; a cut edge parts the corners on its two sides, so
+/// a point on a slit is one point for each side, and the chart (a disk with a slit) is still one piece joined across every other edge.
+fn corners(cx: &Ctx, faces: &[u32], cuts: &[(u32, u32)]) -> (Vec<u32>, Vec<[usize; 3]>) {
+    if cuts.is_empty() {
+        let mut verts: Vec<u32> = faces.iter().flat_map(|&f| cx.tris[f as usize]).collect();
+        verts.sort_unstable();
+        verts.dedup();
+        let tris = faces.iter().map(|&f| cx.tris[f as usize].map(|v| verts.binary_search(&v).unwrap())).collect();
+        return (verts, tris);
+    }
+    let cut: HashSet<(u32, u32)> = cuts.iter().copied().collect();
+    let mut parent: Vec<usize> = (0..faces.len() * 3).collect();
+    fn find(p: &mut [usize], mut x: usize) -> usize {
+        while p[x] != x {
+            p[x] = p[p[x]];
+            x = p[x];
+        }
+        x
+    }
+    // The corner of a triangle (as its index in `faces` and the corner's number) on each side of an edge, joined with the other triangle's when the edge is not cut.
+    let mut seen: HashMap<(u32, u32), (usize, usize)> = HashMap::new();
+    for (i, &f) in faces.iter().enumerate() {
+        let t = cx.tris[f as usize];
+        for k in 0..3 {
+            let (a, b) = (t[k], t[(k + 1) % 3]);
+            let key = (a.min(b), a.max(b));
+            match seen.get(&key) {
+                Some(&(j, kj)) if !cut.contains(&key) => {
+                    let u = cx.tris[faces[j] as usize];
+                    for (v, ci) in [(a, k), (b, (k + 1) % 3)] {
+                        let cj = if u[kj] == v { kj } else { (kj + 1) % 3 };
+                        let (x, y) = (find(&mut parent, i * 3 + ci), find(&mut parent, j * 3 + cj));
+                        parent[x] = y;
+                    }
+                }
+                Some(_) => {}
+                None => {
+                    seen.insert(key, (i, k));
+                }
+            }
+        }
+    }
+    let (mut ids, mut verts): (HashMap<usize, usize>, Vec<u32>) = (HashMap::new(), Vec::new());
+    let tris = faces
+        .iter()
+        .enumerate()
+        .map(|(i, &f)| {
+            let t = cx.tris[f as usize];
+            [0, 1, 2].map(|k| {
+                let r = find(&mut parent, i * 3 + k);
+                *ids.entry(r).or_insert_with(|| {
+                    verts.push(t[k]);
+                    verts.len() - 1
+                })
+            })
+        })
+        .collect();
+    (verts, tris)
+}
+
 /// Lays a chart flat, or says no: it must be a disk (one edge loop round it and no hole), and flatten without folding over itself or stretching more than [`STRETCH`].
-fn flatten(cx: &Ctx, faces: &[u32]) -> Option<Flat> {
-    let mut verts: Vec<u32> = faces.iter().flat_map(|&f| cx.tris[f as usize]).collect();
-    verts.sort_unstable();
-    verts.dedup();
-    let local = |v: u32| verts.binary_search(&v).unwrap();
-    let tris: Vec<[usize; 3]> = faces.iter().map(|&f| cx.tris[f as usize].map(local)).collect();
+/// A slit along each of `cuts` is part of the chart: the disk is judged with it opened.
+fn flatten(cx: &Ctx, faces: &[u32], cuts: &[(u32, u32)]) -> Option<Flat> {
+    let (verts, tris) = corners(cx, faces, cuts);
     // A disk: Euler's number is one, and every point on the rim has exactly two rim edges (so the rim is one loop that never touches itself).
     let mut count: HashMap<(usize, usize), u8> = HashMap::new();
     for t in &tris {
@@ -603,7 +674,8 @@ fn flatten(cx: &Ctx, faces: &[u32]) -> Option<Flat> {
             // Folded over, or flat as a line though the surface is not.
             return None;
         }
-        let st = stretch_tri(t.map(|v| cx.spos[verts[v] as usize]), q);
+        // A lone triangle is laid out as it is, so its stretch is none (the smoothed surface it is judged against is not its own shape).
+        let st = if tris.len() == 1 { 1.0 } else { stretch_tri(t.map(|v| cx.spos[verts[v] as usize]), q) };
         worst = worst.max(st);
         sum += st * cx.area[f];
     }
@@ -613,7 +685,151 @@ fn flatten(cx: &Ctx, faces: &[u32]) -> Option<Flat> {
     // Back out to the real surface's area, so every chart has the texel size the model's skin calls for.
     let back = (area3 / soft_area).sqrt();
     uv.iter_mut().for_each(|q| *q *= back);
-    Some(Flat { verts, uv, worst, mean: sum / area3.max(1e-30), area: area3 })
+    Some(Flat { verts, tris, uv, cuts: cuts.to_vec(), worst, mean: sum / area3.max(1e-30), area: area3 })
+}
+
+/// Where slits should open a chart so it lies flat. A chart with a hole in it (another chart sits there, or the surface has a gap) is cut from the hole to the
+/// outer rim, which turns the ring into a disk with a slit. A point where the surface comes to a point (a cone: the corner angles of the smoothed surface round
+/// it fall short of, or run over, a full turn by more than [`CONE`]) is cut to the nearest rim or slit, and the sharpest [`MAX_CONES`] are cut: opening a cone
+/// along one path lays it flat with no stretch at all, where a conformal map of the whole cone spreads the missing angle over every triangle round the tip.
+/// The paths run along cheap edges, so a slit takes a crease where one is near and keeps off the front.
+fn slit_cuts(cx: &Ctx, faces: &[u32], have: &[(u32, u32)]) -> Vec<(u32, u32)> {
+    let mut angle: HashMap<u32, f32> = HashMap::new();
+    let mut edge: HashMap<(u32, u32), (u8, f32)> = HashMap::new();
+    for &f in faces {
+        let t = cx.tris[f as usize];
+        let p = t.map(|v| cx.spos[v as usize]);
+        for k in 0..3 {
+            let (a, b) = ((p[(k + 1) % 3] - p[k]).normalize_or_zero(), (p[(k + 2) % 3] - p[k]).normalize_or_zero());
+            *angle.entry(t[k]).or_default() += a.dot(b).clamp(-1.0, 1.0).acos();
+            let (u, v) = (t[k], t[(k + 1) % 3]);
+            let e = edge.entry((u.min(v), u.max(v))).or_default();
+            e.0 += 1;
+            e.1 = e.1.max(cx.cost[f as usize * 3 + k]);
+        }
+    }
+    // The rim's loops, each as its points and its length.
+    let mut rim: HashMap<u32, Vec<u32>> = HashMap::new();
+    for (&(a, b), &(n, _)) in &edge {
+        if n == 1 {
+            rim.entry(a).or_default().push(b);
+            rim.entry(b).or_default().push(a);
+        }
+    }
+    let mut loops: Vec<(f32, Vec<u32>)> = Vec::new();
+    let mut seen: HashSet<u32> = HashSet::new();
+    let mut starts: Vec<u32> = rim.keys().copied().collect();
+    starts.sort_unstable();
+    for s in starts {
+        if !seen.insert(s) {
+            continue;
+        }
+        let (mut list, mut len, mut i) = (vec![s], 0.0, 0);
+        while i < list.len() {
+            for &w in &rim[&list[i]] {
+                if seen.insert(w) {
+                    len += (cx.pos[w as usize] - cx.pos[list[i] as usize]).length();
+                    list.push(w);
+                }
+            }
+            i += 1;
+        }
+        loops.push((len, list));
+    }
+    if loops.is_empty() {
+        return Vec::new();
+    }
+    let mut next: HashMap<u32, Vec<(u32, f32)>> = HashMap::new();
+    for (&(a, b), &(n, cost)) in &edge {
+        if n == 2 {
+            let w = cost + 0.05 * (cx.pos[a as usize] - cx.pos[b as usize]).length() / cx.edge;
+            next.entry(a).or_default().push((b, w));
+            next.entry(b).or_default().push((a, w));
+        }
+    }
+    // The cheapest path of edges from any of `from` to a point of `goal`, as the edges and the points on it.
+    let cheapest = |from: &[u32], goal: &HashSet<u32>| -> Option<(Vec<(u32, u32)>, Vec<u32>)> {
+        let mut dist: HashMap<u32, f32> = from.iter().map(|&v| (v, 0.0)).collect();
+        let mut back: HashMap<u32, u32> = HashMap::new();
+        let mut heap: BinaryHeap<Reverse<(u32, u32)>> = from.iter().map(|&v| Reverse((0u32, v))).collect();
+        while let Some(Reverse((d, v))) = heap.pop() {
+            if f32::from_bits(d) > dist[&v] {
+                continue;
+            }
+            if goal.contains(&v) {
+                let (mut edges, mut points, mut at) = (Vec::new(), vec![v], v);
+                while let Some(&before) = back.get(&at) {
+                    edges.push((at.min(before), at.max(before)));
+                    points.push(before);
+                    at = before;
+                }
+                return Some((edges, points));
+            }
+            for &(w, c) in next.get(&v).into_iter().flatten() {
+                let nd = f32::from_bits(d) + c;
+                if dist.get(&w).is_none_or(|&o| nd < o) {
+                    dist.insert(w, nd);
+                    back.insert(w, v);
+                    heap.push(Reverse((key(nd), w)));
+                }
+            }
+        }
+        None
+    };
+    let mut out: Vec<(u32, u32)> = Vec::new();
+    // Holes first: each joined to the outer rim, or to a slit that is.
+    loops.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let mut goal: HashSet<u32> = loops[0].1.iter().copied().chain(have.iter().flat_map(|&(a, b)| [a, b])).collect();
+    for hole in &loops[1..] {
+        if hole.1.iter().any(|v| goal.contains(v)) {
+            continue;
+        }
+        if let Some((edges, points)) = cheapest(&hole.1, &goal) {
+            out.extend(edges);
+            goal.extend(points);
+            goal.extend(hole.1.iter().copied());
+        }
+    }
+    // Then the cones, each to the nearest rim or slit.
+    goal.extend(loops.iter().flat_map(|l| l.1.iter().copied()));
+    // A cone is where the angles come up short over a point and the points next to it together: smoothing the grain off spreads a tip's missing angle over its
+    // ring, so the ring is counted with it (and the clay's own noise, some points too little and some too much, cancels over a ring).
+    let defect: HashMap<u32, f32> = angle.iter().filter(|(v, _)| !goal.contains(v)).map(|(&v, &a)| (v, std::f32::consts::TAU - a)).collect();
+    let mut cones: Vec<(f32, u32)> = defect
+        .iter()
+        .map(|(&v, &d)| (v, d + next.get(&v).into_iter().flatten().map(|(w, _)| defect.get(w).copied().unwrap_or(0.0)).sum::<f32>()))
+        .filter(|c| c.1.abs() > CONE)
+        .map(|(v, d)| (d.abs(), v))
+        .collect();
+    cones.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+    // One cone to a tip: the points round one already taken are not taken too.
+    let mut taken: HashSet<u32> = HashSet::new();
+    cones.retain(|&(_, v)| {
+        let free = !taken.contains(&v);
+        if free {
+            taken.insert(v);
+            taken.extend(next.get(&v).into_iter().flatten().map(|n| n.0));
+        }
+        free
+    });
+    cones.truncate(MAX_CONES);
+    for &(_, from) in &cones {
+        if goal.contains(&from) {
+            continue;
+        }
+        if let Some((edges, points)) = cheapest(&[from], &goal) {
+            out.extend(edges);
+            goal.extend(points);
+        }
+    }
+    out
+}
+
+/// [`flatten`] with the slits [`slit_cuts`] finds, besides the cuts the chart has already.
+fn flatten_cut(cx: &Ctx, faces: &[u32], have: &[(u32, u32)]) -> Option<Flat> {
+    let mut cuts = have.to_vec();
+    cuts.extend(slit_cuts(cx, faces, have));
+    flatten(cx, faces, &cuts)
 }
 
 trait MaxOr {
@@ -779,6 +995,83 @@ fn borders(cx: &Ctx, of: &[u32]) -> HashMap<(u32, u32), f32> {
     out
 }
 
+/// The edges two charts share (`of` says which chart each triangle is in), less a stretch of them `keep` of the way round the longest run of them (0 to 1) that stays
+/// joined: the cuts that tie a small chart to its neighbour by a hinge, so it hangs off it flat without being pulled to its shape all the way along.
+fn hinge_cuts(cx: &Ctx, of: &[u32], a: u32, b: u32, keep: f32) -> Vec<(u32, u32)> {
+    let mut shared: Vec<(u32, u32)> = Vec::new();
+    for t in 0..cx.tris.len() {
+        if of[t] != a {
+            continue;
+        }
+        for k in 0..3 {
+            let nb = cx.nbr[t * 3 + k];
+            if nb != u32::MAX && of[nb as usize] == b {
+                let (p, q) = (cx.tris[t][k], cx.tris[t][(k + 1) % 3]);
+                shared.push((p.min(q), p.max(q)));
+            }
+        }
+    }
+    shared.sort_unstable();
+    shared.dedup();
+    let mut at: HashMap<u32, Vec<usize>> = HashMap::new();
+    for (i, &(p, q)) in shared.iter().enumerate() {
+        at.entry(p).or_default().push(i);
+        at.entry(q).or_default().push(i);
+    }
+    // The longest run of joined edges, walked from one end (or anywhere, if it is a loop).
+    let mut seen = vec![false; shared.len()];
+    let mut best: Vec<usize> = Vec::new();
+    let mut best_len = -1.0f32;
+    let len_of = |i: usize| (cx.pos[shared[i].0 as usize] - cx.pos[shared[i].1 as usize]).length();
+    for first in 0..shared.len() {
+        if seen[first] {
+            continue;
+        }
+        // Everything joined to it, to find an end.
+        let (mut comp, mut stack) = (vec![first], vec![first]);
+        seen[first] = true;
+        while let Some(e) = stack.pop() {
+            for v in [shared[e].0, shared[e].1] {
+                for &o in &at[&v] {
+                    if !seen[o] {
+                        seen[o] = true;
+                        comp.push(o);
+                        stack.push(o);
+                    }
+                }
+            }
+        }
+        let start = comp.iter().copied().find(|&e| [shared[e].0, shared[e].1].iter().any(|v| at[v].len() == 1)).unwrap_or(first);
+        let (mut walk, mut used, mut e) = (vec![start], HashSet::from([start]), start);
+        // Walk on from the end that has no other edge, through points with just two.
+        let mut v = if at[&shared[start].0].len() == 1 { shared[start].1 } else { shared[start].0 };
+        loop {
+            let Some(&o) = at[&v].iter().find(|&&o| !used.contains(&o)) else { break };
+            used.insert(o);
+            walk.push(o);
+            v = if shared[o].0 == v { shared[o].1 } else { shared[o].0 };
+            e = o;
+        }
+        let _ = e;
+        let len: f32 = walk.iter().map(|&i| len_of(i)).sum();
+        if len > best_len {
+            best_len = len;
+            best = walk;
+        }
+    }
+    let total: f32 = best.iter().map(|&i| len_of(i)).sum();
+    let (lo, hi) = (total * (0.5 - keep * 0.5), total * (0.5 + keep * 0.5));
+    let (mut run, mut hinge) = (0.0f32, HashSet::new());
+    for &i in &best {
+        let mid = run + len_of(i) * 0.5;
+        if mid >= lo && mid <= hi {
+            hinge.insert(i);
+        }
+        run += len_of(i);
+    }
+    (0..shared.len()).filter(|i| !hinge.contains(i)).map(|i| shared[i]).collect()
+}
+
 /// The charts of the whole surface, each laid flat: about `target` of them.
 fn make_charts(cx: &Ctx, target: usize, ctl: &Ctl) -> Result<Vec<(Vec<u32>, Flat)>, Stop> {
     let mut sc = Scratch::new(cx.tris.len());
@@ -795,7 +1088,7 @@ fn make_charts(cx: &Ctx, target: usize, ctl: &Ctl) -> Result<Vec<(Vec<u32>, Flat
     let mut done: Vec<(Vec<u32>, Flat)> = Vec::new();
     while !work.is_empty() {
         ctl.check()?;
-        let tried: Vec<Option<Flat>> = work.par_iter().map(|faces| flatten(cx, faces)).collect();
+        let tried: Vec<Option<Flat>> = work.par_iter().map(|faces| flatten_cut(cx, faces, &[])).collect();
         let mut next = Vec::new();
         for (faces, got) in work.into_iter().zip(tried) {
             match got {
@@ -835,12 +1128,29 @@ fn make_charts(cx: &Ctx, target: usize, ctl: &Ctl) -> Result<Vec<(Vec<u32>, Flat
         let tried: Vec<Option<(Vec<u32>, Flat)>> = mates
             .par_iter()
             .map(|&(m, _)| {
-                let mut faces = live[small].as_ref().unwrap().0.clone();
+                let (mut faces, mut cuts) = (live[small].as_ref().unwrap().0.clone(), live[small].as_ref().unwrap().1.cuts.clone());
                 faces.extend_from_slice(&live[m as usize].as_ref().unwrap().0);
-                flatten(cx, &faces).map(|f| (faces, f))
+                cuts.extend_from_slice(&live[m as usize].as_ref().unwrap().1.cuts);
+                flatten_cut(cx, &faces, &cuts).map(|f| (faces, f))
             })
             .collect();
-        match tried.into_iter().zip(&mates).find_map(|(t, &(m, _))| t.map(|t| (t, m))) {
+        let mut found = tried.into_iter().zip(&mates).find_map(|(t, &(m, _))| t.map(|t| (t, m)));
+        // A small chart that will not lie flat joined all the way along may still hang off a neighbour by a hinge, the rest of their border a slit.
+        if found.is_none() && area < mean * HINGE_BELOW {
+            let attempts: Vec<(u32, f32)> = mates.iter().take(4).flat_map(|&(m, _)| HINGES.iter().map(move |&h| (m, h))).collect();
+            let tried: Vec<Option<(Vec<u32>, Flat)>> = attempts
+                .par_iter()
+                .map(|&(m, keep)| {
+                    let (mut faces, mut cuts) = (live[small].as_ref().unwrap().0.clone(), live[small].as_ref().unwrap().1.cuts.clone());
+                    faces.extend_from_slice(&live[m as usize].as_ref().unwrap().0);
+                    cuts.extend_from_slice(&live[m as usize].as_ref().unwrap().1.cuts);
+                    cuts.extend(hinge_cuts(cx, &of, small as u32, m, keep));
+                    flatten_cut(cx, &faces, &cuts).map(|f| (faces, f))
+                })
+                .collect();
+            found = tried.into_iter().zip(&attempts).find_map(|(t, &(m, _))| t.map(|t| (t, m)));
+        }
+        match found {
             Some((merged, m)) => {
                 live[small] = None;
                 live[m as usize] = Some(merged);
@@ -1016,7 +1326,7 @@ pub fn unwrap_islands(pos: &[Vec3], tris: &[[u32; 3]], side: u32, seams: &Seams,
     let n = tris.len();
     // Each chart's triangles in its own numbering, and turned to the angle that boxes it tightest, and from there by eighths of a turn.
     let (turns, orders_count, grid) = effort(charts.len());
-    let locals: Vec<Vec<[usize; 3]>> = charts.iter().map(|(faces, f)| faces.iter().map(|&t| tris[t as usize].map(|v| f.verts.binary_search(&v).unwrap())).collect()).collect();
+    let locals: Vec<&Vec<[usize; 3]>> = charts.iter().map(|(_, f)| &f.tris).collect();
     let shapes: Vec<Vec<Turned>> = charts
         .par_iter()
         .zip(&locals)
