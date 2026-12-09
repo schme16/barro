@@ -283,11 +283,14 @@ impl Skin {
         }
         let arc = self.upper.map_or(0.0, |l| self.lid_arc(&l, HALF_PI, phi, &p, params)) + self.lower.map_or(0.0, |l| self.lid_arc(&l, -HALF_PI, phi, &p, params));
         let end = p.s_f + arc;
-        let s = p.rho_c - rho;
-        // Past the edge the skin tucks in: the clay a rim's thickness beyond the edge is gathered onto it, so the edge is a clean line of points whichever side of the line the
-        // points happened to fall (an edge left to them would be jagged by their spacing); beyond that it lies along the ball at the clearance for the same again (under the lip),
-        // then dives straight into the ball for two more, where the clay that is left alone begins.
         let tuck = rim.max(params.clearance).max(0.02 * r);
+        // The profile is longer than the sheet between the fillet's foot and half a radius from the axis, where clay gets scarce (a lid that comes down far would have to be made
+        // from the few points near the middle, spread thin and torn), so it is laid along that stretch with a radial stretch of `1 / k`, and the clay nearer the axis is left alone.
+        let k = ((p.rho_c - 0.5 * r) / (end + 4.0 * tuck)).clamp(0.25, 1.0);
+        let s = (p.rho_c - rho) / k;
+        // Past the edge the skin tucks in. The stretch a rim's thickness either side of the edge is pressed together to half its spacing, so the edge is a tight line of points rather
+        // than one left jagged by where the points fell (still one-to-one and in order, so nothing turns over: gathering them onto a line would). Beyond that the skin lies along the ball
+        // at the clearance for a rim's thickness (under the lip), then dives straight into the ball for two more, where the clay that is left alone begins.
         if s <= 0.0 || s > end + 4.0 * tuck {
             return None;
         }
@@ -299,7 +302,7 @@ impl Skin {
             let psi = (psi - beyond.min(tuck) / (r + params.clearance)).max(0.0);
             return Some(Vec3::new(radius * psi.sin() * phi.cos(), radius * psi.sin() * phi.sin(), radius * psi.cos()));
         }
-        let s = s.min(end);
+        let s = if s > end - tuck { end - tuck + (s - (end - tuck)) * 0.5 } else { s };
         // The profile at arclength `s` from where the fillet leaves the face: out from the axis, forward of the eye's middle, and the way out of the skin there.
         let (at, out) = if s <= p.s_f {
             let a = -HALF_PI - s / p.lf;
@@ -684,10 +687,10 @@ mod tests {
                 // The sheet is laid on the profile a step at a time: neighbours end up about as far apart as they were (the lip's roll and the heights of the face add a little).
                 let was = w[0].0 - w[1].0;
                 let step = (w[0].1 - w[1].1).length();
-                assert!(step < 2.5 * was + 0.034, "a step of {step} where the points were {was} apart, at {}", w[1].0);
+                assert!(step < 3.5 * was + 0.034, "a step of {step} where the points were {was} apart, at {}", w[1].0);
                 // And no jump in how far the skin stands from the eye's surface: a ledge is a sudden change in it.
                 let (d0, d1) = ((w[0].1 - skin.centre).length() - EYE_R, (w[1].1 - skin.centre).length() - EYE_R);
-                assert!((d0 - d1).abs() < 2.0 * was + 0.004, "the distance from the eye jumps from {d0} to {d1} at {}", w[1].0);
+                assert!((d0 - d1).abs() < 3.0 * was + 0.004, "the distance from the eye jumps from {d0} to {d1} at {}", w[1].0);
             }
         }
     }
@@ -707,6 +710,41 @@ mod tests {
         assert!(n * 100 < head.tris.len(), "{n} of {} triangles fold", head.tris.len());
     }
 
+    /// How many triangles of the wrapped skin turned over: among those with all three points on show and moved, the ones past the rolled lip (further than the clearance plus
+    /// half the thinnest rim from the ball) whose normal now points against the one they had, and the ones over the front of the ball whose normal points into the eye.
+    fn turned_over(head: &SculptMesh, after: &[Vec3], moves: &[(u32, Vec3)], skin: &Skin, params: &Params) -> (usize, usize, usize) {
+        let moved: std::collections::HashSet<u32> = moves.iter().map(|m| m.0).collect();
+        let normal = |pos: &[Vec3], t: &[u32; 3]| (pos[t[1] as usize] - pos[t[0] as usize]).cross(pos[t[2] as usize] - pos[t[0] as usize]).normalize_or_zero();
+        let (mut counted, mut against, mut inward) = (0, 0, 0);
+        for t in head.tris.iter() {
+            if !t.iter().all(|v| moved.contains(v) && showing(after, *v, skin, params)) {
+                continue;
+            }
+            let (before, now) = (normal(&head.pos, t), normal(after, t));
+            let centroid = t.iter().map(|&v| after[v as usize]).sum::<Vec3>() / 3.0 - skin.centre;
+            let past_lip = t.iter().all(|&v| (after[v as usize] - skin.centre).length() > EYE_R + params.clearance + 0.5 * 0.06 * EYE_R);
+            if past_lip {
+                counted += 1;
+                against += (before.dot(now) <= 0.0) as usize;
+            }
+            if centroid.z > 0.3 * EYE_R {
+                inward += (now.dot(centroid) < 0.0) as usize;
+            }
+        }
+        (counted, against, inward)
+    }
+
+    #[test]
+    fn the_wrapped_skin_does_not_turn_over_on_itself_at_the_lip_or_the_fillet() {
+        for (upper, lower, tilt) in [(Some(UPPER), Some(LOWER), 5.0), (Some(UPPER), None, 0.0), (Some(Lid { cover: 0.6, rim: 0.1 }), Some(Lid { cover: 0.5, rim: 0.08 }), -20.0)] {
+            let (head, skin, params) = skin_scene(upper, lower, tilt);
+            let (after, moves) = skin_fit(&head, &skin, &params);
+            let (counted, against, inward) = turned_over(&head, &after, &moves, &skin, &params);
+            assert!(counted > 100, "only {counted} triangles of skin");
+            assert_eq!((against, inward), (0, 0), "{against} of {counted} triangles of skin face against how they did, and {inward} over the ball face into the eye");
+        }
+    }
+
     #[test]
     fn the_lids_fit_without_folding_the_clay_over_much() {
         let (head, skin, params) = skin_scene(Some(UPPER), Some(LOWER), 5.0);
@@ -718,16 +756,16 @@ mod tests {
 
     #[test]
     fn tilt_turns_the_edge_about_the_way_the_eye_looks() {
-        // The upper lid's deepest point is at the top with no tilt, and 30 degrees counter-clockwise (towards -X, as the +X corner rises) with it.
+        // The upper lid is centred on the top with no tilt, and 30 degrees counter-clockwise (towards -X, as the +X corner rises) with it.
         let apex = |tilt: f32| {
             let (head, skin, params) = skin_scene(Some(UPPER), None, tilt);
             let (after, moves) = skin_fit(&head, &skin, &params);
-            // The point of the lid nearest the eye's axis seen from in front is where the edge comes deepest.
-            let lip = moves.iter().filter(|m| showing(&after, m.0, &skin, &params)).map(|&(v, _)| after[v as usize] - skin.centre).filter(|r| r.z > 0.1 * EYE_R).min_by(|a, b| a.x.hypot(a.y).total_cmp(&b.x.hypot(b.y))).expect("a lid");
+            // The middle of the skin over the front of the ball, seen from in front: the lid's weight is on the side its edge is deepest.
+            let lip = moves.iter().filter(|m| showing(&after, m.0, &skin, &params)).map(|&(v, _)| after[v as usize] - skin.centre).filter(|r| r.z > 0.3 * EYE_R).fold(Vec3::ZERO, |a, r| a + r);
             lip.y.atan2(lip.x).to_degrees()
         };
         let (level, tilted) = (apex(0.0), apex(30.0));
-        assert!((level - 90.0).abs() < 12.0, "the lid's deepest point is at {level} degrees");
+        assert!((level - 90.0).abs() < 12.0, "the lid is centred at {level} degrees");
         assert!((tilted - level - 30.0).abs() < 12.0, "tilted by {} degrees", tilted - level);
     }
 
