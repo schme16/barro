@@ -34,13 +34,22 @@
 //!    Rounded, a crease (the two balls' seam) came out a sawtooth: no point sits on it, the points beside it snap to one side or the other, and the
 //!    triangles bridging it stand off the clay unevenly (0.1 of a voxel by the root mean square, 0.3 at worst, and up to a voxel and a half along the
 //!    surface). Any cell whose corners' distances change slope across it (`bends`: about 15 degrees of bend) marks its block, and the blocks round those
-//!    are made again with the fit above (`make_cells` with `fit`), where a point on a crease sharp enough (the planes' second eigenvalue a tenth to
-//!    three tenths of the first, 40 to 60 degrees) is held `CREASE_ROUND` (0.4 of a voxel) off it along the bisector, into the solid at an edge and
-//!    out of it in a valley (`crease_offset`), and not snapped back, so the crease is one small fillet all the way along (0.02 of a voxel of sawtooth).
-//!    A smooth surface has no such cell and costs what it did, and a cube's edges and corners come out 0.4 of a voxel in, even, where the mean left them up
-//!    to 0.9.
+//!    are made again with the fit above (`make_cells` with `fit`), which notes each crease it finds (`Crease`: where it is, which way it runs, how far
+//!    its two planes bend, a valley or an edge; the planes' second eigenvalue a tenth to three tenths of the first, 40 to 60 degrees, ramps the fillet in).
+//!    The crease's own cells keep their mean, snapped to the old surface like any other: put on the crease, as they once were (held 0.4 of a voxel off it
+//!    along the bisector), the cells either side of it landed on the one line in pairs, which made the fillet no wider than the gap between two points (a
+//!    hard line in the shading, with a row of slivers along it, 140 thin triangles beside the balls' seam at 0.04) and the rows beside it at lattice-dependent
+//!    distances from it (spikes and flat facets a voxel long, folded edges). Instead, once the quads' points are known (before the quads are made), the
+//!    points within `RELAX_REACH` of a crease are moved over their own plane towards the middle of their neighbours (`RELAX_ROUNDS` times, and put back on the
+//!    plane, so the rows beside the crease are spaced evenly across it and along it), and then carried onto a circle of `CREASE_RADIUS` (one voxel) tangent to
+//!    both planes (`fillet_profile`): a point at a distance `d` from the crease goes to the arc by how far along it that distance is, the arc's whole length
+//!    to the middle of it at the crease, so the fillet is the same circle all the way round (0.4 of a voxel deep for a right angle, less for a bend of less)
+//!    and meets the clay without a kink wherever the lattice put the rows. A point that would turn a triangle over by it goes back to where the cell put it.
+//!    A corner (three directions in a cell) is one cell's and not a row's, so it is held 0.4 of a voxel in along the bisector as before (a cube's corners come
+//!    out 0.4 of a voxel in, even, where the mean left them up to 0.9; its edges, now the mean's points carried onto the arc, 0.4 to 0.7). A smooth surface
+//!    has no such cell and costs what it did.
 //!
-//!    The points of a crease (a fit with two directions or three, either mode) lie on one line, so a quad round a lattice edge the crease crosses has
+//!    The points of a sharp crease (a fit with two directions or three) lie on one line, so a quad round a lattice edge the crease crosses has
 //!    four points on it and no area, and which way its halves face is the noise in the last digits; the card draws a half facing away as a grey back
 //!    face. Each such point is moved `CREASE_SPREAD` (0.02) of the way to its cell's middle at the last, at most 0.017 of a voxel off the crease, which
 //!    makes the four a parallelogram the way the lattice has them.
@@ -85,10 +94,18 @@ const SHARP_REACH: f32 = 0.5;
 /// Rounded points: a cell whose corners' distances change slope across it by more than this (a component of the field's unit gradient, so about
 /// 15 degrees of bend) is looked at for a crease; a sphere of 5 voxels' radius is under it and a gentle fold of the surface passes.
 const CREASE_SLOPE: f32 = 0.25;
-/// Rounded points: how far (in voxels) a point that sits on a crease is held off it, on the bisector of its planes (into the solid at an edge, out
-/// of it in a valley), so the crease comes out as a small fillet the same all the way along it. The mean of the crossings is a fillet too, but of
-/// whatever depth the lattice leaves, and the triangles bridging it read as a sawtooth (up to 0.6 voxel from one cell to the next).
-const CREASE_ROUND: f32 = 0.4;
+/// Rounded points: the radius (in voxels) of the fillet a crease is rounded to. A circle of one voxel's radius in the corner of two planes a right angle
+/// apart is 0.41 of a voxel deep at the crease (`R * (1 / cos(a / 2) - 1)` for a bend of `a`), and in two
+/// planes bent less it is shallower and starts nearer (`R * tan(a / 2)` from the crease), so it is the same circle all the way round a crease whose bend
+/// changes and the surface beside it meets it without a kink (`fillet_profile`). Two voxels is smoother but takes the surface 0.8 of a voxel off at a
+/// right angle and folds a few strips of the balls' seam (11 folded edges at 0.04, against none).
+const CREASE_RADIUS: f32 = 1.0;
+/// Rounded points: how far (in voxels) from a crease a point is moved over its plane to even out the rows beside it, in `RELAX_ROUNDS` rounds each
+/// going `RELAX_STEP` of the way to the middle of its neighbours. More rounds trade the strips along the seam (fewer folded edges, a little more sawtooth)
+/// for thin triangles; none leaves 12 folded edges at 0.04.
+const RELAX_REACH: f32 = 2.5;
+const RELAX_ROUNDS: usize = 3;
+const RELAX_STEP: f32 = 0.5;
 /// Points on a crease: the share of the way to the middle of their cell they are moved at the last (see where `make_cells` places a point), 0.017
 /// of a voxel off the crease at most, which gives a quad round a lattice edge the crease crosses some area, facing the right way. 0.03 and over
 /// leaves the cube's edges (0.01 of a voxel off on average, which `sharp_keeps_the_edges_of_turned_shapes_straight` holds under); 0.06 leaves no
@@ -567,6 +584,48 @@ struct Cells {
     carry: Vec<Carry>,
     /// Whether any cell of the block has a crease through it (`bends`).
     bent: bool,
+    /// For each point of `pos`, whether it is held on a crease's arc (`make_cells`).
+    ridge: Vec<bool>,
+    /// The creases the points on them lie along (`Crease`), for the surface beside them to be rounded to (`fillet_profile`).
+    creases: Vec<Crease>,
+}
+
+/// A place on a rounded crease: where it is, which way it runs, how far the two planes bend (radians, at most a right angle), how much of the fillet it
+/// is given (`crease_fit`'s ramps, 0 to 1) and which way the fillet goes (1 out of the solid in a valley, -1 into it at an edge).
+#[derive(Clone, Copy)]
+struct Crease {
+    at: Vec3,
+    dir: Vec3,
+    /// The two planes' outward normals (the pair facing furthest apart).
+    faces: [Vec3; 2],
+    bend: f32,
+    amount: f32,
+    out: f32,
+}
+
+/// How far in radii the middle of the arc is from the crease along the bisector, for a crease whose planes bend `bend`.
+fn fillet_depth(bend: f32) -> f32 {
+    1.0 / (bend * 0.5).cos() - 1.0
+}
+
+/// The way along a plane facing `n` that leads from the crease away over the surface: square to the crease, and out into the open past the other plane
+/// at a valley (where the surface of one plane is on the outer side of the other) and in past it at an edge.
+fn away(cr: &Crease, n: Vec3) -> Vec3 {
+    let e = cr.dir.cross(n).normalize_or_zero();
+    let other = if cr.faces[0].dot(n) < cr.faces[1].dot(n) { cr.faces[0] } else { cr.faces[1] };
+    if e.dot(other) * cr.out < 0.0 { -e } else { e }
+}
+
+/// Where a point that lies in a plane at `d` from the crease (along the plane, away from it, all in radii) goes when the crease is rounded with a circle
+/// of radius 1 tangent to both planes: `(along, up)` is how far it moves along the plane (away from the crease) and out of it (towards the air). The
+/// plane is carried onto the arc evenly, from the point the circle leaves it (`tan(bend / 2)` out, where it stays) to the crease (the middle of the arc).
+fn fillet_profile(d: f32, bend: f32) -> (f32, f32) {
+    let t = (bend * 0.5).tan();
+    if d >= t || t < 1e-4 {
+        return (0.0, 0.0);
+    }
+    let phi = bend * 0.5 * (1.0 - d / t);
+    (t - phi.sin() - d, 1.0 - phi.cos())
 }
 
 const NONE: u16 = u16::MAX;
@@ -664,16 +723,16 @@ fn bends(vals: &[f32; 8]) -> bool {
     })
 }
 
-/// How far, and which way, a rounded point on a crease (the fit `at`, in the cell `cell`, of `planes`) is held off it: along the sum of the planes'
-/// normals, out of the solid in a valley (the field is the lower of the planes' distances, as a union's is) and into it at an edge (the higher), by
-/// `CREASE_ROUND` voxels once the crease is sharp enough (`ratio`: the planes' second eigenvalue over the first, 0.1 is the fit's own cut and 0.3 is
-/// 60 degrees) and the cell's corners say which it is. Both ramp in, so the fillet's depth goes from none to full along a crease that bends more
-/// and more without a step.
-fn crease_offset(planes: &[(Vec3, Vec3)], cell: Vec3, vals: &[f32; 8], ratio: f32) -> Vec3 {
+/// The crease a rounded cell's fit has found (its planes `planes`, in the cell `cell`): which way it runs, how far its two planes bend (the widest two of them),
+/// and whether the fillet goes out of the solid at a valley (the field is the lower of the planes' distances, as a union's is) or into it at an edge (the
+/// higher). The fillet's `amount` is ramped in from none to full as the crease gets sharp enough (`ratio`: the planes' second eigenvalue over the first,
+/// 0.1 is the fit's own cut and 0.3 is 60 degrees) and as the cell's corners say which of valley or edge it is, so the fillet goes from none to full along
+/// a crease that bends more and more without a step. `at` is left for the caller to say. Also returns the planes' bisector, facing out of the solid.
+fn crease_fit(planes: &[(Vec3, Vec3)], cell: Vec3, vals: &[f32; 8], ratio: f32, flip: bool) -> Option<(Crease, Vec3)> {
     let bend = ((ratio - SHARP_CUT) / 0.2).clamp(0.0, 1.0);
     let bisector = planes.iter().fold(Vec3::ZERO, |a, p| a + p.1);
     if bend <= 0.0 || bisector.length_squared() < 1e-6 {
-        return Vec3::ZERO;
+        return None;
     }
     let (mut to_low, mut to_high) = (0.0, 0.0);
     for k in 0..8 {
@@ -683,7 +742,25 @@ fn crease_offset(planes: &[(Vec3, Vec3)], cell: Vec3, vals: &[f32; 8], ratio: f3
         to_high += (vals[k] - hi).abs();
     }
     let sure = ((to_high - to_low).abs() / (to_high + to_low).max(1e-6) / 0.3).clamp(0.0, 1.0);
-    bisector.normalize() * (CREASE_ROUND * bend * sure * if to_low < to_high { 1.0 } else { -1.0 })
+    // The two planes facing furthest apart: the crease runs along both, and the angle between them is how far it bends.
+    let (mut cos, mut dir, mut faces) = (1.0f32, Vec3::ZERO, [Vec3::ZERO; 2]);
+    for (i, a) in planes.iter().enumerate() {
+        for b in &planes[i + 1..] {
+            let c = a.1.dot(b.1);
+            if c < cos {
+                cos = c;
+                dir = a.1.cross(b.1);
+                faces = [a.1, b.1];
+            }
+        }
+    }
+    if flip {
+        faces = faces.map(|f| -f);
+    }
+    let bent = cos.clamp(-1.0, 1.0).acos().min(std::f32::consts::FRAC_PI_2);
+    // (A mesh turned inside out has its planes' normals pointing in, which swaps what low and high mean as well: `out` is per the outside.)
+    let out = if to_low < to_high { 1.0 } else { -1.0 } * if flip { -1.0 } else { 1.0 };
+    Some((Crease { at: Vec3::ZERO, dir: dir.normalize_or_zero(), faces, bend: bent, amount: bend * sure, out }, bisector.normalize() * if flip { -1.0 } else { 1.0 }))
 }
 
 /// For a sharp remesh: of one block's old triangles (`keys` low 32 bits, as the block's list is kept; `at` gives a triangle's corners in lattice
@@ -942,8 +1019,8 @@ pub fn remesh_with(pos: &[Vec3], tris: &[[u32; 3]], adj: &Adjacency, size: f32, 
 
 /// The same, with `sharp` to keep the old surface's edges and corners (each point at the least squares fit to the planes of the old
 /// triangles at the cell, see `cell_planes` and `qef_point`) instead of rounding them to the voxel size. Costs a little more per cell on the
-/// surface and nothing off it. Without it a smooth surface is as it was, and a crease is fitted and held a small fillet off (`CREASE_ROUND`) so
-/// it comes out even.
+/// surface and nothing off it. Without it a smooth surface is as it was, and a crease is fitted and the surface beside it rounded to a small fillet
+/// (`CREASE_RADIUS`, `fillet_profile`) so it comes out even.
 pub fn remesh_opts(pos: &[Vec3], tris: &[[u32; 3]], adj: &Adjacency, size: f32, sign: Sign, sharp: bool, ctl: &Ctl) -> Result<Remeshed, Stop> {
     let fail = |s: &str| Err(Stop::Failed(s.to_string()));
     if !(size > 0.0) || !size.is_finite() {
@@ -1175,7 +1252,7 @@ pub fn remesh_opts(pos: &[Vec3], tris: &[[u32; 3]], adj: &Adjacency, size: f32, 
     let done = AtomicUsize::new(0);
     // A block's points, and the cells in it that two sheets of surface go through (`critical`).
     let make_cells = |bi: usize, dist: &[f32], which: &[u32], fit: bool| -> (Cells, Vec<IVec3>) {
-        let mut out = Cells { at: vec![NONE; B3], pos: Vec::new(), carry: Vec::new(), bent: false };
+        let mut out = Cells { at: vec![NONE; B3], pos: Vec::new(), carry: Vec::new(), bent: false, ridge: Vec::new(), creases: Vec::new() };
         let mut pinched: Vec<IVec3> = Vec::new();
         if ctl.stopped() {
             return (out, pinched);
@@ -1256,18 +1333,28 @@ pub fn remesh_opts(pos: &[Vec3], tris: &[[u32; 3]], adj: &Adjacency, size: f32, 
                     } else {
                         0
                     };
-                    // On a crease the rounded point is the fit held `CREASE_ROUND` off it, and stays there (snapped to the old surface it would land on
-                    // one side or the other, which is the sawtooth).
-                    let mut held = false;
+                    // Sharp, a point on a crease is the fit. Rounded, a crease is noted (`Crease`), for the points beside it to be carried onto a fillet
+                    // (`fillet_profile`), and its cells keep their means, snapped to the old surface like any other: put on the line, as they once were (held
+                    // 0.4 of a voxel off it), the cells either side of a crease landed on it in pairs, and the fillet was no wider than the gap between two points.
+                    // A corner (three directions) is one cell's, not a row's, so it is held at the middle of its own arc, the way the cube's corners were.
                     let mut on_crease = false;
+                    let mut held = false;
                     if np > 0 {
                         let (x, rank, ratio) = qef_point(&planes[..np], lat_p);
-                        on_crease = rank >= 2;
-                        lat_p = x.clamp(cell - Vec3::splat(SHARP_REACH), cell + Vec3::splat(1.0 + SHARP_REACH));
                         if !sharp && rank >= 2 {
-                            let off = crease_offset(&planes[..np], cell, &vals, ratio);
-                            held = off != Vec3::ZERO;
-                            lat_p += off;
+                            if let Some((mut crease, bisector)) = crease_fit(&planes[..np], cell, &vals, ratio, flip) {
+                                crease.at = (x + grid.lo.as_vec3()) * size;
+                                if rank == 2 && crease.dir != Vec3::ZERO {
+                                    out.creases.push(crease);
+                                } else if rank == 3 && x.cmpge(cell).all() && x.cmple(cell + Vec3::ONE).all() {
+                                    held = true;
+                                    on_crease = true;
+                                    lat_p = x + bisector * (crease.out * crease.amount * CREASE_RADIUS * fillet_depth(crease.bend));
+                                }
+                            }
+                        } else {
+                            on_crease = rank >= 2;
+                            lat_p = x.clamp(cell - Vec3::splat(SHARP_REACH), cell + Vec3::splat(1.0 + SHARP_REACH));
                         }
                         best = nearest(lat_p);
                     }
@@ -1291,6 +1378,7 @@ pub fn remesh_opts(pos: &[Vec3], tris: &[[u32; 3]], adj: &Adjacency, size: f32, 
                     }
                     out.pos.push((at + grid.lo.as_vec3()) * size);
                     out.carry.push(Carry { tri: ti, bary: w });
+                    out.ridge.push(held);
                 }
             }
         }
@@ -1314,6 +1402,9 @@ pub fn remesh_opts(pos: &[Vec3], tris: &[[u32; 3]], adj: &Adjacency, size: f32, 
     }
     // A rounded remesh fits the points of the blocks by a crease (and the blocks round those) to the planes, so the crease is a line of points and
     // not a run of triangles bridging it unevenly; the rest of the surface is as it was made.
+    // The creases of a rounded remesh, and the blocks whose points lie beside them (`fillet_profile`).
+    let mut creases: Vec<Crease> = Vec::new();
+    let mut beside: Vec<usize> = Vec::new();
     if !sharp {
         let bent: Vec<bool> = cells.iter().map(|c| c.bent).collect();
         if bent.iter().any(|&b| b) {
@@ -1337,6 +1428,8 @@ pub fn remesh_opts(pos: &[Vec3], tris: &[[u32; 3]], adj: &Adjacency, size: f32, 
                 cells[bi] = c;
             }
             ctl.check()?;
+            creases = todo.iter().flat_map(|&bi| cells[bi].creases.iter().copied()).collect();
+            beside = todo;
         }
     }
     let mut base = Vec::with_capacity(nb);
@@ -1374,6 +1467,100 @@ pub fn remesh_opts(pos: &[Vec3], tris: &[[u32; 3]], adj: &Adjacency, size: f32, 
         let [t0, t1, t2] = tris[ti as usize].map(|v| pos[v as usize]);
         (t1 - t0).cross(t2 - t0).normalize_or_zero() * if flip { -1.0 } else { 1.0 }
     };
+    let mut moved: std::collections::HashMap<u32, Vec3> = std::collections::HashMap::new();
+    if !creases.is_empty() {
+        let cell_of = |p: Vec3| (p / (2.0 * size)).floor().as_ivec3();
+        let mut hash: std::collections::HashMap<IVec3, Vec<u32>> = std::collections::HashMap::new();
+        for (i, c) in creases.iter().enumerate() {
+            hash.entry(cell_of(c.at)).or_default().push(i as u32);
+        }
+        // The nearest crease a point (with its surface facing `n`) is in the plane of, within a voxel and a half along it: how far it is from it (across)
+        // and the crease.
+        let nearest_crease = |p: Vec3, n: Vec3| -> Option<(f32, &Crease)> {
+            let mut best: Option<(f32, &Crease)> = None;
+            let home = cell_of(p);
+            for d in 0..27 {
+                let Some(list) = hash.get(&(home + IVec3::new(d % 3 - 1, d / 3 % 3 - 1, d / 9 - 1))) else { continue };
+                for &i in list {
+                    let cr = &creases[i as usize];
+                    let v = p - cr.at;
+                    let e = cr.dir.cross(n).normalize_or_zero();
+                    let across = v.dot(e).abs();
+                    if v.dot(cr.dir).abs() > 1.5 * size || n.dot(cr.dir).abs() > 0.3 || v.dot(n).abs() > 0.5 * across + 0.2 * size {
+                        continue;
+                    }
+                    if best.map_or(true, |b| across < b.0) {
+                        best = Some((across, cr));
+                    }
+                }
+            }
+            best
+        };
+        // The points beside a crease (not on it): where they are, which cell, and the plane they lie in.
+        let mut band: Vec<(u32, IVec3)> = Vec::new();
+        for &bi in &beside {
+            let o = grid.block_coords(groups[bi].0 as usize) * B as i32;
+            for ci in 0..B3 {
+                let at = cells[bi].at[ci];
+                if at == NONE || cells[bi].ridge[at as usize] {
+                    continue;
+                }
+                let i = base[bi] + at as u32;
+                let n = old_normal(source[i as usize].tri);
+                if nearest_crease(new_pos[i as usize], n).is_some_and(|(across, _)| across < RELAX_REACH * size) {
+                    band.push((i, o + IVec3::new((ci % B) as i32, (ci / B % B) as i32, (ci / (B * B)) as i32)));
+                }
+            }
+        }
+        // They are moved over their plane towards the middle of their neighbours (the cells beside them that made a point), and put back on the plane
+        // they came from, so the rows beside a crease are spaced evenly across it and along it, wherever the lattice fell.
+        let slot: std::collections::HashMap<u32, usize> = band.iter().enumerate().map(|(k, b)| (b.0, k)).collect();
+        let neighbours: Vec<Vec<u32>> = band
+            .iter()
+            .map(|&(_, c)| [IVec3::X, IVec3::NEG_X, IVec3::Y, IVec3::NEG_Y, IVec3::Z, IVec3::NEG_Z].iter().filter_map(|&d| point_of(c + d)).collect())
+            .collect();
+        moved = band.iter().map(|b| (b.0, new_pos[b.0 as usize])).collect();
+        let mut cur: Vec<Vec3> = band.iter().map(|b| new_pos[b.0 as usize]).collect();
+        let planes: Vec<(Vec3, Vec3)> = band
+            .iter()
+            .map(|b| {
+                let tri = source[b.0 as usize].tri;
+                (pos[tris[tri as usize][0] as usize], old_normal(tri))
+            })
+            .collect();
+        for _ in 0..RELAX_ROUNDS {
+            let next: Vec<Vec3> = (0..band.len())
+                .into_par_iter()
+                .map(|k| {
+                    if neighbours[k].len() < 2 {
+                        return cur[k];
+                    }
+                    let mean = neighbours[k].iter().map(|j| slot.get(j).map_or(new_pos[*j as usize], |&s| cur[s])).sum::<Vec3>() / neighbours[k].len() as f32;
+                    let n = planes[k].1;
+                    let step = mean - cur[k];
+                    let moved = cur[k] + (step - n * step.dot(n)) * RELAX_STEP;
+                    let back = n.dot(moved - planes[k].0);
+                    let off = (moved - cur[k]).length();
+                    // A point that would have to go far to get back onto its plane is on the other side of the crease from it: it stays.
+                    if back.abs() < 0.15 * size && off < 0.5 * size { moved - n * back } else { cur[k] }
+                })
+                .collect();
+            cur = next;
+        }
+        for (k, b) in band.iter().enumerate() {
+            new_pos[b.0 as usize] = cur[k];
+        }
+        // Then the rows beside the crease are carried onto the fillet.
+        for b in &band {
+            let p = new_pos[b.0 as usize];
+            let n = old_normal(source[b.0 as usize].tri);
+            let Some((across, cr)) = nearest_crease(p, n) else { continue };
+            let (along, up) = fillet_profile(across / (CREASE_RADIUS * size), cr.bend);
+            if along != 0.0 || up != 0.0 {
+                new_pos[b.0 as usize] = p + (away(cr, n) * along + n * (up * cr.out)) * (cr.amount * CREASE_RADIUS * size);
+            }
+        }
+    }
     let done = AtomicUsize::new(0);
     let quads: Vec<Vec<[u32; 3]>> = (0..nb)
         .into_par_iter()
@@ -1434,6 +1621,32 @@ pub fn remesh_opts(pos: &[Vec3], tris: &[[u32; 3]], adj: &Adjacency, size: f32, 
     let mut new_tris: Vec<[u32; 3]> = Vec::with_capacity(quads.iter().map(|q| q.len()).sum());
     for q in &quads {
         new_tris.extend_from_slice(q);
+    }
+    // A point carried over its plane or onto the arc may have turned a triangle over, where the lattice put the rows beside a crease close to it or to each other
+    // (a back face, which the card draws grey): the points of a triangle facing away from the old surface go back to where the cell put them, twice over.
+    for _ in 0..2 {
+        if moved.is_empty() {
+            break;
+        }
+        let mut back: Vec<u32> = Vec::new();
+        for t in &new_tris {
+            if !t.iter().any(|v| moved.contains_key(v)) {
+                continue;
+            }
+            let [a, b, c] = t.map(|v| new_pos[v as usize]);
+            let reference = t.iter().map(|&v| old_normal(source[v as usize].tri)).sum::<Vec3>();
+            if (b - a).cross(c - a).dot(reference) < 0.0 {
+                back.extend(t.iter().filter(|v| moved.contains_key(v)));
+            }
+        }
+        if back.is_empty() {
+            break;
+        }
+        for v in back {
+            if let Some(at) = moved.remove(&v) {
+                new_pos[v as usize] = at;
+            }
+        }
     }
     drop((quads, cells, dist, which, keys, table));
     if new_tris.is_empty() {
@@ -1659,7 +1872,7 @@ mod tests {
                 let (worst, over, crease) = union_report(&r, size);
                 println!("size {size} sharp {sharp}: {} points, worst {worst:.3} voxel, {over} over a quarter, worst by the crease {crease:.3}", r.pos.len());
                 // Before the buried skin was left out: worst 0.04 and 0.26 voxel rounded, 0.47 and 0.50 sharp, with 0, 2, 8 and 26 points over a quarter.
-                // Rounded, the points on the crease are held 0.4 of a voxel off it (a fillet), which is up to 0.3 of a voxel off the union's surface (the mean
+                // Rounded, the crease is a fillet a voxel in radius, which is up to 0.3 of a voxel off the union's surface (the mean
                 // was up to 0.2 off); sharp, the fit lands on it.
                 if sharp {
                     assert_eq!(over, 0, "{over} points over a quarter of a voxel off the union at {size}, sharp {sharp}");
@@ -1725,6 +1938,81 @@ mod tests {
         rough_max: f32,
         /// Triangles within two voxels of the circle with an angle under 15 degrees.
         thin: usize,
+        /// The angle (degrees) between the faces either side of an edge between a voxel and a fifth and three and a half voxels from the circle (beside the fillet, where the union is smooth): the mean, the 95th percentile and the worst.
+        /// Where the clay is smooth it is a few degrees, and the small flat facets and short spikes beside the fillet are what raise the top of it.
+        facet_mean: f32,
+        facet_p95: f32,
+        facet_max: f32,
+        /// The cut across the fillet at 180 places round the circle (a plane through the place, square to the circle), as a run of straight segments within
+        /// three voxels of it: the most any one corner of the run turns (degrees), averaged over the places and the worst place, and the same for the
+        /// biggest share of the run's whole turn that one corner takes. A fillet the lattice can follow spreads the turn over its corners evenly.
+        cut_turn_mean: f32,
+        cut_turn_max: f32,
+        cut_share_mean: f32,
+    }
+
+    /// The cuts across the fillet (see `Seam::cut_turn_mean`): `(mean over places of the worst corner's turn, the worst of those, the mean share)`.
+    fn cut_turns(r: &Remeshed, size: f32) -> (f32, f32, f32) {
+        let ring = crease_circle(180);
+        let near: Vec<usize> = (0..r.tris.len()).filter(|&i| {
+            let t = r.tris[i];
+            let m = (r.pos[t[0] as usize] + r.pos[t[1] as usize] + r.pos[t[2] as usize]) / 3.0;
+            ring.iter().any(|&c| (m - c).length() < 4.0 * size)
+        }).collect();
+        let axis = HEAD.normalize();
+        let (mut sum, mut worst, mut share_sum, mut count) = (0f32, 0f32, 0f32, 0);
+        for (k, &c) in ring.iter().enumerate() {
+            let next = ring[(k + 1) % ring.len()];
+            let tangent = (next - c).normalize();
+            let radial = tangent.cross(axis).normalize();
+            let bis = (c.normalize() + (c - HEAD).normalize()).normalize();
+            let centre = c - bis * 3.0 * size;
+            let flat = |q: Vec3| ((q - c).dot(axis), (q - c).dot(radial));
+            let mut segs: Vec<(f32, (f32, f32), (f32, f32))> = Vec::new();
+            for &i in &near {
+                let t = r.tris[i];
+                let q = t.map(|v| r.pos[v as usize]);
+                let h = q.map(|x| (x - c).dot(tangent));
+                let mut ends: Vec<Vec3> = Vec::new();
+                for e in 0..3 {
+                    let (a, b) = (e, (e + 1) % 3);
+                    if (h[a] < 0.0) != (h[b] < 0.0) {
+                        ends.push(q[a] + (q[b] - q[a]) * (h[a] / (h[a] - h[b])));
+                    }
+                }
+                if ends.len() == 2 && ends.iter().all(|e| (*e - c).length() < 3.0 * size) {
+                    let (p0, p1) = (flat(ends[0]), flat(ends[1]));
+                    let mid = flat((ends[0] + ends[1]) * 0.5);
+                    let o = flat(centre);
+                    segs.push(((mid.1 - o.1).atan2(mid.0 - o.0), p0, p1));
+                }
+            }
+            // (A cut through the sliver of a triangle is a few hundredths of a voxel long and points anywhere: not a corner of the surface.)
+            segs.retain(|s| ((s.2 .0 - s.1 .0).powi(2) + (s.2 .1 - s.1 .1).powi(2)).sqrt() > 0.25 * size);
+            segs.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let dirs: Vec<(f32, f32)> = segs.iter().map(|s| {
+                let d = (s.2 .0 - s.1 .0, s.2 .1 - s.1 .1);
+                let l = (d.0 * d.0 + d.1 * d.1).sqrt().max(1e-9);
+                (d.0 / l, d.1 / l)
+            }).collect();
+            // A segment's two ends are in no order: turn them to run on the way the cut goes (by the angle round the centre).
+            let dirs: Vec<(f32, f32)> = dirs.iter().zip(&segs).map(|(d, s)| {
+                let o = flat(centre);
+                let cross = (s.1 .0 - o.0) * (s.2 .1 - o.1) - (s.1 .1 - o.1) * (s.2 .0 - o.0);
+                if cross >= 0.0 { *d } else { (-d.0, -d.1) }
+            }).collect();
+            let turns: Vec<f32> = dirs.windows(2).map(|w| (w[0].0 * w[1].1 - w[0].1 * w[1].0).atan2(w[0].0 * w[1].0 + w[0].1 * w[1].1).to_degrees().abs()).collect();
+            if turns.len() < 3 {
+                continue;
+            }
+            let top = turns.iter().cloned().fold(0f32, f32::max);
+            let total: f32 = turns.iter().sum();
+            sum += top;
+            worst = worst.max(top);
+            share_sum += top / total.max(1e-3);
+            count += 1;
+        }
+        (sum / count.max(1) as f32, worst, share_sum / count.max(1) as f32)
     }
 
     fn seam_report(r: &Remeshed, size: f32) -> Seam {
@@ -1732,7 +2020,8 @@ mod tests {
         let near_ring = |p: Vec3| ring.iter().map(|&c| (p - c).length()).fold(f32::MAX, f32::min);
         let cross = |t: [u32; 3]| (r.pos[t[1] as usize] - r.pos[t[0] as usize]).cross(r.pos[t[2] as usize] - r.pos[t[0] as usize]);
         let mut seen: HashMap<(u32, u32), (Vec3, f32)> = HashMap::new();
-        let mut seam = Seam { folded: 0, folded_real: 0, bent_off: 0, spread: 0.0, range: 0.0, rough: 0.0, rough_max: 0.0, thin: 0 };
+        let mut seam = Seam { folded: 0, folded_real: 0, bent_off: 0, spread: 0.0, range: 0.0, rough: 0.0, rough_max: 0.0, thin: 0, facet_mean: 0.0, facet_p95: 0.0, facet_max: 0.0, cut_turn_mean: 0.0, cut_turn_max: 0.0, cut_share_mean: 0.0 };
+        let mut facets: Vec<f32> = Vec::new();
         for &t in r.tris.iter() {
             let (n, area) = (cross(t).normalize_or_zero(), cross(t).length() * 0.5 / (size * size));
             let [a, b, c] = t.map(|i| r.pos[i as usize]);
@@ -1747,6 +2036,9 @@ mod tests {
                     seam.folded += (d < 0.0) as usize;
                     seam.folded_real += (d < 0.0 && area.min(other) >= 0.01) as usize;
                     seam.bent_off += (d < 0.5 && near_ring((r.pos[i as usize] + r.pos[j as usize]) * 0.5) > 2.0 * size) as usize;
+                    if d > 0.0 && area.min(other) >= 0.01 && { let nr = near_ring((r.pos[i as usize] + r.pos[j as usize]) * 0.5); nr > 1.2 * size && nr < 3.5 * size } {
+                        facets.push(d.clamp(-1.0, 1.0).acos().to_degrees());
+                    }
                 }
                 seen.insert((i, j), (n, area));
             }
@@ -1763,6 +2055,16 @@ mod tests {
         let resid: Vec<f32> = (0..n).map(|i| depth[i] - (0..=2 * w).map(|k| depth[(i + n + k - w) % n]).sum::<f32>() / (2 * w + 1) as f32).collect();
         seam.rough = (resid.iter().map(|d| d * d).sum::<f32>() / n as f32).sqrt();
         seam.rough_max = resid.iter().fold(0f32, |a, d| a.max(d.abs()));
+        let (cut_mean, cut_max, share) = cut_turns(r, size);
+        seam.cut_turn_mean = cut_mean;
+        seam.cut_turn_max = cut_max;
+        seam.cut_share_mean = share;
+        facets.sort_by(|a, b| a.total_cmp(b));
+        if !facets.is_empty() {
+            seam.facet_mean = facets.iter().sum::<f32>() / facets.len() as f32;
+            seam.facet_p95 = facets[(facets.len() * 95 / 100).min(facets.len() - 1)];
+            seam.facet_max = facets[facets.len() - 1];
+        }
         seam
     }
 
@@ -1793,8 +2095,8 @@ mod tests {
                 let s = seam_report(&r, size);
                 let (worst, over, _) = union_report(&r, size);
                 println!(
-                    "size {size} sharp {sharp}: folded {} ({} over a hundredth of a voxel squared), bent off the crease {}, depth spread {:.3} range {:.3}, sawtooth {:.3} worst {:.3}, thin {}, worst off the union {worst:.3} ({over} over a quarter), {} triangles",
-                    s.folded, s.folded_real, s.bent_off, s.spread, s.range, s.rough, s.rough_max, s.thin, r.tris.len()
+                    "size {size} sharp {sharp}: folded {} ({} over a hundredth of a voxel squared), bent off the crease {}, depth spread {:.3} range {:.3}, sawtooth {:.3} worst {:.3}, thin {}, facets mean {:.1} p95 {:.1} max {:.1} degrees, cut corner mean {:.1} worst {:.1} share {:.2}, worst off the union {worst:.3} ({over} over a quarter), {} triangles",
+                    s.folded, s.folded_real, s.bent_off, s.spread, s.range, s.rough, s.rough_max, s.thin, s.facet_mean, s.facet_p95, s.facet_max, s.cut_turn_mean, s.cut_turn_max, s.cut_share_mean, r.tris.len()
                 );
             }
         }
@@ -1818,21 +2120,30 @@ mod tests {
 
     /// Rounded, the mean of where the surface crosses a cell's edges puts no point on a crease between two balls, the points near it snap to one side
     /// or the other, and triangles bridge it unevenly: a sawtooth of triangles standing off the clay, about 1.4 voxels long (it measures 0.10 and 0.11 of
-    /// a voxel by the root mean square of the depth against its running mean, 0.29 and 0.30 at worst). The blocks by a crease now have their points fitted
-    /// to the old planes as Keep sharp edges does, and the points that sit on a crease sharp enough (the eigenvalue ratio from 0.1 to 0.3) held 0.4 of
-    /// a voxel off it, out in a valley and in at an edge, so the crease is the same small fillet all the way round: 0.02 and 0.025, 0.13 and 0.16 worst.
-    /// The fillet is why a point of the crease is up to 0.3 of a voxel off the union's surface, where it was 0.1 and 0.2.
+    /// a voxel by the root mean square of the depth against its running mean, 0.29 and 0.30 at worst). Fitting the crease's cells to the old planes and
+    /// holding their points 0.4 of a voxel off it made that 0.02 and 0.025, but the cells either side of the crease landed on the one line in pairs, so the
+    /// fillet was a hard line in the shading with a row of slivers along it, and the rows beside it sat at distances the lattice chose: small flat
+    /// facets and spikes a voxel long (140 and 54 thin triangles within two voxels of the circle, faces up to 16 degrees apart between one voxel and
+    /// three and a half from it where the union is smooth, 6 and 0 folded edges). The cells now keep their means and the rows within two and a half
+    /// voxels of the crease are spread evenly over their planes and carried onto one circle a voxel in radius (`fillet_profile`): 14 and 9 thin
+    /// triangles, the faces at most 7.6 and 8.0 degrees apart (the 95th percentile 2.7 and 4.6, as the sharp remesh's are), no folded edge, for a sawtooth
+    /// of 0.034 and 0.048 (a chord of the arc where the point rows leave a gap, which a hard line had none of) and a depth that varies by 0.045 and 0.058.
     #[test]
     fn the_rounded_seam_of_two_merged_balls_is_an_even_fillet() {
         let m = body_and_head();
         for size in [0.04f32, 0.07] {
             let r = run_with(&m, size, false);
             let s = seam_report(&r, size);
-            println!("size {size}: sawtooth {:.3} worst {:.3}, depth spread {:.3} range {:.3}, {} thin, {} folded ({} with area)", s.rough, s.rough_max, s.spread, s.range, s.thin, s.folded, s.folded_real);
-            assert!(s.rough < 0.04, "sawtooth {} of a voxel at {size}", s.rough);
-            assert!(s.rough_max < 0.2, "worst {} of a voxel off the running mean at {size}", s.rough_max);
-            assert!(s.spread < 0.07, "the fillet's depth varies by {} of a voxel at {size}", s.spread);
-            assert!(s.folded_real <= 6, "{} folded edges with some area at {size}", s.folded_real);
+            println!(
+                "size {size}: sawtooth {:.3} worst {:.3}, depth spread {:.3} range {:.3}, {} thin, {} folded ({} with area), faces beside the fillet {:.1} mean {:.1} p95 {:.1} worst degrees apart",
+                s.rough, s.rough_max, s.spread, s.range, s.thin, s.folded, s.folded_real, s.facet_mean, s.facet_p95, s.facet_max
+            );
+            assert!(s.rough < 0.06, "sawtooth {} of a voxel at {size}", s.rough);
+            assert!(s.rough_max < 0.22, "worst {} of a voxel off the running mean at {size}", s.rough_max);
+            assert!(s.spread < 0.075, "the fillet's depth varies by {} of a voxel at {size}", s.spread);
+            assert_eq!(s.folded_real, 0, "{} folded edges with some area at {size}", s.folded_real);
+            assert!(s.thin <= 20, "{} thin triangles by the crease at {size}", s.thin);
+            assert!(s.facet_p95 < 5.5 && s.facet_max < 10.0, "faces beside the fillet up to {} degrees apart ({} at the 95th percentile) at {size}", s.facet_max, s.facet_p95);
             assert_eq!(s.bent_off, 0);
             assert_eq!(edge_problems(&r.tris), (0, 0));
             assert_eq!(euler(&r), 2);
