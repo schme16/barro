@@ -122,6 +122,12 @@ pub fn needs_start(tool: Tool) -> bool {
     indexed(tool) || tool == Tool::Grab
 }
 
+/// Whether a stroke of this brush with this many symmetry copies keeps what each copy has laid on the card (`Stroke::card_caps`), in the start buffer: the
+/// brushes the card has that add as they go, with two to four copies (four sums a point).
+pub fn keeps_sums(tool: Tool, copies: usize) -> bool {
+    (2..=4).contains(&copies) && matches!(tool, Tool::Draw | Tool::Inflate | Tool::Smooth | Tool::Mask)
+}
+
 pub fn indexed(tool: Tool) -> bool {
     tool == Tool::Clay
 }
@@ -129,6 +135,8 @@ pub fn indexed(tool: Tool) -> bool {
 /// One copy of a dab (the dab itself, then each symmetry copy): where it lands, how it turns what it carries, and which way a tip points.
 #[derive(Clone, Debug)]
 pub struct CopyJob {
+    /// Which of the stroke's copies this one lays for, a bit each (its own, and any that landed on its place): see `Stroke::cap_copies`.
+    pub slots: u32,
     pub centre: Vec3,
     pub turn: Mat3A,
     pub way: Vec3,
@@ -144,6 +152,10 @@ pub struct DabJob {
     pub stamped: bool,
     /// How many dabs this one stands for (see `Stroke::merged`).
     pub merged: f32,
+    /// The stroke keeps what each copy has laid (see `Stroke::card_caps`), in the start buffer.
+    pub cap: bool,
+    /// Inflate's mirror planes (normal, distance), to hold points off them (see `Stroke::mirror_planes`).
+    pub planes: Vec<[f32; 4]>,
 }
 
 pub enum Job {
@@ -174,6 +186,7 @@ struct DabU {
     h3: [f32; 4],
     h4: [f32; 4],
     copies: [CopyU; MAXC],
+    planes: [[f32; 4]; 4],
 }
 
 /// What the card holds of one model, and how far it has got.
@@ -441,7 +454,15 @@ impl GpuBrush {
         }
         self.queue.write_buffer(&res.bounds, 0, bytemuck::cast_slice(&b));
         self.queue.write_buffer(&res.tables, 0, bytemuck::cast_slice(&next.tables));
-        if needs_start(next.tool) && res.start.is_none() {
+        if needs_start(next.tool) {
+            self.make_start();
+        }
+    }
+
+    /// Makes the start buffer if there is none (Clay's and Grab's copy of the points as the stroke began, or what each copy of a mirrored stroke has laid).
+    fn make_start(&mut self) {
+        let Some(res) = &mut self.res else { return };
+        if res.start.is_none() {
             let start = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("brush stroke start"), size: (res.n_verts * 16).max(16) as u64, usage: wgpu::BufferUsages::STORAGE, mapped_at_creation: false });
             res.bind = bind_group(&self.device, &self.pipes.group0, [&res.verts, &res.ctl, &res.bounds, &res.tris, &res.adj, &res.vt, &res.vn, &start, &res.scratch, &res.tables, &res.out]);
             res.start = Some(start);
@@ -503,16 +524,19 @@ impl GpuBrush {
         self.next.is_none() && self.jobs.is_empty() && self.inflight.is_empty() && self.clean_epoch == self.epoch
     }
 
-    fn uniform_for(&self, res: &Resident, tool: u32, flags: u32, r: f32, strength: f32, reach: f32, layer: f32, search: f32, sign: f32, merged: f32, offset: Vec3, copies: &[CopyJob], stamp: u32) -> Vec<u8> {
+    fn uniform_for(&self, res: &Resident, tool: u32, flags: u32, r: f32, strength: f32, reach: f32, layer: f32, search: f32, sign: f32, merged: f32, offset: Vec3, copies: &[CopyJob], planes: &[[f32; 4]], stamp: u32) -> Vec<u8> {
         let mut u = DabU::zeroed();
         u.h0 = [tool, copies.len().min(MAXC) as u32, stamp, flags];
         u.h1 = [res.n_verts as u32, res.n_pages as u32, TAKEMAX as u32, self.stroke];
         u.h2 = [r, strength, reach, layer];
-        u.h3 = [search, sign, merged, 0.0];
+        u.h3 = [search, sign, merged, planes.len().min(4) as f32];
+        for (i, pl) in planes.iter().take(4).enumerate() {
+            u.planes[i] = *pl;
+        }
         u.h4 = [offset.x, offset.y, offset.z, 0.0];
         for (k, c) in copies.iter().take(MAXC).enumerate() {
             let col = |v: glam::Vec3A| [v.x, v.y, v.z, 0.0];
-            u.copies[k] = CopyU { c: [c.centre.x, c.centre.y, c.centre.z, search], m0: col(c.turn.x_axis), m1: col(c.turn.y_axis), m2: col(c.turn.z_axis), way: [c.way.x, c.way.y, c.way.z, if c.turn.determinant() < 0.0 { 1.0 } else { 0.0 }], lean: c.lean.map_or([0.0; 4], |l| [l.x, l.y, l.z, 1.0]) };
+            u.copies[k] = CopyU { c: [c.centre.x, c.centre.y, c.centre.z, search], m0: [c.turn.x_axis.x, c.turn.x_axis.y, c.turn.x_axis.z, c.slots as f32], m1: col(c.turn.y_axis), m2: col(c.turn.z_axis), way: [c.way.x, c.way.y, c.way.z, if c.turn.determinant() < 0.0 { 1.0 } else { 0.0 }], lean: c.lean.map_or([0.0; 4], |l| [l.x, l.y, l.z, 1.0]) };
         }
         let mut bytes = bytemuck::bytes_of(&u).to_vec();
         bytes.resize(SLOT, 0);
@@ -565,11 +589,15 @@ impl GpuBrush {
     }
 
     fn submit(&mut self, jobs: &[Job], extract: bool) {
+        // A stroke that keeps what each copy has laid keeps it in the start buffer (cleared page by page as the stroke reaches it, in `prep`).
+        if jobs.iter().any(|j| matches!(j, Job::Dab(d) if d.cap)) {
+            self.make_start();
+        }
         let Some(res) = &self.res else { return };
         let mut slots: Vec<u8> = Vec::with_capacity((jobs.len() + 1) * SLOT);
         let tool_flags = |d: &DabJob| -> (u32, u32) {
             let lean = d.copies.iter().any(|c| c.lean.is_some());
-            (code(d.tool).unwrap_or(0), if d.stamped { 2 } else { 0 } | if indexed(d.tool) { 4 } else { 0 } | if lean { 8 } else { 0 })
+            (code(d.tool).unwrap_or(0), if d.stamped { 2 } else { 0 } | if indexed(d.tool) { 4 } else { 0 } | if lean { 8 } else { 0 } | if d.cap { 16 } else { 0 })
         };
         let mut stamps = Vec::new();
         for job in jobs {
@@ -585,18 +613,18 @@ impl GpuBrush {
                     let reach = r * 0.12 * d.dab.strength;
                     let layer = reach * if d.tool == Tool::Clay { 3.0 } else { 4.0 };
                     let search = r * if d.stamped { TIP_REACH } else { 1.0 };
-                    slots.extend(self.uniform_for(res, t, flags, r, d.dab.strength, reach, layer, search, if d.dab.invert { -1.0 } else { 1.0 }, d.merged, Vec3::ZERO, &d.copies, self.stamp));
+                    slots.extend(self.uniform_for(res, t, flags, r, d.dab.strength, reach, layer, search, if d.dab.invert { -1.0 } else { 1.0 }, d.merged, Vec3::ZERO, &d.copies, &d.planes, self.stamp));
                 }
-                Job::Grab { copies, radius, .. } => slots.extend(self.uniform_for(res, 6, 4, *radius, 1.0, 0.0, 0.0, *radius, 1.0, 1.0, Vec3::ZERO, copies, self.stamp)),
+                Job::Grab { copies, radius, .. } => slots.extend(self.uniform_for(res, 6, 4, *radius, 1.0, 0.0, 0.0, *radius, 1.0, 1.0, Vec3::ZERO, copies, &[], self.stamp)),
                 Job::Drag(offset) => {
                     let (copies, radius) = self.grab.clone().unwrap_or((Vec::new(), 1.0));
-                    slots.extend(self.uniform_for(res, 6, 0, radius, 1.0, 0.0, 0.0, radius, 1.0, 1.0, *offset, &copies, self.stamp));
+                    slots.extend(self.uniform_for(res, 6, 0, radius, 1.0, 0.0, 0.0, radius, 1.0, 1.0, *offset, &copies, &[], self.stamp));
                 }
             }
         }
         let free = if extract { self.staging.iter().position(|s| !s.busy) } else { None };
         if free.is_some() {
-            slots.extend(self.uniform_for(res, 0, 0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, Vec3::ZERO, &[], self.stamp));
+            slots.extend(self.uniform_for(res, 0, 0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, Vec3::ZERO, &[], &[], self.stamp));
         }
         // A Grab's pages go where the passes will find them, before any of them runs.
         for job in jobs {
@@ -882,9 +910,11 @@ mod tests {
         let mut cpu = bumpy_at(level);
         let mut dirty = Dirty::default();
         let mut s = Stroke::begin(tool, &cpu, Before::default());
-        // The card merges each dab's copies by themselves (see `Stroke::per_dab`), so the processor it is held to does too.
-        s.per_dab();
         s.symmetry(copies.clone());
+        // Where the card merges each dab's copies by themselves (see `Stroke::card_caps`), the processor it is held to does too.
+        if !s.card_caps() {
+            s.per_dab();
+        }
         s.shaped(shape.clone(), Vec3::X);
         if let Some(offset) = drag {
             s.grab(&cpu, dabs[0]);
@@ -1295,6 +1325,19 @@ mod tests {
             check(&format!("{what} away from the plane"), tool, sym.clone(), &dabs(Vec3::new(0.7, 0.5, 0.4), 4), None, None);
         }
         check("grab with symmetry", Tool::Grab, sym, &dabs(Vec3::new(0.15, 0.4, 0.8), 1), None, Some(Vec3::new(0.0, 0.12, 0.1)));
+    }
+
+    /// A stroke across the mirror plane: the card keeps what each copy has laid as the processor does (`Stroke::cap_copies`), so its far half doesn't lay over
+    /// the near half's mirror image twice and the plane doesn't notch, and Inflate's points are held off the plane.
+    #[test]
+    fn gpu_brush_a_stroke_across_the_mirror_plane_matches_the_processor() {
+        let across: Vec<Dab> = (0..12).map(|i| Dab { centre: Vec3::new(-0.4 + 0.8 * i as f32 / 11.0, 0.3, 0.85).normalize(), radius: 0.2, strength: 0.7, invert: false }).collect();
+        for (what, tool) in [("draw", Tool::Draw), ("inflate", Tool::Inflate), ("smooth", Tool::Smooth), ("mask", Tool::Mask)] {
+            check(&format!("{what} across the plane"), tool, vec![Affine3A::IDENTITY, mirror_x()], &across, None, None);
+        }
+        // With more copies than the card keeps sums for, both merge each dab by itself.
+        let eight: Vec<Affine3A> = (0..8).map(|i| Affine3A::from_scale(Vec3::new(if i & 1 == 0 { 1.0 } else { -1.0 }, if i & 2 == 0 { 1.0 } else { -1.0 }, if i & 4 == 0 { 1.0 } else { -1.0 }))).collect();
+        check("draw across three planes", Tool::Draw, eight, &across, None, None);
     }
 
     #[test]

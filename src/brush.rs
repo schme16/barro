@@ -564,9 +564,9 @@ pub struct Stroke {
     /// Stamp, laid over several frames: the normal each copy stood on at the stroke's first lay, kept so a lay of another size stands as the first did (measured from
     /// the clay the stamp has already lifted it would lean further each time).
     stamp_normals: Vec<Option<Vec3>>,
-    /// Symmetry: how much of each point's weight each copy of the stroke has laid so far (the weights of its dabs summed, strength and all), one list for
-    /// each copy, made as the stroke needs it (see `Stroke::capped`).
-    reached: Vec<Vec<f32>>,
+    /// Symmetry: how much of each point's weight each copy of the stroke has laid so far (the weights of its dabs summed, strength and all), a number for each
+    /// copy side by side for each point, made as the stroke needs it (see `Stroke::cap_copies`).
+    reached: Vec<f32>,
     /// The card's rule for the copies that reach one another: each dab's copies merged on their own, with no memory of the dabs before (see `Stroke::per_dab`).
     per_dab: bool,
 }
@@ -613,18 +613,23 @@ fn is_reflection(t: &Affine3A) -> bool {
     r.determinant() < 0.0 && (r.x_axis.x + r.y_axis.y + r.z_axis.z - 1.0).abs() < 1e-3
 }
 
-/// An Inflate move of a point from `from` to `to` with the part that takes it towards the plane `mirror` reflects across held back: all of it on the plane
+/// An Inflate move of a point from `from` to `to` with the part that takes it towards a mirror plane (`plane`: its normal and how far it is along it) held back: all of it on the plane
 /// and less the further out, to nothing a radius away. Two mounds a stroke across the plane grows towards each other (its far half is the near half's mirror
 /// image) lean their slopes' normals towards the plane, and points pushed along them from both sides ran across it and folded, so the normals there turned in
 /// and the ridge sank to under a third of its height at the plane (a stroke not mirrored goes on over it, its points drifting the way it goes).
-fn held_off_plane(mirror: &Affine3A, from: Vec3, to: Vec3, radius: f32) -> Vec3 {
-    let off = (from - mirror.transform_point3(from)) * 0.5;
-    let way = off.normalize_or_zero();
-    let toward = (to - from).dot(way) * off.dot(way).signum();
-    if toward >= 0.0 {
+fn held_off_plane(plane: [f32; 4], from: Vec3, to: Vec3, radius: f32) -> Vec3 {
+    let n = Vec3::new(plane[0], plane[1], plane[2]);
+    let side = from.dot(n) - plane[3];
+    // A radius or more from the plane nothing is held (and most points are there, so they go no further).
+    if side.abs() >= radius {
         return to;
     }
-    to - way * ((to - from).dot(way) * (1.0 - off.length() / radius.max(1e-9)).clamp(0.0, 1.0))
+    let way = n * side.signum();
+    let toward = (to - from).dot(way);
+    if side == 0.0 || toward >= 0.0 {
+        return to;
+    }
+    to - way * (toward * (1.0 - side.abs() / radius.max(1e-9)).clamp(0.0, 1.0))
 }
 
 /// One vertex a dab asks to change, kept as a change (not a place) so the copies of a dab that
@@ -1291,20 +1296,27 @@ impl Stroke {
 
     /// What the card is told of a copy of a dab at `c`: where it lands and which way things turn there.
     fn gpu_copies(&self, c: Vec3, radius: f32, way: Vec3) -> Vec<crate::gpubrush::CopyJob> {
-        self.landings(c, radius)
-            .into_iter()
-            .map(|(k, centre)| crate::gpubrush::CopyJob { centre, turn: self.copies[k].matrix3, way: self.copies[k].transform_vector3(way), lean: self.lean.map(|l| self.copies[k].transform_vector3(l)) })
+        let landings = self.landings(c, radius);
+        // Which of the stroke's copies each landing lays for (see `cap_copies`): its own, and any that landed on its place and were left out.
+        let near = (radius * 0.02).powi(2);
+        let slots = |k: usize, at: Vec3| (0..self.copies.len()).filter(|&j| j == k || (!landings.iter().any(|l| l.0 == j) && self.copies[j].transform_point3(c).distance_squared(at) < near)).fold(0u32, |b, j| b | (1u32 << j.min(31)));
+        landings
+            .iter()
+            .map(|&(k, centre)| crate::gpubrush::CopyJob { slots: slots(k, centre), centre, turn: self.copies[k].matrix3, way: self.copies[k].transform_vector3(way), lean: self.lean.map(|l| self.copies[k].transform_vector3(l)) })
             .collect()
     }
 
     /// One dab for the card: the same reading of where the stroke is heading and which way a tip points that `dab_with` makes, but the points aren't touched.
     pub fn gpu_dab(&mut self, dab: Dab) -> crate::gpubrush::Job {
-        self.per_dab = true;
+        let cap = self.card_caps();
+        if !cap {
+            self.per_dab = true;
+        }
         self.track_heading(dab);
         let way = self.tip_way();
         // A dab that waits for the heading has no copies to lay (the processor's `moves` leaves it bare the same way).
         let copies = if self.waits_for_heading(way) { Vec::new() } else { self.gpu_copies(dab.centre, dab.radius, way) };
-        crate::gpubrush::Job::Dab(crate::gpubrush::DabJob { tool: self.tool, dab, copies, stamped: self.stamping(), merged: self.merged })
+        crate::gpubrush::Job::Dab(crate::gpubrush::DabJob { tool: self.tool, dab, copies, stamped: self.stamping(), merged: self.merged, cap, planes: if cap && self.tool == Tool::Inflate { self.mirror_planes() } else { Vec::new() } })
     }
 
     /// Grab for the card: it takes hold of the pages under each copy of its first dab, and holds them as they stand. None when it would hold more pages than a pass lists.
@@ -1454,7 +1466,7 @@ impl Stroke {
             }
         }
         // Inflate goes along each point's own normal, which on the slopes of two mounds growing towards a plane leans towards it: held back (see `held_off_plane`).
-        let planes: Vec<Affine3A> = if self.tool == Tool::Inflate && self.capped() { self.copies.iter().copied().filter(|t| is_reflection(t)).collect() } else { Vec::new() };
+        let planes: Vec<[f32; 4]> = if self.tool == Tool::Inflate && self.capped() { self.mirror_planes() } else { Vec::new() };
         for &m in lists.iter().flatten() {
             if !m.fresh.is_nan() {
                 self.before.curve[m.v as usize] = m.fresh;
@@ -1482,7 +1494,7 @@ impl Stroke {
                 self.before.keep(m.v, mesh.pos[v], mesh.nrm[v], &mesh.layers);
                 let mut at = mesh.pos[v] + d;
                 for t in &planes {
-                    at = held_off_plane(t, mesh.pos[v], at, dab.radius);
+                    at = held_off_plane(*t, mesh.pos[v], at, dab.radius);
                 }
                 mesh.pos[v] = at;
                 dirty.note(m.v);
@@ -1496,8 +1508,28 @@ impl Stroke {
         self.copies.len() > 1 && !self.per_dab && matches!(self.tool, Tool::Draw | Tool::Inflate | Tool::Crease | Tool::DamStandard | Tool::Seam | Tool::Pinch | Tool::Smooth | Tool::Paint | Tool::Mask)
     }
 
-    /// Makes the card's rule the stroke's own: each dab's copies merged by themselves and no memory of the dabs before. The card has no place to keep what each copy
-    /// has laid yet, so a stroke it is given (and the processor's copy of it that a test compares it with) is set so.
+    /// Whether the card keeps what each copy of this stroke has laid, as `cap_copies` does: for the brushes it has that add as they go, with up to four copies
+    /// (their four sums sit in each point's slot of the start buffer, which only Clay and Grab use otherwise). With more the card merges each dab by itself.
+    pub fn card_caps(&self) -> bool {
+        crate::gpubrush::keeps_sums(self.tool, self.copies.len())
+    }
+
+    /// The planes the stroke's pure mirror copies reflect across, as a normal and how far the plane is along it, for the card's Inflate (see `held_off_plane`).
+    fn mirror_planes(&self) -> Vec<[f32; 4]> {
+        self.copies
+            .iter()
+            .filter(|t| is_reflection(t))
+            .map(|t| {
+                let half = glam::Mat3A::IDENTITY - t.matrix3;
+                let col = [half.x_axis, half.y_axis, half.z_axis].into_iter().max_by(|a, b| a.length_squared().total_cmp(&b.length_squared())).unwrap_or(glam::Vec3A::X);
+                let n = Vec3::from(col).normalize_or_zero();
+                [n.x, n.y, n.z, n.dot(Vec3::from(t.translation)) * 0.5]
+            })
+            .collect()
+    }
+
+    /// Makes the card's rule the stroke's own: each dab's copies merged by themselves and no memory of the dabs before. The card keeps what each copy has laid only
+    /// for up to four copies (see `card_caps`), so a stroke with more it is given (and the processor's copy of it that a test compares it with) is set so.
     pub fn per_dab(&mut self) {
         self.per_dab = true;
     }
@@ -1513,10 +1545,14 @@ impl Stroke {
             return;
         }
         let n = self.copies.len();
-        self.reached.resize_with(n, Vec::new);
-        for r in &mut self.reached {
-            if r.len() < points {
-                r.resize(points, 0.0);
+        // Each point's sums side by side (`n` a point), so a point is one read from memory, not one for each copy.
+        if self.reached.len() < points * n {
+            // Made zeroed in one go when the stroke first needs it: the system hands zeroed pages out as they are first touched, so a stroke on a big model
+            // doesn't pay for writing nought to every point at its first dab (30 ms at 21 million triangles), only for the pages its dabs reach.
+            if self.reached.is_empty() {
+                self.reached = vec![0.0; points * n];
+            } else {
+                self.reached.resize(points * n, 0.0);
             }
         }
         let near = (dab.radius * 0.02).powi(2);
@@ -1524,12 +1560,30 @@ impl Stroke {
             .iter()
             .map(|&(k, at)| (0..n).filter(|&j| j == k || (!landings.iter().any(|l| l.0 == j) && self.copies[j].transform_point3(dab.centre).distance_squared(at) < near)).collect())
             .collect();
-        let most = |reached: &[Vec<f32>], v: usize| reached.iter().fold(0.0f32, |a, r| a.max(r[v]));
+        let most = |reached: &[f32], v: usize| reached[v * n..v * n + n].iter().fold(0.0f32, |a, &r| a.max(r));
+        // Copies that don't reach one another share no point (the usual dab, away from the planes), so each point is done in one go.
+        let search = dab.radius * self.reach_of();
+        if !landings.iter().enumerate().any(|(i, a)| landings[i + 1..].iter().any(|b| a.1.distance(b.1) < search * 2.0)) {
+            for (list, copies) in lists.iter_mut().zip(&same) {
+                for m in list.iter_mut() {
+                    let at = m.v as usize * n;
+                    let sums = &mut self.reached[at..at + n];
+                    let was = sums.iter().fold(0.0f32, |a, &r| a.max(r));
+                    for &j in copies {
+                        sums[j] += m.w_sum * unit;
+                    }
+                    let now = sums.iter().fold(0.0f32, |a, &r| a.max(r));
+                    m.w_max = ((now - was) / unit).clamp(0.0, m.w_sum.max(0.0));
+                }
+            }
+            return;
+        }
         let was: Vec<Vec<f32>> = lists.iter().map(|l| l.iter().map(|m| most(&self.reached, m.v as usize)).collect()).collect();
         for (list, copies) in lists.iter().zip(&same) {
             for m in list {
+                let at = m.v as usize * n;
                 for &j in copies {
-                    self.reached[j][m.v as usize] += m.w_sum * unit;
+                    self.reached[at + j] += m.w_sum * unit;
                 }
             }
         }

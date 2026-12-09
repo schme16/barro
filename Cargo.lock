@@ -482,6 +482,7 @@ dependencies = [
  "half",
  "log",
  "lz4_flex",
+ "naga",
  "notify",
  "objc2-app-kit 0.3.2",
  "octotablet",

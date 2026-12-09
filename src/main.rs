@@ -162,6 +162,9 @@ mod update;
 mod view;
 mod winding;
 
+#[cfg(test)]
+mod shader_checks;
+
 /// eframe's GPU setup, with Umber's memory and benchmark settings.
 fn wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
     use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetup};

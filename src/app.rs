@@ -2081,9 +2081,11 @@ impl BarroApp {
                 }
                 g.time = r.time_draws;
                 let on_card = self.active.as_ref().is_some_and(|a| a.gpu);
-                // Clay's and Grab's copy of the points as the stroke began (168 MB at 21 million triangles) is kept while one of them is in hand, so their
-                // strokes don't each make it again (3.3 ms a press), and let go of once the brush in hand doesn't use it and no stroke on the card does.
-                if !on_card && self.finishing.is_none() && !crate::gpubrush::needs_start(self.tool) {
+                // Clay's and Grab's copy of the points as the stroke began (168 MB at 21 million triangles), or a mirrored stroke's sums of what each copy laid, is
+                // kept while a brush that uses it is in hand, so its strokes don't each make it again (3.3 ms a press), and let go of once the brush in hand doesn't
+                // use it and no stroke on the card does.
+                let keeps = crate::gpubrush::needs_start(self.tool) || crate::gpubrush::keeps_sums(self.tool, self.sym.copies_in(self.object).len());
+                if !on_card && self.finishing.is_none() && !keeps {
                     g.let_go_of_start();
                 }
                 let timed = Instant::now();

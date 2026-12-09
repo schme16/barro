@@ -33,6 +33,8 @@ const T_GRAB: u32 = 6u;
 const F_STAMP: u32 = 2u;
 const F_INDEXED: u32 = 4u;
 const F_LEAN: u32 = 8u;
+// A mirrored stroke that keeps what each copy has laid (brush.rs, `cap_copies`), up to four sums a point, in start.
+const F_CAP: u32 = 16u;
 
 const MASK_RATE: f32 = 0.6;
 const PLANE_LEAN: f32 = 0.8;
@@ -53,11 +55,13 @@ struct DabU {
     h1: vec4<u32>,
     // radius, strength, how far a full dab moves, how thick a layer is
     h2: vec4<f32>,
-    // how far the search reaches, sign, how many dabs this one stands for (Stroke::merged), 0
+    // how far the search reaches, sign, how many dabs this one stands for (Stroke::merged), how many mirror planes Inflate holds points off
     h3: vec4<f32>,
     // Grab's offset
     h4: vec4<f32>,
     copies: array<CopyU, 16>,
+    // Inflate's mirror planes: a normal and how far the plane is along it (brush.rs, `held_off_plane`)
+    planes: array<vec4<f32>, 4>,
 }
 
 @group(0) @binding(0) var<storage, read_write> verts: array<u32>;
@@ -234,11 +238,13 @@ fn prep(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
             st(C_DIRTY + 2u + idx % dab.h1.y, p);
         }
     }
-    if (dab.h0.w & F_INDEXED) != 0u {
+    if (dab.h0.w & (F_INDEXED | F_CAP)) != 0u {
         if !had {
+            // A mirrored stroke's sums begin at nought on each page as it first reaches it.
+            let cap = (dab.h0.w & F_CAP) != 0u;
             for (var i = lid; i < PAGE; i += 256u) {
                 let v = p * PAGE + i;
-                if v < dab.h1.x { start[v] = vec4<f32>(vpos(v), 0.0); }
+                if v < dab.h1.x { start[v] = select(vec4<f32>(vpos(v), 0.0), vec4<f32>(0.0), cap); }
             }
         }
         workgroupBarrier();
@@ -339,6 +345,22 @@ fn surf_b(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index
     }
 }
 
+// The four slots of start a copy lays for, from its bits (CopyU m0.w).
+fn slot_bits(b: u32) -> vec4<f32> {
+    return vec4<f32>(f32(b & 1u), f32((b >> 1u) & 1u), f32((b >> 2u) & 1u), f32((b >> 3u) & 1u));
+}
+
+// Inflate's move of a point from where it is (`at0`) to `to` with the part that takes it towards a mirror plane held back: all of it on the plane, to nothing a radius out (brush.rs).
+fn held_off_plane(pl: vec4<f32>, at0: vec3<f32>, to: vec3<f32>, radius: f32) -> vec3<f32> {
+    let off = pl.xyz * (dot(at0, pl.xyz) - pl.w);
+    let len = length(off);
+    if len <= 0.0 { return to; }
+    let way = off / len;
+    let toward = dot(to - at0, way);
+    if toward >= 0.0 { return to; }
+    return to - way * (toward * clamp(1.0 - len / max(radius, 1e-9), 0.0, 1.0));
+}
+
 // Puts what a point wants where it goes: its new place (w = 1 when it moves), or for the mask the new value.
 fn commit(v: u32, s: vec4<f32>) {
     if dab.h0.x == T_MASK {
@@ -378,6 +400,8 @@ fn apply1(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index
         var dsum = vec3<f32>(0.0);
         var wsum = 0.0;
         var wmax = 0.0;
+        // What each of the stroke's copies lays here this dab (F_CAP), a slot each.
+        var add = vec4<f32>(0.0);
         for (var k = 0u; k < dab.h0.y; k++) {
             let cp = dab.copies[k];
             let s0 = ldf(C_SURF + k * 8u + 3u);
@@ -408,6 +432,7 @@ fn apply1(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index
                     dsum.x += nw - old_mask;
                     wsum += w;
                     wmax = max(wmax, w);
+                    add += slot_bits(u32(cp.m0.w)) * w;
                 }
                 continue;
             }
@@ -450,10 +475,24 @@ fn apply1(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index
             dsum += nw - pos;
             wsum += w;
             wmax = max(wmax, w);
+            add += slot_bits(u32(cp.m0.w)) * w;
+        }
+        let unit = abs(strength);
+        if wsum > 0.0 && (dab.h0.w & F_CAP) != 0u && unit > 0.0 {
+            // A stroke is its mirror image's stroke too: a point goes up by what the most worked copy's sum goes up by, not by both (brush.rs, `cap_copies`).
+            let had = start[v];
+            let now = had + add * unit;
+            start[v] = now;
+            let was = max(max(had.x, had.y), max(had.z, had.w));
+            let most = max(max(now.x, now.y), max(now.z, now.w));
+            wmax = clamp((most - was) / unit, 0.0, wmax);
         }
         if wsum > 0.0 {
             let delta = dsum * (wmax / wsum);
             var got = vec4<f32>(pos + delta, 1.0);
+            if tool == T_INFLATE {
+                for (var i = 0u; i < u32(dab.h3.w); i++) { got = vec4<f32>(held_off_plane(dab.planes[i], pos, got.xyz, r), 1.0); }
+            }
             if tool == T_MASK { got = vec4<f32>(pos, clamp(old_mask + delta.x, 0.0, 1.0)); }
             // A kept point's normal is the one it had as it first moved (as `Before::keep` takes it on the processor), not as its page was reached.
             if indexed && all(start[v].xyz == pos) { start[v].w = oct_pack(vnrm(v)); }

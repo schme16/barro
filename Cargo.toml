@@ -65,6 +65,8 @@ block2 = "0.6"
 # The GPU tests (src/gputests.rs) wait on wgpu's async set-up.
 [dev-dependencies]
 pollster = "1"
+# The shaders checked on the processor (shader_checks.rs), with the same naga wgpu builds them with.
+naga = { version = "30.0.2", features = ["wgsl-in"] }
 
 # Windows only, and only used when BARRO_ICO is set: the icon in the .exe.
 [target.'cfg(windows)'.build-dependencies]
