@@ -199,7 +199,17 @@ fn wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
     options
 }
 
+/// What `barro --version` prints: the version and the commit it was built from.
+fn version_line() -> String {
+    format!("Barro {} ({})", env!("CARGO_PKG_VERSION"), env!("BARRO_COMMIT"))
+}
+
 fn main() -> eframe::Result {
+    // `--version` (or `-V`) prints the version and exits, with no window.
+    if std::env::args().skip(1).any(|a| a == "--version" || a == "-V") {
+        println!("{}", version_line());
+        return Ok(());
+    }
     bench::prepare_env();
     // A recipe (`BARRO_RECIPE=<file>` or `--recipe <file>`) is read whole before a window opens, so a mistake in it stops the run at once.
     recipe::prepare_env();

@@ -94,6 +94,9 @@ On Blender 3.6 to 4.1, copy the `barro_bridge` folder into Blender's `scripts/ad
 
 Barro can also be started from a terminal: `barro --from-blender model.glb --reply back.glb` opens `model.glb` (or hands it to the Barro that's already running) and makes **File > Send back to Blender** write `back.glb`.
 
+`barro --version` (or `-V`) prints the version and the commit it was built from, such as `Barro 0.1.0 (266b438)`, and opens no window. A build with changes not yet
+committed adds `-dirty` to the commit.
+
 **Test it** (needs Blender; the add-on is checked in Blender's background mode, and never from a download folder): `blender -b --factory-startup -P tools/blender/tests/replies.py` checks what Blender does with a reply (no GPU), and `scripts/blender-roundtrip.sh` sends a sphere to the real Barro on a hidden display, lets its scripted strokes sculpt it, and brings it back, checking that the change landed and the point count and order held.
 
 ## More
