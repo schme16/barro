@@ -92,15 +92,11 @@ impl BarroApp {
                 format!("{} strength {}%", self.tool.name(), (*s * 100.0).round() as i32)
             }
             Action::Undo => {
-                if !self.curve_undo(false) {
-                    self.undo(false);
-                }
+                self.undo(false);
                 "Undo".to_owned()
             }
             Action::Redo => {
-                if !self.curve_undo(true) {
-                    self.undo(true);
-                }
+                self.undo(true);
                 "Redo".to_owned()
             }
             Action::MaskInvert => {

@@ -3,7 +3,8 @@
 //! the worker and the time to the card), then a point dragged round for 240 frames, each preview following it (each build's worker time, and
 //! the window's own thread time per frame), then **Make it clay** (the time to the new object and the window's frames while it went in). It
 //! closes the window when it's done. After each **Make it clay** it presses Undo and says whether the curve came back in hand to edit,
-//! then Redo and whether it went back to being clay. `BARRO_BENCH_CURVE_WITH=join` (or `cut`, `trim`) makes each one with the clay in hand,
+//! then Undo again and whether the curve lost its last point (the curve's points are in the scene's one timeline, so the next Undo walks
+//! back through them), then Redo and whether the point came back, then Redo once more and whether it went back to being clay. `BARRO_BENCH_CURVE_WITH=join` (or `cut`, `trim`) makes each one with the clay in hand,
 //! so the one Undo takes the join back as well.
 
 use std::time::Instant;
@@ -43,8 +44,12 @@ enum Phase {
     First,
     Drag(u32),
     Settle,
+    /// One more point is put down, as a click would, so the timeline has a last change to take back.
+    Extra(u32),
     Make,
     Undo(u32),
+    UndoAgain(u32),
+    RedoPoint(u32),
     Redo(u32),
 }
 
@@ -108,6 +113,8 @@ impl BarroApp {
         let job = b.jobs[b.at];
         match b.phase {
             Phase::Warm(0) => {
+                // A choice made before the curve, so it is a step before the points and the undo after Make it clay reaches the points first.
+                self.curve.with = b.with;
                 match job {
                     Job::Tube(n) => {
                         self.tool = Tool::Tube;
@@ -170,9 +177,27 @@ impl BarroApp {
                     println!("curve: dragging a point: {} previews built, worker ms median {:.2}, worst {:.2}", b.builds.len(), pct(&b.builds, 0.5), pct(&b.builds, 1.0));
                     b.say_frames("the window while the preview followed the point");
                     b.frames.clear();
+                    // One more point, the way a click puts one down.
+                    match job {
+                        Job::Tube(_) => {
+                            let last = self.curve.tube.pts.last().map_or(Vec3::ZERO, |p| p.p);
+                            self.curve.tube.pts.push(CurvePt::at(last + Vec3::new(0.0, -0.05, 0.0), 0.03));
+                        }
+                        Job::Lathe(_) => {
+                            let pl = self.curve.plane.unwrap();
+                            self.curve.lathe.pts.push(CurvePt::at(pl.origin + pl.radial * 0.7 + pl.axis * 1.3, 0.0));
+                        }
+                    }
+                    b.phase = Phase::Extra(0);
+                }
+            }
+            Phase::Extra(k) => {
+                // A few frames, for the timeline to note the point, and the preview to catch up.
+                b.frames.push(dt);
+                if k >= 3 && self.curve_settled() {
+                    b.frames.clear();
                     b.started = Instant::now();
                     b.objects = self.objs.len();
-                    self.curve.with = b.with;
                     b.tris = self.mesh.tris.len();
                     b.points = match job {
                         Job::Tube(_) => self.curve.tube.pts.len(),
@@ -180,6 +205,8 @@ impl BarroApp {
                     };
                     self.curve_make(ctx);
                     b.phase = Phase::Make;
+                } else {
+                    b.phase = Phase::Extra(k + 1);
                 }
             }
             Phase::Make => {
@@ -204,10 +231,40 @@ impl BarroApp {
                     let tris = self.mesh.tris.len();
                     let ok = self.tool == tool && pts == b.points && self.objs.len() == b.objects && tris == b.tris;
                     println!("curve: Undo after Make it clay: {} ({:?} in hand, {pts} of {} points, {} objects of {}, the clay {tris} triangles of {})", if ok { "back to editing the curve" } else { "FAILED" }, self.tool, b.points, self.objs.len(), b.objects, b.tris);
+                    self.undo(false);
+                    b.phase = Phase::UndoAgain(0);
+                } else {
+                    b.phase = Phase::Undo(k + 1);
+                }
+            }
+            Phase::UndoAgain(k) => {
+                let (tool, pts) = match job {
+                    Job::Tube(_) => (Tool::Tube, self.curve.tube.pts.len()),
+                    Job::Lathe(_) => (Tool::Lathe, self.curve.lathe.pts.len()),
+                };
+                let settled = self.objs.journal.pressed().is_none() && self.pending.is_none() && self.history.ready() && !self.boolean.busy();
+                if settled && k >= 3 {
+                    let ok = self.tool == tool && pts + 1 == b.points && self.objs.len() == b.objects;
+                    println!("curve: Undo again: {} ({:?} in hand, {pts} of {} points, {} objects of {})", if ok { "the curve lost its last point" } else { "FAILED" }, self.tool, b.points, self.objs.len(), b.objects);
+                    self.undo(true);
+                    b.phase = Phase::RedoPoint(0);
+                } else {
+                    b.phase = Phase::UndoAgain(k + 1);
+                }
+            }
+            Phase::RedoPoint(k) => {
+                let (tool, pts) = match job {
+                    Job::Tube(_) => (Tool::Tube, self.curve.tube.pts.len()),
+                    Job::Lathe(_) => (Tool::Lathe, self.curve.lathe.pts.len()),
+                };
+                let settled = self.objs.journal.pressed().is_none() && self.pending.is_none() && self.history.ready() && !self.boolean.busy();
+                if settled && k >= 3 {
+                    let ok = self.tool == tool && pts == b.points && self.objs.len() == b.objects;
+                    println!("curve: Redo of that point: {} ({:?} in hand, {pts} of {} points, {} objects of {})", if ok { "the point is back" } else { "FAILED" }, self.tool, b.points, self.objs.len(), b.objects);
                     self.undo(true);
                     b.phase = Phase::Redo(0);
                 } else {
-                    b.phase = Phase::Undo(k + 1);
+                    b.phase = Phase::RedoPoint(k + 1);
                 }
             }
             Phase::Redo(k) => {

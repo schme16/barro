@@ -34,10 +34,12 @@ impl BarroApp {
         self.skel_edit_settle(ctx);
         let pick = self.pick_now();
         self.objs.journal.watch(self.objs.current().id, self.history.newest(), pick);
+        // The settings and the curves' points are noted the same way, each change one step, with the view it was made in.
+        self.timeline_watch(ctx);
         self.scene_watch(ctx);
         if let Some(redo) = self.objs.journal.pressed() {
             if self.undo_free() && self.history.ready() {
-                self.journal_press(redo);
+                self.journal_press(ctx, redo);
             }
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
         }
@@ -76,12 +78,17 @@ impl BarroApp {
             }
             self.files.changed();
         }
+        let walked = update.moved || update.rebuilt.is_some();
         if let Some(built) = update.rebuilt {
             self.install_built(*built);
             self.files.changed();
         }
         if update.more {
             ctx.request_repaint();
+        }
+        // What a step walked over put back (a layer's edit puts the layer in hand back) isn't a change to note.
+        if walked {
+            self.timeline_saw();
         }
         // A split's new object goes and comes with its step, in the frame the step lands.
         let moved = self.splits.sync(&mut self.objs, &self.history);
@@ -116,7 +123,20 @@ impl BarroApp {
     /// Carries out one press of the scene's Undo (or Redo): the newest mark, passing over any that can't be any more (its
     /// object gone, or its step let go or already walked past in the History panel). The press waits while another object
     /// can't be taken in hand yet.
-    fn journal_press(&mut self, redo: bool) {
+    fn journal_press(&mut self, ctx: &egui::Context, redo: bool) {
+        self.journal_carry(redo);
+        // Whatever it put back (settings, the curve, the tool) is the undo's doing, not a change of its own.
+        self.timeline_saw();
+        // The view goes back to where it was when the mark was made (never a step itself).
+        if let Some(view) = self.objs.journal.take_carried()
+            && view != self.cam.pose()
+        {
+            self.cam.recall(view, ctx.input(|i| i.time));
+            ctx.request_repaint();
+        }
+    }
+
+    fn journal_carry(&mut self, redo: bool) {
         loop {
             let Some(mark) = self.objs.journal.take(redo) else {
                 // Nothing the journal saw: the object in hand's own history, as it was before there was a journal.
@@ -219,12 +239,19 @@ impl BarroApp {
                     self.objs.journal.done_press();
                     return;
                 }
+                Mark::Settings { before, after } => {
+                    self.working_put(if redo { after } else { before });
+                    self.objs.journal.went(redo, mark);
+                    self.objs.journal.done_press();
+                    return;
+                }
                 _ => {}
             }
             let object = match &mark {
                 Mark::Step { object, .. } => *object,
                 Mark::Pick { from, to } => if redo { to.active } else { from.active },
-                Mark::Added { .. } | Mark::Removed { .. } | Mark::Looks { .. } | Mark::Swap { .. } => unreachable!("carried out above"),
+                Mark::Curve { owner, .. } => *owner,
+                Mark::Added { .. } | Mark::Removed { .. } | Mark::Looks { .. } | Mark::Swap { .. } | Mark::Settings { .. } => unreachable!("carried out above"),
             };
             let Some(i) = self.objs.index_of(object) else { continue };
             if let Mark::Step { step, .. } = &mark {
@@ -267,7 +294,8 @@ impl BarroApp {
                         self.objs.journal.press(false);
                     }
                 }
-                Mark::Added { .. } | Mark::Removed { .. } | Mark::Looks { .. } | Mark::Swap { .. } => unreachable!("carried out above"),
+                Mark::Curve { kind, owner, before, after } => self.curve_put(*kind, *owner, if redo { after } else { before }),
+                Mark::Added { .. } | Mark::Removed { .. } | Mark::Looks { .. } | Mark::Swap { .. } | Mark::Settings { .. } => unreachable!("carried out above"),
             }
             self.objs.journal.went(redo, mark);
             self.objs.journal.saw(self.pick_now());

@@ -164,6 +164,19 @@ impl Shapes {
         }
     }
 
+    /// Every brush's shape, in the order of `Tool::ALL`, for the scene's undo to keep.
+    pub fn all(&self) -> &[Shape] {
+        &self.per
+    }
+
+    /// Puts every brush's shape back as an undo or a redo had it, and saves them as they are now.
+    pub fn put_all(&mut self, per: &[Shape]) {
+        if per.len() == self.per.len() && self.per != per {
+            self.per = per.to_vec();
+            self.save();
+        }
+    }
+
     /// How `tool` weighs a dab.
     pub fn of(&self, tool: Tool) -> &Shape {
         &self.per[tool as usize]

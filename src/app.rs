@@ -69,7 +69,7 @@ mod skinpaint;
 mod pose_demo;
 mod levels_bench;
 mod open_bench;
-mod curve;
+pub(crate) mod curve;
 mod curve_bench;
 mod boolean;
 mod lids;
@@ -101,6 +101,7 @@ mod sets;
 mod timeline;
 mod tipwork;
 mod undo;
+mod timemachine;
 mod updater;
 
 pub use sets::swatch;
@@ -1398,10 +1399,10 @@ impl BarroApp {
         self.curve_keys(ctx);
         // Redo first: it is asked for with Ctrl+Y too, and a press is taken once.
         let (redo, undo) = (self.keys.fired(ctx, Action::Redo), self.keys.fired(ctx, Action::Undo));
-        if undo && !self.curve_undo(false) {
+        if undo {
             self.undo(false);
         }
-        if redo && !self.curve_undo(true) {
+        if redo {
             self.undo(true);
         }
         if self.keys.fired(ctx, Action::MaskInvert) {

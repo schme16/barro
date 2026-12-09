@@ -86,7 +86,7 @@ impl Default for Look {
     }
 }
 
-/// A curve as an undo step keeps it.
+/// A curve as the scene's undo keeps it (`journal.rs`: a mark holds the curve as it was and as it became).
 #[derive(Clone, PartialEq, Debug)]
 pub struct State {
     pts: Vec<CurvePt>,
@@ -111,11 +111,7 @@ pub struct Edit {
     pub look: Look,
     /// Which way the clay faced where the stroke that began the curve went down on it, so a flat profile can lie on it; none for a curve drawn in the air.
     pub lay: Option<Vec3>,
-    /// A change in the panel is under way (a slider held down): what it goes on changing is the same step.
-    pub gesture: bool,
     drag: Option<Drag>,
-    undo: Vec<State>,
-    redo: Vec<State>,
 }
 
 /// The points of a stroke drawn on the view that keep its shape to within `fit` (Ramer-Douglas-Peucker); always the first and the last.
@@ -227,15 +223,12 @@ impl Edit {
     }
 
     pub fn clear(&mut self) {
-        if !self.pts.is_empty() {
-            self.checkpoint();
-        }
         self.pts.clear();
         self.sel = None;
         self.drag = None;
     }
 
-    /// Forgets everything, the undo as well (a new curve in a new place). The look stays for the next one.
+    /// Forgets everything (a new curve in a new place). The look stays for the next one.
     pub fn reset(&mut self) {
         *self = Edit { look: self.look, ..Edit::default() };
     }
@@ -245,10 +238,9 @@ impl Edit {
         Edit { look, ..Edit::default() }
     }
 
-    /// The curve at rest: no point being dragged, no panel change under way (to keep while it is clay).
+    /// The curve at rest: no point being dragged (to keep while it is clay).
     pub fn rested(mut self) -> Edit {
         self.drag = None;
-        self.gesture = false;
         self
     }
 
@@ -257,55 +249,15 @@ impl Edit {
         State { pts: self.pts.clone(), sel: self.sel, closed: self.closed, look: self.look }
     }
 
-    fn put(&mut self, s: State) -> State {
-        let now = self.state();
-        (self.pts, self.sel, self.closed, self.look) = (s.pts, s.sel, s.closed, s.look);
+    /// Puts the curve back as `s` had it (the scene's undo or redo carrying out a change of it), with nothing being dragged.
+    pub fn restore(&mut self, s: &State) {
+        (self.pts, self.sel, self.closed, self.look) = (s.pts.clone(), s.sel, s.closed, s.look);
         self.drag = None;
-        self.gesture = false;
-        now
-    }
-
-    /// Keeps the points as they are, to come back to.
-    pub fn checkpoint(&mut self) {
-        let s = self.state();
-        self.keep(s);
-    }
-
-    /// Keeps `before` as the step to come back to: the curve was that before a change made elsewhere (in the panel).
-    pub fn keep(&mut self, before: State) {
-        self.undo.push(before);
-        if self.undo.len() > 200 {
-            self.undo.remove(0);
-        }
-        self.redo.clear();
-    }
-
-    pub fn can_undo(&self) -> bool {
-        !self.undo.is_empty()
-    }
-
-    pub fn can_redo(&self) -> bool {
-        !self.redo.is_empty()
-    }
-
-    pub fn undo(&mut self) -> bool {
-        let Some(s) = self.undo.pop() else { return false };
-        let now = self.put(s);
-        self.redo.push(now);
-        true
-    }
-
-    pub fn redo(&mut self) -> bool {
-        let Some(s) = self.redo.pop() else { return false };
-        let now = self.put(s);
-        self.undo.push(now);
-        true
     }
 
     /// Takes the picked point away.
     pub fn remove_selected(&mut self) -> bool {
         let Some(i) = self.sel.filter(|&i| i < self.pts.len()) else { return false };
-        self.checkpoint();
         self.pts.remove(i);
         self.sel = if self.pts.is_empty() { None } else { Some(i.min(self.pts.len() - 1)) };
         true
@@ -392,13 +344,11 @@ impl Edit {
                 self.remove_selected();
                 return true;
             }
-            self.checkpoint();
             self.sel = Some(i);
             self.drag = Some(Drag::Point { i, moved: false });
             return true;
         }
         if !ctrl && let Some((seg, p, f)) = self.curve_at(h, at) {
-            self.checkpoint();
             let (a, b) = (self.pts[seg], self.pts[(seg + 1) % self.pts.len()]);
             let new = CurvePt { p, radius: a.radius + (b.radius - a.radius) * f, twist: a.twist + (b.twist - a.twist) * f, surface: a.surface && b.surface, sharp: false };
             self.pts.insert(seg + 1, new);
@@ -449,14 +399,8 @@ impl Edit {
     pub fn release(&mut self, h: &Hooks) -> bool {
         match self.drag.take() {
             Some(Drag::Point { moved, .. }) => {
-                if !moved {
-                    // A press on a point that went nowhere changed nothing, so it isn't a step to undo.
-                    if self.undo.last().is_some_and(|s| s.pts == self.pts) {
-                        self.undo.pop();
-                    }
-                    return false;
-                }
-                true
+                // A press on a point that went nowhere changed nothing, so the scene's undo sees no change to note.
+                moved
             }
             Some(Drag::Pen { raw, placed, sizes, .. }) => {
                 let travel: f32 = raw.windows(2).map(|w| (v2(w[1]) - v2(w[0])).length()).sum();
@@ -481,7 +425,6 @@ impl Edit {
         if pts.is_empty() {
             return;
         }
-        self.checkpoint();
         let mut new: Vec<CurvePt> = Vec::with_capacity(pts.len());
         for &(p, surface, size) in pts {
             // Two in the same place are one.
@@ -606,27 +549,29 @@ mod tests {
         for x in [100.0, 500.0] {
             click(&mut e, &h, Pos2::new(x, 200.0));
         }
+        let before = e.state();
         e.press(&h, Pos2::new(500.0, 200.0), false, false);
         e.drag_to(&h, Pos2::new(520.0, 250.0));
         e.drag_to(&h, Pos2::new(540.0, 300.0));
         assert!(e.release(&h));
         assert_eq!(e.pts.len(), 2);
         assert!((e.pts[1].p - Vec3::new(5.4, -3.0, 0.0)).length() < 1e-4);
-        // One undo puts it back; another takes the second click back.
-        assert!(e.undo());
+        // The scene's undo puts the points back as they were (and as they became) from the states it keeps.
+        let after = e.state();
+        e.restore(&before);
         assert!((e.pts[1].p - Vec3::new(5.0, -2.0, 0.0)).length() < 1e-4);
-        assert!(e.redo());
+        e.restore(&after);
         assert!((e.pts[1].p - Vec3::new(5.4, -3.0, 0.0)).length() < 1e-4);
     }
 
     #[test]
-    fn a_press_that_goes_nowhere_is_not_an_undo_step() {
+    fn a_press_that_goes_nowhere_changes_nothing_for_the_scenes_undo_to_note() {
         let h = hooks(&ray, &project, &nothing, &same);
         let mut e = Edit::default();
         click(&mut e, &h, Pos2::new(100.0, 200.0));
-        let steps = e.undo.len();
+        let kept = e.state();
         click(&mut e, &h, Pos2::new(101.0, 200.0));
-        assert_eq!(e.undo.len(), steps);
+        assert!(!kept.differs(&e));
     }
 
     #[test]
@@ -745,10 +690,12 @@ mod tests {
             click(&mut e, &h, Pos2::new(x, 200.0));
         }
         e.sel = Some(1);
+        let before = e.state();
         assert!(e.remove_selected());
         assert_eq!(e.pts.len(), 2);
         assert_eq!(e.sel, Some(1));
-        assert!(e.undo());
+        assert!(before.differs(&e));
+        e.restore(&before);
         assert_eq!(e.pts.len(), 3);
         e.set_radius(0.4);
         assert!((e.pts[1].radius - 0.4).abs() < 1e-6 && (e.pts[0].radius - 0.1).abs() < 1e-6);
@@ -808,13 +755,13 @@ mod tests {
         e.look.profile = Profile::Flat;
         e.closed = true;
         assert!(before.differs(&e));
-        e.keep(before);
-        assert!(e.undo());
+        let after = e.state();
+        e.restore(&before);
         assert_eq!((e.look.profile, e.closed), (Profile::Round, false));
-        assert!(e.redo());
+        e.restore(&after);
         assert_eq!((e.look.profile, e.closed), (Profile::Flat, true));
         e.reset();
-        assert!(e.pts.is_empty() && !e.can_undo() && e.look.profile == Profile::Flat);
+        assert!(e.pts.is_empty() && e.look.profile == Profile::Flat);
     }
 
     #[test]
