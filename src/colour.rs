@@ -203,7 +203,7 @@ pub enum Level<'a> {
 }
 
 /// Takes one channel (0 red, 1 green, 2 blue) of each point `reach` and `strength` give a share of towards `level` (0 to 1), and leaves the other two as they
-/// are. The channel is worked on as the file shows it (`to_glb`: bare clay reads white), so a point comes out fully painted with the colour the file would
+/// are. `level` is the number the exported `COLOR_0` holds (linear, as a mask is read), not an sRGB colour. The channel is worked on as the file shows it (`to_glb`: bare clay reads white), so a point comes out fully painted with the colour the file would
 /// have given it, apart from that channel: three masks in the three channels, a red one written after a green one, never undo each other. A point whose
 /// shown colour doesn't change is left as it was.
 pub fn fill_channel(mesh: &mut crate::mesh::SculptMesh, dirty: &mut crate::brush::Dirty, channel: usize, level: &Level, reach: &Reach, strength: f32) -> Option<crate::brush::Step> {
@@ -221,10 +221,12 @@ pub fn fill_channel(mesh: &mut crate::mesh::SculptMesh, dirty: &mut crate::brush
             Level::Constant(x) => *x,
             Level::Field(f) => f.get(v).copied().unwrap_or(0.0),
         };
-        let to = (to.clamp(0.0, 1.0) * 255.0).round();
-        let from = rgb[channel] as f32;
+        // A channel is a mask, not a colour: the number asked for is what the file's `COLOR_0` holds, which is linear, so it is kept here as the
+        // sRGB byte that the export turns back into it (and the share of the way is taken in linear too).
+        let to = to.clamp(0.0, 1.0);
+        let from = srgb_to_linear(rgb[channel] as f32 / 255.0);
         let new = if w >= 1.0 { to } else { from + (to - from) * w };
-        rgb[channel] = new.round().clamp(0.0, 255.0) as u8;
+        rgb[channel] = (linear_to_srgb(new) * 255.0).round().clamp(0.0, 255.0) as u8;
         if rgb[channel] == to_glb(was)[channel] {
             continue;
         }
@@ -237,6 +239,17 @@ pub fn fill_channel(mesh: &mut crate::mesh::SculptMesh, dirty: &mut crate::brush
         mesh.colour.clear();
     }
     (!verts.is_empty()).then(|| crate::brush::Step { verts, colour: old, ..Default::default() })
+}
+
+/// An sRGB value (0 to 1) in linear light, as the `.glb` export turns it (`io::glb`).
+fn srgb_to_linear(x: f32) -> f32 {
+    if x <= 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).powf(2.4) }
+}
+
+/// A linear value (0 to 1) as sRGB, the inverse of [`srgb_to_linear`].
+fn linear_to_srgb(x: f32) -> f32 {
+    let x = x.clamp(0.0, 1.0);
+    if x <= 0.0031308 { x * 12.92 } else { 1.055 * x.powf(1.0 / 2.4) - 0.055 }
 }
 
 /// The points that have a triangle in any of `sets` round them (set 0 is the clay in no set): a point on the border of two sets is in both.
@@ -546,7 +559,8 @@ mod tests {
         fill_channel(&mut m, &mut d, 1, &Level::Constant(0.5), &Reach::Weights(&hy), 1.0).unwrap();
         let mut last = fill_channel(&mut m, &mut d, 2, &Level::Constant(1.0), &Reach::Weights(&hz), 1.0).unwrap();
         for (v, p) in m.pos.iter().enumerate() {
-            let want = [if p.x > 0.0 { 255 } else { 0 }, if p.y > 0.0 { 128 } else { 0 }, if p.z > 0.0 { 255 } else { 0 }, 255];
+            // 0.5 in the file's linear `COLOR_0` is the sRGB byte 188.
+            let want = [if p.x > 0.0 { 255 } else { 0 }, if p.y > 0.0 { 188 } else { 0 }, if p.z > 0.0 { 255 } else { 0 }, 255];
             assert_eq!(unpack(m.colour.get(v)), want, "point {v}");
         }
         // One undo step takes only the last channel back.
@@ -558,7 +572,8 @@ mod tests {
         // A share of the way, by the weight times the strength; a point nothing changes in is left out of the step.
         let half_way = fill_channel(&mut m, &mut d, 2, &Level::Constant(1.0), &Reach::Weights(&vec![0.5; n]), 0.5).unwrap();
         assert_eq!(half_way.verts.len(), n);
-        assert!((0..n).all(|v| unpack(m.colour.get(v))[2] == 64));
+        // A quarter of the way in linear (0.25), the sRGB byte 137.
+        assert!((0..n).all(|v| unpack(m.colour.get(v))[2] == 137));
         assert!(fill_channel(&mut m, &mut d, 0, &Level::Constant(0.0), &Reach::Weights(&vec![0.0; n]), 1.0).is_none());
         // A field gives each point its own number, and a bare point reads white (the file's view), so writing 1 into red changes nothing there.
         let mut b = crate::mesh::SculptMesh::icosphere(3, 1.0);
@@ -567,7 +582,9 @@ mod tests {
         let mut st = fill_channel(&mut b, &mut d, 0, &Level::Field(&field), &Reach::All, 1.0).unwrap();
         for (v, p) in b.pos.iter().enumerate() {
             let c = unpack(b.colour.get(v));
-            assert_eq!([c[0], c[1], c[2]], [(p.x.abs() * 255.0).round() as u8, 255, 255]);
+            assert_eq!([c[0], c[1], c[2]], [(linear_to_srgb(p.x.abs()) * 255.0).round() as u8, 255, 255]);
+            // What the export writes is the number asked for, to within a byte's step.
+            assert!((srgb_to_linear(c[0] as f32 / 255.0) - p.x.abs()).abs() < 0.005, "point {v}: {} for {}", c[0], p.x.abs());
         }
         st.swap(&mut b, &mut d);
         assert!(b.colour.is_empty() || b.colour.values().iter().all(|&c| c == BARE));

@@ -251,7 +251,8 @@ A shape is read when the recipe is read, and a mistake names its place, as in: s
 #### `channel` and `radial`: three masks in the three channels
 
 Umber reads the model's red, green and blue as three separate masks, so a `channel` fill writes **one channel and leaves the other two**: it is taken a share of the way (coverage times `strength`) towards `value` (0 to 1, 1 if
-left out), and the point comes out fully painted. The channel is worked on as the file shows it, so bare clay reads white (all three at 1): **fill the object `#000000` first** for a mask that is 0 where nothing is written.
+left out), and the point comes out fully painted. A channel is mask data, not colour: `value` and `radial` are the numbers the exported `COLOR_0` holds
+(linear, as glTF has it), so a `value` of 0.85 reads 0.85 in the file. A `colour` stays sRGB, as a colour picker gives it, and is turned to linear on export. The channel is worked on as the file shows it, so bare clay reads white (all three at 1): **fill the object `#000000` first** for a mask that is 0 where nothing is written.
 A channel fill takes `shape`, `face_set` or `mask` as its region like any other (or none, all of the object), and is one undo step.
 
 `radial` gives each point its own value in place of `value`: `{ "point": [0.42, 0.6, 1.0], "axis": [0, 0, 1], "radius": 0.3 }` is the distance from the line through `point` along `axis`, over `radius`, held between 0 on the
