@@ -157,6 +157,19 @@ impl BarroApp {
                         }
                         self.objs.selected = before.selected.iter().copied().filter(|id| self.objs.index_of(*id).is_some()).collect();
                     }
+                    // An object a curve became goes back to being the curve, in hand to edit, and comes back as clay with a redo (and goes
+                    // on to its join, so one press does both).
+                    if redo {
+                        self.curve_remake(objects);
+                        if let Some((owner, object)) = self.curve_made_joined()
+                            && objects.contains(&object)
+                            && matches!(self.objs.journal.next(true), Some(Mark::Step { object: o, .. }) if *o == owner)
+                        {
+                            self.objs.journal.press(true);
+                        }
+                    } else {
+                        self.curve_unmake(objects);
+                    }
                     self.objs.journal.went(redo, mark);
                     self.objs.journal.saw(self.pick_now());
                     self.objs.journal.done_press();
@@ -245,6 +258,14 @@ impl BarroApp {
                         return;
                     }
                     self.history.walk_over(*step, redo);
+                    // The join of an object a curve became: undo goes on to take the object out, back to the curve.
+                    if !redo
+                        && let Some((owner, made)) = self.curve_made_joined()
+                        && owner == object
+                        && matches!(self.objs.journal.next(false), Some(Mark::Added { objects, .. }) if objects.contains(&made))
+                    {
+                        self.objs.journal.press(false);
+                    }
                 }
                 Mark::Added { .. } | Mark::Removed { .. } | Mark::Looks { .. } | Mark::Swap { .. } => unreachable!("carried out above"),
             }

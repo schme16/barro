@@ -1222,6 +1222,8 @@ fixed once the first point is down, a trace's in a plane square to the view thro
   clay and join) then hands the new object to the Boolean tool's join (`boolean_join_with` in `app/boolean.rs`), exact or with the smooth
   blend (a little over half the thickest radius wide; a lathe's is a twentieth of its reach); it leaves the Boolean panel's own choices as they
   were, and when the model has levels it asks about dropping them the way the panel does. Undo takes the join back and the tube with it.
+  Undo puts the curve back in hand as it was before it was made clay (its tool, points, plane and its own undo), so it can be edited and
+  made again; after a join, cut or trim it is the one press. Redo makes it clay again, unless the curve was changed after the undo (task 184).
 - **Rings.** A closed tube (`Edit::closed`, `Params::closed`) samples the curve round (`curve::sample_loop`: the Catmull-Rom wraps, a corner
   at the first point counts) and has no caps. A frame carried round a loop comes back turned about the curve (more on a bent loop), so
   `curve::frames_loop` also says by how much, and each ring's profile is turned back by that share of it so the seam has no step, whatever

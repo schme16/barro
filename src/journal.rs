@@ -185,6 +185,11 @@ impl Journal {
         if redo { self.ahead.pop() } else { self.back.pop() }
     }
 
+    /// The mark an undo (or a redo) would carry out next, left in place.
+    pub fn next(&self, redo: bool) -> Option<&Mark> {
+        if redo { self.ahead.last() } else { self.back.last() }
+    }
+
     /// The mark was carried out: it can be carried back the other way.
     pub fn went(&mut self, redo: bool, mark: Mark) {
         if redo { self.back.push(mark) } else { self.ahead.push(mark) }

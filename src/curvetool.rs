@@ -240,6 +240,18 @@ impl Edit {
         *self = Edit { look: self.look, ..Edit::default() };
     }
 
+    /// A new curve with nothing drawn, and this look.
+    pub fn with_look(look: Look) -> Edit {
+        Edit { look, ..Edit::default() }
+    }
+
+    /// The curve at rest: no point being dragged, no panel change under way (to keep while it is clay).
+    pub fn rested(mut self) -> Edit {
+        self.drag = None;
+        self.gesture = false;
+        self
+    }
+
     /// The curve as it is now, to come back to.
     pub fn state(&self) -> State {
         State { pts: self.pts.clone(), sel: self.sel, closed: self.closed, look: self.look }
