@@ -11,6 +11,7 @@ mod radial;
 mod app;
 mod automask;
 mod journal;
+mod working;
 mod geodesic;
 mod gizmo;
 mod bench;

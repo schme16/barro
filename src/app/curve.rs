@@ -262,7 +262,24 @@ pub struct Curve {
     pub over: bool,
     ids: [Option<egui::Id>; 3],
     /// The object the points were drawn for (they are in its own space, so another object can't have them).
+    pub(super) owner: u64,
+    /// The curve the last **Make it clay** made, kept so undoing the new object's coming in puts it back in hand to go on editing.
+    made: Option<Made>,
+}
+
+/// A curve made clay, as it was, and the object it became.
+struct Made {
+    /// The new object.
+    object: u64,
+    /// The object the points were drawn for.
     owner: u64,
+    kind: Kind,
+    edit: Edit,
+    plane: Option<Plane>,
+    /// It was joined to the clay in hand, cut out of it or trimmed it to it: a step of that object's after the new one came in.
+    joined: bool,
+    /// The curve as it was put back, while it is back in hand (a redo leaves it be once it has been changed); none while it is clay.
+    back: Option<crate::curvetool::State>,
 }
 
 impl Default for Curve {
@@ -297,6 +314,7 @@ impl Default for Curve {
             over: false,
             ids: [None; 3],
             owner: 0,
+            made: None,
         }
     }
 }
@@ -567,13 +585,6 @@ impl BarroApp {
         }
     }
 
-    /// Ctrl+Z and Ctrl+Shift+Z while one is in hand undo and redo the curve's points. False when there's nothing of the curve's to undo.
-    pub(super) fn curve_undo(&mut self, redo: bool) -> bool {
-        let Some(kind) = self.curve_kind() else { return false };
-        let e = self.curve.edit_mut(kind);
-        if redo { e.redo() } else { e.undo() }
-    }
-
     /// The keys that belong to the curve: Delete takes the picked point away, Enter makes it clay.
     pub(super) fn curve_keys(&mut self, ctx: &Context) {
         let Some(kind) = self.curve_kind() else { return };
@@ -735,6 +746,8 @@ impl BarroApp {
             Spec::Lathe { outline, .. } => lathe::widest(outline) * 0.05,
             Spec::Trace { params, .. } => params.thickness * 0.3,
         };
+        // What was changed last (a point, a setting) goes in the timeline before the new object does, so undo takes it back after.
+        self.timeline_flush();
         // Whether the clay in hand can be joined to, asked before the new object comes in.
         let held = self.objs.why_not();
         let slot = self.new_slot(mesh, pos_cache);
@@ -774,10 +787,88 @@ impl BarroApp {
             }
         }
         self.files.changed();
-        self.curve.edit_mut(kind).reset();
+        // The curve is kept with the object it became, for an undo to put back (`curve_unmake`).
+        let look = self.curve.edit(kind).look;
+        let edit = std::mem::replace(self.curve.edit_mut(kind), Edit::with_look(look)).rested();
+        let plane = match kind {
+            Kind::Lathe => self.curve.plane,
+            Kind::Trace => self.curve.trace_plane,
+            Kind::Tube => None,
+        };
+        self.curve.made = Some(Made { object: id, owner: self.curve.owner, kind, edit, plane, joined: joined.is_ok() && with.op().is_some(), back: None });
         self.curve.forget_plane(kind);
         self.curve.put_away();
         self.tool = Tool::Draw;
+        // The curve going and the tool with it are part of making it clay, not changes of their own: undo puts both back with the new object.
+        self.timeline_saw();
+    }
+
+    /// The new object made from a curve went out with an undo: the curve comes back in hand as it was, its own undo with it, to go
+    /// on editing. Not if another curve of the kind is being drawn, or the clay it was drawn for isn't the one in hand.
+    pub(super) fn curve_unmake(&mut self, objects: &[u64]) {
+        let owner = self.objs.current().id;
+        let Some(m) = self.curve.made.as_mut().filter(|m| objects.contains(&m.object) && m.back.is_none() && m.owner == owner) else { return };
+        let kind = m.kind;
+        let e = match kind {
+            Kind::Tube => &mut self.curve.tube,
+            Kind::Lathe => &mut self.curve.lathe,
+            Kind::Trace => &mut self.curve.trace,
+        };
+        if !e.pts.is_empty() {
+            return;
+        }
+        let look = e.look;
+        *e = std::mem::replace(&mut m.edit, Edit::with_look(look));
+        m.back = Some(e.state());
+        match kind {
+            Kind::Lathe => self.curve.plane = m.plane,
+            Kind::Trace => self.curve.trace_plane = m.plane,
+            Kind::Tube => {}
+        }
+        self.curve.owner = owner;
+        self.tool = match kind {
+            Kind::Tube => Tool::Tube,
+            Kind::Lathe => Tool::Lathe,
+            Kind::Trace => Tool::Trace,
+        };
+        self.timeline_saw();
+    }
+
+    /// Puts a curve's points back as the scene's undo or redo of one of its changes has them, for the clay they were drawn for (now in hand).
+    pub(super) fn curve_put(&mut self, kind: Kind, owner: u64, state: &crate::curvetool::State) {
+        self.curve.owner = owner;
+        self.curve.edit_mut(kind).restore(state);
+    }
+
+    /// The object comes back with a redo: the curve goes back to being clay, as **Make it clay** left it, unless it was changed after the
+    /// undo put it back (then it stays in hand as it is).
+    pub(super) fn curve_remake(&mut self, objects: &[u64]) {
+        let Some(m) = self.curve.made.as_mut().filter(|m| objects.contains(&m.object)) else { return };
+        let Some(back) = m.back.take() else { return };
+        let kind = m.kind;
+        let e = match kind {
+            Kind::Tube => &mut self.curve.tube,
+            Kind::Lathe => &mut self.curve.lathe,
+            Kind::Trace => &mut self.curve.trace,
+        };
+        if back.differs(e) {
+            self.curve.made = None;
+            return;
+        }
+        let look = e.look;
+        m.edit = std::mem::replace(e, Edit::with_look(look)).rested();
+        self.curve.forget_plane(kind);
+        self.curve.put_away();
+        if Curve::kind_of(self.tool) == Some(kind) {
+            self.tool = Tool::Draw;
+        }
+        self.timeline_saw();
+    }
+
+    /// The clay a curve was joined to (or cut out of, or trimmed to) and the object it became, while that object is clay: undoing the
+    /// join goes on to take the object out too, and redoing its coming in goes on to the join, so one press takes it all the way.
+    pub(super) fn curve_made_joined(&self) -> Option<(u64, u64)> {
+        self.curve.made.as_ref().filter(|m| m.joined).map(|m| (m.owner, m.object))
     }
 
     /// Once a frame with the card at hand: the preview on its way goes over a slice a frame and then shows, and what is no longer wanted goes.
@@ -845,6 +936,8 @@ impl BarroApp {
         };
         let id = *self.curve.ids[kind as usize].get_or_insert_with(|| egui::Id::unique("curve panel"));
         let busy = self.curve.making.is_some();
+        // The panel's Undo and Redo are the scene's: the curve's points are in its one timeline.
+        let (can_undo, can_redo) = (self.can_undo(false), self.can_undo(true));
         let (problem, last) = (self.curve.problem.clone(), self.curve.last);
         let resp = egui::Window::new(title).id(id).collapsible(false).resizable(false).anchor(Align2::RIGHT_TOP, [-16.0 - crate::layout::right_in(ctx), 190.0]).show(ctx, |ui| {
             ui.set_width(290.0);
@@ -865,8 +958,6 @@ impl BarroApp {
             ui.label(RichText::new(hint).size(11.5).color(p.text_3));
             ui.add_space(6.0);
             let sel = cv.edit(kind).sel.filter(|&i| i < cv.edit(kind).pts.len());
-            // Whatever the panel changes is a step of the curve's undo (a slider held down is one step, however far it goes).
-            let before = cv.edit(kind).state();
             egui::Grid::new(title).num_columns(3).spacing([8.0, 6.0]).show(ui, |ui| {
                 if kind == Kind::Tube {
                     ui.label(RichText::new("Radius").color(p.text_2));
@@ -1050,28 +1141,18 @@ impl BarroApp {
                 let b = ui.add_enabled(can, egui::Button::new(label));
                 make = (if can { b.on_hover_text(tip) } else { b.on_disabled_hover_text(if kind == Kind::Trace { "Draw an outline first" } else { "Draw a curve first" }) }).clicked();
                 start_again = ui.add_enabled(!cv.edit(kind).is_empty(), egui::Button::new("Start again")).on_hover_text(format!("Throw the curve away and begin another{}", crate::keymap::hint(Action::Undo).map(|h| format!(" ({h} gets it back)")).unwrap_or_default())).clicked();
-                let e = cv.edit(kind);
-                let undo_tip = crate::keymap::with_key("Take the last change to the curve back", Action::Undo);
-                undo_press = if ui.add_enabled(e.can_undo(), egui::Button::new("Undo")).on_hover_text(undo_tip).clicked() {
+                let undo_tip = crate::keymap::with_key("Take the last change back (the curve's points and settings are in the one undo with everything else)", Action::Undo);
+                undo_press = if ui.add_enabled(can_undo, egui::Button::new("Undo")).on_hover_text(undo_tip).clicked() {
                     Some(false)
-                } else if ui.add_enabled(e.can_redo(), egui::Button::new("Redo")).clicked() {
+                } else if ui.add_enabled(can_redo, egui::Button::new("Redo")).clicked() {
                     Some(true)
                 } else {
                     None
                 };
             });
-            // What changed in the panel this frame is a step, unless it goes on with one a held slider began.
-            let down = ui.input(|i| i.pointer.primary_down());
-            let e = cv.edit_mut(kind);
-            let changed = before.differs(e);
-            if changed && !e.gesture {
-                e.keep(before);
-            }
-            e.gesture = down && (changed || e.gesture);
         });
         if let Some(redo) = undo_press {
-            let e = self.curve.edit_mut(kind);
-            if redo { e.redo() } else { e.undo() };
+            self.undo(redo);
         }
         self.curve.over = resp.is_some_and(|r| ctx.input(|i| i.pointer.hover_pos()).is_some_and(|p| r.response.rect.contains(p)));
         if let Some(a) = new_axis {

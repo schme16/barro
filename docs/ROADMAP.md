@@ -80,7 +80,7 @@ stack, its look and its lessons (`docs/LESSONS.md`).
   mirrored copies); `src/tube.rs` and `src/lathe.rs`: a tube along a curve (open, or a ring) and a side outline spun about an axis (a whole
   turn or a slice); all GPU-free
 - `src/curvetool.rs`: the curve editor the Tube and the Lathe share: the pen's stroke simplified to points, picking, moving, inserting
-  and removing points, snapping, its own undo, and the drawing of it over the view
+  and removing points, snapping, the `State` the scene's undo keeps of a curve, and the drawing of it over the view
 - `src/mask.rs`: the per-vertex mask (0 free, 1 protected), allocated on the first mask stroke; brushes
   skip masked clay, and the vertex's fourth normal slot carries it to the shader
 - `src/colour.rs`: painted colour (polypaint), a `u32` a point (sRGB bytes and how much paint, 0 for bare clay), only once something is painted;
@@ -835,6 +835,25 @@ near and a pen's tip can find it. With it on, a press off its handles turns the 
   the strength (half the gap at full strength and full falloff), skips masked and hidden clay, follows Topological, and is
   one undo step like any stroke. Backface and cavity or peaks auto-masks don't apply to it.
 
+- **One timeline (`journal.rs`, `working.rs`, `app/timemachine.rs`, `app/undo.rs`, task 186):** Ctrl+Z walks everything done in the order it
+  was done, across objects: strokes and the typed pushes (each object's own history), picks, objects added and deleted, the Objects
+  panel's eye, solo, lock, ghost and names, the pictures and plate (`Swap`), and now the work in hand that isn't clay. The journal holds marks,
+  not data. **Settings** (`Mark::Settings`, a before and an after `Working`): the tool, radius, world size, each brush's strength, falloff,
+  tip, spin, taper and spacing, auto-masks, symmetry, paint colour, the layer in hand, the face set in hand, Lock plane, Trim, the curve
+  panel's With, Blend, Mirror, Axis, All the way through and Every point, and the Gizmo and Pose toggles. **Curves** (`Mark::Curve`: the
+  kind, the object it was drawn for, and the curve before and after, `curvetool::State`). Both are found by looking once a frame
+  (`timemachine.rs`, about 4 microseconds, nothing that grows with the mesh: the brushes' shapes are shared by `Arc` with the last copy until
+  one changes, the curve states with the marks beside them), and a change is noted only once `calm`: no pointer button, key or scroll
+  down, no stroke or Q adjust in hand, so a slider held down, a point dragged round or a key held for repeats is one step; a press of
+  Undo or Redo counts what came before it first. What the journal, a step's walk or **Make it clay** puts back is told to it
+  (`saw_settings`, `forget_curve`), so it isn't taken for a new change; the layer is the object's own, so coming to another object isn't a
+  change of it. New work, a setting included, drops the redo. Folder open or closed, pictures and exports, and preferences are not steps;
+  the camera is never a step, but every mark keeps the view it was made in and carrying it out, either way, glides the camera back to it
+  (`Pose`, `OrbitCamera::recall`). Subdivision up and down stays a step of the clay, as before. **Make it clay** notes the curve's last
+  change and any setting before the new object comes in (`timeline_flush`), then takes the curve and the tool away without a mark of
+  their own; undo of the object puts both back (`curve_unmake`), and the next press walks the curve's points. A stroke remembering its
+  own settings, and reopening a made curve, shape or boolean to change it, are task 187.
+
 ## Levels
 
 **Levels** in the top bar subdivides the whole model (Ctrl+D, or Ctrl+Shift+D to keep the shape) and steps between the
@@ -1215,13 +1234,18 @@ fixed once the first point is down, a trace's in a plane square to the view thro
   the depth of the last point (Alt makes a stroke that starts on the clay stay in the air). The stroke is cut down to a few points
   (Ramer-Douglas-Peucker, 3 px) and goes on at whichever end of the curve it was drawn from. A press on a point picks it and a drag moves it
   (a point put on the clay moves on the clay); a press on the curve puts a point there and carries it off; Ctrl+click or Delete removes.
-  Ctrl+Z and Ctrl+Shift+Z walk the points' own undo while the tool is in hand and fall through to the model's when it has nothing to undo.
+  The points, the look and the panel's choices are in the scene's one undo (see **Undo** below, one timeline): each change is a mark, a point
+  dragged round or a slider held down one of them, and Ctrl+Z walks them in order with the strokes, picks and settings around them. The panel's Undo and Redo buttons are the scene's.
   A point within ten points of a mirror plane snaps onto it (the lathe's snap is to its axis, which makes a pole).
 - **Make it clay** adds the surface as a new object after the one in hand, placed as it is, with its own undo, and puts the Draw brush in
   hand. The tube is made in the object's own space, so on a moved object it is drawn where the curve was. **Join to the model** (Make it
   clay and join) then hands the new object to the Boolean tool's join (`boolean_join_with` in `app/boolean.rs`), exact or with the smooth
   blend (a little over half the thickest radius wide; a lathe's is a twentieth of its reach); it leaves the Boolean panel's own choices as they
   were, and when the model has levels it asks about dropping them the way the panel does. Undo takes the join back and the tube with it.
+  Undo puts the curve back in hand as it was before it was made clay (its tool, points and plane), so it can be edited and
+  made again; after a join, cut or trim it is the one press. The next Undo takes the curve's last point back, and so on through its points and
+  on to the work before it (task 186). Redo walks the same way forwards and makes it clay again at the end, unless the curve was changed
+  after the undo (new work drops the redo, task 184).
 - **Rings.** A closed tube (`Edit::closed`, `Params::closed`) samples the curve round (`curve::sample_loop`: the Catmull-Rom wraps, a corner
   at the first point counts) and has no caps. A frame carried round a loop comes back turned about the curve (more on a bent loop), so
   `curve::frames_loop` also says by how much, and each ring's profile is turned back by that share of it so the seam has no step, whatever

@@ -533,6 +533,13 @@ pub struct Tip {
     pub stamp: Arc<Stamp>,
 }
 
+/// The same tip is the same picture, so a tip is told by its name.
+impl PartialEq for Tip {
+    fn eq(&self, other: &Tip) -> bool {
+        self.id == other.id
+    }
+}
+
 impl Tip {
     pub fn made(m: Made) -> Tip {
         Tip { id: TipId::Made(m), stamp: Arc::new(m.stamp()) }
@@ -549,7 +556,7 @@ impl Tip {
 }
 
 /// Everything about how one brush weighs a dab, kept per brush and copied into each stroke.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Shape {
     pub falloff: Falloff,
     pub tip: Option<Tip>,
