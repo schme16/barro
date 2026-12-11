@@ -1067,7 +1067,7 @@ impl BarroApp {
                 self.mesh.mask.ensure(self.mesh.pos.len());
             }
             if let Some(g) = &mut self.gpu {
-                g.begin_stroke(&self.mesh, tool, &shape.falloff, shape.stamp());
+                g.begin_stroke(&self.mesh, tool, &shape.weighing(), shape.stamp());
             }
             self.dab_ms = 0.05;
         } else {

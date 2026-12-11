@@ -7,7 +7,7 @@ use crate::mesh::SculptMesh;
 use crate::shape::{Falloff, Shape, Spin, Tip, TipId};
 
 fn shape_of(slug: &'static str) -> Shape {
-    Shape { falloff: Falloff::default(), tip: Some(Tip::load(TipId::Gen(slug)).unwrap()), spin: Spin::Stroke, spacing: 0.0, taper: 0.0, dig: false }
+    Shape { falloff: Falloff::default(), tip: Some(Tip::load(TipId::Gen(slug)).unwrap()), spin: Spin::Stroke, spacing: 0.0, taper: 0.0, dig: false, round: 0.0, rough: 0.0 }
 }
 
 /// Points along `path` (a polyline), `step` apart.

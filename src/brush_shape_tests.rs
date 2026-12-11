@@ -312,7 +312,7 @@ fn a_tip_lays_only_where_its_picture_is_and_turns_with_the_stroke() {
     // Left half bright, right half dark.
     let half = Arc::new(Stamp::from_grey(2, 1, &[255, 0]));
     let tip = Tip { id: TipId::Made(Made::Square), stamp: half };
-    let shape = Shape { falloff: Falloff::default(), tip: Some(tip), spin: Spin::View, taper: 0.0, spacing: 0.0, dig: false };
+    let shape = Shape { falloff: Falloff::default(), tip: Some(tip), spin: Spin::View, taper: 0.0, spacing: 0.0, dig: false, round: 0.0, rough: 0.0 };
     // Square to a view whose right is +X: the left, -X, is laid.
     let (m, start) = drawn(shape.clone(), Vec3::X);
     let (left, right) = (Vec3::new(-0.15, 0.0, 1.0).normalize(), Vec3::new(0.15, 0.0, 1.0).normalize());
@@ -327,7 +327,7 @@ fn a_tip_lays_only_where_its_picture_is_and_turns_with_the_stroke() {
 fn a_tip_is_the_right_way_up_when_the_stroke_goes_right() {
     // Top row bright, bottom dark; on the view with +Z towards you and +Y up, the bright row is the +Y side.
     let top = Arc::new(Stamp::from_grey(1, 2, &[255, 0]));
-    let shape = Shape { falloff: Falloff::default(), tip: Some(Tip { id: TipId::Made(Made::Square), stamp: top }), spin: Spin::View, taper: 0.0, spacing: 0.0, dig: false };
+    let shape = Shape { falloff: Falloff::default(), tip: Some(Tip { id: TipId::Made(Made::Square), stamp: top }), spin: Spin::View, taper: 0.0, spacing: 0.0, dig: false, round: 0.0, rough: 0.0 };
     let (m, start) = drawn(shape, Vec3::X);
     let (up, down) = (Vec3::new(0.0, 0.15, 1.0).normalize(), Vec3::new(0.0, -0.15, 1.0).normalize());
     assert!(lift(&m, &start, up) > 0.01 && lift(&m, &start, down) < 0.002, "{} {}", lift(&m, &start, up), lift(&m, &start, down));
@@ -335,7 +335,7 @@ fn a_tip_is_the_right_way_up_when_the_stroke_goes_right() {
 
 #[test]
 fn a_square_tip_reaches_its_corners_past_the_ring() {
-    let shape = Shape { falloff: Falloff::default(), tip: Some(Tip::made(Made::Square)), spin: Spin::View, taper: 0.0, spacing: 0.0, dig: false };
+    let shape = Shape { falloff: Falloff::default(), tip: Some(Tip::made(Made::Square)), spin: Spin::View, taper: 0.0, spacing: 0.0, dig: false, round: 0.0, rough: 0.0 };
     let (m, start) = drawn(shape, Vec3::X);
     // At 1.1 radii along a diagonal (the ring's own edge is nearer than that), the square is still laying.
     let corner = Vec3::new(0.3 * 0.78, 0.3 * 0.78, 1.0).normalize();
@@ -392,7 +392,7 @@ fn elastic_timing() {
 
 /// A tip whose top row is bright and bottom row dark: on a view with +Z towards you and +Y up, it lays on the +Y side.
 fn top_tip() -> Shape {
-    Shape { falloff: Falloff::default(), tip: Some(Tip { id: TipId::Made(Made::Square), stamp: Arc::new(Stamp::from_grey(1, 2, &[255, 0])) }), spin: Spin::View, taper: 0.0, spacing: 0.0, dig: false }
+    Shape { falloff: Falloff::default(), tip: Some(Tip { id: TipId::Made(Made::Square), stamp: Arc::new(Stamp::from_grey(1, 2, &[255, 0])) }), spin: Spin::View, taper: 0.0, spacing: 0.0, dig: false, round: 0.0, rough: 0.0 }
 }
 
 fn nearest(m: &SculptMesh, at: Vec3) -> usize {

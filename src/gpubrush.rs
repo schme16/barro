@@ -423,6 +423,9 @@ impl GpuBrush {
         for i in 0..=256 {
             t[1 + i] = falloff.at(i as f32 / 256.0);
         }
+        // The rough and the grain's size in radii, after the falloff (258 and 259).
+        t[258] = falloff.rough;
+        t[259] = crate::shape::GRAIN;
         if let Some(s) = stamp {
             t.extend_from_slice(s.weights());
         }
@@ -906,7 +909,8 @@ mod tests {
     fn both_at(level: u32, paced: bool, tool: Tool, copies: Vec<Affine3A>, dabs: &[Dab], tip: Option<Made>, drag: Option<Vec3>) -> Option<(SculptMesh, SculptMesh, SculptMesh)> {
         let rs = card()?;
         let untouched = bumpy_at(level);
-        let shape = Shape { tip: tip.map(Tip::made), ..Shape::default() };
+        let (falloff, round, rough) = SHAPED.with(|c| c.borrow().clone());
+        let shape = Shape { tip: tip.map(Tip::made), falloff, round, rough, ..Shape::default() };
         let mut cpu = bumpy_at(level);
         let mut dirty = Dirty::default();
         let mut s = Stroke::begin(tool, &cpu, Before::default());
@@ -942,7 +946,7 @@ mod tests {
         s.symmetry(copies);
         s.shaped(shape.clone(), Vec3::X);
         assert!(s.gpu_ok());
-        g.begin_stroke(&gpu, tool, &shape.falloff, shape.stamp());
+        g.begin_stroke(&gpu, tool, &shape.weighing(), shape.stamp());
         if let Some(offset) = drag {
             g.push(s.gpu_grab(&gpu, dabs[0]).expect("few enough pages"));
             g.flush_blocking(&mut gpu, Some(&mut s.before));
@@ -968,6 +972,12 @@ mod tests {
     }
 
     fn check(what: &str, tool: Tool, copies: Vec<Affine3A>, dabs: &[Dab], tip: Option<Made>, drag: Option<Vec3>) {
+        check_within(what, tool, copies, dabs, tip, drag, 2e-4, 2e-3);
+    }
+
+    /// `check`, with how far a point and a normal may be from the processor's.
+    #[allow(clippy::too_many_arguments)]
+    fn check_within(what: &str, tool: Tool, copies: Vec<Affine3A>, dabs: &[Dab], tip: Option<Made>, drag: Option<Vec3>, far: f32, far_n: f32) {
         let _one_at_a_time = GPU.lock().unwrap_or_else(|e| e.into_inner());
         let Some((start, cpu, gpu)) = both(tool, copies, dabs, tip, drag) else { return };
         let (mut moved, mut worst, mut worst_n, mut worst_mask) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
@@ -984,9 +994,24 @@ mod tests {
         } else {
             assert!(moved > 0.001, "{what}: the brush moved nothing ({moved})");
         }
-        assert!(worst < 2e-4, "{what}: a point is {worst} from where the processor put it");
-        assert!(worst_n < 2e-3, "{what}: a normal is {worst_n} from the processor's");
+        assert!(worst < far, "{what}: a point is {worst} from where the processor put it");
+        assert!(worst_n < far_n, "{what}: a normal is {worst_n} from the processor's");
         assert!(worst_mask <= 1.0 / 255.0 + 1e-4 + if tool == Tool::Mask { 0.02 } else { 0.0 }, "{what}: the mask is {worst_mask} from the processor's");
+    }
+
+    thread_local! {
+        /// The falloff, Round and Rough `both_at` gives its brush (the usual unless a test sets them).
+        static SHAPED: std::cell::RefCell<(crate::shape::Falloff, f32, f32)> = std::cell::RefCell::new((crate::shape::Falloff::default(), 0.0, 0.0));
+    }
+
+    #[test]
+    fn gpu_brush_dig_with_a_hard_round_rough_circle_matches_the_processor() {
+        SHAPED.with(|c| *c.borrow_mut() = (crate::shape::Falloff::of(crate::shape::Profile::Hard), 0.4, 0.8));
+        let dabs: Vec<Dab> = dabs(Vec3::new(0.7, 0.4, 0.5), 6).into_iter().map(|d| Dab { invert: true, ..d }).collect();
+        // The card reads the falloff from a table of 256 steps and a sphere's rim is steep, so with Round the points differ a little more than
+        // with the usual falloff (the grain itself is the same bit for bit: rough alone is within the usual).
+        check_within("dig, hard, round, rough", Tool::Draw, vec![], &dabs, None, None, 6e-4, 1.2e-2);
+        SHAPED.with(|c| *c.borrow_mut() = (crate::shape::Falloff::default(), 0.0, 0.0));
     }
 
     #[test]

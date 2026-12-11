@@ -96,6 +96,10 @@ pub struct Falloff {
     pub curve: Curve,
     profile: Option<Profile>,
     table: [f32; TABLE + 1],
+    /// How far the weight is drawn towards a sphere's (a round bowl or dome), 0 to 1: set for a stroke from its brush's Round (`Shape::weighing`).
+    round: f32,
+    /// How much of the weight a grainy noise takes away, 0 to 1: set for a stroke from its brush's Rough (`Shape::weighing`).
+    pub rough: f32,
 }
 
 impl Default for Falloff {
@@ -125,7 +129,7 @@ impl Falloff {
         for (i, v) in table.iter_mut().enumerate() {
             *v = curve.apply(i as f32 / TABLE as f32);
         }
-        Falloff { profile: Profile::of_curve(&curve), curve, table }
+        Falloff { profile: Profile::of_curve(&curve), curve, table, round: 0.0, rough: 0.0 }
     }
 
     /// The shape it is, if it is one of the list.
@@ -136,7 +140,7 @@ impl Falloff {
     /// The weight `t` (0 at the middle, 1 at the rim) of the way out.
     #[inline]
     pub fn at(&self, t: f32) -> f32 {
-        match self.profile {
+        let w = match self.profile {
             Some(p) => p.at(t),
             None => {
                 let x = t.clamp(0.0, 1.0) * TABLE as f32;
@@ -144,7 +148,14 @@ impl Falloff {
                 let f = x - i as f32;
                 self.table[i] + (self.table[i + 1] - self.table[i]) * f
             }
-        }
+        };
+        if self.round > 0.0 { w + (Profile::Sphere.at(t) - w) * self.round } else { w }
+    }
+
+    /// What the rough takes off the weight at `pos` for a dab `radius` across: 1 with no rough, down to `1 - rough` where the grain is highest.
+    #[inline]
+    pub fn grain(&self, pos: glam::Vec3, radius: f32) -> f32 {
+        if self.rough > 0.0 { 1.0 - self.rough * grain(pos / (radius * GRAIN)) } else { 1.0 }
     }
 
     /// How far out (0 to 1) the weight has dropped to `level`, for the ring's inner lines. A curve that never gets that low gives 1.
@@ -577,6 +588,10 @@ pub struct Shape {
     /// The brush works the other way round without Alt held: Draw, Clay and the like dig in instead of building up, Inflate shrinks, Crease raises.
     /// Alt flips it back for the stroke.
     pub dig: bool,
+    /// How far the falloff is drawn towards a round bowl (or dome), 0 to 1: a hard circle with some Round digs a crater with a rounder floor.
+    pub round: f32,
+    /// How much a grainy noise breaks up the dab, 0 to 1: rough crater floors and ragged rims, rock, bark.
+    pub rough: f32,
 }
 
 /// How far apart dabs are laid along a stroke as Barro comes, in radii. A brush with no spacing of its own lays them this far apart.
@@ -597,10 +612,53 @@ impl Shape {
         (self.gap() / USUAL_GAP * 0.25).max(1.0)
     }
 
+    /// The falloff a stroke weighs with: the brush's, with its Round and Rough.
+    pub fn weighing(&self) -> Falloff {
+        let mut f = self.falloff.clone();
+        f.round = self.round.clamp(0.0, 1.0);
+        f.rough = self.rough.clamp(0.0, 1.0);
+        f
+    }
+
     /// The stroke's stamp, if it has one.
     pub fn stamp(&self) -> Option<&Stamp> {
         self.tip.as_ref().map(|t| &*t.stamp)
     }
+}
+
+/// The rough's grain, in radii: a dab is about six grains across.
+pub const GRAIN: f32 = 0.18;
+
+/// A hash of a lattice point, 0 to 1. `brush.wgsl` has the same, bit for bit, so the card and the processor lay the same grain.
+fn grain_lattice(x: i32, y: i32, z: i32) -> f32 {
+    let mut h = (x as u32).wrapping_mul(0x8da6_b343) ^ (y as u32).wrapping_mul(0xd816_3841) ^ (z as u32).wrapping_mul(0xcb1a_b31f);
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x2c1b_3c6d);
+    h ^= h >> 12;
+    h = h.wrapping_mul(0x297a_2d39);
+    h ^= h >> 15;
+    (h & 0x00ff_ffff) as f32 / 16_777_215.0
+}
+
+/// Smooth value noise at `p` (in grains), 0 to 1.
+fn grain_value(p: glam::Vec3) -> f32 {
+    let c = p.floor();
+    let f = p - c;
+    let u = f * f * (glam::Vec3::splat(3.0) - 2.0 * f);
+    let (x, y, z) = (c.x as i32, c.y as i32, c.z as i32);
+    let l = |a: i32, b: i32, e: i32| grain_lattice(x + a, y + b, z + e);
+    let x00 = l(0, 0, 0) + (l(1, 0, 0) - l(0, 0, 0)) * u.x;
+    let x10 = l(0, 1, 0) + (l(1, 1, 0) - l(0, 1, 0)) * u.x;
+    let x01 = l(0, 0, 1) + (l(1, 0, 1) - l(0, 0, 1)) * u.x;
+    let x11 = l(0, 1, 1) + (l(1, 1, 1) - l(0, 1, 1)) * u.x;
+    let y0 = x00 + (x10 - x00) * u.y;
+    let y1 = x01 + (x11 - x01) * u.y;
+    y0 + (y1 - y0) * u.z
+}
+
+/// The rough's grain at `p` (in grains), 0 to 1: a coarse noise and a finer one over it.
+pub fn grain(p: glam::Vec3) -> f32 {
+    0.65 * grain_value(p) + 0.35 * grain_value(p * 2.03 + glam::Vec3::new(17.1, 5.3, 9.7))
 }
 
 /// How far past the radius a tip's corners reach (a square half a side `r` has its corners at the root of two), so the search takes them in.

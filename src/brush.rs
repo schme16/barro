@@ -993,7 +993,8 @@ impl Stroke {
     }
 
     /// How the brush fades and what it stamps. Set once, as the stroke begins, with which way is right on the view (in the model's space) for a tip that stays square to it.
-    pub fn shaped(&mut self, shape: Shape, view_right: Vec3) {
+    pub fn shaped(&mut self, mut shape: Shape, view_right: Vec3) {
+        shape.falloff = shape.weighing();
         self.shape = shape;
         self.view_way = Some(view_right);
     }
@@ -1711,7 +1712,7 @@ impl Stroke {
                     // The picture's top is the stroke's left, so a tip reads the right way up when you draw to the right.
                     stamp.sample(off.dot(tip.along) / r, -off.dot(tip.across) / r)
                 } else if d < r {
-                    fall.at(d / r)
+                    fall.at(d / r) * fall.grain(pos, r)
                 } else {
                     0.0
                 } * free;
