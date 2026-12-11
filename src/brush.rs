@@ -1712,7 +1712,7 @@ impl Stroke {
                     // The picture's top is the stroke's left, so a tip reads the right way up when you draw to the right.
                     stamp.sample(off.dot(tip.along) / r, -off.dot(tip.across) / r)
                 } else if d < r {
-                    fall.at(d / r) * fall.grain(pos, r)
+                    fall.weight(d / r, pos, r)
                 } else {
                     0.0
                 } * free;

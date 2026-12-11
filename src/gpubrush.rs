@@ -423,9 +423,9 @@ impl GpuBrush {
         for i in 0..=256 {
             t[1 + i] = falloff.at(i as f32 / 256.0);
         }
-        // The rough and the grain's size in radii, after the falloff (258 and 259).
+        // Rough and Edge, after the falloff (258 and 259).
         t[258] = falloff.rough;
-        t[259] = crate::shape::GRAIN;
+        t[259] = falloff.edge;
         if let Some(s) = stamp {
             t.extend_from_slice(s.weights());
         }
@@ -909,8 +909,8 @@ mod tests {
     fn both_at(level: u32, paced: bool, tool: Tool, copies: Vec<Affine3A>, dabs: &[Dab], tip: Option<Made>, drag: Option<Vec3>) -> Option<(SculptMesh, SculptMesh, SculptMesh)> {
         let rs = card()?;
         let untouched = bumpy_at(level);
-        let (falloff, round, rough) = SHAPED.with(|c| c.borrow().clone());
-        let shape = Shape { tip: tip.map(Tip::made), falloff, round, rough, ..Shape::default() };
+        let (falloff, round, rough, edge) = SHAPED.with(|c| c.borrow().clone());
+        let shape = Shape { tip: tip.map(Tip::made), falloff, round, rough, edge, ..Shape::default() };
         let mut cpu = bumpy_at(level);
         let mut dirty = Dirty::default();
         let mut s = Stroke::begin(tool, &cpu, Before::default());
@@ -1000,18 +1000,26 @@ mod tests {
     }
 
     thread_local! {
-        /// The falloff, Round and Rough `both_at` gives its brush (the usual unless a test sets them).
-        static SHAPED: std::cell::RefCell<(crate::shape::Falloff, f32, f32)> = std::cell::RefCell::new((crate::shape::Falloff::default(), 0.0, 0.0));
+        /// The falloff, Round, Rough and Edge `both_at` gives its brush (the usual unless a test sets them).
+        static SHAPED: std::cell::RefCell<(crate::shape::Falloff, f32, f32, f32)> = std::cell::RefCell::new((crate::shape::Falloff::default(), 0.0, 0.0, 0.0));
     }
 
     #[test]
     fn gpu_brush_dig_with_a_hard_round_rough_circle_matches_the_processor() {
-        SHAPED.with(|c| *c.borrow_mut() = (crate::shape::Falloff::of(crate::shape::Profile::Hard), 0.4, 0.8));
+        SHAPED.with(|c| *c.borrow_mut() = (crate::shape::Falloff::of(crate::shape::Profile::Hard), 0.4, 0.8, 0.0));
         let dabs: Vec<Dab> = dabs(Vec3::new(0.7, 0.4, 0.5), 6).into_iter().map(|d| Dab { invert: true, ..d }).collect();
         // The card reads the falloff from a table of 256 steps and a sphere's rim is steep, so with Round the points differ a little more than
         // with the usual falloff (the grain itself is the same bit for bit: rough alone is within the usual).
         check_within("dig, hard, round, rough", Tool::Draw, vec![], &dabs, None, None, 6e-4, 1.2e-2);
-        SHAPED.with(|c| *c.borrow_mut() = (crate::shape::Falloff::default(), 0.0, 0.0));
+        SHAPED.with(|c| *c.borrow_mut() = (crate::shape::Falloff::default(), 0.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn gpu_brush_dig_with_a_ragged_rough_edge_matches_the_processor() {
+        SHAPED.with(|c| *c.borrow_mut() = (crate::shape::Falloff::of(crate::shape::Profile::Hard), 0.0, 0.5, 1.0));
+        let dabs: Vec<Dab> = dabs(Vec3::new(0.7, 0.4, 0.5), 6).into_iter().map(|d| Dab { invert: true, ..d }).collect();
+        check("dig, hard, rough, ragged edge", Tool::Draw, vec![], &dabs, None, None);
+        SHAPED.with(|c| *c.borrow_mut() = (crate::shape::Falloff::default(), 0.0, 0.0, 0.0));
     }
 
     #[test]

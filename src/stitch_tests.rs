@@ -183,7 +183,7 @@ fn bumps(line: &[(f32, f32)], level: f32) -> Vec<(f32, f32)> {
 }
 
 fn stitching(slug: &'static str, spacing: f32) -> Shape {
-    Shape { falloff: Falloff::default(), tip: Some(tip(slug)), spin: Spin::Stroke, spacing, taper: 0.0, dig: false, round: 0.0, rough: 0.0 }
+    Shape { falloff: Falloff::default(), tip: Some(tip(slug)), spin: Spin::Stroke, spacing, taper: 0.0, dig: false, round: 0.0, rough: 0.0, edge: 0.0 }
 }
 
 #[test]

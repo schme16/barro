@@ -140,7 +140,8 @@ fn falloff(t: f32) -> f32 {
     return a + (tables[2u + i] - a) * f;
 }
 
-// The rough's grain, bit for bit as shape.rs has it: tables[258] is how much, tables[259] the grain's size in radii.
+// Rough and Edge, bit for bit as shape.rs has them: tables[258] is Rough, tables[259] Edge; GRAIN 0.18, EDGE_GRAIN 0.4, EDGE_PULL 0.45 and
+// EDGE_SHIFT are shape.rs's numbers.
 fn lattice(x: i32, y: i32, z: i32) -> f32 {
     var h = (bitcast<u32>(x) * 0x8da6b343u) ^ (bitcast<u32>(y) * 0xd8163841u) ^ (bitcast<u32>(z) * 0xcb1ab31fu);
     h ^= h >> 15u;
@@ -163,11 +164,18 @@ fn value_noise(p: vec3<f32>) -> f32 {
     let x11 = mix(lattice(x, y + 1, z + 1), lattice(x + 1, y + 1, z + 1), u.x);
     return mix(mix(x00, x10, u.y), mix(x01, x11, u.y), u.z);
 }
+fn noise2(p: vec3<f32>) -> f32 {
+    return 0.65 * value_noise(p) + 0.35 * value_noise(p * 2.03 + vec3<f32>(17.1, 5.3, 9.7));
+}
 fn grain(pos: vec3<f32>, r: f32) -> f32 {
     let rough = tables[258];
     if rough <= 0.0 { return 1.0; }
-    let p = pos / (r * tables[259]);
-    return 1.0 - rough * (0.65 * value_noise(p) + 0.35 * value_noise(p * 2.03 + vec3<f32>(17.1, 5.3, 9.7)));
+    return 1.0 - rough * noise2(pos / (r * 0.18));
+}
+fn ragged(t: f32, pos: vec3<f32>, r: f32) -> f32 {
+    let edge = tables[259];
+    if edge <= 0.0 { return t; }
+    return t / (1.0 - edge * 0.45 * noise2(pos / (r * 0.4) + vec3<f32>(41.3, -23.9, 7.7)));
 }
 
 fn stamp_at(i: i32, j: i32, side: i32) -> f32 {
@@ -452,7 +460,7 @@ fn apply1(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index
                 if cp.way.w > 0.5 { across = -across; }
                 w = stamp_sample(dot(off, along) / r, -dot(off, across) / r);
             } else if d < r {
-                w = falloff(d / r) * grain(pos, r);
+                w = falloff(ragged(d / r, pos, r)) * grain(pos, r);
             }
             if tool != T_MASK { w = w * free; }
             if w <= 0.0 { continue; }

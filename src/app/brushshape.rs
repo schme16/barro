@@ -30,6 +30,8 @@ struct Saved {
     /// Round and Rough, 0 to 1.
     round: f32,
     rough: f32,
+    /// Edge, 0 to 1.
+    edge: f32,
 }
 
 /// Every brush's shape, and the panel's own state.
@@ -62,7 +64,7 @@ impl Shapes {
 
     /// What the window starts with: yours, or (when benching, so a bench is the same on any machine) every brush plain.
     /// `BARRO_FALLOFF=<smooth|hard|sphere|linear|sharp|flat>` sets every brush's falloff, `BARRO_TIP=<name or path to a PNG>` gives the
-    /// stamping brushes a tip, `BARRO_TIP_SPIN=view` keeps it square to the view and `BARRO_TIP_GAP=<radii>` spaces the dabs, `BARRO_ROUND` and `BARRO_ROUGH` (0 to 1) set Round and Rough (a stitch tip
+    /// stamping brushes a tip, `BARRO_TIP_SPIN=view` keeps it square to the view and `BARRO_TIP_GAP=<radii>` spaces the dabs, `BARRO_ROUND`, `BARRO_ROUGH` and `BARRO_EDGE` (0 to 1) set Round, Rough and Edge (a stitch tip
     /// is spaced as it is picked, so this is for another tip or another gap); none of these is saved.
     pub fn from_env(bench: bool) -> Shapes {
         let mut s = if bench { Shapes::default() } else { Shapes::load() };
@@ -83,10 +85,10 @@ impl Shapes {
                 Err(e) => log::warn!("BARRO_TIP: {e:#}"),
             }
         }
-        for (key, round) in [("BARRO_ROUND", true), ("BARRO_ROUGH", false)] {
+        for (key, which) in [("BARRO_ROUND", 0), ("BARRO_ROUGH", 1), ("BARRO_EDGE", 2)] {
             if let Some(v) = std::env::var(key).ok().and_then(|v| v.parse::<f32>().ok()).filter(|v| v.is_finite()) {
                 for shape in &mut s.per {
-                    *(if round { &mut shape.round } else { &mut shape.rough }) = v.clamp(0.0, 1.0);
+                    *[&mut shape.round, &mut shape.rough, &mut shape.edge][which] = v.clamp(0.0, 1.0);
                 }
             }
         }
@@ -120,6 +122,7 @@ impl Shapes {
             shape.dig = v.dig && t.digs();
             shape.round = if v.round.is_finite() { v.round.clamp(0.0, 1.0) } else { 0.0 };
             shape.rough = if v.rough.is_finite() { v.rough.clamp(0.0, 1.0) } else { 0.0 };
+            shape.edge = if v.edge.is_finite() { v.edge.clamp(0.0, 1.0) } else { 0.0 };
             shape.taper = if t == Tool::SnakeHook && v.taper.is_finite() { v.taper.clamp(0.0, 1.0) } else { 0.0 };
             shape.spacing = if v.spacing.is_finite() { v.spacing.clamp(0.0, WIDEST_GAP) } else { 0.0 };
             if t.takes_tip()
@@ -142,7 +145,7 @@ impl Shapes {
             .filter_map(|t| {
                 let shape = &self.per[t as usize];
                 let tip = shape.tip.as_ref().map(|t| t.id.text());
-                (shape.falloff != plain.falloff || tip.is_some() || shape.spin != plain.spin || shape.taper != plain.taper || shape.spacing != plain.spacing || shape.dig || shape.round > 0.0 || shape.rough > 0.0).then(|| (t.name().to_string(), Saved { falloff: shape.falloff.curve.points.clone(), tip, spin: shape.spin, taper: shape.taper, spacing: shape.spacing, dig: shape.dig, round: shape.round, rough: shape.rough }))
+                (shape.falloff != plain.falloff || tip.is_some() || shape.spin != plain.spin || shape.taper != plain.taper || shape.spacing != plain.spacing || shape.dig || shape.round > 0.0 || shape.rough > 0.0 || shape.edge > 0.0).then(|| (t.name().to_string(), Saved { falloff: shape.falloff.curve.points.clone(), tip, spin: shape.spin, taper: shape.taper, spacing: shape.spacing, dig: shape.dig, round: shape.round, rough: shape.rough, edge: shape.edge }))
             })
             .collect()
     }
@@ -324,6 +327,12 @@ impl BarroApp {
                             let r = ui.add(egui::Slider::new(&mut shape.rough, 0.0..=1.0).show_value(false)).on_hover_text("Breaks the dab up with a grainy noise: rough crater floors and ragged rims, rock, bark. The grain is fixed to the clay, so going over a spot again roughens it more");
                             changed |= r.changed();
                         });
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Edge").font(theme::medium(12.0)).color(pal().text_2));
+                            ui.add_space(ui.available_width() - 104.0);
+                            let r = ui.add(egui::Slider::new(&mut shape.edge, 0.0..=1.0).show_value(false)).on_hover_text("Makes the dab's outline ragged: the rim is pulled in, more in some places than others, so a crater or a chip isn't a perfect circle. It stays inside the ring");
+                            changed |= r.changed();
+                        });
                     });
                 } else {
                     ui.label(RichText::new(if tool == Tool::ElasticGrab { "Elastic grab has its own spring, so no falloff to set." } else if tool == Tool::Stamp { "A stamp is its own shape, so no falloff to set. Pick one in Tips and stamps." } else { "This brush cuts its own shape, so no falloff to set." }).font(theme::medium(11.0)).color(pal().text_3));
@@ -410,6 +419,9 @@ pub(super) fn shape_summary(shape: &Shape, tool: Tool) -> String {
     if tool.takes_falloff() && shape.rough > 0.0 {
         fall += ", rough";
     }
+    if tool.takes_falloff() && shape.edge > 0.0 {
+        fall += ", ragged";
+    }
     match (&shape.tip, tool.takes_tip()) {
         (Some(t), true) if shape.spacing > USUAL_GAP => format!("{fall}, {}, every {:.1} r", t.id.name(), shape.gap()),
         (Some(t), true) => format!("{fall}, {}", t.id.name()),
@@ -441,9 +453,10 @@ mod tests {
         s.per[Tool::Draw as usize].falloff = Falloff::of(Profile::Hard);
         s.per[Tool::Draw as usize].round = 0.5;
         s.per[Tool::Draw as usize].rough = 0.3;
+        s.per[Tool::Draw as usize].edge = 0.8;
         let back = Shapes::decode(&serde_json::from_str(&serde_json::to_string(&s.encode()).unwrap()).unwrap());
         let shape = back.of(Tool::Draw);
-        assert_eq!((shape.round, shape.rough), (0.5, 0.3));
+        assert_eq!((shape.round, shape.rough, shape.edge), (0.5, 0.3, 0.8));
         let w = shape.weighing();
         // Halfway between a hard circle and a sphere at 0.95 of the way out, and the plain falloff is untouched.
         let want = Profile::Hard.at(0.95) + (Profile::Sphere.at(0.95) - Profile::Hard.at(0.95)) * 0.5;
@@ -454,6 +467,11 @@ mod tests {
         assert!(g.iter().all(|&g| (0.7 - 1e-5..=1.0).contains(&g)));
         assert!(g.iter().cloned().fold(1.0, f32::min) < 0.9);
         assert_eq!(shape.falloff.grain(glam::Vec3::ONE, 0.3), 1.0);
+        // Edge only ever pulls the rim in, by up to its share, and somewhere it does.
+        let t: Vec<f32> = (0..400).map(|i| w.ragged(0.8, glam::Vec3::new(i as f32 * 0.013, (i % 7) as f32 * 0.05, 0.2), 0.3)).collect();
+        assert!(t.iter().all(|&t| (0.8..=0.8 / (1.0 - 0.8 * crate::shape::EDGE_PULL) + 1e-5).contains(&t)));
+        assert!(t.iter().cloned().fold(0.0, f32::max) > 0.9);
+        assert_eq!(shape.falloff.ragged(0.8, glam::Vec3::ONE, 0.3), 0.8);
     }
 
     #[test]

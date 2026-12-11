@@ -100,6 +100,8 @@ pub struct Falloff {
     round: f32,
     /// How much of the weight a grainy noise takes away, 0 to 1: set for a stroke from its brush's Rough (`Shape::weighing`).
     pub rough: f32,
+    /// How far a coarser noise pulls the dab's rim in, 0 to 1, so its outline is ragged: set for a stroke from its brush's Edge (`Shape::weighing`).
+    pub edge: f32,
 }
 
 impl Default for Falloff {
@@ -129,7 +131,7 @@ impl Falloff {
         for (i, v) in table.iter_mut().enumerate() {
             *v = curve.apply(i as f32 / TABLE as f32);
         }
-        Falloff { profile: Profile::of_curve(&curve), curve, table, round: 0.0, rough: 0.0 }
+        Falloff { profile: Profile::of_curve(&curve), curve, table, round: 0.0, rough: 0.0, edge: 0.0 }
     }
 
     /// The shape it is, if it is one of the list.
@@ -156,6 +158,19 @@ impl Falloff {
     #[inline]
     pub fn grain(&self, pos: glam::Vec3, radius: f32) -> f32 {
         if self.rough > 0.0 { 1.0 - self.rough * grain(pos / (radius * GRAIN)) } else { 1.0 }
+    }
+
+    /// How far out `t` reads once Edge has pulled the rim in at `pos`: never nearer the middle, and at full Edge the rim comes in by up to `EDGE_PULL`
+    /// of the radius, so the outline wanders inside the ring and never past it (the search stays the ring's).
+    #[inline]
+    pub fn ragged(&self, t: f32, pos: glam::Vec3, radius: f32) -> f32 {
+        if self.edge > 0.0 { t / (1.0 - self.edge * EDGE_PULL * grain(pos / (radius * EDGE_GRAIN) + EDGE_SHIFT)) } else { t }
+    }
+
+    /// The weight of a round dab at `t` of the way out, at `pos`: the falloff with the rim made ragged by Edge and broken up by Rough.
+    #[inline]
+    pub fn weight(&self, t: f32, pos: glam::Vec3, radius: f32) -> f32 {
+        self.at(self.ragged(t, pos, radius)) * self.grain(pos, radius)
     }
 
     /// How far out (0 to 1) the weight has dropped to `level`, for the ring's inner lines. A curve that never gets that low gives 1.
@@ -592,6 +607,8 @@ pub struct Shape {
     pub round: f32,
     /// How much a grainy noise breaks up the dab, 0 to 1: rough crater floors and ragged rims, rock, bark.
     pub rough: f32,
+    /// How ragged the dab's outline is, 0 to 1: the rim pulled in, more in some places than others, for a crater or a chip that isn't a perfect circle.
+    pub edge: f32,
 }
 
 /// How far apart dabs are laid along a stroke as Barro comes, in radii. A brush with no spacing of its own lays them this far apart.
@@ -617,6 +634,7 @@ impl Shape {
         let mut f = self.falloff.clone();
         f.round = self.round.clamp(0.0, 1.0);
         f.rough = self.rough.clamp(0.0, 1.0);
+        f.edge = self.edge.clamp(0.0, 1.0);
         f
     }
 
@@ -626,8 +644,17 @@ impl Shape {
     }
 }
 
-/// The rough's grain, in radii: a dab is about six grains across.
+/// The rough's grain, in radii: a dab is about six grains across. `brush.wgsl` has these three as numbers of its own.
 pub const GRAIN: f32 = 0.18;
+
+/// Edge's wander, in radii: coarser than the grain, so the rim has a few bays and points rather than a fringe.
+pub const EDGE_GRAIN: f32 = 0.4;
+
+/// How far in, as a share of the radius, full Edge pulls the rim where its noise is highest.
+pub const EDGE_PULL: f32 = 0.45;
+
+/// Edge reads the noise somewhere else than Rough does, so the two don't line up.
+const EDGE_SHIFT: glam::Vec3 = glam::Vec3::new(41.3, -23.9, 7.7);
 
 /// A hash of a lattice point, 0 to 1. `brush.wgsl` has the same, bit for bit, so the card and the processor lay the same grain.
 fn grain_lattice(x: i32, y: i32, z: i32) -> f32 {
