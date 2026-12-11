@@ -988,9 +988,12 @@ impl BarroApp {
             && g.ready(&self.mesh, verts)
     }
 
-    /// Whether dabs dig: Alt is held, or the pen's eraser end is on the clay and that is turned on.
+    /// Whether dabs dig: the brush is set to Dig on the tool bar, or Alt is held, or the pen's eraser end is on the clay and that is turned on.
+    /// With Dig set, Alt (or the eraser) flips it back to building.
     fn inverting(&self, ctx: &egui::Context) -> bool {
-        ctx.input(|i| i.modifiers.alt) || (self.prefs.eraser_inverts && self.active.as_ref().is_some_and(|a| a.eraser))
+        let tool = self.active.as_ref().map_or(self.tool, |a| a.stroke.tool);
+        let flip = ctx.input(|i| i.modifiers.alt) || (self.prefs.eraser_inverts && self.active.as_ref().is_some_and(|a| a.eraser));
+        flip != (tool.digs() && self.shapes.of(tool).dig)
     }
 
     /// A stroke of `tool` as the window's settings have it: symmetry, the auto masks, Lock plane, Trim, the colour, the set (a new one when none is in hand), the

@@ -25,6 +25,8 @@ struct Saved {
     taper: f32,
     /// The gap between dabs in radii (0: the usual).
     spacing: f32,
+    /// It digs in (works the other way) without Alt.
+    dig: bool,
 }
 
 /// Every brush's shape, and the panel's own state.
@@ -56,12 +58,12 @@ impl Shapes {
     }
 
     /// What the window starts with: yours, or (when benching, so a bench is the same on any machine) every brush plain.
-    /// `BARRO_FALLOFF=<smooth|sphere|linear|sharp|flat>` sets every brush's falloff, `BARRO_TIP=<name or path to a PNG>` gives the
+    /// `BARRO_FALLOFF=<smooth|hard|sphere|linear|sharp|flat>` sets every brush's falloff, `BARRO_TIP=<name or path to a PNG>` gives the
     /// stamping brushes a tip, `BARRO_TIP_SPIN=view` keeps it square to the view and `BARRO_TIP_GAP=<radii>` spaces the dabs (a stitch tip
     /// is spaced as it is picked, so this is for another tip or another gap); none of these is saved.
     pub fn from_env(bench: bool) -> Shapes {
         let mut s = if bench { Shapes::default() } else { Shapes::load() };
-        if let Some(p) = std::env::var("BARRO_FALLOFF").ok().and_then(|n| Profile::ALL.into_iter().find(|p| p.name().eq_ignore_ascii_case(&n))) {
+        if let Some(p) = std::env::var("BARRO_FALLOFF").ok().and_then(|n| Profile::ALL.into_iter().find(|p| format!("{p:?}").eq_ignore_ascii_case(&n) || p.name().eq_ignore_ascii_case(&n))) {
             for shape in &mut s.per {
                 shape.falloff = Falloff::of(p);
             }
@@ -105,6 +107,7 @@ impl Shapes {
                 shape.falloff = Falloff::new(Curve { points: v.falloff.clone() });
             }
             shape.spin = v.spin;
+            shape.dig = v.dig && t.digs();
             shape.taper = if t == Tool::SnakeHook && v.taper.is_finite() { v.taper.clamp(0.0, 1.0) } else { 0.0 };
             shape.spacing = if v.spacing.is_finite() { v.spacing.clamp(0.0, WIDEST_GAP) } else { 0.0 };
             if t.takes_tip()
@@ -127,7 +130,7 @@ impl Shapes {
             .filter_map(|t| {
                 let shape = &self.per[t as usize];
                 let tip = shape.tip.as_ref().map(|t| t.id.text());
-                (shape.falloff != plain.falloff || tip.is_some() || shape.spin != plain.spin || shape.taper != plain.taper || shape.spacing != plain.spacing).then(|| (t.name().to_string(), Saved { falloff: shape.falloff.curve.points.clone(), tip, spin: shape.spin, taper: shape.taper, spacing: shape.spacing }))
+                (shape.falloff != plain.falloff || tip.is_some() || shape.spin != plain.spin || shape.taper != plain.taper || shape.spacing != plain.spacing || shape.dig).then(|| (t.name().to_string(), Saved { falloff: shape.falloff.curve.points.clone(), tip, spin: shape.spin, taper: shape.taper, spacing: shape.spacing, dig: shape.dig }))
             })
             .collect()
     }
@@ -147,6 +150,14 @@ impl Shapes {
     pub fn put_tip(&mut self, tool: Tool, tip: Option<Tip>, all: bool) {
         self.set_tip(tool, tip, all);
         self.save();
+    }
+
+    /// Sets `tool` to dig in (or build up) without Alt. Saved at once.
+    pub fn put_dig(&mut self, tool: Tool, dig: bool) {
+        if tool.digs() && self.per[tool as usize].dig != dig {
+            self.per[tool as usize].dig = dig;
+            self.save();
+        }
     }
 
     /// `put_tip` without the saving.
@@ -378,6 +389,29 @@ pub(super) fn shape_summary(shape: &Shape, tool: Tool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_brush_set_to_dig_is_saved_and_comes_back_and_one_with_no_other_way_never_digs() {
+        let mut s = Shapes::default();
+        s.per[Tool::Draw as usize].dig = true;
+        s.per[Tool::Smooth as usize].dig = true;
+        let back = Shapes::decode(&serde_json::from_str(&serde_json::to_string(&s.encode()).unwrap()).unwrap());
+        assert!(back.of(Tool::Draw).dig);
+        assert!(!back.of(Tool::Clay).dig && !back.of(Tool::Smooth).dig);
+        let mut s = Shapes::default();
+        s.per[Tool::Mask as usize].dig = true;
+        assert!(Shapes::decode(&s.encode()).of(Tool::Mask).dig == false);
+    }
+
+    #[test]
+    fn a_hard_circle_is_full_strength_nearly_to_the_rim_and_a_soft_one_isnt() {
+        assert_eq!(Profile::Hard.at(0.0), 1.0);
+        assert_eq!(Profile::Hard.at(0.85), 1.0);
+        assert!(Profile::Hard.at(0.95) > 0.2 && Profile::Hard.at(0.95) < 0.8);
+        assert_eq!(Profile::Hard.at(1.0), 0.0);
+        assert!(Profile::Smooth.at(0.5) < 0.6);
+        assert_eq!(Falloff::of(Profile::Hard).profile(), Some(Profile::Hard));
+    }
 
     #[test]
     fn only_what_isnt_the_usual_is_saved_and_it_comes_back() {

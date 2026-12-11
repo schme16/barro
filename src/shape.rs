@@ -24,14 +24,17 @@ pub enum Profile {
     Sharp,
     /// Full strength nearly to the rim, then a short drop, for an even stamp.
     Flat,
+    /// A hard circle: full strength right out to the rim, with only a sliver of a blend so the edge doesn't step.
+    Hard,
 }
 
 impl Profile {
-    pub const ALL: [Profile; 5] = [Profile::Smooth, Profile::Sphere, Profile::Linear, Profile::Sharp, Profile::Flat];
+    pub const ALL: [Profile; 6] = [Profile::Smooth, Profile::Hard, Profile::Sphere, Profile::Linear, Profile::Sharp, Profile::Flat];
 
     pub fn name(self) -> &'static str {
         match self {
-            Profile::Smooth => "Smooth",
+            Profile::Smooth => "Soft circle",
+            Profile::Hard => "Hard circle",
             Profile::Sphere => "Sphere",
             Profile::Linear => "Linear",
             Profile::Sharp => "Sharp",
@@ -41,7 +44,8 @@ impl Profile {
 
     pub fn about(self) -> &'static str {
         match self {
-            Profile::Smooth => "Eases off at the middle and the rim: soft, forgiving strokes (the usual)",
+            Profile::Smooth => "A soft circle: eases off at the middle and the rim, for soft, forgiving strokes (the usual)",
+            Profile::Hard => "A hard circle: full strength right out to the rim, for crisp-walled craters, holes and discs",
             Profile::Sphere => "A dome: strong a long way out, then it drops at the rim, for fuller, rounder dabs",
             Profile::Linear => "A straight run from the middle to the rim",
             Profile::Sharp => "Strong only at the very middle, for points and fine lines",
@@ -62,6 +66,10 @@ impl Profile {
             Profile::Sharp => (1.0 - t) * (1.0 - t),
             Profile::Flat => {
                 let x = ((t - 0.7) / 0.3).clamp(0.0, 1.0);
+                1.0 - x * x * (3.0 - 2.0 * x)
+            }
+            Profile::Hard => {
+                let x = ((t - 0.88) / 0.12).clamp(0.0, 1.0);
                 1.0 - x * x * (3.0 - 2.0 * x)
             }
         }
@@ -566,6 +574,9 @@ pub struct Shape {
     /// How far apart the dabs are laid along the stroke, in radii (0: the usual, `USUAL_GAP`). A tip laid at a wide gap comes out as a row of separate marks,
     /// each turned to the stroke: stitches, rivets, beads.
     pub spacing: f32,
+    /// The brush works the other way round without Alt held: Draw, Clay and the like dig in instead of building up, Inflate shrinks, Crease raises.
+    /// Alt flips it back for the stroke.
+    pub dig: bool,
 }
 
 /// How far apart dabs are laid along a stroke as Barro comes, in radii. A brush with no spacing of its own lays them this far apart.

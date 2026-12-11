@@ -52,6 +52,24 @@ impl BarroApp {
             ui.label("Strength");
             let own = format!("How hard {} works. Every brush keeps its own strength. Hold {} and drag up and down on the model to change it.", tool.name(), crate::keymap::hints(crate::keymap::Action::Adjust));
             ui.add(egui::Slider::new(&mut self.strengths[tool as usize], 0.0..=1.0).show_value(false)).on_hover_text(own);
+            // Which way the brush works. Alt flips it for a stroke, so the other way is always a key away.
+            if tool.digs() {
+                divider(ui);
+                let dig = self.shapes.of(tool).dig;
+                let (add, sub) = match tool {
+                    Tool::Inflate => ("Inflate", "Deflate"),
+                    Tool::Crease | Tool::Seam | Tool::DamStandard => ("Cut in", "Raise"),
+                    _ => ("Add", "Dig"),
+                };
+                // The line brushes cut in as they come, so their first way is the cut.
+                let first_digs = matches!(tool, Tool::Crease | Tool::Seam | Tool::DamStandard);
+                if ui.selectable_label(!dig, add).on_hover_text(format!("{} the way it comes: {}. Hold Alt for the other way for a stroke", tool.name(), if first_digs { "cutting in" } else if tool == Tool::Inflate { "swelling" } else { "building up" })).clicked() {
+                    self.shapes.put_dig(tool, false);
+                }
+                if ui.selectable_label(dig, sub).on_hover_text(format!("{} the other way round: {}, for craters, dents and hollows. Hold Alt to go back for a stroke", tool.name(), if first_digs { "raising a ridge" } else if tool == Tool::Inflate { "shrinking" } else { "pressing in" })).clicked() {
+                    self.shapes.put_dig(tool, true);
+                }
+            }
             divider(ui);
             // What only this brush takes.
             match tool {

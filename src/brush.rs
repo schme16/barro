@@ -182,6 +182,12 @@ impl Tool {
         matches!(self, Tool::Draw | Tool::Clay | Tool::Inflate | Tool::Smooth | Tool::Flatten | Tool::Scrape | Tool::Polish | Tool::Pinch | Tool::Mask | Tool::Paint | Tool::History | Tool::Grab)
     }
 
+    /// Whether it has two ways to work that the tool bar's Add and Dig choose between (Alt flips it for a stroke): build up or press in, swell or shrink,
+    /// cut a line in or raise it. Not the mask, paint and face set, which put on and rub off, nor the ones with no other way.
+    pub fn digs(self) -> bool {
+        matches!(self, Tool::Draw | Tool::Clay | Tool::ClayBuildup | Tool::Inflate | Tool::DamStandard | Tool::Crease | Tool::Seam)
+    }
+
     /// Whether the brush follows the stroke's heading, and so waits for the first bit of travel.
     fn follows_heading(self) -> bool {
         matches!(self, Tool::ClayBuildup | Tool::DamStandard | Tool::Crease | Tool::Seam)
